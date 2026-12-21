@@ -517,6 +517,21 @@ void ClearXtcProcessor::setHeadTrackAcousticScale (float scale)
     headTrackCtrlShm.writeControl (ctrl);
 }
 
+void ClearXtcProcessor::triggerHeadTrackPendingTemplateSnapshot()
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs = xtc::ht::nowEpochMs();
+    ++ctrl.pendingTplToken;
+    if (ctrl.pendingTplToken == 0) ctrl.pendingTplToken = 1u;
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
 void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
                                                           bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg)
 {
@@ -540,6 +555,12 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
         pcfg.zeroCy     = juce::jlimit (0.05f, 0.95f, zeroCy);
         pcfg.zeroFaceW  = juce::jlimit (0.03f, 0.85f, zeroFaceW);
         pcfg.zeroYawDeg = juce::jlimit (-45.0f, 45.0f, zeroYawDeg);
+        // Promote pending Zone-0 refTpl immediately on disk too in case tracker daemon is not running yet
+        std::vector<float> tmpTpl (48 * 36);
+        const auto pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
+        const auto livePath = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
+        if (xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath))
+            xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), livePath);
     }
     xtc::ht::savePersistedConfig (pcfg, sigFolder);
     htConfigEnabled.store (enableTracking, std::memory_order_relaxed);

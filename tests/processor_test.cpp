@@ -801,6 +801,13 @@ int main()
                     snapshot ("panel_closed.png");
                     panel->setVisible (true);
                     snapshot ("panel_measure.png");
+                    if (auto* vb = findButton (*panel, juce::String::fromUTF8 ("실측 검증")))
+                    {
+                        vb->onClick();
+                        snapshot ("panel_measure_verify.png");
+                    }
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("7구역 통합")))
+                        t7->onClick();
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("다크")))
                     {
                         dk->onClick();
@@ -1520,29 +1527,62 @@ int main()
             cp2.getHeadTrackState (cAfter, pAfter);
             shmCtrlOk = (std::abs (cAfter.cameraDistCm - 105.0f) < 0.1f && cAfter.mirrorX == 1u);
 
-            // 4) Unified calibration atomic apply (customZeroToken + mirrorX + acousticScale) & MeasurePoseSession disk round-trip
+            // 4) Unified calibration atomic apply (customZeroToken + pendingTplToken + refTpl promotion) & multi-take ring history
+            const std::string htDirUtf8 = htTmp.getFullPathName().toStdString();
+            const std::string pendTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (htDirUtf8);
+            const std::string liveTplPath = xtc::ht::refTemplateFilePathUtf8 (htDirUtf8);
+            std::vector<float> fakeTpl (48 * 36, 0.0f), readTpl (48 * 36, 0.0f);
+            for (size_t ti = 0; ti < fakeTpl.size(); ++ti) fakeTpl[ti] = (float) std::sin (0.017 * (double) ti);
+            cp2.triggerHeadTrackPendingTemplateSnapshot();
+            xtc::ht::ControlBlock cSnap {}; xtc::ht::PoseBlock pSnap {};
+            cp2.getHeadTrackState (cSnap, pSnap);
+            const bool pendWritten = xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), pendTplPath);
+
             cp2.applyUnifiedHeadTrackCalibration (false, false, 1.18f, true, 0.53f, 0.47f, 0.21f, -1.5f);
             xtc::ht::ControlBlock cUni {};
             xtc::ht::PoseBlock pUni {};
             cp2.getHeadTrackState (cUni, pUni);
-            const auto pcfgUni = xtc::ht::loadPersistedConfig (htTmp.getFullPathName().toStdString());
+            const auto pcfgUni = xtc::ht::loadPersistedConfig (htDirUtf8);
+            const bool tplPromoted = pendWritten && cSnap.pendingTplToken >= 1u
+                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), liveTplPath)
+                                  && std::abs (readTpl[123] - fakeTpl[123]) < 1e-6f;
             const bool uniApplyOk = (cUni.customZeroToken >= 1u && cUni.mirrorX == 0u
                                      && std::abs (cUni.acousticScaleFactor - 1.18f) < 0.01f
                                      && std::abs (cUni.zeroCx - 0.53f) < 0.005f
-                                     && pcfgUni.hasZero && std::abs (pcfgUni.zeroFaceW - 0.21f) < 0.005f);
+                                     && pcfgUni.hasZero && std::abs (pcfgUni.zeroFaceW - 0.21f) < 0.005f
+                                     && tplPromoted);
 
-            xtc::ht::MeasurePoseSession psIn, psOut;
-            psIn.createdEpochMs = 1797845000000LL;
-            psIn.protocol = 1; psIn.webcamDriven = true; psIn.webcamUsed = true;
-            psIn.mirrorXAtCapture = true; psIn.scaleAtCapture = 1.12f;
-            psIn.zones.push_back ({ 0, 2.125, 5.675, true, 0.1f, -0.2f, 0.3f, 0.15f, 0.25f, 0.51f, 0.49f, 0.19f, 0.2f, 42 });
-            const auto psFile = xtc::ht::measurePoseSessionFilePathUtf8 (htTmp.getFullPathName().toStdString());
-            const bool psRoundTrip = xtc::ht::saveMeasurePoseSession (psIn, psFile)
+            xtc::ht::MeasurePoseSession ps1, ps2, psOut;
+            ps1.createdEpochMs = 1797845000000LL;
+            ps1.protocol = 1; ps1.webcamDriven = true; ps1.webcamUsed = true;
+            ps1.mirrorXAtCapture = true; ps1.scaleAtCapture = 1.12f;
+            ps1.zones.push_back ({ 0, 2.125, 5.675, true, 0.1f, -0.2f, 0.3f, 0.15f, 0.25f, 0.51f, 0.49f, 0.19f, 0.2f, 42 });
+            ps2 = ps1;
+            ps2.createdEpochMs = 1797845300000LL;
+            ps2.zones[0].actualStartL = 3.450;
+            const auto psFile = xtc::ht::measurePoseSessionFilePathUtf8 (htDirUtf8);
+            const auto psHist = xtc::ht::measurePoseHistoryFilePathUtf8 (htDirUtf8);
+            const bool psRoundTrip = xtc::ht::saveMeasurePoseSession (ps1, psFile)
                                   && xtc::ht::loadMeasurePoseSession (psFile, psOut)
                                   && psOut.webcamDriven && psOut.zones.size() == 1
                                   && std::abs (psOut.zones[0].actualStartL - 2.125) < 1e-4
-                                  && std::abs (psOut.zones[0].rawCx - 0.51f) < 1e-4;
-            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip;
+                                  && std::abs (psOut.zones[0].rawCx - 0.51f) < 1e-4
+                                  && xtc::ht::appendMeasurePoseHistory (ps1, psHist)
+                                  && xtc::ht::appendMeasurePoseHistory (ps2, psHist);
+            const auto histVec = xtc::ht::loadMeasurePoseHistory (psHist, psFile);
+            const bool histOk = histVec.size() == 2
+                             && std::abs (histVec[0].zones[0].actualStartL - 3.450) < 1e-4
+                             && std::abs (histVec[1].zones[0].actualStartL - 2.125) < 1e-4;
+
+            const auto lvHistPath = xtc::ht::liveVerifyHistoryFilePathUtf8 (htDirUtf8);
+            xtc::ht::LiveVerifySessionRecord lv1 { 1797845100000LL, true, true, true, 4096, 4.0f, 0.0f, -5.0f, 120.0f };
+            xtc::ht::LiveVerifySessionRecord lv2 { 1797845400000LL, false, false, false, 4096, 0.0f, 0.0f, 0.0f, 0.0f };
+            const bool lvHistApp = xtc::ht::appendLiveVerifyHistory (lv1, lvHistPath)
+                                && xtc::ht::appendLiveVerifyHistory (lv2, lvHistPath);
+            const auto lvVec = xtc::ht::loadLiveVerifyHistory (lvHistPath);
+            const bool lvHistOk = lvHistApp && lvVec.size() == 2 && ! lvVec[0].xtcActive && lvVec[1].xtcActive && lvVec[1].activeTaps == 4096;
+
+            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk;
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();

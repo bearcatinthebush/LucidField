@@ -110,6 +110,11 @@ const ZoneInfo kQuick2Zones[2] = {
     { "② 정면 기준 2", "움직이지 말고 같은 정면 자세 그대로 유지 (시계·SNR 보정)" }
 };
 
+const ZoneInfo kLiveVerifyZones[2] = {
+    { "① 검증 1회", "XTC·트래킹 현재 상태에서 원하는 청취 자세 유지" },
+    { "② 검증 2회", "같은 자세 그대로 유지 (SNR 평균)" }
+};
+
 const char* kStepTitles[] = { "마이크 · 웹캠 준비", "통합 측정 실행", "분석 · 교정 · 적용" };
 
 struct ZoneAccum
@@ -253,7 +258,7 @@ void MeasurePanel::setUiMode (UiMode m)
     }
     else
     {
-        selectedProtocol = xtc::meas::Protocol::quickFront2;
+        selectedProtocol = xtc::meas::Protocol::liveVerify;
         xtc::closedloop::LiveVerifySpec vSpec;
         vSpec.wait = defaultWaitSec;
         seq = vSpec.toSequence();
@@ -533,8 +538,9 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
     g.drawRoundedRectangle (ps, 10.0f, 1.0f);
 
     const bool isTrack7 = (selectedProtocol == xtc::meas::Protocol::tracking7);
+    const bool isVerify = (uiMode == UiMode::liveVerify);
     const int nZones    = isTrack7 ? 7 : 2;
-    const auto* zones   = isTrack7 ? kTrack7Zones : kQuick2Zones;
+    const auto* zones   = isTrack7 ? kTrack7Zones : (isVerify ? kLiveVerifyZones : kQuick2Zones);
     const int activeIdx = currentActiveZoneIndex();
     const bool guidedOn = worker.joinable() && guidedUsedWebcam.load() && activeIdx >= 0 && activeIdx < nZones;
     const int gStage    = guidedStage.load();
@@ -591,6 +597,15 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
         }
         else if (gStage == (int) xtc::meas::GuidedStage::guidingPose)
         {
+            if (! guidedCamLocked.load())
+            {
+                g.setColour (ui::warn());
+                g.setFont (ui::font (11.5f, true));
+                g.drawText (K ("웹캠 얼굴 대기 중 · 얼굴이 잡히면 자동 발사, 미잠금 시 타이머로 자동 진행됩니다"),
+                            gaugeR.reduced (8.0f, 0.0f), juce::Justification::centred, true);
+            }
+            else
+            {
             const auto spec = xtc::meas::targetSpecForZone (selectedProtocol, activeIdx);
             float spanMin = -22.0f, spanMax = +22.0f, curVal = guidedRelX.load();
             juce::String unit = " cm";
@@ -647,6 +662,7 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
                 ? (K ("정지 잠금 ") + juce::String ((int) std::lround (hp * 100.0f)) + "%")
                 : (K ("목표 ") + juce::String (spec.targetVal, 0) + unit);
             g.drawText (holdTxt, holdR, juce::Justification::centred, true);
+            }
         }
         else
         {
@@ -660,11 +676,17 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
     }
     else
     {
-        g.setColour (camTrackingNow ? ui::teal() : ui::sub());
-        g.setFont (ui::font (11.4f, camTrackingNow));
-        const juce::String idleTxt = camTrackingNow
-            ? K ("자동 발사 대기 중: [측정음 재생] 또는 [USB로 바로 측정]을 누르면 각 구역 자세 잠금 후 자동 진행됩니다")
-            : K ("웹캠 없이도 측정 가능 · 1단계 [웹캠 켜기]를 누르면 자세 유도 + 영점·배율 교정까지 한 번에 진행됩니다");
+        g.setColour (isVerify ? ui::accent() : (camTrackingNow ? ui::teal() : ui::sub()));
+        g.setFont (ui::font (11.4f, isVerify || camTrackingNow));
+        const juce::String idleTxt = isVerify
+            ? (worker.joinable()
+                ? K ("실측 검증음 재생 중 · XTC·트래킹 현재 상태 그대로 원하는 자세를 유지하세요")
+                : K ("실측 검증 대기 중: XTC·트래킹을 원하는 상태로 두고 [측정음 재생] 또는 [USB로 바로 측정]을 누르세요"))
+            : (camTrackingNow
+                ? K ("자동 발사 대기 중: [측정음 재생] 또는 [USB로 바로 측정]을 누르면 각 구역 자세 잠금 후 자동 진행됩니다")
+                : (camEnabledNow
+                    ? K ("웹캠 켜짐: [측정음 재생] 후 15초 내 자리에 앉으면 얼굴 잠금과 동시에 자세 유도 자동 발사가 켜집니다")
+                    : K ("웹캠 없이도 측정 가능 · 1단계 [웹캠 켜기]를 누르면 자세 유도 + 영점·배율 교정까지 한 번에 진행됩니다")));
         g.drawText (idleTxt, gaugeR.reduced (8.0f, 0.0f), juce::Justification::centredLeft, true);
     }
 
@@ -718,11 +740,15 @@ void MeasurePanel::paint (juce::Graphics& g)
 
     const juce::String stepTexts[3] = {
         K ("귀 마이크 착용 (L=왼쪽 · 플러그인 파워 켜기)\n웹캠 켜면 자세 유도·영점·배율 자동 교정"),
-        selectedProtocol == xtc::meas::Protocol::tracking7
-            ? (camTrackingNow ? K ("외장 녹음기(15초 대기) 또는 USB 직결\n목표 자세 0.8초 정지 시 측정음 자동 발사")
-                              : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n음성 안내대로 7구역 측정 (약 1분 36초)"))
-            : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n정면 자세 그대로 2회 측정 (약 37초)"),
-        K ("WAV 불러오면 웹캠 자세·배율 자동 매칭\n미리듣기 비교 후 원클릭 적용·트래킹 켜기")
+        uiMode == UiMode::liveVerify
+            ? K ("원하는 청취 자세(정면·옆 이동·회전) 유지\nXTC·트래킹 켠 채 약 19초 검증음 재생")
+            : (selectedProtocol == xtc::meas::Protocol::tracking7
+                ? (camEnabledNow ? K ("외장 녹음기(15초 대기) 또는 USB 직결\n목표 자세 0.8초 정지 시 측정음 자동 발사")
+                                 : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n음성 안내대로 7구역 측정 (약 1분 36초)"))
+                : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n정면 자세 그대로 2회 측정 (약 37초)")),
+        uiMode == UiMode::liveVerify
+            ? K ("WAV 불러오면 대역별 실제 귀 분리도 표시\n읽기 전용 · 기존 귀 필터는 변경 안 함")
+            : K ("WAV 불러오면 웹캠 자세·배율 자동 매칭\n미리듣기 비교 후 원클릭 적용·트래킹 켜기")
     };
 
     for (int i = 0; i < 3; ++i)
@@ -874,7 +900,7 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
     if (worker.joinable()) return;
     stopCandidatePreview();
     cancel = false; finished = false; elapsed = -1.0;
-    guidedStage = -1; guidedZone = -1; guidedHold01 = 0.0f; guidedInTarget = false; guidedUsedWebcam = false;
+    guidedStage = -1; guidedZone = -1; guidedHold01 = 0.0f; guidedInTarget = false; guidedCamLocked = false; guidedUsedWebcam = false;
     running = kind;
     resultFile = juce::File();
     pendingCal = xtc::meas::UnifiedOpticalCalibration {};
@@ -914,6 +940,7 @@ bool MeasurePanel::pollJob()
     guidedStage = -1;
     guidedZone  = -1;
     guidedHold01 = 0.0f;
+    guidedCamLocked = false;
     guidedUsedWebcam = false;
     juce::String text, reason;
     {
@@ -932,7 +959,9 @@ bool MeasurePanel::pollJob()
         if (l.startsWith (K ("판정:"))) doneText = l.upToFirstOccurrenceOf (".", false, false);
     if (doneText.isNotEmpty() && reason.isEmpty())
     {
-        const bool good = doneText.startsWith (K ("판정: 좋음"));
+        const bool good = doneText.startsWith (K ("판정: 좋음"))
+                       || doneText.startsWith (K ("판정: 양호"))
+                       || doneText.startsWith (K ("판정: 기준치 완료"));
         if (pendingCal.applied)
             doneText << K (" · 웹캠 영점")
                      << (pendingCal.scaleCalibrated ? (K ("·배율(") + juce::String (pendingCal.newScale, 2) + K ("×)")) : juce::String())
@@ -979,7 +1008,8 @@ void MeasurePanel::updateProgress()
                 t = K ("시작까지 ") + juce::String (juce::jmax (1, (int) std::ceil (waitSec - e))) + K ("초 · 녹음을 켜고 정면을 보세요");
             else if (st == (int) xtc::meas::GuidedStage::guidingPose)
                 t = K ("구역 ") + juce::String (zk) + "/" + juce::String (seq.positions)
-                  + (guidedInTarget.load() ? K (" · 자세 일치! 0.8초 정지 유지 중...") : K (" · 화면 목표 범위로 머리를 맞추세요"));
+                  + (! guidedCamLocked.load() ? K (" · 웹캠 얼굴 대기 중 (미잠금 시 타이머 자동 진행)")
+                     : (guidedInTarget.load() ? K (" · 자세 일치! 0.8초 정지 유지 중...") : K (" · 화면 목표 범위로 머리를 맞추세요")));
             else if (st >= (int) xtc::meas::GuidedStage::lockingZone && st <= (int) xtc::meas::GuidedStage::sweepingR)
                 t = K ("구역 ") + juce::String (zk) + "/" + juce::String (seq.positions) + K (" 측정음 재생 중 · 움직이지 마세요");
             else if (st == (int) xtc::meas::GuidedStage::finishing)
@@ -989,7 +1019,9 @@ void MeasurePanel::updateProgress()
         }
         else if (e < waitSec)
         {
-            t = K ("시작까지 ") + juce::String ((int) std::ceil (waitSec - e)) + K ("초 · 녹음을 켜고 정면을 보세요");
+            const bool isLv = (running == Kind::liveVerifyPlay || running == Kind::liveVerifyUsb);
+            t = K ("시작까지 ") + juce::String ((int) std::ceil (waitSec - e))
+              + (isLv ? K ("초 · 녹음을 켜고 원하는 자세를 유지하세요") : K ("초 · 녹음을 켜고 정면을 보세요"));
         }
         else
         {
@@ -997,6 +1029,12 @@ void MeasurePanel::updateProgress()
             if (running == Kind::closedLoop)
             {
                 t = K ("폐루프 2차 검증음 재생 중 · 남은 시간 ")
+                  + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
+            }
+            else if (running == Kind::liveVerifyPlay || running == Kind::liveVerifyUsb)
+            {
+                const int k = juce::jlimit (1, seq.positions, (int) ((e - waitSec - seq.leadSec) / seq.period()) + 1);
+                t = K ("실측 검증 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
                   + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
             }
             else
@@ -1089,8 +1127,10 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         finish();
     };
 
-    const std::string poseSessionPath = xtc::ht::measurePoseSessionFilePathUtf8 (
-        ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString());
+    const std::string sigFolderUtf8   = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    const std::string poseSessionPath = xtc::ht::measurePoseSessionFilePathUtf8 (sigFolderUtf8);
+    const std::string poseHistoryPath = xtc::ht::measurePoseHistoryFilePathUtf8 (sigFolderUtf8);
+    const std::string liveVerifyHistPath = xtc::ht::liveVerifyHistoryFilePathUtf8 (sigFolderUtf8);
 
     std::vector<std::vector<float>> rec;
     double fs = 0.0;
@@ -1106,6 +1146,7 @@ void MeasurePanel::work (Kind kind, juce::File wav)
     bool hasLiveSession = false;
     const auto liveVerifyMetaFile = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-live-verify.txt");
     xtc::closedloop::LiveVerifyPosture verifyPosture {};
+    const int64_t wavModMs = (kind == Kind::analyze && wav.existsAsFile()) ? wav.getLastModificationTime().toMilliseconds() : 0;
 
     if (kind == Kind::liveVerifyPlay || kind == Kind::liveVerifyUsb)
     {
@@ -1125,19 +1166,36 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             if (inName.empty())
                 return fail (K ("USB로 연결된 녹음기(입력 장치)를 찾지 못했습니다. [측정음 재생]을 사용하거나 USB를 확인하세요."));
         }
-        const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_lv_voice");
+        const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_lv_voice_v2");
         Prompts prompts;
-        if (makeVoicePrompts (U (voiceDir.getFullPathName()), vSeq.wait, vSeq.positions, err, Protocol::quickFront2) > 0)
+        if (makeVoicePrompts (U (voiceDir.getFullPathName()), vSeq.wait, vSeq.positions, err, Protocol::liveVerify) > 0)
             loadPrompts (U (voiceDir.getFullPathName()), vSeq.positions, prompts);
 
         double sumX = 0, sumZ = 0, sumYaw = 0, sumFps = 0; int nPose = 0;
         bool sawHtOn = false, sawLocked = false;
+        bool sawXtcOn = false, sawXtcOff = false;
+        int seenTaps = 0;
         err.clear();
         const bool played = playAndRecord (U (xtcDevice()), inName, vSeq, &prompts,
                                            kind == Kind::liveVerifyUsb ? &rec : nullptr, &fs, err,
                                            [&] (double t)
                                            {
                                                elapsed = t;
+                                               bool inSweep = false;
+                                               for (int zk = 0; zk < vSeq.positions; ++zk)
+                                                   if (t >= vSeq.startL (zk) && t <= vSeq.startR (zk) + vSeq.sweepSec)
+                                                       inSweep = true;
+                                               if (inSweep)
+                                               {
+                                                   bool ext = false;
+                                                   const auto tel = proc.getLiveTelemetry (ext);
+                                                   const uint32_t offMask = xtc::bridge::kFlagCompareOff | xtc::bridge::kFlagMeasuring
+                                                                          | xtc::bridge::kFlagHostBypassed | xtc::bridge::kFlagEngineNotRunning;
+                                                   const bool engOn = ((tel.flags & offMask) == 0 && ! proc.isCompareOff());
+                                                   if (engOn) sawXtcOn = true;
+                                                   else       sawXtcOff = true;
+                                                   if (tel.activeTaps > 0) seenTaps = (int) tel.activeTaps;
+                                               }
                                                xtc::ht::ControlBlock c {};
                                                xtc::ht::PoseBlock p {};
                                                if (proc.getHeadTrackState (c, p))
@@ -1148,20 +1206,32 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                                                    if (locked)
                                                    {
                                                        sawLocked = true;
-                                                       for (int zk = 0; zk < vSeq.positions; ++zk)
-                                                           if (t >= vSeq.startL (zk) && t <= vSeq.startR (zk) + vSeq.sweepSec)
-                                                           {
-                                                               sumX += p.xCm; sumZ += p.zCm; sumYaw += p.yawDeg; sumFps += p.fps; ++nPose;
-                                                           }
+                                                       if (inSweep)
+                                                       {
+                                                           sumX += p.xCm; sumZ += p.zCm; sumYaw += p.yawDeg; sumFps += p.fps; ++nPose;
+                                                       }
                                                    }
                                                }
                                            }, &cancel);
         if (! played)
             return fail (S (err));
 
-        verifyPosture.valid    = true;
-        verifyPosture.htOn     = sawHtOn;
-        verifyPosture.htLocked = sawLocked;
+        if (! sawXtcOn && ! sawXtcOff)
+        {
+            bool ext = false;
+            const auto tel = proc.getLiveTelemetry (ext);
+            const uint32_t offMask = xtc::bridge::kFlagCompareOff | xtc::bridge::kFlagMeasuring
+                                   | xtc::bridge::kFlagHostBypassed | xtc::bridge::kFlagEngineNotRunning;
+            sawXtcOn  = ((tel.flags & offMask) == 0 && ! proc.isCompareOff());
+            sawXtcOff = ! sawXtcOn;
+            if (tel.activeTaps > 0) seenTaps = (int) tel.activeTaps;
+        }
+
+        verifyPosture.valid      = true;
+        verifyPosture.htOn       = sawHtOn;
+        verifyPosture.htLocked   = sawLocked;
+        verifyPosture.xtcActive  = sawXtcOn && ! sawXtcOff;
+        verifyPosture.activeTaps = seenTaps;
         if (nPose > 0)
         {
             verifyPosture.xCm    = (float) (sumX   / (double) nPose);
@@ -1169,11 +1239,23 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             verifyPosture.yawDeg = (float) (sumYaw / (double) nPose);
             verifyPosture.fps    = (float) (sumFps / (double) nPose);
         }
+        xtc::ht::LiveVerifySessionRecord lvRec {};
+        lvRec.createdEpochMs = xtc::ht::nowEpochMs();
+        lvRec.htOn           = verifyPosture.htOn;
+        lvRec.htLocked       = verifyPosture.htLocked;
+        lvRec.xtcActive      = verifyPosture.xtcActive;
+        lvRec.activeTaps     = verifyPosture.activeTaps;
+        lvRec.xCm            = verifyPosture.xCm;
+        lvRec.zCm            = verifyPosture.zCm;
+        lvRec.yawDeg         = verifyPosture.yawDeg;
+        lvRec.fps            = verifyPosture.fps;
+        xtc::ht::appendLiveVerifyHistory (lvRec, liveVerifyHistPath);
         ClearXtcProcessor::writeSignalFile (liveVerifyMetaFile,
-            juce::String (xtc::ht::nowEpochMs()) + " " + juce::String (verifyPosture.htOn ? 1 : 0) + " "
-            + juce::String (verifyPosture.htLocked ? 1 : 0) + " "
-            + juce::String (verifyPosture.xCm, 2) + " " + juce::String (verifyPosture.zCm, 2) + " "
-            + juce::String (verifyPosture.yawDeg, 2) + " " + juce::String (verifyPosture.fps, 1));
+            juce::String (lvRec.createdEpochMs) + " " + juce::String (lvRec.htOn ? 1 : 0) + " "
+            + juce::String (lvRec.htLocked ? 1 : 0) + " " + juce::String (lvRec.xtcActive ? 1 : 0) + " "
+            + juce::String (lvRec.activeTaps) + " "
+            + juce::String (lvRec.xCm, 2) + " " + juce::String (lvRec.zCm, 2) + " "
+            + juce::String (lvRec.yawDeg, 2) + " " + juce::String (lvRec.fps, 1));
 
         if (kind == Kind::liveVerifyPlay)
         {
@@ -1262,24 +1344,26 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         else
             text << S (err) << "\n";
 
-        // Snapshot webcam state right before starting playback
+        // Snapshot webcam state right before starting playback.
+        // Whenever head tracking is ENABLED, run playGuidedAndRecord so the listener can click Play from the desk
+        // and sit down during the 15 s countdown — face lock activates dynamically as soon as they sit, and any
+        // zone without lock falls back cleanly to the timer (noCamFallbackSec) without losing exact sweep timing!
         xtc::ht::ControlBlock startCtrl {};
         xtc::ht::PoseBlock startPose {};
         proc.getHeadTrackState (startCtrl, startPose);
-        const int64_t nowStart = xtc::ht::nowEpochMs();
-        const bool webcamLockedAtStart = (startCtrl.enabled != 0 && startPose.status == xtc::ht::kStatusTracking
-                                          && (nowStart - startPose.frameMs) < 900);
+        const bool useGuided = (startCtrl.enabled != 0);
 
         std::vector<ZoneAccum> accum ((size_t) juce::jmax (1, runSeq.positions));
         GuidedScheduleOut gSched;
         bool played = false;
+        bool tplCaptured = false;
         {
             MeasuringFlag flag;
             flag.beat();
             juce::Thread::sleep (400);
             err.clear();
 
-            if (webcamLockedAtStart)
+            if (useGuided)
             {
                 guidedUsedWebcam = true;
                 played = playGuidedAndRecord (
@@ -1299,18 +1383,34 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                         }
                         return sOut;
                     },
-                    {} /* keep consistent coordinate frame across all zones; refined Front average zero is applied on [적용] */,
+                    [&] (int zIdx)
+                    {
+                        // Snapshot the exact frontal reference template on Zone 0 lock (or Zone 4 Front-2 if Zone 0 missed lock)
+                        // into LucidField-pending-reftpl.bin; promoted atomically on [이 측정값 쓰기 · 트래킹 적용]!
+                        if (zIdx == 0 || (zIdx == 4 && ! tplCaptured))
+                        {
+                            xtc::ht::ControlBlock c {};
+                            xtc::ht::PoseBlock p {};
+                            if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                                && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                            {
+                                proc.triggerHeadTrackPendingTemplateSnapshot();
+                                tplCaptured = true;
+                            }
+                        }
+                    },
                     gSched, kind == Kind::live ? &rec : nullptr, &fs, err,
                     [&] (const GuidedProgress& gp)
                     {
-                        elapsed        = gp.elapsedSec;
-                        guidedStage    = (int) gp.stage;
-                        guidedZone     = gp.zoneIndex;
-                        guidedHold01   = gp.holdProgress;
-                        guidedInTarget = gp.inTarget;
-                        guidedRelX     = gp.relXCm;
-                        guidedRelZ     = gp.relZCm;
-                        guidedRelYaw   = gp.relYawDeg;
+                        elapsed         = gp.elapsedSec;
+                        guidedStage     = (int) gp.stage;
+                        guidedZone      = gp.zoneIndex;
+                        guidedHold01    = gp.holdProgress;
+                        guidedInTarget  = gp.inTarget;
+                        guidedCamLocked = gp.camLocked;
+                        guidedRelX      = gp.relXCm;
+                        guidedRelZ      = gp.relZCm;
+                        guidedRelYaw    = gp.relYawDeg;
                         flag.beat();
 
                         // Sample optical pose during the exact audible sweep window of this zone
@@ -1351,10 +1451,10 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         if (! played)
             return fail (S (err));
 
-        // Build & persist unified pose-schedule session for BOTH standalone WAV analysis and USB live capture!
+        // Build & persist unified pose-schedule session (both single latest + 10-entry ring history for multi-take batches!)
         liveSession.createdEpochMs   = xtc::ht::nowEpochMs();
         liveSession.protocol         = (int) runSeq.protocol;
-        liveSession.webcamDriven     = (webcamLockedAtStart && gSched.usedPoseAutoTrigger
+        liveSession.webcamDriven     = (useGuided && gSched.usedPoseAutoTrigger
                                         && gSched.actualStartL.size() == (size_t) runSeq.positions);
         liveSession.mirrorXAtCapture = (startCtrl.mirrorX != 0);
         liveSession.camDistAtCapture = startCtrl.cameraDistCm > 10.0f ? startCtrl.cameraDistCm : 90.0f;
@@ -1380,6 +1480,7 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             runSeq.customStartR = gSched.actualStartR;
         }
         xtc::ht::saveMeasurePoseSession (liveSession, poseSessionPath);
+        xtc::ht::appendMeasurePoseHistory (liveSession, poseHistoryPath);
 
         if (liveSession.webcamUsed)
             text << K ("웹캠 자세 세션 기록 완료 (") << validCamCount << "/" << runSeq.positions
@@ -1402,18 +1503,6 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             return fail (K ("녹음 파일을 읽지 못했습니다. WAV 파일(16/24/32비트)인지 확인하세요."));
         newRecordDir();
         wav.copyFileTo (recordDir.getChildFile (K ("녹음.wav")));
-
-        // Automatically load recent (< 4 hours) webcam pose-schedule sidecar recorded during [측정음 재생]
-        xtc::ht::MeasurePoseSession loaded;
-        if (xtc::ht::loadMeasurePoseSession (poseSessionPath, loaded))
-        {
-            const int64_t ageMs = xtc::ht::nowEpochMs() - loaded.createdEpochMs;
-            if (ageMs >= -60000 && ageMs <= 4LL * 3600LL * 1000LL)
-            {
-                liveSession    = std::move (loaded);
-                hasLiveSession = true;
-            }
-        }
     }
 
     elapsed = -2.0;
@@ -1424,16 +1513,42 @@ void MeasurePanel::work (Kind kind, juce::File wav)
     // 0) Auto-detect Live Active-XTC & Head-Tracking Real-Ear Verification (read-only: never modifies my-ears.xtch!)
     if (kind == Kind::liveVerifyUsb || xtc::closedloop::isLiveVerifyRecording (rec, fs))
     {
-        if (! verifyPosture.valid && liveVerifyMetaFile.existsAsFile())
+        if (! verifyPosture.valid)
         {
-            std::istringstream iss (liveVerifyMetaFile.loadFileAsString().trim().toStdString());
-            int64_t ts = 0; int onI = 0, lkI = 0; float px = 0, pz = 0, py = 0, pf = 0;
-            if (iss >> ts >> onI >> lkI >> px >> pz >> py >> pf)
+            const int64_t nowMs = xtc::ht::nowEpochMs();
+            const auto lvHist = xtc::ht::loadLiveVerifyHistory (liveVerifyHistPath);
+            const xtc::ht::LiveVerifySessionRecord* bestRec = nullptr;
+            int64_t bestDiff = 15LL * 60LL * 1000LL + 1LL;
+            if (wavModMs > 0)
             {
-                const int64_t ageMs = xtc::ht::nowEpochMs() - ts;
-                if (ageMs >= -60000 && ageMs <= 4LL * 3600LL * 1000LL)
+                for (const auto& r : lvHist)
                 {
-                    verifyPosture = { true, onI != 0, lkI != 0, px, pz, py, pf };
+                    const int64_t d = std::abs (r.createdEpochMs - wavModMs);
+                    if (d < bestDiff) { bestDiff = d; bestRec = &r; }
+                }
+            }
+            if (bestRec == nullptr && ! lvHist.empty())
+            {
+                // Immediate single-take fallback when recorder RTC is unset (only if playback ended < 2 min ago)
+                const int64_t ageMs = nowMs - lvHist[0].createdEpochMs;
+                if (ageMs >= -60000 && ageMs <= 120000)
+                    bestRec = &lvHist[0];
+            }
+            if (bestRec != nullptr)
+            {
+                verifyPosture = { true, bestRec->htOn, bestRec->htLocked, bestRec->xtcActive, bestRec->activeTaps,
+                                  bestRec->xCm, bestRec->zCm, bestRec->yawDeg, bestRec->fps };
+            }
+            else if (liveVerifyMetaFile.existsAsFile())
+            {
+                std::istringstream iss (liveVerifyMetaFile.loadFileAsString().trim().toStdString());
+                int64_t ts = 0; int onI = 0, lkI = 0, xtcI = 1, tapsI = 0; float px = 0, pz = 0, py = 0, pf = 0;
+                if (iss >> ts >> onI >> lkI >> xtcI >> tapsI >> px >> pz >> py >> pf)
+                {
+                    const bool nearMod = (wavModMs > 0 && std::abs (ts - wavModMs) <= 15LL * 60LL * 1000LL);
+                    const bool justNow = (nowMs - ts >= -60000 && nowMs - ts <= 120000);
+                    if (nearMod || justNow)
+                        verifyPosture = { true, onI != 0, lkI != 0, xtcI != 0, tapsI, px, pz, py, pf };
                 }
             }
         }
@@ -1493,29 +1608,92 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         return;
     }
 
-    // 2) Open-loop ear measurement: exact runSeq for USB live, or auto-detect (trying saved pose-lock schedule first!) for WAV files
-    Sequence hintSeq;
-    const Sequence* hintPtr = nullptr;
-    if (kind == Kind::analyze && hasLiveSession && liveSession.webcamDriven && ! liveSession.zones.empty())
+    // 2) Open-loop ear measurement: exact runSeq for USB live, or ring-history variable-schedule + timestamp matching for WAVs
+    Analysis a;
+    if (kind == Kind::live)
     {
-        hintSeq = (liveSession.protocol == (int) Protocol::quickFront2)
-                ? Sequence::makeQuickFront2 (0.0)
-                : Sequence::makeTracking7 (0.0);
-        hintSeq.positions = (int) liveSession.zones.size();
-        hintSeq.sweepSec  = liveSession.sweepSec;
-        hintSeq.gapLRSec  = liveSession.gapLRSec;
-        hintSeq.customStartL.clear();
-        hintSeq.customStartR.clear();
-        for (const auto& z : liveSession.zones)
-        {
-            hintSeq.customStartL.push_back (z.actualStartL);
-            hintSeq.customStartR.push_back (z.actualStartR);
-        }
-        hintPtr = &hintSeq;
+        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel);
     }
+    else
+    {
+        const int64_t nowMs = xtc::ht::nowEpochMs();
+        const auto poseHist = xtc::ht::loadMeasurePoseHistory (poseHistoryPath, poseSessionPath);
+        const double recDurSec = (double) rec[0].size() / std::max (1.0, fs);
+        bool matchedVarHist = false;
 
-    auto a = (kind == Kind::live) ? analyze (std::move (rec), fs, runSeq, 6.0, &cancel)
-                                  : analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, hintPtr);
+        // First scan recent (< 4 h) variable-schedule sessions in history (newest first);
+        // exact 14-sweep variable timing uniquely identifies the exact WAV even across multi-take Zoom H1 batches!
+        for (const auto& s : poseHist)
+        {
+            if (cancel.load()) break;
+            if (! s.webcamDriven || s.zones.empty()) continue;
+            const int64_t ageMs = nowMs - s.createdEpochMs;
+            if (ageMs < -60000 || ageMs > 4LL * 3600LL * 1000LL) continue;
+            const double spanSec = (s.zones.back().actualStartR + s.sweepSec) - s.zones.front().actualStartL;
+            if (recDurSec < spanSec * 0.90) continue;
+
+            Sequence candSeq = (s.protocol == (int) Protocol::quickFront2)
+                             ? Sequence::makeQuickFront2 (0.0)
+                             : Sequence::makeTracking7 (0.0);
+            candSeq.positions = (int) s.zones.size();
+            candSeq.sweepSec  = s.sweepSec;
+            candSeq.gapLRSec  = s.gapLRSec;
+            candSeq.customStartL.clear();
+            candSeq.customStartR.clear();
+            for (const auto& z : s.zones)
+            {
+                candSeq.customStartL.push_back (z.actualStartL);
+                candSeq.customStartR.push_back (z.actualStartR);
+            }
+            auto cand = analyze (rec, fs, candSeq, 6.0, &cancel);
+            if (cand.error.empty())
+            {
+                cand.matchedHintSchedule = true;
+                a = std::move (cand);
+                liveSession = s;
+                hasLiveSession = true;
+                matchedVarHist = true;
+                break;
+            }
+        }
+
+        if (! matchedVarHist)
+        {
+            a = analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, nullptr);
+            if (a.error.empty())
+            {
+                // For fixed-cadence recordings, match only a same-protocol webcam session within +-15 min of WAV mtime
+                // (or < 2 min ago fallback when recorder RTC is unset), preventing stale/wrong batch mis-pairing!
+                const xtc::ht::MeasurePoseSession* bestFixed = nullptr;
+                int64_t bestDiff = 15LL * 60LL * 1000LL + 1LL;
+                if (wavModMs > 0)
+                {
+                    for (const auto& s : poseHist)
+                    {
+                        if (s.webcamDriven || ! s.webcamUsed) continue;
+                        if (s.zones.size() != a.pos.size() || s.protocol != (int) a.protocol) continue;
+                        const int64_t d = std::abs (s.createdEpochMs - wavModMs);
+                        if (d < bestDiff) { bestDiff = d; bestFixed = &s; }
+                    }
+                }
+                if (bestFixed == nullptr)
+                {
+                    for (const auto& s : poseHist)
+                    {
+                        if (s.webcamDriven || ! s.webcamUsed) continue;
+                        if (s.zones.size() != a.pos.size() || s.protocol != (int) a.protocol) continue;
+                        const int64_t ageMs = nowMs - s.createdEpochMs;
+                        if (ageMs >= -60000 && ageMs <= 120000) { bestFixed = &s; break; }
+                    }
+                }
+                if (bestFixed != nullptr)
+                {
+                    liveSession = *bestFixed;
+                    hasLiveSession = true;
+                }
+            }
+        }
+    }
     if (! a.error.empty())
     {
         reason = S (a.error);

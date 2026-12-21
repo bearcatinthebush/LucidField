@@ -166,11 +166,16 @@ public:
 };
 
 //------------------------------------------------------------------------------
-// Computes smooth convex weights w[0..numPoses-1] (w_m >= 0, sum w_m == 1) from (xCm, zCm, yawDeg)
+// Computes smooth affine weights w[0..numPoses-1] (sum w_m == 1) from (xCm, zCm, yawDeg).
+// For single-axis or light multi-axis poses (offSum <= 1): exact convex interpolation (w_m >= 0).
+// For compound multi-axis poses (offSum > 1, e.g. lateral shift + head yaw + lean): first-order affine
+// delta synthesis H = H_c + gamma * sum a_m (H_m - H_c), where gamma in [1/offSum, 1] is bounded by
+// precomputed offline frequency-envelope safety margins `cornerGamma[mask]` (zero audio-thread FFTs).
 inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
                                 float xCm, float zCm, float yawDeg,
                                 float* outWeights,
-                                bool trackedHiBand = false) noexcept
+                                bool trackedHiBand = false,
+                                const float* cornerGamma = nullptr) noexcept
 {
     for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
     if (numPoses <= 1 || poses == nullptr)
@@ -188,6 +193,7 @@ inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
     }
 
     float offSum = 0.0f;
+    uint32_t activeMask = 0u;
     for (int m = 1; m < numPoses; ++m)
     {
         const auto& p = poses[m];
@@ -220,14 +226,17 @@ inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
         }
         outWeights[m] = a;
         offSum += a;
+        if (a > 1.0e-4f && p.kind >= 1u && p.kind <= 5u)
+            activeMask |= (1u << (p.kind - 1u));
     }
     if (offSum > 1.0f)
     {
-        const float inv = 1.0f / offSum;
+        const float gCorner = (cornerGamma != nullptr && activeMask < 32u) ? cornerGamma[activeMask] : 1.0f;
+        const float gamma   = std::clamp (gCorner, 1.0f / offSum, 1.0f);
         for (int m = 1; m < numPoses; ++m)
             if (poses[m].kind != kPoseCenterTracked)
-                outWeights[m] *= inv;
-        outWeights[centerIdx] = 0.0f;
+                outWeights[m] *= gamma;
+        outWeights[centerIdx] = 1.0f - gamma * offSum;
     }
     else
     {
@@ -267,6 +276,8 @@ public:
         std::vector<cf> h1L, h1R;   // size kMaxPoseBins * kP1 * kK1
         // Stage 2 spectra: [pose][part 0..kMaxP2-1][bin 0..512]
         std::vector<cf> h2L, h2R;   // size kMaxPoseBins * kMaxP2 * kK2
+        // Offline-computed safe affine delta scale cap gamma_max in [1/|S|, 1.0] per 5-bit orthogonal axis corner mask
+        float cornerGamma[32] = {};
 
         void allocateOnce()
         {
@@ -274,6 +285,7 @@ public:
             h1R.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
             h2L.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
             h2R.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            for (float& g : cornerGamma) g = 1.0f;
         }
     };
 
@@ -402,6 +414,89 @@ public:
             }
         }
 
+        // Precompute exact offline frequency-envelope safety cap gamma_max in [1/|S|, 1.0] for every compound multi-axis corner
+        for (float& g : b.cornerGamma) g = 1.0f;
+        if (M > 2 && maxLen > 0)
+        {
+            constexpr int kEnvN = 4096;
+            constexpr int kEnvK = kEnvN / 2 + 1;
+            std::vector<std::vector<cf>> spL ((size_t) M, std::vector<cf> (kEnvK)), spR ((size_t) M, std::vector<cf> (kEnvK));
+            std::vector<float> padEnv (kEnvN, 0.0f);
+            std::vector<float> envLimL (kEnvK, 1.0e-6f), envLimR (kEnvK, 1.0e-6f);
+            for (int m = 0; m < M; ++m)
+            {
+                const auto& srcL = poses[(size_t) m].hd;
+                const auto& srcR = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
+                std::fill (padEnv.begin(), padEnv.end(), 0.0f);
+                for (int k = 0; k < std::min (kEnvN, (int) srcL.size()); ++k) padEnv[(size_t) k] = srcL[(size_t) k];
+                FastRealFft<kEnvN>::rfft (padEnv.data(), spL[(size_t) m].data());
+
+                std::fill (padEnv.begin(), padEnv.end(), 0.0f);
+                for (int k = 0; k < std::min (kEnvN, (int) srcR.size()); ++k) padEnv[(size_t) k] = srcR[(size_t) k];
+                FastRealFft<kEnvN>::rfft (padEnv.data(), spR[(size_t) m].data());
+
+                for (int k = 0; k < kEnvK; ++k)
+                {
+                    envLimL[(size_t) k] = std::max (envLimL[(size_t) k], std::abs (spL[(size_t) m][(size_t) k]));
+                    envLimR[(size_t) k] = std::max (envLimR[(size_t) k], std::abs (spR[(size_t) m][(size_t) k]));
+                }
+            }
+            // Allow at most +0.5 dB (1.059x) envelope headroom over the individual poses' spectral envelope
+            for (int k = 0; k < kEnvK; ++k)
+            {
+                envLimL[(size_t) k] *= 1.05925f;
+                envLimR[(size_t) k] *= 1.05925f;
+            }
+
+            std::vector<int> centerIndices = { 0 };
+            for (int m = 1; m < M; ++m)
+                if (poses[(size_t) m].kind == kPoseCenterTracked)
+                    centerIndices.push_back (m);
+
+            for (uint32_t mask = 1u; mask < 32u; ++mask)
+            {
+                if (((mask & 0x03u) == 0x03u) || ((mask & 0x18u) == 0x18u)) continue;   // mutually exclusive yawL+yawR or shiftL+shiftR
+                std::vector<int> actIdx;
+                for (int m = 1; m < M; ++m)
+                {
+                    const uint32_t kd = poses[(size_t) m].kind;
+                    if (kd >= 1u && kd <= 5u && ((mask & (1u << (kd - 1u))) != 0u))
+                        actIdx.push_back (m);
+                }
+                if (actIdx.size() <= 1) continue;
+
+                float gSafe = 1.0f;
+                const float gFloor = 1.0f / (float) actIdx.size();
+                for (int cIdx : centerIndices)
+                {
+                    for (int k = 0; k < kEnvK; ++k)
+                    {
+                        auto boundChannel = [&] (const std::vector<std::vector<cf>>& sp, float R)
+                        {
+                            const cf c = sp[(size_t) cIdx][(size_t) k];
+                            cf d (0.0f, 0.0f);
+                            for (int m : actIdx) d += (sp[(size_t) m][(size_t) k] - c);
+                            const float d2 = std::norm (d);
+                            if (d2 <= 1.0e-12f) return;
+                            const float c2 = std::norm (c);
+                            const float r2 = R * R;
+                            if (c2 >= r2) return;
+                            const float re = c.real() * d.real() + c.imag() * d.imag();
+                            const float disc = re * re + d2 * (r2 - c2);
+                            const float gMax = (-re + std::sqrt (std::max (0.0f, disc))) / d2;
+                            if (gMax < gSafe) gSafe = gMax;
+                        };
+                        boundChannel (spL, envLimL[(size_t) k]);
+                        boundChannel (spR, envLimR[(size_t) k]);
+                    }
+                }
+                // Monotonicity across all lower-dimensional face subsets guarantees every vertex of [0,1]^|S| stays inside +0.5 dB
+                for (uint32_t sub = (mask - 1u) & mask; sub > 0u; sub = (sub - 1u) & mask)
+                    gSafe = std::min (gSafe, b.cornerGamma[sub]);
+                b.cornerGamma[mask] = std::clamp (gSafe, gFloor, 1.0f);
+            }
+        }
+
         activeBank.store (nextIdx, std::memory_order_release);
         bankChanged.store (true, std::memory_order_release);
     }
@@ -415,7 +510,7 @@ public:
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
-        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w, trackedHiBand);
+        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w, trackedHiBand, b.cornerGamma);
         for (int m = 0; m < kMaxPoseBins; ++m)
             targetWeights[(size_t) m] = w[m];
     }
@@ -435,18 +530,17 @@ public:
 
         if (bankChanged.exchange (false, std::memory_order_acq_rel))
         {
-            float sumValid = 0.0f;
-            for (int m = 0; m < b.numPoses; ++m) sumValid += curWeights[(size_t) m];
+            float sumValid = 0.0f, sumAbsValid = 0.0f;
+            for (int m = 0; m < b.numPoses; ++m) { sumValid += curWeights[(size_t) m]; sumAbsValid += std::abs (curWeights[(size_t) m]); }
             for (int m = b.numPoses; m < kMaxPoseBins; ++m) curWeights[(size_t) m] = 0.0f;
-            if (sumValid <= 1.0e-5f)
+            if (sumAbsValid <= 1.0e-5f)
             {
                 curWeights.fill (0.0f);
                 curWeights[0] = 1.0f;
             }
-            else if (sumValid < 0.9999f)
+            else if (std::abs (1.0f - sumValid) > 1.0e-5f)
             {
-                const float inv = 1.0f / sumValid;
-                for (int m = 0; m < b.numPoses; ++m) curWeights[(size_t) m] *= inv;
+                curWeights[0] += (1.0f - sumValid);
             }
             refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
             prevHeadRevL = curHeadRevL;
@@ -531,7 +625,7 @@ private:
         for (int m = 0; m < b.numPoses; ++m)
         {
             const float wm = w[(size_t) m];
-            if (wm <= 1.0e-7f) continue;
+            if (std::abs (wm) <= 1.0e-7f) continue;
             for (int k = 0; k < kB0; ++k)
             {
                 dstL[(size_t) k] += wm * b.headRevL[m][k];
@@ -546,7 +640,7 @@ private:
         for (int p = 0; p < kP1; ++p)
         {
             const auto& X = x1Ring[(size_t) ((w1 - p) & (kRing1 - 1))];
-            if (b.numPoses == 1 || w[0] > 0.99999f)
+            if (b.numPoses == 1 || (w[0] > 0.99999f && w[0] < 1.00001f))
             {
                 const cf* hL = &b.h1L[(size_t) (p * kK1)];
                 const cf* hR = &b.h1R[(size_t) (p * kK1)];
@@ -561,7 +655,7 @@ private:
                 for (int m = 0; m < b.numPoses; ++m)
                 {
                     const float wm = w[(size_t) m];
-                    if (wm <= 1.0e-7f) continue;
+                    if (std::abs (wm) <= 1.0e-7f) continue;
                     const cf* hL = &b.h1L[(size_t) ((m * kP1 + p) * kK1)];
                     const cf* hR = &b.h1R[(size_t) ((m * kP1 + p) * kK1)];
                     for (int k = 0; k < kK1; ++k)
@@ -582,24 +676,18 @@ private:
 
     void stepStage1 (const FilterBank& b) noexcept
     {
-        // Advance pose weights smoothly every 64 samples (1.33 ms @ 48k)
+        // Advance signed affine pose weights smoothly every 64 samples (1.33 ms @ 48k), preserving sum(w) == 1.0
         prevS1Weights = curWeights;
         float sumW = 0.0f;
         for (int m = 0; m < b.numPoses; ++m)
         {
             curWeights[(size_t) m] += weightStepAlpha * (targetWeights[(size_t) m] - curWeights[(size_t) m]);
-            if (curWeights[(size_t) m] < 1.0e-6f) curWeights[(size_t) m] = 0.0f;
+            if (std::abs (curWeights[(size_t) m]) < 1.0e-6f) curWeights[(size_t) m] = 0.0f;
             sumW += curWeights[(size_t) m];
         }
-        if (sumW > 1.0e-6f)
-        {
-            const float inv = 1.0f / sumW;
-            for (int m = 0; m < b.numPoses; ++m) curWeights[(size_t) m] *= inv;
-        }
-        else
-        {
-            curWeights[0] = 1.0f;
-        }
+        const float corr = 1.0f - sumW;
+        if (std::abs (corr) > 1.0e-6f)
+            curWeights[0] += corr;
 
         headCrossfading = (b.numPoses > 1 && weightL1Diff (curWeights, prevS1Weights, b.numPoses) > 1.0e-5f);
         if (headCrossfading)
@@ -650,7 +738,7 @@ private:
         for (int q = 0; q < b.numP2; ++q)
         {
             const auto& X = x2Ring[(size_t) ((w2 - q) & (kRing2 - 1))];
-            if (b.numPoses == 1 || w[0] > 0.99999f)
+            if (b.numPoses == 1 || (w[0] > 0.99999f && w[0] < 1.00001f))
             {
                 const cf* hL = &b.h2L[(size_t) (q * kK2)];
                 const cf* hR = &b.h2R[(size_t) (q * kK2)];
@@ -665,7 +753,7 @@ private:
                 for (int m = 0; m < b.numPoses; ++m)
                 {
                     const float wm = w[(size_t) m];
-                    if (wm <= 1.0e-7f) continue;
+                    if (std::abs (wm) <= 1.0e-7f) continue;
                     const cf* hL = &b.h2L[(size_t) ((m * kMaxP2 + q) * kK2)];
                     const cf* hR = &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)];
                     for (int k = 0; k < kK2; ++k)

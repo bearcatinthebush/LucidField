@@ -30,7 +30,8 @@ enum class Protocol : int
 {
     legacy5     = 0,   // Legacy 5-position cadence (3.0 s sweep / 1.5 s L-R gap / 7.0 s pause = 14.50 s period)
     tracking7   = 1,   // Flagship 7-zone tracking cadence (2.4 s sweep / 1.15 s gap / 5.4 s pause = 11.35 s period)
-    quickFront2 = 2    // Fast 2-front stationary cadence (2.6 s sweep / 1.25 s gap / 4.2 s pause = 10.65 s period)
+    quickFront2 = 2,   // Fast 2-front stationary cadence (2.6 s sweep / 1.25 s gap / 4.2 s pause = 10.65 s period)
+    liveVerify  = 3    // Read-only live active-XTC & head-tracking real-ear verification (2.2 s sweep / 8.0 s period)
 };
 
 struct Sequence
@@ -511,7 +512,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         for (double t : sched)
         {
             const double want = (double) peaks[i] + (t - sched[0]) * fs;
-            for (size_t p : peaks) if (std::abs ((double) p - want) < 0.05 * fs) { ++hits; break; }
+            for (size_t p : peaks) if (std::abs ((double) p - want) < 0.12 * fs) { ++hits; break; }
         }
         if (hits == (int) sched.size()) first = peaks[i];
     }
@@ -538,7 +539,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     {
         const double want = (double) first + (schedT - sched[0]) * fs;
         size_t at = (size_t) std::max (0.0, want);
-        for (size_t p : peaks) if (std::abs ((double) p - want) < 0.05 * fs) { at = p; break; }
+        for (size_t p : peaks) if (std::abs ((double) p - want) < 0.12 * fs) { at = p; break; }
         Raw r;
         r.seg = at - lead;
         for (int c = 0; c < 2; ++c)
@@ -995,6 +996,7 @@ struct PoseAutoTriggerState
     double holdRequiredSec     = 0.80;   // steady hold inside target zone required to fire
     double oppositeSignHoldSec = 1.15;   // slightly longer steady hold before inferring mirrored camera polarity
     double maxWaitSec          = 10.0;   // safety timeout after prompt finishes (never deadlocks!)
+    double noCamFallbackSec    = 3.5;    // natural pause wait when webcam is enabled but temporarily unlocked/absent
     float  maxVelXCmPerSec     = 2.6f;
     float  maxVelZCmPerSec     = 3.0f;
     float  maxVelYawDegPerSec  = 5.5f;
@@ -1068,7 +1070,7 @@ struct PoseAutoTriggerState
             holdStartSec  = -1.0;
             oppStartSec   = -1.0;
             hasPrevSample = false;
-            if (waited >= 2.0)   // camera dropped/absent: fall back smoothly after brief grace period
+            if (waited >= noCamFallbackSec)   // camera dropped/absent: fall back smoothly at protocol pause cadence
             {
                 r.readyToFire = true;
                 r.timedOut    = true;

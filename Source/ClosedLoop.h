@@ -813,7 +813,7 @@ struct LiveVerifySpec
     meas::Sequence toSequence() const
     {
         meas::Sequence s;
-        s.protocol = meas::Protocol::quickFront2;
+        s.protocol  = meas::Protocol::liveVerify;
         s.positions = pairs;
         s.levelDb   = levelDb;
         s.wait      = wait;
@@ -832,13 +832,15 @@ struct LiveVerifySpec
 
 struct LiveVerifyPosture
 {
-    bool  valid    = false;
-    bool  htOn     = false;
-    bool  htLocked = false;
-    float xCm      = 0.0f;
-    float zCm      = 0.0f;
-    float yawDeg   = 0.0f;
-    float fps      = 0.0f;
+    bool  valid      = false;
+    bool  htOn       = false;
+    bool  htLocked   = false;
+    bool  xtcActive  = true;
+    int   activeTaps = 0;
+    float xCm        = 0.0f;
+    float zCm        = 0.0f;
+    float yawDeg     = 0.0f;
+    float fps        = 0.0f;
 };
 
 struct LiveVerifyReport
@@ -890,7 +892,7 @@ inline bool isLiveVerifyRecording (const std::vector<std::vector<float>>& rec, d
         }
         peaks.push_back (i);
     }
-    if (peaks.size() != (size_t) (spec.pairs * 2)) return false;
+    if (peaks.size() < (size_t) (spec.pairs * 2)) return false;
 
     std::vector<double> sched;
     for (int k = 0; k < spec.pairs; ++k) { sched.push_back (spec.startL (k)); sched.push_back (spec.startR (k)); }
@@ -901,7 +903,7 @@ inline bool isLiveVerifyRecording (const std::vector<std::vector<float>>& rec, d
         {
             const double want = (double) peaks[i] + (t - sched[0]) * fs;
             for (size_t p : peaks)
-                if (std::abs ((double) p - want) < 0.06 * fs) { ++hits; break; }
+                if (std::abs ((double) p - want) < 0.08 * fs) { ++hits; break; }
         }
         if (hits == (int) sched.size()) return true;
     }
@@ -1008,12 +1010,15 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         return 10.0 * std::log10 (e / (double) std::max<size_t> (1, b - a) + 1e-30);
     };
 
-    // Check left/right ear mic polarity on first Left sweep
+    // Check left/right ear mic polarity on first Left sweep using ipsilateral peak p0 as common reference window
+    // (avoids mistaking a late room reflection peak on the deeply-cancelled contralateral ear for direct sound!)
     {
         std::vector<double> e0, e1; size_t p0 = 0, p1 = 0; double lv = 0.0;
         extractRaw (sched[0], e0, e1, p0, p1, lv);
-        const double d0 = engDb (e0, p0 > (size_t) preSmp ? p0 - (size_t) preSmp : 0, p0 + (size_t) win6Smp);
-        const double d1 = engDb (e1, p1 > (size_t) preSmp ? p1 - (size_t) preSmp : 0, p1 + (size_t) win6Smp);
+        const size_t wLo0 = p0 > (size_t) preSmp ? p0 - (size_t) preSmp : 0;
+        const size_t wHi0 = p0 + (size_t) win6Smp;
+        const double d0 = engDb (e0, wLo0, wHi0);
+        const double d1 = engDb (e1, wLo0, wHi0);
         if (d1 > d0 + 1.5) { std::swap (rec[0], rec[1]); rep.swapped = true; }
     }
 
@@ -1105,11 +1110,16 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     }
     rep.ok = true;
 
-    std::string txt = meas::format ("[잰 것 · 실시간 활성 XTC 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n",
+    const bool knownBypass = posture.valid && ! posture.xtcActive;
+    std::string txt = meas::format (knownBypass
+                                    ? "[잰 것 · XTC 꺼짐(바이패스 기준치) 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n"
+                                    : "[잰 것 · 실시간 활성 XTC 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n",
                                     fs, rep.snrDb, rep.peakDb);
     if (posture.valid)
     {
-        txt += meas::format ("  측정 자세: 헤드트래킹 %s%s · 가로 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f°\n",
+        txt += meas::format ("  측정 상태: XTC %s%s · 헤드트래킹 %s%s · 가로 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f°\n",
+                             posture.xtcActive ? "켜짐" : "꺼짐(비교 바이패스)",
+                             (posture.xtcActive && posture.activeTaps > 0) ? (" (" + std::to_string (posture.activeTaps) + "탭)").c_str() : "",
                              posture.htOn ? "켜짐" : "꺼짐",
                              posture.htOn ? (posture.htLocked ? " (추적 잠금)" : " (미잠금)") : "",
                              posture.xCm, posture.zCm, posture.yawDeg);
@@ -1123,8 +1133,14 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         txt += meas::format ("    %s      %+6.1f dB           %+6.1f dB\n", bNames[b], rep.sep100Db[(size_t) b], rep.sep6Db[(size_t) b]);
     const double mid100 = (rep.sep100Db[1] + rep.sep100Db[2] + rep.sep100Db[3]) / 3.0;
     const double mid6   = (rep.sep6Db[1]   + rep.sep6Db[2]   + rep.sep6Db[3])   / 3.0;
-    txt += meas::format ("판정: 좋음 · 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터는 변경하지 않았습니다.\n",
-                         mid100, mid6);
+    if (knownBypass)
+        txt += meas::format ("판정: 기준치 완료 · XTC 꺼짐 상태 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+    else if (mid100 <= -10.0 || mid6 <= -13.0)
+        txt += meas::format ("판정: 양호 · 활성 XTC 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+    else if (mid100 <= -6.0 || mid6 <= -8.0)
+        txt += meas::format ("판정: 보통 · 활성 XTC 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+    else
+        txt += meas::format ("판정: 확인 필요 · 실측 중역 분리도가 낮습니다(%.1f dB / 직접음 %.1f dB) — XTC 활성·자세·트래킹을 점검하세요.\n", mid100, mid6);
     rep.summaryText = std::move (txt);
     return rep;
 }

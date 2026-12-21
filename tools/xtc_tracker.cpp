@@ -491,16 +491,19 @@ struct OpticalPoseVision
     float cyPx     = kWorkH * 0.5f;
     float bwPx     = kWorkW * 0.20f;
     float bhPx     = kWorkH * 0.35f;
-    float rawYawDeg = 0.0f;
+    float rawYawDeg  = 0.0f;
+    float rawRollDeg = 0.0f;   // in-plane head roll (+ = clockwise in image) used strictly to de-rotate yaw template sampling
     float confidence = 0.0f;
     std::vector<uint8_t> prevLuma;
 
-    void reset()
+    void reset (bool keepRefTemplate = false)
     {
         trackingLocked = false;
-        hasRefTpl      = false;
+        if (! keepRefTemplate)
+            hasRefTpl = false;
         framesSinceDetect = 0;
         missedDetects  = 0;
+        rawRollDeg     = 0.0f;
         confidence     = 0.0f;
         prevLuma.clear();
     }
@@ -587,8 +590,8 @@ struct OpticalPoseVision
     }
 
     // Estimates head yaw angle (degrees, + = listener turned toward RIGHT speaker => nose shifts LEFT in raw unmirrored sensor!)
-    // Combines 3D ellipsoidal template warp matching against refTpl + bilateral cheek-to-nose symmetry.
-    float estimateYawRawSensorDeg (const uint8_t* img) const noexcept
+    // Combines roll-decoupled 3D ellipsoidal template warp matching against refTpl + bilateral cheek-to-nose symmetry.
+    float estimateYawRawSensorDeg (const uint8_t* img) noexcept
     {
         if (bwPx < 16.0f || bhPx < 16.0f)
             return rawYawDeg;
@@ -597,71 +600,116 @@ struct OpticalPoseVision
         bool  tplValid   = false;
         if (hasRefTpl)
         {
-            // Under 3D cylindrical head rotation by angle psi (+ = listener turns right -> raw image shifts -u):
-            // Normalized horizontal coordinate u in [-0.42, +0.42] on the rotated face maps back to frontal coordinate:
-            //   u0(u, psi) = (u + kNoseProj * sin(psi)) / cos(psi), with kNoseProj ~= 0.44
-            auto scorePsiDeg = [&] (float psiDeg) -> float
+            // Under 3D cylindrical head rotation by angle psi (+ = listener turns right -> raw image shifts -u)
+            // plus in-plane head roll phi (de-rotated so tilting the head never injects fake yaw!):
+            auto scorePsiRollDeg = [&] (float psiDeg, float rollDegVal) -> float
             {
-                const float rad = psiDeg * (float) (kPi / 180.0);
-                const float sp  = std::sin (rad), cp = std::max (0.65f, std::cos (rad));
+                const float rad  = psiDeg * (float) (kPi / 180.0);
+                const float sp   = std::sin (rad), cp = std::max (0.65f, std::cos (rad));
+                const float rRad = rollDegVal * (float) (kPi / 180.0);
+                const float cr   = std::cos (rRad), sr = std::sin (rRad);
                 double dot = 0.0, e2 = 0.0, s1 = 0.0;
                 int cnt = 0;
                 float vals[kTplW * kTplH];
                 for (int j = 0; j < kTplH; j += 2)
                 {
-                    const float v = -0.30f + 0.58f * ((float) j / (float) (kTplH - 1));
-                    const float py = cyPx + v * bhPx;
+                    const float v  = -0.30f + 0.58f * ((float) j / (float) (kTplH - 1));
+                    const float dy = v * bhPx;
                     for (int i = 2; i < kTplW - 2; i += 2)
                     {
-                        const float u = -0.42f + 0.84f * ((float) i / (float) (kTplW - 1));
+                        const float u    = -0.42f + 0.84f * ((float) i / (float) (kTplW - 1));
                         const float uObs = u * cp - 0.44f * sp;
-                        const float px = cxPx + uObs * bwPx;
-                        const float val = sampleBilinear (img, kWorkW, kWorkH, px, py);
+                        const float dx   = uObs * bwPx;
+                        const float px   = cxPx + dx * cr - dy * sr;
+                        const float py   = cyPx + dx * sr + dy * cr;
+                        const float val  = sampleBilinear (img, kWorkW, kWorkH, px, py);
                         vals[cnt] = val;
                         s1 += val;
                         ++cnt;
                     }
                 }
                 const float mean = (float) (s1 / std::max (1, cnt));
+                double eRef = 0.0;
                 int idx = 0;
                 for (int j = 0; j < kTplH; j += 2)
                     for (int i = 2; i < kTplW - 2; i += 2, ++idx)
                     {
                         const float dv = vals[idx] - mean;
-                        dot += (double) dv * (double) refTpl[j * kTplW + i];
-                        e2  += (double) dv * (double) dv;
+                        const float rv = refTpl[j * kTplW + i];
+                        dot  += (double) dv * (double) rv;
+                        e2   += (double) dv * (double) dv;
+                        eRef += (double) rv * (double) rv;
                     }
-                return e2 > 1.0 ? (float) (dot / std::sqrt (e2)) : -1.0e9f;
+                return (e2 > 1.0 && eRef > 1.0) ? (float) (dot / std::sqrt (e2 * eRef)) : -1.0e9f;
             };
 
+            auto searchYawFine = [&] (float centerDeg, float rollVal, float& outYaw, float& outScore)
+            {
+                float fBestDeg = centerDeg, fBestSc = scorePsiRollDeg (centerDeg, rollVal);
+                for (int d = -3; d <= 3; ++d)
+                {
+                    if (d == 0) continue;
+                    const float cand = std::clamp (centerDeg + (float) d, -30.0f, 30.0f);
+                    const float sc   = scorePsiRollDeg (cand, rollVal);
+                    if (sc > fBestSc) { fBestSc = sc; fBestDeg = cand; }
+                }
+                const float sL = scorePsiRollDeg (fBestDeg - 1.0f, rollVal);
+                const float sC = fBestSc;
+                const float sR = scorePsiRollDeg (fBestDeg + 1.0f, rollVal);
+                const float den = sL - 2.0f * sC + sR;
+                const float frac = std::abs (den) > 1.0e-5f ? std::clamp (0.5f * (sL - sR) / den, -0.5f, 0.5f) : 0.0f;
+                outYaw   = std::clamp (fBestDeg + frac, -32.0f, 32.0f);
+                outScore = sC;
+            };
+
+            // 1) Coarse-to-fine yaw search at current rawRollDeg first (never anchor roll against a stale yaw!)
             float bestDeg = 0.0f, bestSc = -1.0e9f;
             for (int d = -28; d <= 28; d += 4)
             {
-                const float sc = scorePsiDeg ((float) d);
+                const float sc = scorePsiRollDeg ((float) d, rawRollDeg);
                 if (sc > bestSc) { bestSc = sc; bestDeg = (float) d; }
             }
-            // Fine 1-deg search + parabolic sub-degree interpolation around bestDeg
-            float fBestDeg = bestDeg, fBestSc = bestSc;
-            for (int d = -3; d <= 3; ++d)
+            float sC = -1.0e9f;
+            searchYawFine (bestDeg, rawRollDeg, yawFromTpl, sC);
+
+            // 2) Drift-free 1D roll anchor refinement at the newly found yawFromTpl
             {
-                if (d == 0) continue;
-                const float cand = std::clamp (bestDeg + (float) d, -30.0f, 30.0f);
-                const float sc   = scorePsiDeg (cand);
-                if (sc > fBestSc) { fBestSc = sc; fBestDeg = cand; }
+                float bestRoll = rawRollDeg;
+                float bestRSc  = scorePsiRollDeg (yawFromTpl, bestRoll);
+                for (int r = -18; r <= 18; r += 6)
+                {
+                    const float sc = scorePsiRollDeg (yawFromTpl, (float) r);
+                    if (sc > bestRSc + 0.015f) { bestRSc = sc; bestRoll = (float) r; }
+                }
+                for (int dr = -4; dr <= 4; dr += 2)
+                {
+                    const float cand = std::clamp (bestRoll + (float) dr, -22.0f, 22.0f);
+                    const float sc   = scorePsiRollDeg (yawFromTpl, cand);
+                    if (sc > bestRSc) { bestRSc = sc; bestRoll = cand; }
+                }
+                if (bestRSc > 0.35f)
+                {
+                    const float newRoll = std::clamp (0.55f * rawRollDeg + 0.45f * bestRoll, -22.0f, 22.0f);
+                    if (std::abs (newRoll - rawRollDeg) > 0.5f)
+                    {
+                        rawRollDeg = newRoll;
+                        searchYawFine (yawFromTpl, rawRollDeg, yawFromTpl, sC);
+                    }
+                    else
+                    {
+                        rawRollDeg = newRoll;
+                    }
+                }
             }
-            const float sL = scorePsiDeg (fBestDeg - 1.0f);
-            const float sC = fBestSc;
-            const float sR = scorePsiDeg (fBestDeg + 1.0f);
-            const float den = sL - 2.0f * sC + sR;
-            const float frac = std::abs (den) > 1.0e-5f ? std::clamp (0.5f * (sL - sR) / den, -0.5f, 0.5f) : 0.0f;
-            yawFromTpl = std::clamp (fBestDeg + frac, -32.0f, 32.0f);
-            tplValid   = (sC > 0.25f);
+            tplValid = (sC > 0.35f);
         }
 
         // Bilateral self-symmetry + feature-to-silhouette parallax cue:
         const float duParallax = (featCxPx - cxPx) / std::max (16.0f, bwPx);
         const float yawParallax = std::clamp ((float) (std::asin (std::clamp (-duParallax / 0.42f, -0.65f, 0.65f)) * 180.0 / kPi), -32.0f, 32.0f);
-        return tplValid ? (0.72f * yawFromTpl + 0.28f * yawParallax) : yawParallax;
+        // Under head roll (>4 deg), lean heavier on de-rotated 3D template match since raw horizontal silhouette shifts slightly
+        const float tplWeight = std::abs (rawRollDeg) > 4.0f ? 0.88f : 0.72f;
+        return tplValid ? (tplWeight * yawFromTpl + (1.0f - tplWeight) * yawParallax) : yawParallax;
     }
 
     // Refines the outer head silhouette center (cxPx) from left/right cheek-border horizontal gradients around guessCx
@@ -728,13 +776,16 @@ struct OpticalPoseVision
 
         float dxs[5] = {}, dys[5] = {}, corrs[5] = {};
         bool  anchorOk[5] = {};
-        float anchorDx[5] = {};
+        float anchorDx[5] = {}, anchorDy[5] = {};
         int   goodCount = 0;
 
+        const float rRad = rawRollDeg * (float) (kPi / 180.0);
+        const float cr = std::cos (rRad), sr = std::sin (rRad);
         for (int a = 0; a < 5; ++a)
         {
-            const float ax = featCxPx + kAnchorU[a] * bwPx;
-            const float ay = cyPx + kAnchorV[a] * bhPx;
+            const float ox = kAnchorU[a] * bwPx, oy = kAnchorV[a] * bhPx;
+            const float ax = featCxPx + ox * cr - oy * sr;
+            const float ay = cyPx     + ox * sr + oy * cr;
             if (ax < patchR + 8.0f || ax > (float) kWorkW - patchR - 8.0f
                 || ay < patchR + 8.0f || ay > (float) kWorkH - patchR - 8.0f)
                 continue;
@@ -807,6 +858,7 @@ struct OpticalPoseVision
                 const float dyVal = fyBest + subY;
                 anchorOk[a]       = true;
                 anchorDx[a]       = dxVal;
+                anchorDy[a]       = dyVal;
                 dxs[goodCount]    = dxVal;
                 dys[goodCount]    = dyVal;
                 corrs[goodCount]  = bSc;
@@ -817,28 +869,54 @@ struct OpticalPoseVision
         if (goodCount < 2)
             return false;
 
-        // Median translation across anchors (immune to single-patch blink/specular reflection!)
-        std::vector<float> vx (dxs, dxs + goodCount), vy (dys, dys + goodCount);
-        std::sort (vx.begin(), vx.end());
-        std::sort (vy.begin(), vy.end());
-        const float medDx = vx[vx.size() / 2];
-        const float medDy = vy[vy.size() / 2];
-
-        // Scale update ONLY when BOTH Left Eye (anchor 0) and Right Eye (anchor 1) succeeded (immune to one-eye blink!)
+        // Estimate incremental roll & scale from bilateral eye/cheek anchor pairs BEFORE computing centroid translation
+        // so pure head roll around (cx, cy) does not inject fake horizontal parallax into featCxPx!
+        float dRollDeg = 0.0f;
         if (goodCount >= 3 && anchorOk[0] && anchorOk[1])
         {
             const float oldSpan = 0.40f * bwPx;
-            const float newSpan = oldSpan + (anchorDx[1] - anchorDx[0]);
+            const float newSpan = oldSpan + (anchorDx[1] - anchorDx[0]) * cr + (anchorDy[1] - anchorDy[0]) * sr;
             if (oldSpan > 6.0f && newSpan > 4.0f)
             {
                 const float sRatio = std::clamp (newSpan / oldSpan, 0.96f, 1.04f);
                 bwPx = std::clamp (bwPx * (0.75f + 0.25f * sRatio), 20.0f, kWorkW * 0.75f);
                 bhPx = std::clamp (bhPx * (0.75f + 0.25f * sRatio), 24.0f, kWorkH * 0.90f);
+                const float dPerp = -(anchorDx[1] - anchorDx[0]) * sr + (anchorDy[1] - anchorDy[0]) * cr;
+                dRollDeg = std::clamp ((float) (std::atan2 (dPerp, oldSpan) * 180.0 / kPi), -4.5f, 4.5f);
+                rawRollDeg = std::clamp (rawRollDeg + 0.75f * dRollDeg, -22.0f, 22.0f);
+            }
+        }
+        else if (goodCount >= 3 && anchorOk[3] && anchorOk[4])
+        {
+            const float oldSpan = 0.44f * bwPx;
+            if (oldSpan > 6.0f)
+            {
+                const float dPerp = -(anchorDx[4] - anchorDx[3]) * sr + (anchorDy[4] - anchorDy[3]) * cr;
+                dRollDeg = std::clamp ((float) (std::atan2 (dPerp, oldSpan) * 180.0 / kPi), -4.5f, 4.5f);
+                rawRollDeg = std::clamp (rawRollDeg + 0.65f * dRollDeg, -22.0f, 22.0f);
             }
         }
 
+        // Median translation across anchors with incremental rigid-body roll displacement subtracted
+        const float dRollRad = dRollDeg * (float) (kPi / 180.0);
+        std::vector<float> vx, vy;
+        vx.reserve ((size_t) goodCount);
+        vy.reserve ((size_t) goodCount);
+        for (int a = 0; a < 5; ++a)
+        {
+            if (! anchorOk[a]) continue;
+            const float rx = kAnchorU[a] * bwPx * cr - kAnchorV[a] * bhPx * sr;
+            const float ry = kAnchorU[a] * bwPx * sr + kAnchorV[a] * bhPx * cr;
+            vx.push_back (anchorDx[a] - (-ry * dRollRad));
+            vy.push_back (anchorDy[a] - ( rx * dRollRad));
+        }
+        std::sort (vx.begin(), vx.end());
+        std::sort (vy.begin(), vy.end());
+        const float medDx = vx[vx.size() / 2];
+        const float medDy = vy[vy.size() / 2];
+
+        const float oldCxPx = cxPx;
         featCxPx = std::clamp (featCxPx + medDx, bwPx * 0.30f, (float) kWorkW - bwPx * 0.30f);
-        cyPx     = std::clamp (cyPx + medDy,     bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
 
         // Separate true head translation from head-turn feature parallax using outer cheek/silhouette edges!
         float silCx = cxPx + medDx, silW = bwPx;
@@ -852,6 +930,11 @@ struct OpticalPoseVision
         {
             cxPx = std::clamp (cxPx + medDx, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
         }
+        // Under rolled head yaw, feature parallax moves along the rolled horizontal axis; remove its sin(roll) leakage from cyPx
+        const float dHeadX = cxPx - oldCxPx;
+        const float dParX  = medDx - dHeadX;
+        const float tanR   = std::tan (rawRollDeg * (float) (kPi / 180.0));
+        cyPx     = std::clamp (cyPx + (medDy - dParX * tanR), bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
         featCxPx = std::clamp (featCxPx, cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
         rawYawDeg = estimateYawRawSensorDeg (cur);
 
@@ -941,16 +1024,23 @@ void buildPreview160x90 (const std::vector<uint8_t>& work320x180, uint8_t* dst16
 int runSelfTest()
 {
     OpticalPoseVision vis;
-    auto renderSyntheticFace = [] (float cx, float cy, float bw, float bh, float yawRightDeg)
+    auto renderSyntheticFace = [] (float cx, float cy, float bw, float bh, float yawRightDeg, float rollDeg = 0.0f)
     {
         std::vector<uint8_t> img (kWorkW * kWorkH, 42);
         const float rad = yawRightDeg * (float) (kPi / 180.0);
         const float sp = std::sin (rad), cp = std::cos (rad);
+        const float rRad = rollDeg * (float) (kPi / 180.0);
+        const float cr = std::cos (rRad), sr = std::sin (rRad);
         for (int y = 0; y < kWorkH; ++y)
             for (int x = 0; x < kWorkW; ++x)
             {
-                const float uObs = ((float) x - cx) / bw;
-                const float v    = ((float) y - cy) / bh;
+                const float rx = (float) x - cx;
+                const float ry = (float) y - cy;
+                // Inverse image-plane roll rotation back to upright head frame
+                const float ux =  rx * cr + ry * sr;
+                const float uy = -rx * sr + ry * cr;
+                const float uObs = ux / bw;
+                const float v    = uy / bh;
                 const float rEll = uObs * uObs * 4.0f + v * v * 4.0f;
                 if (rEll > 1.05f) continue;
                 // Inverse 3D cylindrical projection back to frontal face coordinates (u0, v)
@@ -1017,8 +1107,30 @@ int runSelfTest()
         return 3;
     }
 
-    std::printf ("PASS ClearXtcTracker selftest: lateral=%+.2f cm (want +6.00), yaw=%+.2f deg (want +12.00, turnX=%+.2f cm)\n",
-                 xCmShift, yawDegTurn, xCmTurn);
+    // 3) Head Roll (+10 deg tilt) with 0 deg Yaw AND +12 deg Yaw: Roll->Yaw decoupling must reject false yaw (< 2.0 deg)!
+    vis.reset();
+    vis.anchorWithDetectedBox (f0, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
+    vis.captureZeroReferenceTemplate (f0.data());
+    for (int step = 1; step <= 4; ++step)
+    {
+        auto fRoll = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 0.0f, 10.0f * (float) step / 4.0f);
+        vis.stepInterFrame (fRoll);
+    }
+    const float rollOnlyYawErr = std::abs (vis.rawYawDeg - cfg.zeroYawDeg);
+    const float estRoll10 = vis.rawRollDeg;
+    auto fRollYaw = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 12.0f, 10.0f);
+    vis.stepInterFrame (fRollYaw);
+    const float rollPlusYaw = vis.rawYawDeg - cfg.zeroYawDeg;
+    if (rollOnlyYawErr > 2.0f || std::abs (estRoll10 - 10.0f) > 3.5f || std::abs (rollPlusYaw - 12.0f) > 3.0f)
+    {
+        std::printf ("FAIL selftest roll decoupling: roll=%.1f (want 10), rollOnlyYawErr=%.2f, roll+12yaw=%.2f\n",
+                     estRoll10, rollOnlyYawErr, rollPlusYaw);
+        return 4;
+    }
+
+    std::printf ("PASS ClearXtcTracker selftest: lateral=%+.2f cm (want +6.00), yaw=%+.2f deg (want +12.00, turnX=%+.2f cm), "
+                 "roll10=%.1f deg (falseYaw=%.2f, roll+12yaw=%+.2f)\n",
+                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw);
     return 0;
 }
 
@@ -1081,6 +1193,10 @@ int runTrackerDaemon()
 
     CameraStream cam;
     OpticalPoseVision vision;
+    const std::string refTplPath     = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
+    const std::string pendingTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
+    if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath))
+        vision.hasRefTpl = true;
     OneEuroFilter filtX { 1.0f, 0.20f, 1.5f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 1.1f, 0.22f, 1.5f };
 
     std::vector<CameraInfo> camList;
@@ -1089,6 +1205,7 @@ int runTrackerDaemon()
     float   smoothedFps = 0.0f;
     uint32_t lastRecenterTok   = pcfg.recenterToken;
     uint32_t lastCustomZeroTok = ctrl.customZeroToken;
+    uint32_t lastPendingTplTok = ctrl.pendingTplToken;
     std::string activePrefCam = ctrl.preferredCamera;
     std::vector<uint8_t> workLuma, normLuma;
     uint8_t previewBuf[xtc::ht::kPreviewBytes] = {};
@@ -1129,7 +1246,7 @@ int runTrackerDaemon()
             if (cam.reader != nullptr)
             {
                 cam.close();
-                vision.reset();
+                vision.reset (vision.hasRefTpl);
             }
             xtc::ht::PoseBlock offPose {};
             offPose.heartbeatMs = nowMs;
@@ -1159,7 +1276,7 @@ int runTrackerDaemon()
         {
             activePrefCam = ctrl.preferredCamera;
             cam.close();
-            vision.reset();
+            vision.reset (vision.hasRefTpl);
             lastCamEnumMs = 0;
         }
 
@@ -1173,7 +1290,10 @@ int runTrackerDaemon()
             {
                 if (cam.open (camList[(size_t) idx]))
                 {
-                    vision.reset();
+                    vision.reset (vision.hasRefTpl);
+                    if (! vision.hasRefTpl && pcfg.hasZero
+                        && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath))
+                        vision.hasRefTpl = true;
                     filtX.reset(); filtZ.reset(); filtYaw.reset();
                     smoothedFps = cam.nominalFps;
                     prevFrameTickUs = qpcUs();
@@ -1200,9 +1320,9 @@ int runTrackerDaemon()
         float meanLuma = 0.0f;
         if (! cam.grabWorkLuma (workLuma, meanLuma))
         {
-            // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly
+            // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
             cam.close();
-            vision.reset();
+            vision.reset (vision.hasRefTpl);
             continue;
         }
         if (workLuma.size() != (size_t) (kWorkW * kWorkH))
@@ -1263,7 +1383,15 @@ int runTrackerDaemon()
             catch (...) {}
         }
 
-        // Step 3a: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement (even without waiting for a face frame)
+        // Step 3a: Snapshot frontal refTpl to pending-reftpl.bin on Zone 0 lock without disturbing live zero/refTpl!
+        if (ctrl.pendingTplToken != lastPendingTplTok && ctrl.pendingTplToken != 0)
+        {
+            lastPendingTplTok = ctrl.pendingTplToken;
+            if (vision.hasRefTpl)
+                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath);
+        }
+
+        // Step 3b: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement & promote matching refTpl!
         if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
         {
             lastCustomZeroTok = ctrl.customZeroToken;
@@ -1272,11 +1400,22 @@ int runTrackerDaemon()
             pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
             pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.03f, 0.85f);
             pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
+            float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
+            if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath))
+            {
+                std::memcpy (vision.refTpl, promoted, sizeof (promoted));
+                vision.hasRefTpl = true;
+                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
+            }
+            else if (vision.hasRefTpl)
+            {
+                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
+            }
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
         }
 
-        // Step 3b: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization
+        // Step 3c: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization
         if (vision.trackingLocked && (ctrl.recenterToken != lastRecenterTok || ! pcfg.hasZero))
         {
             lastRecenterTok  = ctrl.recenterToken;
@@ -1286,8 +1425,11 @@ int runTrackerDaemon()
             pcfg.zeroFaceW   = vision.bwPx / (float) kWorkW;
             pcfg.recenterToken = lastRecenterTok;
             vision.captureZeroReferenceTemplate (workLuma.data());
-            vision.rawYawDeg = vision.estimateYawRawSensorDeg (workLuma.data());
-            pcfg.zeroYawDeg  = vision.rawYawDeg;
+            if (vision.hasRefTpl)
+                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
+            vision.rawRollDeg = 0.0f;
+            vision.rawYawDeg  = vision.estimateYawRawSensorDeg (workLuma.data());
+            pcfg.zeroYawDeg   = vision.rawYawDeg;
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
         }

@@ -1425,16 +1425,118 @@ int main (int argc, char** argv)
                 }
                 const bool detLv = closedloop::isLiveVerifyRecording (recLv, fs, lv);
                 const bool detCl = closedloop::isClosedLoopRecording (recLv, fs);
-                const closedloop::LiveVerifyPosture posMeta { true, true, true, 4.1f, 0.2f, -0.5f, 120.0f };
+                const closedloop::LiveVerifyPosture posMeta { true, true, true, true, 4096, 4.1f, 0.2f, -0.5f, 120.0f };
                 const auto lvRep = closedloop::analyzeLiveVerify (recLv, fs, lv, posMeta);
-                std::printf ("  Live Active-XTC Verify: detected=%s (closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB (true -18.0 dB)\n",
-                             detLv ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
-                             lvRep.sep100Db[1], lvRep.sep6Db[1]);
-                check (detLv && ! detCl && lvRep.ok
+
+                // Inject a loud REC-click bump peak (peaks.size() == 5) AND test swapped mics + bypass & poor verdicts (9th review)
+                auto recLvBump = recLv;
+                const size_t bumpAt = (size_t) (0.15 * fs);
+                for (size_t i = 0; i < 64 && bumpAt + i < recLvBump[0].size(); ++i)
+                {
+                    const float b = 0.85f * std::sin (kPi * (float) i / 64.0f);
+                    recLvBump[0][bumpAt + i] += b;
+                    recLvBump[1][bumpAt + i] += b;
+                }
+                const bool detBump = closedloop::isLiveVerifyRecording (recLvBump, fs, lv);
+                auto recLvSwap = recLvBump;
+                std::swap (recLvSwap[0], recLvSwap[1]);
+                const auto lvSwapRep = closedloop::analyzeLiveVerify (recLvSwap, fs, lv, posMeta);
+
+                const closedloop::LiveVerifyPosture bypassMeta { true, false, false, false, 4096, 0.0f, 0.0f, 0.0f, 0.0f };
+                const auto lvBypRep = closedloop::analyzeLiveVerify (recLv, fs, lv, bypassMeta);
+
+                std::vector<std::vector<float>> recLvPoor (2, std::vector<float> (sL.size() + padLv + 2048, 0.0f));
+                const float poorContra = std::pow (10.0f, -2.0f / 20.0f);
+                for (size_t i = 0; i < sL.size(); ++i)
+                {
+                    recLvPoor[0][padLv + i]      += sL[i] + poorContra * sR[i];
+                    recLvPoor[1][padLv + i + 10] += poorContra * sL[i] + sR[i];
+                }
+                const auto lvPoorRep = closedloop::analyzeLiveVerify (recLvPoor, fs, lv, posMeta);
+
+                std::printf ("  Live Active-XTC Verify: detected=%s (bump=%s closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB | swap=%s bypVerdict=%s poorVerdict=%s\n",
+                             detLv ? "yes" : "NO", detBump ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
+                             lvRep.sep100Db[1], lvRep.sep6Db[1],
+                             lvSwapRep.swapped ? "yes" : "NO",
+                             lvBypRep.summaryText.find ("판정: 기준치 완료") != std::string::npos ? "yes" : "NO",
+                             lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos ? "yes" : "NO");
+                check (detLv && detBump && ! detCl && lvRep.ok
                        && std::abs (lvRep.sep100Db[1] + 18.0) < 0.8
                        && std::abs (lvRep.sep6Db[1]   + 18.0) < 0.8
-                       && lvRep.summaryText.find ("+4.1 cm") != std::string::npos,
-                       "Live Active-XTC verification auto-detects cleanly without ClosedLoop collision and measures exact real-ear dB");
+                       && lvRep.summaryText.find ("+4.1 cm") != std::string::npos
+                       && lvRep.summaryText.find ("판정: 양호") != std::string::npos
+                       && lvSwapRep.ok && lvSwapRep.swapped && std::abs (lvSwapRep.sep100Db[1] + 18.0) < 0.8
+                       && lvBypRep.ok && lvBypRep.summaryText.find ("바이패스 기준치") != std::string::npos
+                       && lvBypRep.summaryText.find ("판정: 기준치 완료") != std::string::npos
+                       && lvPoorRep.ok && lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos,
+                       "Live Active-XTC verification resists REC clicks, detects swapped mics, and reports honest XTC-on/bypass/poor verdicts");
+            }
+
+            // 8) 8th-review #1: Compound multi-axis pose (+8 cm right + -10 deg yaw left) first-order affine delta synthesis
+            //    with offline frequency-envelope safety cap (<= +0.5 dB over base pose spectra) vs static & simplex average!
+            {
+                std::vector<dyn::PoseFilterTapSet> bank;
+                bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+                for (const auto& pf : res7.poseBank)
+                    bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+
+                // Verify raw affine weights at (+8 cm, 0, -10 deg): offSum > 1 -> w[0] < 0, sum == 1.0
+                float wRaw[dyn::kMaxPoseBins] = {};
+                dyn::computePoseWeights (bank.data(), (int) bank.size(), 8.0f, 0.0f, -10.0f, wRaw, false, nullptr);
+                float wSum = 0.0f;
+                for (size_t m = 0; m < bank.size(); ++m) wSum += wRaw[m];
+
+                // Measure exact impulse response of DynamicSideConvolver settled at (+8 cm, 0, -10 deg)
+                const int Nfft = 4096;
+                dyn::DynamicSideConvolver convAff;
+                convAff.prepare (fs);
+                convAff.loadPoseBank (bank);
+                convAff.reset();
+                convAff.setTargetPose (8.0f, 0.0f, -10.0f, false);
+                std::vector<float> zSil (8192, 0.0f), zL (8192, 0.0f), zR (8192, 0.0f);
+                convAff.process (zSil.data(), zL.data(), zR.data(), 8192);
+                std::vector<float> impIn (Nfft, 0.0f), irAffL (Nfft, 0.0f), irAffR (Nfft, 0.0f);
+                impIn[0] = 1.0f;
+                convAff.process (impIn.data(), irAffL.data(), irAffR.data(), Nfft);
+
+                // Verify spectral envelope of synthesized compound filter stays strictly within +0.55 dB of individual poses' envelope
+                auto fft4096 = [&] (const std::vector<float>& h)
+                {
+                    std::vector<cd> X ((size_t) Nfft, 0.0);
+                    for (size_t i = 0; i < h.size() && i < (size_t) Nfft; ++i) X[i] = h[i];
+                    fft (X, false);
+                    return X;
+                };
+                std::vector<double> envL ((size_t) (Nfft / 2 + 1), 1.0e-6), envR ((size_t) (Nfft / 2 + 1), 1.0e-6);
+                for (const auto& pf : bank)
+                {
+                    const auto XL = fft4096 (pf.hd);
+                    const auto XR = fft4096 (pf.hdR.empty() ? pf.hd : pf.hdR);
+                    for (int k = 0; k <= Nfft / 2; ++k)
+                    {
+                        envL[(size_t) k] = std::max (envL[(size_t) k], std::abs (XL[(size_t) k]));
+                        envR[(size_t) k] = std::max (envR[(size_t) k], std::abs (XR[(size_t) k]));
+                    }
+                }
+                const auto AffL = fft4096 (irAffL), AffR = fft4096 (irAffR);
+                double maxOverEnvDb = -99.0;
+                for (int k = 1; k <= Nfft / 2; ++k)
+                {
+                    const double fk = (double) k * fs / (double) Nfft;
+                    if (fk < 40.0 || fk > 18000.0) continue;
+                    maxOverEnvDb = std::max (maxOverEnvDb, db (std::abs (AffL[(size_t) k]) / envL[(size_t) k]));
+                    maxOverEnvDb = std::max (maxOverEnvDb, db (std::abs (AffR[(size_t) k]) / envR[(size_t) k]));
+                }
+
+                // Compare compound-pose (+8 cm right, -10 deg yaw left) 0.4-2.5 kHz crosstalk: static vs affine delta tracked!
+                double stComp = 0.0, trComp = 0.0;
+                evalDynamicVsStaticDb (8.0f, 0.0f, -10.0f, 400.0, 2500.0, stComp, trComp);
+                std::printf ("  Compound pose (+8 cm, -10 deg yaw): wSum=%.5f w0=%.3f maxOverEnv=%+.2f dB (cap +0.55) | static %+.1f dB -> affine %+.1f dB (gain %+.1f dB)\n",
+                             wSum, wRaw[0], maxOverEnvDb, stComp, trComp, stComp - trComp);
+                check (std::abs (wSum - 1.0f) < 1e-4f && wRaw[0] < -0.05f
+                       && maxOverEnvDb <= 0.56
+                       && trComp < stComp - 4.0,
+                       "Compound pose affine delta keeps sum(w)==1, bounds spectral envelope <= +0.55 dB, and gains >4 dB on compound shift+yaw");
             }
         }
 

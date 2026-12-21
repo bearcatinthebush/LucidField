@@ -73,6 +73,7 @@ public:
     void setHeadTrackMirrorX (bool mirror);
     void setHeadTrackCameraDistCm (float distCm);
     void setHeadTrackAcousticScale (float scale);
+    void triggerHeadTrackPendingTemplateSnapshot();
     void applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
                                            bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg);
     void setHeadTrackPreferredCamera (const juce::String& camName);

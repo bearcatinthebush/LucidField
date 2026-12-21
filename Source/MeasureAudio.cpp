@@ -511,6 +511,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
 
     PoseAutoTriggerState trig;
     trig.resetSession();
+    trig.noCamFallbackSec = std::clamp (s.pauseSec - 1.2, 2.5, 5.5);
 
     GuidedStage stage = (waitEndFrame > 0) ? GuidedStage::waitStart : GuidedStage::guidingPose;
     int zone = 0;
@@ -790,6 +791,14 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
             { "pos6",  "정면을 본 채로, 상체를 왼쪽으로 주먹 하나만큼 옮기세요." },
             { "pos7",  "정면을 본 채로, 상체를 오른쪽으로 주먹 하나만큼 옮기세요." },
             { "end",   "7구역 측정이 끝났습니다. 녹음을 멈추세요." }
+        };
+    }
+    else if (protocol == Protocol::liveVerify)
+    {
+        texts = {
+            { "start", waitTxt + "초 뒤에 실시간 실측 검증을 시작합니다. 녹음을 켜고 검증하고 싶은 청취 자세를 그대로 유지하세요." },
+            { "pos2",  "움직이지 말고 같은 자세를 그대로 유지하세요." },
+            { "end",   "실측 검증이 끝났습니다. 녹음을 멈추세요." }
         };
     }
     else if (protocol == Protocol::quickFront2)

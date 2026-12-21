@@ -37,7 +37,7 @@
 namespace xtc::ht
 {
 constexpr uint32_t kMagic        = 0x43584854u;   // "CXHT"
-constexpr uint32_t kVersion      = 2u;
+constexpr uint32_t kVersion      = 3u;
 constexpr int      kPreviewW     = 160;
 constexpr int      kPreviewH     = 90;
 constexpr int      kPreviewBytes = kPreviewW * kPreviewH;
@@ -63,7 +63,8 @@ struct ControlBlock
     uint32_t mirrorX             = 0;        // 1 = invert horizontal & yaw sign (for pre-mirrored cameras)
     float    cameraDistCm        = 90.0f;    // nominal camera-to-face distance (30..280 cm)
     float    acousticScaleFactor = 1.0f;     // auto-calibrated ratio against in-ear speed-of-sound measurement
-    uint32_t customZeroToken     = 0;        // increment to apply exact calibrated (zeroCx, zeroCy, zeroFaceW, zeroYawDeg)
+    uint32_t customZeroToken     = 0;        // increment to apply exact calibrated (zeroCx, zeroCy, zeroFaceW, zeroYawDeg) + promote pending refTpl
+    uint32_t pendingTplToken     = 0;        // increment at Zone 0 lock to snapshot frontal refTpl to pending-reftpl.bin without altering live zero
     float    zeroCx              = 0.5f;
     float    zeroCy              = 0.5f;
     float    zeroFaceW           = 0.18f;
@@ -221,6 +222,64 @@ inline std::string measurePoseSessionFilePathUtf8 (const std::string& folder = d
     return (std::filesystem::u8path (folder) / "LucidField-measure-poses.txt").u8string();
 }
 
+inline std::string measurePoseHistoryFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-measure-history.txt").u8string();
+}
+
+inline std::string liveVerifyHistoryFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-live-verify-history.txt").u8string();
+}
+
+inline std::string refTemplateFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-reftpl.bin").u8string();
+}
+
+inline std::string pendingRefTemplateFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-pending-reftpl.bin").u8string();
+}
+
+// Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
+inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::string& filePathUtf8)
+{
+    if (tpl == nullptr || count == 0) return false;
+    std::error_code ec;
+    const auto target = std::filesystem::u8path (filePathUtf8);
+    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path (filePathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        const uint32_t magic = 0x5254504Cu;   // "RTPL"
+        const uint32_t n     = (uint32_t) count;
+        o.write ((const char*) &magic, 4);
+        o.write ((const char*) &n, 4);
+        o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8)
+{
+    if (outTpl == nullptr || expectedCount == 0) return false;
+    std::ifstream in (std::filesystem::u8path (filePathUtf8), std::ios::binary);
+    if (! in) return false;
+    uint32_t magic = 0, n = 0;
+    if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &n, 4) || magic != 0x5254504Cu || n != (uint32_t) expectedCount)
+        return false;
+    return (bool) in.read ((char*) outTpl, (std::streamsize) (expectedCount * sizeof (float)));
+}
+
 // Per-zone optical pose & sample-accurate sweep timing captured during unified head-tracking + ear measurement.
 // Saved during BOTH standalone recorder playback ([측정음 재생]) and USB live capture so standalone WAV analysis
 // gets exact variable sweep timestamps, mirror polarity auto-check, speed-of-sound scale calibration, and XTPM anchors.
@@ -338,6 +397,247 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         }
     }
     return version == 1 && ! out.zones.empty();
+}
+
+// Ring history of up to 10 recent measurement pose sessions (prevents multi-recording batch overwrite on Zoom H1)
+inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::string& historyPathUtf8, size_t maxEntries = 10)
+{
+    std::vector<MeasurePoseSession> all;
+    {
+        std::ifstream in (std::filesystem::u8path (historyPathUtf8));
+        if (in)
+        {
+            std::string block, line;
+            auto flushBlock = [&]
+            {
+                if (block.empty()) return;
+                std::istringstream ss (block);
+                MeasurePoseSession cur;
+                int ver = 0;
+                std::string l;
+                while (std::getline (ss, l))
+                {
+                    if (! l.empty() && l.back() == '\r') l.pop_back();
+                    const auto eq = l.find ('=');
+                    if (eq == std::string::npos) continue;
+                    const std::string k = l.substr (0, eq), v = l.substr (eq + 1);
+                    if      (k == "version")       ver                  = std::atoi (v.c_str());
+                    else if (k == "created_ms")    cur.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
+                    else if (k == "protocol")      cur.protocol         = std::atoi (v.c_str());
+                    else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
+                    else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
+                    else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
+                    else if (k == "cam_dist_cm")   cur.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+                    else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+                    else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
+                    else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+                    else if (k == "zone")
+                    {
+                        RecordedZonePose z {};
+                        int validInt = 0;
+                        std::istringstream iss (v);
+                        if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
+                                >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
+                                >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
+                        {
+                            z.camValid = (validInt != 0);
+                            cur.zones.push_back (z);
+                        }
+                    }
+                }
+                if (ver == 1 && ! cur.zones.empty()) all.push_back (std::move (cur));
+                block.clear();
+            };
+            while (std::getline (in, line))
+            {
+                if (line == "---SESSION---") flushBlock();
+                else block += line + "\n";
+            }
+            flushBlock();
+        }
+    }
+    all.insert (all.begin(), s);
+    if (all.size() > maxEntries) all.resize (maxEntries);
+
+    std::error_code ec;
+    const auto target = std::filesystem::u8path (historyPathUtf8);
+    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path (historyPathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        for (const auto& it : all)
+        {
+            o << "---SESSION---\n"
+              << "version=1\n"
+              << "created_ms=" << it.createdEpochMs << "\n"
+              << "protocol=" << it.protocol << "\n"
+              << "webcam_driven=" << (it.webcamDriven ? 1 : 0) << "\n"
+              << "webcam_used=" << (it.webcamUsed ? 1 : 0) << "\n"
+              << "mirror_x=" << (it.mirrorXAtCapture ? 1 : 0) << "\n"
+              << "cam_dist_cm=" << it.camDistAtCapture << "\n"
+              << "scale=" << it.scaleAtCapture << "\n"
+              << "sweep_sec=" << it.sweepSec << "\n"
+              << "gap_lr_sec=" << it.gapLRSec << "\n"
+              << "zone_count=" << it.zones.size() << "\n";
+            for (const auto& z : it.zones)
+            {
+                char buf[512];
+                std::snprintf (buf, sizeof (buf),
+                               "zone=%d %.6f %.6f %d %.4f %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.4f %d\n",
+                               z.zoneIndex, z.actualStartL, z.actualStartR, z.camValid ? 1 : 0,
+                               z.meanXCm, z.meanZCm, z.meanYawDeg, z.stdXCm, z.stdYawDeg,
+                               z.rawCx, z.rawCy, z.rawFaceW, z.rawYawDeg, z.samples);
+                o << buf;
+            }
+        }
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string& historyPathUtf8,
+                                                               const std::string& legacySinglePathUtf8 = {})
+{
+    std::vector<MeasurePoseSession> all;
+    std::ifstream in (std::filesystem::u8path (historyPathUtf8));
+    if (in)
+    {
+        std::string block, line;
+        auto flushBlock = [&]
+        {
+            if (block.empty()) return;
+            std::istringstream ss (block);
+            MeasurePoseSession cur;
+            int ver = 0;
+            std::string l;
+            while (std::getline (ss, l))
+            {
+                if (! l.empty() && l.back() == '\r') l.pop_back();
+                const auto eq = l.find ('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = l.substr (0, eq), v = l.substr (eq + 1);
+                if      (k == "version")       ver                  = std::atoi (v.c_str());
+                else if (k == "created_ms")    cur.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
+                else if (k == "protocol")      cur.protocol         = std::atoi (v.c_str());
+                else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
+                else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
+                else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
+                else if (k == "cam_dist_cm")   cur.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+                else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+                else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
+                else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+                else if (k == "zone")
+                {
+                    RecordedZonePose z {};
+                    int validInt = 0;
+                    std::istringstream iss (v);
+                    if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
+                            >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
+                            >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
+                    {
+                        z.camValid = (validInt != 0);
+                        cur.zones.push_back (z);
+                    }
+                }
+            }
+            if (ver == 1 && ! cur.zones.empty()) all.push_back (std::move (cur));
+            block.clear();
+        };
+        while (std::getline (in, line))
+        {
+            if (line == "---SESSION---") flushBlock();
+            else block += line + "\n";
+        }
+        flushBlock();
+    }
+    if (all.empty() && ! legacySinglePathUtf8.empty())
+    {
+        MeasurePoseSession s;
+        if (loadMeasurePoseSession (legacySinglePathUtf8, s))
+            all.push_back (std::move (s));
+    }
+    return all;
+}
+
+struct LiveVerifySessionRecord
+{
+    int64_t createdEpochMs = 0;
+    bool    htOn           = false;
+    bool    htLocked       = false;
+    bool    xtcActive      = true;
+    int     activeTaps     = 0;
+    float   xCm            = 0.0f;
+    float   zCm            = 0.0f;
+    float   yawDeg         = 0.0f;
+    float   fps            = 0.0f;
+};
+
+inline bool appendLiveVerifyHistory (const LiveVerifySessionRecord& rec, const std::string& pathUtf8, size_t maxEntries = 10)
+{
+    std::vector<LiveVerifySessionRecord> all;
+    {
+        std::ifstream in (std::filesystem::u8path (pathUtf8));
+        std::string line;
+        while (in && std::getline (in, line))
+        {
+            std::istringstream iss (line);
+            LiveVerifySessionRecord r {};
+            int onI = 0, lkI = 0, xtcI = 1;
+            if (iss >> r.createdEpochMs >> onI >> lkI >> xtcI >> r.activeTaps >> r.xCm >> r.zCm >> r.yawDeg >> r.fps)
+            {
+                r.htOn = (onI != 0); r.htLocked = (lkI != 0); r.xtcActive = (xtcI != 0);
+                all.push_back (r);
+            }
+        }
+    }
+    all.insert (all.begin(), rec);
+    if (all.size() > maxEntries) all.resize (maxEntries);
+    std::error_code ec;
+    const auto target = std::filesystem::u8path (pathUtf8);
+    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path (pathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        for (const auto& r : all)
+            o << r.createdEpochMs << " " << (r.htOn ? 1 : 0) << " " << (r.htLocked ? 1 : 0) << " "
+              << (r.xtcActive ? 1 : 0) << " " << r.activeTaps << " "
+              << r.xCm << " " << r.zCm << " " << r.yawDeg << " " << r.fps << "\n";
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::string& pathUtf8)
+{
+    std::vector<LiveVerifySessionRecord> all;
+    std::ifstream in (std::filesystem::u8path (pathUtf8));
+    std::string line;
+    while (in && std::getline (in, line))
+    {
+        std::istringstream iss (line);
+        LiveVerifySessionRecord r {};
+        int onI = 0, lkI = 0, xtcI = 1;
+        if (iss >> r.createdEpochMs >> onI >> lkI >> xtcI >> r.activeTaps >> r.xCm >> r.zCm >> r.yawDeg >> r.fps)
+        {
+            r.htOn = (onI != 0); r.htLocked = (lkI != 0); r.xtcActive = (xtcI != 0);
+            all.push_back (r);
+        }
+    }
+    return all;
 }
 
 inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())

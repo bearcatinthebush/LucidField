@@ -100,6 +100,7 @@ private:
     std::atomic<int>   guidedZone       { -1 };
     std::atomic<float> guidedHold01     { 0.0f };
     std::atomic<bool>  guidedInTarget   { false };
+    std::atomic<bool>  guidedCamLocked  { false };
     std::atomic<bool>  guidedUsedWebcam { false };
     std::atomic<float> guidedRelX       { 0.0f };
     std::atomic<float> guidedRelZ       { 0.0f };
