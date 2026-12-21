@@ -47,6 +47,9 @@ struct Sequence
     double gapLRSec = gapLR;
     double pauseSec = pause;
     double tailSec  = tail;
+    // Optional exact variable sweep start times (seconds from playback start) from webcam-guided pose-lock playback
+    std::vector<double> customStartL;
+    std::vector<double> customStartR;
 
     static Sequence makeTracking7 (double waitSec = 15.0)
     {
@@ -76,10 +79,26 @@ struct Sequence
         return s;
     }
 
+    bool hasCustomSchedule() const
+    {
+        return positions > 0 && customStartL.size() == (size_t) positions && customStartR.size() == (size_t) positions;
+    }
     double period() const { return 2 * sweepSec + gapLRSec + pauseSec; }
-    double startL (int k) const { return wait + leadSec + k * period(); }
-    double startR (int k) const { return startL (k) + sweepSec + gapLRSec; }
-    double length() const { return wait + leadSec + positions * period() + tailSec; }
+    double startL (int k) const
+    {
+        if (hasCustomSchedule() && k >= 0 && k < positions) return customStartL[(size_t) k];
+        return wait + leadSec + k * period();
+    }
+    double startR (int k) const
+    {
+        if (hasCustomSchedule() && k >= 0 && k < positions) return customStartR[(size_t) k];
+        return startL (k) + sweepSec + gapLRSec;
+    }
+    double length() const
+    {
+        if (hasCustomSchedule()) return customStartR.back() + sweepSec + tailSec;
+        return wait + leadSec + positions * period() + tailSec;
+    }
     // beeps / spoken prompt after position k: outside every analysis window (which ends 1 s after a
     // sweep and starts 0.3 s before one)
     double cueAt (int k) const { return startR (k) + sweepSec + 1.0; }
@@ -363,6 +382,13 @@ struct PositionResult
     float  estXCm    = 0.0f;   // + = shifted right, - = shifted left
     float  estZCm    = 0.0f;   // + = leaned forward toward speakers
     float  estYawDeg = 0.0f;   // + = turned head right, - = turned head left
+    // Calibrated optical webcam pose captured simultaneously during this zone's sweeps (when webcam active):
+    bool   hasCamPose   = false;
+    float  camXCm       = 0.0f;
+    float  camZCm       = 0.0f;
+    float  camYawDeg    = 0.0f;
+    float  camStdXCm    = 0.0f;
+    float  camStdYawDeg = 0.0f;
 };
 
 struct EarlyReflectionPeak
@@ -386,6 +412,7 @@ struct Analysis
     // arrival difference, the recorder / PC clock difference removed): the per-ear 2x2 design needs it.
     // Written as XTCH version 2. False: each speaker on its own (version 1, symmetric design only).
     bool commonTime = false;
+    bool matchedHintSchedule = false;
     double clockPpm = 0;   // recorder clock relative to the player, estimated from the repeated front position
     std::string error;
 };
@@ -714,11 +741,24 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     return a;
 }
 
-// Automatic protocol-detecting open-loop analyzer: seamlessly recognizes 7-zone tracking, legacy 5-position,
-// and 2-front quick measurements so [녹음 파일 분석] works on any open-loop WAV without manual mode selection.
+// Automatic protocol-detecting open-loop analyzer: seamlessly recognizes webcam-guided variable timing (via optional
+// hintSeq), fixed 7-zone tracking, legacy 5-position, and 2-front quick measurements.
 inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec, double fs,
-                                     double windowMs = 6.0, const std::atomic<bool>* cancel = nullptr)
+                                     double windowMs = 6.0, const std::atomic<bool>* cancel = nullptr,
+                                     const Sequence* hintSeq = nullptr)
 {
+    if (hintSeq != nullptr && hintSeq->positions > 0 && hintSeq->hasCustomSchedule())
+    {
+        auto res = analyze (rec, fs, *hintSeq, windowMs, cancel);
+        if (res.error.empty())
+        {
+            res.matchedHintSchedule = true;
+            return res;
+        }
+        if (cancel != nullptr && cancel->load())
+            return res;
+    }
+
     const Sequence candidates[] = {
         Sequence::makeTracking7 (0.0),
         Sequence {},
@@ -738,6 +778,411 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     }
     return lastErr;
 }
+
+//------------------------------------------------------------------------------
+// Unified Optical-Acoustic Calibration & Interactive Pose-Locked Auto-Trigger State Machine
+struct OpticalZoneSample
+{
+    bool  camValid   = false;
+    float meanXCm    = 0.0f;
+    float meanZCm    = 0.0f;
+    float meanYawDeg = 0.0f;
+    float stdXCm     = 0.0f;
+    float stdYawDeg  = 0.0f;
+    float rawCx      = 0.5f;
+    float rawCy      = 0.5f;
+    float rawFaceW   = 0.18f;
+    float rawYawDeg  = 0.0f;
+};
+
+struct UnifiedOpticalCalibration
+{
+    bool  applied         = false;
+    bool  mirrorFlipped   = false;
+    bool  mirrorX         = false;
+    bool  scaleCalibrated = false;
+    float oldScale        = 1.0f;
+    float newScale        = 1.0f;
+    float acousticSpanCm  = 0.0f;
+    float opticalSpanCm   = 0.0f;
+    bool  hasZero         = false;
+    float zeroCx          = 0.5f;
+    float zeroCy          = 0.5f;
+    float zeroFaceW       = 0.18f;
+    float zeroYawDeg      = 0.0f;
+    int   validZones      = 0;
+    int   shakyZones      = 0;
+    std::string summaryLog;
+};
+
+// Cross-calibrates simultaneous webcam pose logs against acoustic speed-of-sound arrival times:
+//   1) Detects & fixes inverted webcam horizontal polarity (mirrorX)
+//   2) Calibrates optical lateral scale to speed-of-sound (for BOTH standalone WAV and USB live!)
+//   3) Refines exact sweet-spot optical zero-point by averaging Front zones (Zone 1 & Zone 5)
+//   4) Stamps calibrated webcam coordinates into Analysis::pos[k] so XTPM pose filters match tracker space 1:1
+inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
+                                                              const std::vector<OpticalZoneSample>& zones,
+                                                              bool mirrorXAtCapture, float scaleAtCapture)
+{
+    UnifiedOpticalCalibration cal;
+    cal.mirrorX  = mirrorXAtCapture;
+    cal.oldScale = std::clamp (scaleAtCapture > 0.1f ? scaleAtCapture : 1.0f, 0.35f, 2.8f);
+    cal.newScale = cal.oldScale;
+
+    if (zones.size() != a.pos.size() || zones.empty())
+        return cal;
+
+    for (const auto& z : zones)
+        if (z.camValid) ++cal.validZones;
+    if (cal.validZones == 0)
+        return cal;
+
+    float signMul  = 1.0f;
+    float scaleMul = 1.0f;
+
+    // 1) Mirror polarity + speed-of-sound lateral scale check from tracking7 Shift-L (idx 5) & Shift-R (idx 6)
+    if (a.protocol == Protocol::tracking7 && a.commonTime && zones.size() >= 7
+        && zones[5].camValid && zones[6].camValid)
+    {
+        const float camSpan = zones[6].meanXCm - zones[5].meanXCm;
+        const float acSpan  = a.pos[6].estXCm  - a.pos[5].estXCm;
+        cal.opticalSpanCm   = std::abs (camSpan);
+        cal.acousticSpanCm  = std::abs (acSpan);
+        if (std::abs (camSpan) > 3.0f && std::abs (acSpan) > 4.0f)
+        {
+            if (camSpan * acSpan < 0.0f)
+            {
+                cal.mirrorFlipped = true;
+                cal.mirrorX       = ! mirrorXAtCapture;
+                signMul           = -1.0f;
+            }
+            const float ratio   = std::abs (acSpan / camSpan);
+            cal.newScale        = std::clamp (cal.oldScale * ratio, 0.45f, 2.40f);
+            scaleMul            = cal.newScale / cal.oldScale;
+            cal.scaleCalibrated = true;
+        }
+    }
+    // Fallback mirror polarity check from Yaw-L (idx 1) & Yaw-R (idx 2) if lateral shift wasn't wide enough
+    if (! cal.mirrorFlipped && ! cal.scaleCalibrated && a.protocol == Protocol::tracking7 && a.commonTime
+        && zones.size() >= 3 && zones[1].camValid && zones[2].camValid)
+    {
+        const float camYawSpan = zones[2].meanYawDeg - zones[1].meanYawDeg;
+        const float acYawSpan  = a.pos[2].estYawDeg  - a.pos[1].estYawDeg;
+        if (std::abs (camYawSpan) > 6.0f && std::abs (acYawSpan) > 6.0f && camYawSpan * acYawSpan < 0.0f)
+        {
+            cal.mirrorFlipped = true;
+            cal.mirrorX       = ! mirrorXAtCapture;
+            signMul           = -1.0f;
+        }
+    }
+
+    // 2) Refine exact optical zero-point by averaging all valid Front poses (Zone 0 + Zone 4 for 7-zone, or Zone 0+1 for quickFront2)
+    std::vector<size_t> frontIdx = { 0 };
+    if (a.protocol == Protocol::tracking7 && zones.size() >= 5) frontIdx.push_back (4);
+    else if (a.protocol == Protocol::quickFront2 && zones.size() >= 2) frontIdx.push_back (1);
+
+    float sumCx = 0.0f, sumCy = 0.0f, sumFw = 0.0f, sumYaw = 0.0f;
+    float sumX0 = 0.0f, sumZ0 = 0.0f, sumY0 = 0.0f;
+    int nFront = 0;
+    for (size_t idx : frontIdx)
+    {
+        if (idx < zones.size() && zones[idx].camValid)
+        {
+            sumCx  += zones[idx].rawCx;
+            sumCy  += zones[idx].rawCy;
+            sumFw  += zones[idx].rawFaceW;
+            sumYaw += zones[idx].rawYawDeg;
+            sumX0  += zones[idx].meanXCm;
+            sumZ0  += zones[idx].meanZCm;
+            sumY0  += zones[idx].meanYawDeg;
+            ++nFront;
+        }
+    }
+    float x0 = 0.0f, z0 = 0.0f, yaw0 = 0.0f;
+    if (nFront > 0)
+    {
+        cal.hasZero    = true;
+        cal.zeroCx     = sumCx  / (float) nFront;
+        cal.zeroCy     = sumCy  / (float) nFront;
+        cal.zeroFaceW  = sumFw  / (float) nFront;
+        cal.zeroYawDeg = sumYaw / (float) nFront;
+        x0   = sumX0 / (float) nFront;
+        z0   = sumZ0 / (float) nFront;
+        yaw0 = sumY0 / (float) nFront;
+    }
+
+    // 3) Stamp calibrated metric coordinates & stillness QC onto each Analysis::pos[k]
+    for (size_t k = 0; k < a.pos.size(); ++k)
+    {
+        if (! zones[k].camValid) continue;
+        a.pos[k].hasCamPose   = true;
+        a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
+        a.pos[k].camZCm       = std::clamp (zones[k].meanZCm - z0, -35.0f, 35.0f);
+        a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f);
+        a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;
+        a.pos[k].camStdYawDeg = zones[k].stdYawDeg;
+        if (a.pos[k].camStdXCm > 1.5f || a.pos[k].camStdYawDeg > 3.0f)
+            ++cal.shakyZones;
+    }
+
+    cal.applied = true;
+    char buf[512];
+    std::string& log = cal.summaryLog;
+    std::snprintf (buf, sizeof (buf), "[웹캠·음향 통합 교정] 유효 추적 구역 %d/%zu", cal.validZones, zones.size());
+    log += buf;
+    if (cal.hasZero)
+        log += " · 정면 영점 평균 정밀 동기화";
+    if (cal.mirrorFlipped)
+        log += " · 좌우 반전 방향 자동 수정";
+    if (cal.scaleCalibrated)
+    {
+        std::snprintf (buf, sizeof (buf), " · 음속 거리 배율 %.2f -> %.2f (음향 폭 %.1f cm / 광학 %.1f cm)",
+                       cal.oldScale, cal.newScale, cal.acousticSpanCm, cal.opticalSpanCm);
+        log += buf;
+    }
+    if (cal.shakyZones > 0)
+    {
+        std::snprintf (buf, sizeof (buf), "\n  주의: 측정음 재생 중 고개가 다소 움직인 구역 %d곳 (흔들림 > 1.5 cm 또는 3°)", cal.shakyZones);
+        log += buf;
+    }
+    log += "\n";
+    return cal;
+}
+
+enum class PoseAxis : int
+{
+    front      = 0,
+    yawLeft    = 1,
+    yawRight   = 2,
+    leanFwd    = 3,
+    shiftLeft  = 4,
+    shiftRight = 5
+};
+
+struct PoseTargetSpec
+{
+    PoseAxis axis      = PoseAxis::front;
+    float    targetVal = 0.0f;    // target value along primary axis (deg for yaw, cm for shift/lean)
+    float    minVal    = -3.5f;   // lower bound of green target zone
+    float    maxVal    = +3.5f;   // upper bound of green target zone
+    float    maxCrossX = 5.5f;    // allowed lateral drift during non-shift poses (cm)
+    float    maxCrossY = 7.5f;    // allowed yaw drift during non-yaw poses (deg)
+};
+
+inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
+{
+    if (proto == Protocol::tracking7)
+    {
+        switch (zoneIndex)
+        {
+            case 0:  return { PoseAxis::front,       0.0f,  -4.0f,  +4.0f, 6.0f, 8.0f };
+            case 1:  return { PoseAxis::yawLeft,   -12.0f, -22.0f,  -6.5f, 6.0f, 99.0f };
+            case 2:  return { PoseAxis::yawRight,  +12.0f,  +6.5f, +22.0f, 6.0f, 99.0f };
+            case 3:  return { PoseAxis::leanFwd,    +8.0f,  +4.5f, +16.0f, 6.0f, 8.0f };
+            case 4:  return { PoseAxis::front,       0.0f,  -3.0f,  +3.0f, 3.0f, 5.0f };
+            case 5:  return { PoseAxis::shiftLeft, -10.0f, -18.0f,  -5.5f, 99.0f, 8.5f };
+            case 6:  return { PoseAxis::shiftRight,+10.0f,  +5.5f, +18.0f, 99.0f, 8.5f };
+            default: break;
+        }
+    }
+    return { PoseAxis::front, 0.0f, -3.5f, +3.5f, 4.0f, 6.0f };
+}
+
+// Pure-C++ deterministic state machine for webcam-guided "hold pose still -> auto-fire sweep" progression.
+// Supports mirror-inverted cameras seamlessly on first asymmetric pose and always provides a clean timeout fallback.
+struct PoseAutoTriggerState
+{
+    double holdRequiredSec     = 0.80;   // steady hold inside target zone required to fire
+    double oppositeSignHoldSec = 1.15;   // slightly longer steady hold before inferring mirrored camera polarity
+    double maxWaitSec          = 10.0;   // safety timeout after prompt finishes (never deadlocks!)
+    float  maxVelXCmPerSec     = 2.6f;
+    float  maxVelZCmPerSec     = 3.0f;
+    float  maxVelYawDegPerSec  = 5.5f;
+
+    int    activeZone    = -1;
+    double zoneEnterSec  = 0.0;
+    double holdStartSec  = -1.0;
+    double oppStartSec   = -1.0;
+    double prevSampleSec = -1.0;
+    bool   hasPrevSample = false;
+    float  prevX = 0.0f, prevZ = 0.0f, prevYaw = 0.0f;
+
+    bool   hasBaseZero   = false;
+    float  baseX = 0.0f, baseZ = 0.0f, baseYaw = 0.0f;
+    bool   signLocked    = false;
+    float  inferredSign  = 1.0f;   // +1 normal, -1 if webcam pre-mirrored before acoustic calibration
+
+    void resetSession() noexcept
+    {
+        activeZone    = -1;
+        zoneEnterSec  = 0.0;
+        holdStartSec  = -1.0;
+        oppStartSec   = -1.0;
+        prevSampleSec = -1.0;
+        hasPrevSample = false;
+        hasBaseZero   = false;
+        baseX = baseZ = baseYaw = 0.0f;
+        signLocked    = false;
+        inferredSign  = 1.0f;
+    }
+
+    void beginZone (int zoneIndex, double nowSec) noexcept
+    {
+        activeZone    = zoneIndex;
+        zoneEnterSec  = nowSec;
+        holdStartSec  = -1.0;
+        oppStartSec   = -1.0;
+        hasPrevSample = false;
+    }
+
+    void setFrontBaseline (float xCm, float zCm, float yawDeg) noexcept
+    {
+        hasBaseZero = true;
+        baseX       = xCm;
+        baseZ       = zCm;
+        baseYaw     = yawDeg;
+    }
+
+    struct EvalResult
+    {
+        bool  inTarget     = false;
+        bool  isStill      = false;
+        bool  readyToFire  = false;
+        bool  timedOut     = false;
+        float holdProgress = 0.0f;   // 0..1 visual lock ring progress
+        float relXCm       = 0.0f;
+        float relZCm       = 0.0f;
+        float relYawDeg    = 0.0f;
+    };
+
+    EvalResult update (Protocol proto, int zoneIndex, double nowSec,
+                       bool camLocked, float xCm, float zCm, float yawDeg) noexcept
+    {
+        if (activeZone != zoneIndex)
+            beginZone (zoneIndex, nowSec);
+
+        EvalResult r;
+        const double waited = std::max (0.0, nowSec - zoneEnterSec);
+        if (! camLocked)
+        {
+            holdStartSec  = -1.0;
+            oppStartSec   = -1.0;
+            hasPrevSample = false;
+            if (waited >= 2.0)   // camera dropped/absent: fall back smoothly after brief grace period
+            {
+                r.readyToFire = true;
+                r.timedOut    = true;
+            }
+            return r;
+        }
+
+        const float rx = hasBaseZero ? (xCm - baseX) * inferredSign : 0.0f;
+        const float rz = hasBaseZero ? (zCm - baseZ) : 0.0f;
+        const float ry = hasBaseZero ? (yawDeg - baseYaw) * inferredSign : 0.0f;
+        r.relXCm    = rx;
+        r.relZCm    = rz;
+        r.relYawDeg = ry;
+
+        bool still = false;
+        if (hasPrevSample && nowSec > prevSampleSec + 0.005)
+        {
+            const float dt = (float) (nowSec - prevSampleSec);
+            const float vx = std::abs (xCm - prevX) / dt;
+            const float vz = std::abs (zCm - prevZ) / dt;
+            const float vy = std::abs (yawDeg - prevYaw) / dt;
+            still = (vx <= maxVelXCmPerSec && vz <= maxVelZCmPerSec && vy <= maxVelYawDegPerSec);
+        }
+        prevX = xCm; prevZ = zCm; prevYaw = yawDeg;
+        prevSampleSec = nowSec;
+        hasPrevSample = true;
+        r.isStill = still;
+
+        const PoseTargetSpec spec = targetSpecForZone (proto, zoneIndex);
+        auto checkAxis = [&] (float val, float crossX, float crossY) -> bool
+        {
+            return val >= spec.minVal && val <= spec.maxVal
+                && std::abs (crossX) <= spec.maxCrossX
+                && std::abs (crossY) <= spec.maxCrossY;
+        };
+
+        bool inZone = false;
+        bool inOppositeZone = false;
+        if (zoneIndex == 0 && ! hasBaseZero)
+        {
+            // Initial Zone 0 defines the listener's natural front zero-point -> any comfortable steady posture qualifies!
+            inZone = true;
+        }
+        else
+        {
+            switch (spec.axis)
+            {
+                case PoseAxis::front:
+                    inZone = (std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY && std::abs (rz) <= 4.5f);
+                    break;
+                case PoseAxis::yawLeft:
+                case PoseAxis::yawRight:
+                    inZone = checkAxis (ry, rx, 0.0f);
+                    if (! signLocked && spec.axis == PoseAxis::yawLeft)
+                        inOppositeZone = checkAxis (-ry, rx, 0.0f);
+                    break;
+                case PoseAxis::leanFwd:
+                    inZone = checkAxis (rz, rx, ry);
+                    break;
+                case PoseAxis::shiftLeft:
+                case PoseAxis::shiftRight:
+                    inZone = checkAxis (rx, 0.0f, ry);
+                    if (! signLocked && spec.axis == PoseAxis::shiftLeft)
+                        inOppositeZone = checkAxis (-rx, 0.0f, ry);
+                    break;
+            }
+        }
+
+        r.inTarget = inZone;
+        if (inZone && still)
+        {
+            oppStartSec = -1.0;
+            if (holdStartSec < 0.0) holdStartSec = nowSec;
+            const double held = nowSec - holdStartSec;
+            r.holdProgress = (float) std::clamp (held / std::max (0.1, holdRequiredSec), 0.0, 1.0);
+            if (held >= holdRequiredSec)
+            {
+                if (spec.axis == PoseAxis::yawLeft || spec.axis == PoseAxis::shiftLeft)
+                    signLocked = true;
+                r.readyToFire = true;
+            }
+        }
+        else if (inOppositeZone && still)
+        {
+            // Uncalibrated pre-mirrored webcam: user turned/shifted steadily the expected direction -> flip inferred sign cleanly!
+            holdStartSec = -1.0;
+            if (oppStartSec < 0.0) oppStartSec = nowSec;
+            const double held = nowSec - oppStartSec;
+            r.holdProgress = (float) std::clamp (held / std::max (0.1, oppositeSignHoldSec), 0.0, 1.0);
+            r.inTarget = true;
+            if (held >= oppositeSignHoldSec)
+            {
+                inferredSign = -inferredSign;
+                signLocked   = true;
+                r.relXCm     = -rx;
+                r.relYawDeg  = -ry;
+                r.readyToFire = true;
+            }
+        }
+        else
+        {
+            holdStartSec = -1.0;
+            oppStartSec  = -1.0;
+            r.holdProgress = 0.0f;
+        }
+
+        if (! r.readyToFire && waited >= maxWaitSec)
+        {
+            r.readyToFire = true;
+            r.timedOut    = true;
+        }
+        return r;
+    }
+};
 
 inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpectrum>& poses)
 {
@@ -839,9 +1284,9 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     {
         if (zm.posIdx >= a.pos.size()) continue;
         PositionResult pr = a.pos[zm.posIdx];
-        float xCm    = pr.estXCm;
-        float zCm    = pr.estZCm;
-        float yawDeg = pr.estYawDeg;
+        float xCm    = pr.hasCamPose ? pr.camXCm    : pr.estXCm;
+        float zCm    = pr.hasCamPose ? pr.camZCm    : pr.estZCm;
+        float yawDeg = pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg;
         // Sanity clamp / fallback to nominal sign if listener moved only slightly
         if (zm.kind == 1u && yawDeg > -2.0f) yawDeg = std::min (yawDeg, -4.0f);
         if (zm.kind == 2u && yawDeg < +2.0f) yawDeg = std::max (yawDeg, +4.0f);

@@ -110,7 +110,47 @@ const ZoneInfo kQuick2Zones[2] = {
     { "② 정면 기준 2", "움직이지 말고 같은 정면 자세 그대로 유지 (시계·SNR 보정)" }
 };
 
-const char* kStepTitles[] = { "마이크 착용", "측정음 녹음", "분석 · 비교 · 적용" };
+const char* kStepTitles[] = { "마이크 · 웹캠 준비", "통합 측정 실행", "분석 · 교정 · 적용" };
+
+struct ZoneAccum
+{
+    double sx = 0, sx2 = 0, sz = 0, sy = 0, sy2 = 0;
+    double scx = 0, scy = 0, sfw = 0, sry = 0;
+    int n = 0;
+    void add (const xtc::ht::PoseBlock& p) noexcept
+    {
+        sx  += p.xCm;    sx2 += (double) p.xCm * p.xCm;
+        sz  += p.zCm;
+        sy  += p.yawDeg; sy2 += (double) p.yawDeg * p.yawDeg;
+        scx += p.rawCx;  scy += p.rawCy;
+        sfw += p.rawFaceW; sry += p.rawYawDeg;
+        ++n;
+    }
+    xtc::ht::RecordedZonePose finish (int idx, double startL, double startR) const noexcept
+    {
+        xtc::ht::RecordedZonePose z {};
+        z.zoneIndex    = idx;
+        z.actualStartL = startL;
+        z.actualStartR = startR;
+        z.samples      = n;
+        if (n >= 4)
+        {
+            const double inv = 1.0 / (double) n;
+            const double mx  = sx * inv, my = sy * inv;
+            z.camValid   = true;
+            z.meanXCm    = (float) mx;
+            z.meanZCm    = (float) (sz * inv);
+            z.meanYawDeg = (float) my;
+            z.stdXCm     = (float) std::sqrt (std::max (0.0, sx2 * inv - mx * mx));
+            z.stdYawDeg  = (float) std::sqrt (std::max (0.0, sy2 * inv - my * my));
+            z.rawCx      = (float) (scx * inv);
+            z.rawCy      = (float) (scy * inv);
+            z.rawFaceW   = (float) (sfw * inv);
+            z.rawYawDeg  = (float) (sry * inv);
+        }
+        return z;
+    }
+};
 } // namespace
 
 MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
@@ -120,13 +160,17 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
                    : 15.0;
     seq = xtc::meas::Sequence::makeTracking7 (defaultWaitSec);
 
-    modeTrack7Button.setButtonText (K ("7구역 트래킹 (권장)"));
+    modeTrack7Button.setButtonText (K ("7구역 통합"));
     modeQuickButton.setButtonText  (K ("빠른 정면"));
+    modeVerifyButton.setButtonText (K ("실측 검증"));
     modeTrack7Button.setConnectedEdges (juce::Button::ConnectedOnRight);
-    modeQuickButton.setConnectedEdges  (juce::Button::ConnectedOnLeft);
-    modeTrack7Button.onClick = [this] { setMeasureProtocol (xtc::meas::Protocol::tracking7); };
-    modeQuickButton.onClick  = [this] { setMeasureProtocol (xtc::meas::Protocol::quickFront2); };
+    modeQuickButton.setConnectedEdges  (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+    modeVerifyButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    modeTrack7Button.onClick = [this] { setUiMode (UiMode::tracking7); };
+    modeQuickButton.onClick  = [this] { setUiMode (UiMode::quickFront2); };
+    modeVerifyButton.onClick = [this] { setUiMode (UiMode::liveVerify); };
 
+    camToggleButton.setButtonText  (K ("웹캠 켜기 (통합 교정)"));
     playButton.setButtonText       (K ("측정음 재생"));
     analyzeButton.setButtonText    (K ("녹음 파일 분석"));
     liveButton.setButtonText       (K ("USB로 바로 측정"));
@@ -137,9 +181,10 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     closeButton.setButtonText      (K ("돌아가기"));
     logButton.setButtonText        (K ("상세 기록"));
 
-    playButton.onClick       = [this] { start (Kind::play); };
+    camToggleButton.onClick  = [this] { toggleWebcam(); };
+    playButton.onClick       = [this] { start (uiMode == UiMode::liveVerify ? Kind::liveVerifyPlay : Kind::play); };
     analyzeButton.onClick    = [this] { chooseRecording(); };
-    liveButton.onClick       = [this] { start (Kind::live); };
+    liveButton.onClick       = [this] { start (uiMode == UiMode::liveVerify ? Kind::liveVerifyUsb  : Kind::live); };
     closedLoopButton.onClick = [this] { start (Kind::closedLoop); };
     stopButton.onClick       = [this] { cancel = true; };
     previewAbButton.onClick  = [this] { toggleCandidatePreview(); };
@@ -147,13 +192,14 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     closeButton.onClick      = [this] { stopCandidatePreview(); if (onClose) onClose(); };
     logButton.onClick        = [this] { showLog (! logShown); };
 
-    for (auto* b : { &modeTrack7Button, &modeQuickButton, &playButton, &analyzeButton, &liveButton,
-                     &closedLoopButton, &stopButton, &previewAbButton, &useButton, &closeButton, &logButton })
+    for (auto* b : { &modeTrack7Button, &modeQuickButton, &modeVerifyButton, &camToggleButton,
+                     &playButton, &analyzeButton, &liveButton, &closedLoopButton,
+                     &stopButton, &previewAbButton, &useButton, &closeButton, &logButton })
         addAndMakeVisible (*b);
 
-    progress.setFont (ui::font (13.6f, true));
+    progress.setFont (ui::font (13.4f, true));
     progress.setBorderSize ({});
-    progress.setMinimumHorizontalScale (0.74f);
+    progress.setMinimumHorizontalScale (0.72f);
     addAndMakeVisible (progress);
 
     log.setMultiLine (true, true);
@@ -165,7 +211,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
 
     const auto out = xtcDevice();
     doneText = K ("출력 대상: ") + (out.isNotEmpty() ? juce::String ("\"") + out + "\"" : K ("기본 출력 장치"))
-             + K ("  ·  측정 중에는 XTC·트래킹이 자동으로 일시 해제됩니다");
+             + K ("  ·  웹캠 연결 시 자세 유도·영점·배율 교정까지 한 번에 진행됩니다");
     doneTone = ui::Tone::sub;
     applyTheme();
     addLog (doneText);
@@ -191,22 +237,65 @@ void MeasurePanel::visibilityChanged()
         onVisibilityChange();
 }
 
-void MeasurePanel::setMeasureProtocol (xtc::meas::Protocol proto)
+void MeasurePanel::setUiMode (UiMode m)
 {
     if (worker.joinable()) return;
-    selectedProtocol = proto;
-    seq = (proto == xtc::meas::Protocol::quickFront2)
-        ? xtc::meas::Sequence::makeQuickFront2 (defaultWaitSec)
-        : xtc::meas::Sequence::makeTracking7 (defaultWaitSec);
+    uiMode = m;
+    if (m == UiMode::quickFront2)
+    {
+        selectedProtocol = xtc::meas::Protocol::quickFront2;
+        seq = xtc::meas::Sequence::makeQuickFront2 (defaultWaitSec);
+    }
+    else if (m == UiMode::tracking7)
+    {
+        selectedProtocol = xtc::meas::Protocol::tracking7;
+        seq = xtc::meas::Sequence::makeTracking7 (defaultWaitSec);
+    }
+    else
+    {
+        selectedProtocol = xtc::meas::Protocol::quickFront2;
+        xtc::closedloop::LiveVerifySpec vSpec;
+        vSpec.wait = defaultWaitSec;
+        seq = vSpec.toSequence();
+    }
     applyTheme();
+}
+
+void MeasurePanel::toggleWebcam()
+{
+    if (worker.joinable()) return;
+    const bool enable = ! proc.isHeadTrackingEnabled();
+    proc.setHeadTrackingEnabled (enable);
+    if (enable)
+    {
+        proc.renewHeadTrackPreviewLease (2500);
+        doneText = K ("웹캠 트래커를 켰습니다 (로그인 시 자동 실행 · 끄면 해제). 얼굴이 인식되면 자세 유도 자동 발사가 켜집니다.");
+        doneTone = ui::Tone::accent;
+    }
+    else
+    {
+        hasPreviewFrame = false;
+        doneText = K ("웹캠을 껐습니다. 웹캠 없이 기존 음성 안내 + 고정 타이머로 귀 측정이 가능합니다.");
+        doneTone = ui::Tone::sub;
+    }
+    updateButtons();
+    updateProgress();
+    repaint();
 }
 
 void MeasurePanel::applyTheme()
 {
     ui::plain (modeTrack7Button);
     ui::plain (modeQuickButton);
-    modeTrack7Button.setToggleState (selectedProtocol == xtc::meas::Protocol::tracking7,   juce::dontSendNotification);
-    modeQuickButton.setToggleState  (selectedProtocol == xtc::meas::Protocol::quickFront2, juce::dontSendNotification);
+    ui::plain (modeVerifyButton);
+    modeTrack7Button.setToggleState (uiMode == UiMode::tracking7,   juce::dontSendNotification);
+    modeQuickButton.setToggleState  (uiMode == UiMode::quickFront2, juce::dontSendNotification);
+    modeVerifyButton.setToggleState (uiMode == UiMode::liveVerify,  juce::dontSendNotification);
+
+    if (camEnabledNow)
+        ui::tinted (camToggleButton, ui::tealSoft(), ui::teal());
+    else
+        ui::plain (camToggleButton);
 
     ui::primary (playButton);
     ui::primary (analyzeButton);
@@ -239,10 +328,12 @@ int MeasurePanel::currentActiveZoneIndex() const
 {
     if (! worker.joinable() || running == Kind::analyze || running == Kind::closedLoop)
         return -1;
+    if (guidedUsedWebcam.load())
+        return guidedZone.load();
     const double e = elapsed.load();
     const double waitSec = activeWaitLen.load() >= 0.0 ? activeWaitLen.load() : seq.wait;
     if (e < 0.0) return -1;
-    if (e < waitSec) return 0;   // preparing for zone 1 (front)
+    if (e < waitSec) return 0;
     return juce::jlimit (0, seq.positions - 1, (int) ((e - waitSec - seq.leadSec) / seq.period()));
 }
 
@@ -256,18 +347,63 @@ void MeasurePanel::timerCallback()
     {
         xtc::ht::ControlBlock ctrl {};
         xtc::ht::PoseBlock pose {};
+        bool dirtyVisual = false;
         if (proc.getHeadTrackState (ctrl, pose))
         {
             const int64_t now = xtc::ht::nowEpochMs();
-            const bool locked = (ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && (now - pose.frameMs) < 700);
-            if (locked != camTrackingNow || (locked && std::abs (pose.xCm - livePose.xCm) > 0.15f)
-                || (locked && std::abs (pose.yawDeg - livePose.yawDeg) > 0.4f))
+            const bool en     = (ctrl.enabled != 0);
+            const bool alive  = (pose.heartbeatMs > 0 && (now - pose.heartbeatMs) < 2000);
+            const bool locked = (en && alive && pose.status == xtc::ht::kStatusTracking && (now - pose.frameMs) < 700);
+            if (en != camEnabledNow || alive != camTrackerAlive || locked != camTrackingNow
+                || (locked && (std::abs (pose.xCm - livePose.xCm) > 0.12f || std::abs (pose.yawDeg - livePose.yawDeg) > 0.35f)))
             {
-                livePose = pose;
-                camTrackingNow = locked;
-                repaint (poseStripArea);
+                dirtyVisual = true;
+            }
+            liveCtrl        = ctrl;
+            livePose        = pose;
+            camEnabledNow   = en;
+            camTrackerAlive = alive;
+            camTrackingNow  = locked;
+
+            if (en)
+            {
+                proc.renewHeadTrackPreviewLease (2000);
+                if (proc.readHeadTrackPreview (previewLuma, previewSeq))
+                {
+                    juce::Image::BitmapData bd (previewImage, juce::Image::BitmapData::writeOnly);
+                    const bool mirrorDraw = (ctrl.mirrorX == 0);
+                    for (int y = 0; y < xtc::ht::kPreviewH; ++y)
+                    {
+                        auto* dstRow = reinterpret_cast<juce::PixelARGB*> (bd.getLinePointer (y));
+                        const uint8_t* srcRow = previewLuma + y * xtc::ht::kPreviewW;
+                        for (int x = 0; x < xtc::ht::kPreviewW; ++x)
+                        {
+                            const int sx = mirrorDraw ? (xtc::ht::kPreviewW - 1 - x) : x;
+                            const uint8_t lum = srcRow[sx];
+                            dstRow[x].setARGB (255, lum, lum, (uint8_t) juce::jmin (255, (int) lum + 6));
+                        }
+                    }
+                    hasPreviewFrame = true;
+                    dirtyVisual = true;
+                }
+            }
+            else if (hasPreviewFrame)
+            {
+                hasPreviewFrame = false;
+                dirtyVisual = true;
             }
         }
+        if (dirtyVisual)
+        {
+            if (camEnabledNow)
+                ui::tinted (camToggleButton, ui::tealSoft(), ui::teal());
+            else
+                ui::plain (camToggleButton);
+            camToggleButton.setButtonText (camEnabledNow ? (camTrackingNow ? K ("웹캠 잠금됨 · 끄기") : K ("웹캠 대기 중 · 끄기"))
+                                                         : K ("웹캠 켜기 (통합 교정)"));
+            repaint (camPreviewArea.getUnion (poseStripArea));
+        }
+
         if (previewingCandidate && hasResultToUse())
         {
             const int64_t now = juce::Time::currentTimeMillis();
@@ -317,6 +453,241 @@ void MeasurePanel::stopCandidatePreview()
     }
 }
 
+void MeasurePanel::drawCameraPreview (juce::Graphics& g, juce::Rectangle<float> r)
+{
+    g.setColour (ui::isDark() ? juce::Colour (0xff0c1119) : juce::Colour (0xff151c27));
+    g.fillRoundedRectangle (r, 10.0f);
+    g.setColour (camTrackingNow ? ui::teal() : ui::line());
+    g.drawRoundedRectangle (r, 10.0f, camTrackingNow ? 1.4f : 1.0f);
+
+    const auto viewR = r.reduced (4.0f).withTrimmedBottom (18.0f);
+    if (camEnabledNow && hasPreviewFrame)
+    {
+        g.saveState();
+        g.reduceClipRegion (viewR.toNearestInt());
+        g.drawImageWithin (previewImage, (int) viewR.getX(), (int) viewR.getY(),
+                           (int) viewR.getWidth(), (int) viewR.getHeight(),
+                           juce::RectanglePlacement::centred);
+
+        const float sc = juce::jmin (viewR.getWidth() / (float) xtc::ht::kPreviewW,
+                                     viewR.getHeight() / (float) xtc::ht::kPreviewH);
+        const float iw = (float) xtc::ht::kPreviewW * sc, ih = (float) xtc::ht::kPreviewH * sc;
+        const juce::Rectangle<float> imgR (viewR.getCentreX() - 0.5f * iw, viewR.getCentreY() - 0.5f * ih, iw, ih);
+
+        g.setColour (juce::Colours::white.withAlpha (0.30f));
+        g.drawVerticalLine ((int) imgR.getCentreX(), imgR.getY() + 3.0f, imgR.getBottom() - 3.0f);
+        g.drawHorizontalLine ((int) imgR.getCentreY(), imgR.getX() + 3.0f, imgR.getRight() - 3.0f);
+
+        if (camTrackingNow && livePose.faceBox[2] > 0.02f)
+        {
+            const bool mirrorDraw = (liveCtrl.mirrorX == 0);
+            const float bxNorm = mirrorDraw ? (1.0f - livePose.faceBox[0] - livePose.faceBox[2]) : livePose.faceBox[0];
+            const juce::Rectangle<float> fb (imgR.getX() + bxNorm * iw, imgR.getY() + livePose.faceBox[1] * ih,
+                                             livePose.faceBox[2] * iw, livePose.faceBox[3] * ih);
+            g.setColour (ui::good());
+            g.drawRoundedRectangle (fb, 3.5f, 1.6f);
+        }
+        g.restoreState();
+    }
+    else
+    {
+        g.setColour (juce::Colour (0xff94a3b8));
+        g.setFont (ui::font (11.1f));
+        const juce::String msg = ! camEnabledNow
+            ? K ("웹캠 꺼짐\n(타이머 측정 가능)")
+            : (camTrackerAlive && livePose.status == xtc::ht::kStatusCameraError
+                   ? K ("카메라 점유됨")
+                   : K ("USB 웹캠 대기 중"));
+        g.drawFittedText (msg, viewR.reduced (6.0f).toNearestInt(), juce::Justification::centred, 2);
+    }
+
+    // Bottom status caption bar inside camera preview
+    const juce::Rectangle<float> capR (r.getX() + 6.0f, r.getBottom() - 19.0f, r.getWidth() - 12.0f, 16.0f);
+    juce::String cap;
+    juce::Colour capCol = juce::Colour (0xffcbd5e1);
+    if (camTrackingNow)
+    {
+        cap << (int) std::lround (livePose.fps) << K (" fps · 얼굴 잠금");
+        capCol = ui::good();
+    }
+    else if (camEnabledNow)
+    {
+        cap = (camTrackerAlive && livePose.status == xtc::ht::kStatusSearchingFace)
+            ? K ("얼굴 탐색 중...") : K ("웹캠 연결 대기");
+        capCol = ui::warn();
+    }
+    else
+    {
+        cap = K ("웹캠 미리보기");
+    }
+    g.setColour (capCol);
+    g.setFont (ui::font (10.8f, true));
+    g.drawText (cap, capR, juce::Justification::centred, true);
+}
+
+void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float> ps)
+{
+    g.setColour (ui::cardTint());
+    g.fillRoundedRectangle (ps, 10.0f);
+    g.setColour (ui::line());
+    g.drawRoundedRectangle (ps, 10.0f, 1.0f);
+
+    const bool isTrack7 = (selectedProtocol == xtc::meas::Protocol::tracking7);
+    const int nZones    = isTrack7 ? 7 : 2;
+    const auto* zones   = isTrack7 ? kTrack7Zones : kQuick2Zones;
+    const int activeIdx = currentActiveZoneIndex();
+    const bool guidedOn = worker.joinable() && guidedUsedWebcam.load() && activeIdx >= 0 && activeIdx < nZones;
+    const int gStage    = guidedStage.load();
+
+    // Row 1 (top 20 px): Header title + live pose numbers
+    const juce::String headerGuide = (uiMode == UiMode::liveVerify)
+        ? K ("실시간 실측 검증 (약 19초): XTC·트래킹을 켠 채 현재 자세의 실제 귀 분리도(dB)를 측정 (기존 필터 유지)")
+        : (activeIdx >= 0 && activeIdx < nZones
+            ? (K ("목표 자세: ") + K (zones[activeIdx].shortLabel) + K (" — ") + K (zones[activeIdx].guide))
+            : (camTrackingNow
+                ? (isTrack7 ? K ("웹캠 통합 7구역 모드 준비됨 · 자세 맞추고 0.8초 정지하면 자동 발사 · 영점/배율/좌우반전 자동 교정")
+                            : K ("웹캠 통합 정면 모드 준비됨 · 정면 정지 시 자동 발사 + 영점 자동 동기화"))
+                : (isTrack7 ? K ("7구역 통합 측정: 웹캠을 켜면 자세 유도·영점·배율까지 한 번에, 꺼두면 기존 타이머로 측정")
+                            : K ("빠른 정면 측정 (약 37초): 정면 중앙 자세만 빠르게 2회 연속 측정"))));
+
+    const float rightReadoutW = camTrackingNow ? 168.0f : 0.0f;
+    g.setColour (activeIdx >= 0 ? ui::accent() : ui::sub());
+    g.setFont (ui::font (11.8f, activeIdx >= 0 || camTrackingNow));
+    g.drawText (headerGuide,
+                juce::Rectangle<float> (ps.getX() + 12.0f, ps.getY() + 6.0f, ps.getWidth() - 24.0f - rightReadoutW, 18.0f),
+                juce::Justification::centredLeft, true);
+
+    if (camTrackingNow)
+    {
+        const float showX   = guidedOn ? guidedRelX.load()   : livePose.xCm;
+        const float showYaw = guidedOn ? guidedRelYaw.load() : livePose.yawDeg;
+        const int yawInt = (int) std::lround (showYaw);
+        const juce::String camTxt = (showX >= 0.05f ? "+" : "") + juce::String (showX, 1) + " cm · "
+                                  + (yawInt > 0 ? "+" : "") + juce::String (yawInt) + K ("°");
+        g.setColour (ui::teal());
+        g.setFont (ui::font (11.5f, true));
+        g.drawText (camTxt, juce::Rectangle<float> (ps.getRight() - rightReadoutW - 10.0f, ps.getY() + 6.0f, rightReadoutW, 18.0f),
+                    juce::Justification::centredRight, true);
+    }
+
+    // Row 2 (middle 28 px): Live Interactive Pose Target Gauge (or idle mode badge)
+    const juce::Rectangle<float> gaugeR (ps.getX() + 12.0f, ps.getY() + 28.0f, ps.getWidth() - 24.0f, 26.0f);
+    g.setColour (ui::card());
+    g.fillRoundedRectangle (gaugeR, 6.5f);
+    g.setColour (ui::line());
+    g.drawRoundedRectangle (gaugeR, 6.5f, 1.0f);
+
+    if (guidedOn)
+    {
+        const bool sweeping = (gStage >= (int) xtc::meas::GuidedStage::lockingZone
+                               && gStage <= (int) xtc::meas::GuidedStage::sweepingR);
+        if (sweeping)
+        {
+            g.setColour (ui::warnSoft());
+            g.fillRoundedRectangle (gaugeR.reduced (1.0f), 5.5f);
+            g.setColour (ui::warn());
+            g.setFont (ui::font (11.8f, true));
+            g.drawText (K ("측정음 재생 중 · 그대로 움직이지 마세요!"), gaugeR, juce::Justification::centred);
+        }
+        else if (gStage == (int) xtc::meas::GuidedStage::guidingPose)
+        {
+            const auto spec = xtc::meas::targetSpecForZone (selectedProtocol, activeIdx);
+            float spanMin = -22.0f, spanMax = +22.0f, curVal = guidedRelX.load();
+            juce::String unit = " cm";
+            if (spec.axis == xtc::meas::PoseAxis::yawLeft || spec.axis == xtc::meas::PoseAxis::yawRight)
+            {
+                spanMin = -26.0f; spanMax = +26.0f; curVal = guidedRelYaw.load(); unit = K ("°");
+            }
+            else if (spec.axis == xtc::meas::PoseAxis::leanFwd)
+            {
+                spanMin = -6.0f; spanMax = +18.0f; curVal = guidedRelZ.load(); unit = " cm";
+            }
+
+            const float trackX = gaugeR.getX() + 10.0f;
+            const float trackW = juce::jmax (60.0f, gaugeR.getWidth() - 142.0f);
+            const float trackY = gaugeR.getCentreY();
+            auto toX = [&] (float v)
+            {
+                const float t = juce::jlimit (0.0f, 1.0f, (v - spanMin) / (spanMax - spanMin));
+                return trackX + t * trackW;
+            };
+
+            // Base rail
+            g.setColour (ui::grid());
+            g.fillRoundedRectangle (trackX, trackY - 3.5f, trackW, 7.0f, 3.5f);
+
+            // Green target zone bracket
+            const float zx0 = toX (spec.minVal), zx1 = toX (spec.maxVal);
+            const bool inTgt = guidedInTarget.load();
+            g.setColour (inTgt ? ui::good().withAlpha (0.45f) : ui::teal().withAlpha (0.28f));
+            g.fillRoundedRectangle (zx0, trackY - 6.0f, juce::jmax (8.0f, zx1 - zx0), 12.0f, 4.0f);
+            g.setColour (inTgt ? ui::good() : ui::teal());
+            g.drawRoundedRectangle (zx0, trackY - 6.0f, juce::jmax (8.0f, zx1 - zx0), 12.0f, 4.0f, 1.2f);
+
+            // Live head position dot
+            const float dx = toX (curVal);
+            g.setColour (inTgt ? ui::good() : ui::accent());
+            g.fillEllipse (dx - 6.5f, trackY - 6.5f, 13.0f, 13.0f);
+            g.setColour (juce::Colours::white);
+            g.fillEllipse (dx - 2.5f, trackY - 2.5f, 5.0f, 5.0f);
+
+            // Hold-still progress badge on right
+            const float hp = guidedHold01.load();
+            const juce::Rectangle<float> holdR (gaugeR.getRight() - 124.0f, gaugeR.getY() + 4.0f, 116.0f, gaugeR.getHeight() - 8.0f);
+            g.setColour (inTgt ? ui::goodSoft() : ui::cardTint());
+            g.fillRoundedRectangle (holdR, 4.5f);
+            if (hp > 0.01f)
+            {
+                g.setColour (ui::good().withAlpha (0.35f));
+                g.fillRoundedRectangle (holdR.withWidth (holdR.getWidth() * juce::jlimit (0.0f, 1.0f, hp)), 4.5f);
+            }
+            g.setColour (inTgt ? ui::good() : ui::sub());
+            g.setFont (ui::font (11.0f, true));
+            const juce::String holdTxt = inTgt
+                ? (K ("정지 잠금 ") + juce::String ((int) std::lround (hp * 100.0f)) + "%")
+                : (K ("목표 ") + juce::String (spec.targetVal, 0) + unit);
+            g.drawText (holdTxt, holdR, juce::Justification::centred, true);
+        }
+        else
+        {
+            g.setColour (ui::sub());
+            g.setFont (ui::font (11.5f));
+            g.drawText (gStage == (int) xtc::meas::GuidedStage::waitStart
+                            ? K ("녹음을 켜고 정면을 보세요 · 카운트다운 뒤 자세 유도 측정이 시작됩니다")
+                            : K ("다음 구역 안내 준비 중..."),
+                        gaugeR, juce::Justification::centred, true);
+        }
+    }
+    else
+    {
+        g.setColour (camTrackingNow ? ui::teal() : ui::sub());
+        g.setFont (ui::font (11.4f, camTrackingNow));
+        const juce::String idleTxt = camTrackingNow
+            ? K ("자동 발사 대기 중: [측정음 재생] 또는 [USB로 바로 측정]을 누르면 각 구역 자세 잠금 후 자동 진행됩니다")
+            : K ("웹캠 없이도 측정 가능 · 1단계 [웹캠 켜기]를 누르면 자세 유도 + 영점·배율 교정까지 한 번에 진행됩니다");
+        g.drawText (idleTxt, gaugeR.reduced (8.0f, 0.0f), juce::Justification::centredLeft, true);
+    }
+
+    // Row 3 (bottom 32 px): Zone pills
+    const float padX = 12.0f, gap = 6.0f;
+    const float rowY = ps.getY() + 60.0f, rowH = ps.getBottom() - rowY - 8.0f;
+    const float cellW = (ps.getWidth() - 2.0f * padX - (float) (nZones - 1) * gap) / (float) nZones;
+    for (int i = 0; i < nZones; ++i)
+    {
+        const juce::Rectangle<float> cell (ps.getX() + padX + (float) i * (cellW + gap), rowY, cellW, rowH);
+        const bool isCur  = (i == activeIdx);
+        const bool isDone = (activeIdx > i);
+        g.setColour (isCur ? ui::accent() : (isDone ? ui::goodSoft() : ui::card()));
+        g.fillRoundedRectangle (cell, 6.5f);
+        g.setColour (isCur ? ui::accent() : (isDone ? ui::good() : ui::line()));
+        g.drawRoundedRectangle (cell, 6.5f, 1.0f);
+
+        g.setColour (isCur ? juce::Colours::white : (isDone ? ui::good() : ui::text()));
+        g.setFont (ui::font (11.3f, isCur || isDone));
+        g.drawText (K (zones[i].shortLabel), cell.reduced (3.0f, 0.0f), juce::Justification::centred, true);
+    }
+}
+
 void MeasurePanel::paint (juce::Graphics& g)
 {
     const auto r = getLocalBounds().toFloat().reduced (0.5f);
@@ -326,82 +697,32 @@ void MeasurePanel::paint (juce::Graphics& g)
     g.drawRoundedRectangle (r, 12.0f, 1.0f);
 
     g.setColour (ui::text());
-    g.setFont (ui::font (17.0f, true));
-    g.drawText (K ("내 귀 인이어 측정"), juce::Rectangle<int> (22, 14, 152, 32), juce::Justification::centredLeft);
+    g.setFont (ui::font (16.6f, true));
+    g.drawText (K ("귀 측정 · 트래킹 통합"), juce::Rectangle<int> (22, 14, 174, 32), juce::Justification::centredLeft);
 
     // Safety pill: never apply 48V phantom power to EarEqual electret mics
-    const auto warnText = K ("플러그인 파워 전용 · 48V 금지");
-    const auto wf = ui::font (11.5f, true);
-    const float pw = juce::GlyphArrangement::getStringWidth (wf, warnText) + 20.0f;
-    const juce::Rectangle<float> pill (176.0f, 17.0f, pw, 25.0f);
+    const auto warnText = K ("48V 금지");
+    const auto wf = ui::font (11.2f, true);
+    const float pw = juce::GlyphArrangement::getStringWidth (wf, warnText) + 18.0f;
+    const juce::Rectangle<float> pill (198.0f, 17.5f, pw, 24.0f);
     g.setColour (ui::warnSoft());
-    g.fillRoundedRectangle (pill, 12.5f);
+    g.fillRoundedRectangle (pill, 12.0f);
     g.setColour (ui::warn());
     g.setFont (wf);
     g.drawText (warnText, pill, juce::Justification::centred);
 
-    // Interactive Multi-Zone Pose Guide Strip
+    if (! camPreviewArea.isEmpty())
+        drawCameraPreview (g, camPreviewArea.toFloat());
     if (! poseStripArea.isEmpty())
-    {
-        const auto ps = poseStripArea.toFloat();
-        g.setColour (ui::cardTint());
-        g.fillRoundedRectangle (ps, 10.0f);
-        g.setColour (ui::line());
-        g.drawRoundedRectangle (ps, 10.0f, 1.0f);
-
-        const bool isTrack7 = (selectedProtocol == xtc::meas::Protocol::tracking7);
-        const int nZones    = isTrack7 ? 7 : 2;
-        const auto* zones   = isTrack7 ? kTrack7Zones : kQuick2Zones;
-        const int activeIdx = currentActiveZoneIndex();
-
-        // Top line inside strip: active pose guide + live webcam pose badge if connected
-        const juce::String headerGuide = activeIdx >= 0 && activeIdx < nZones
-            ? (K ("현재 목표 자세: ") + K (zones[activeIdx].shortLabel) + K (" — ") + K (zones[activeIdx].guide))
-            : (isTrack7 ? K ("7구역 트래킹 측정 (약 1분 36초): 정면 최고 분리도 + 고개 회전·자리 이동 6구역 다점 필터 동시 생성")
-                        : K ("빠른 정면 측정 (약 37초): 정면 중앙 자세만 빠르게 2회 연속 측정하여 정면 필터 생성"));
-        g.setColour (activeIdx >= 0 ? ui::accent() : ui::sub());
-        g.setFont (ui::font (12.0f, activeIdx >= 0));
-        g.drawText (headerGuide, juce::Rectangle<float> (ps.getX() + 12.0f, ps.getY() + 6.0f, ps.getWidth() - 210.0f, 18.0f),
-                    juce::Justification::centredLeft, true);
-
-        if (camTrackingNow)
-        {
-            const int yawInt = (int) std::lround (livePose.yawDeg);
-            const juce::String camTxt = K ("웹캠 실시간: ")
-                + (livePose.xCm >= 0.05f ? "+" : "") + juce::String (livePose.xCm, 1) + " cm · "
-                + (yawInt > 0 ? "+" : "") + juce::String (yawInt) + K ("°");
-            g.setColour (ui::teal());
-            g.setFont (ui::font (11.6f, true));
-            g.drawText (camTxt, juce::Rectangle<float> (ps.getRight() - 204.0f, ps.getY() + 6.0f, 192.0f, 18.0f),
-                        juce::Justification::centredRight, true);
-        }
-
-        // Zone pills row
-        const float padX = 10.0f, gap = 6.0f;
-        const float rowY = ps.getY() + 28.0f, rowH = ps.getBottom() - rowY - 7.0f;
-        const float cellW = (ps.getWidth() - 2.0f * padX - (float) (nZones - 1) * gap) / (float) nZones;
-        for (int i = 0; i < nZones; ++i)
-        {
-            const juce::Rectangle<float> cell (ps.getX() + padX + (float) i * (cellW + gap), rowY, cellW, rowH);
-            const bool isCur  = (i == activeIdx);
-            const bool isDone = (activeIdx > i);
-            g.setColour (isCur ? ui::accent() : (isDone ? ui::goodSoft() : ui::card()));
-            g.fillRoundedRectangle (cell, 6.5f);
-            g.setColour (isCur ? ui::accent() : (isDone ? ui::good() : ui::line()));
-            g.drawRoundedRectangle (cell, 6.5f, 1.0f);
-
-            g.setColour (isCur ? juce::Colours::white : (isDone ? ui::good() : ui::text()));
-            g.setFont (ui::font (11.6f, isCur || isDone));
-            g.drawText (K (zones[i].shortLabel), cell.reduced (4.0f, 0.0f), juce::Justification::centred, true);
-        }
-    }
+        drawPoseGuideStrip (g, poseStripArea.toFloat());
 
     const juce::String stepTexts[3] = {
-        K ("귀 마이크 착용 (L = 왼쪽 귀)\n녹음기 플러그인 파워 켜기 · 음악 정지"),
+        K ("귀 마이크 착용 (L=왼쪽 · 플러그인 파워 켜기)\n웹캠 켜면 자세 유도·영점·배율 자동 교정"),
         selectedProtocol == xtc::meas::Protocol::tracking7
-            ? K ("시작 후 15초 내 녹음 켜기\n음성 안내대로 7구역 자세 측정 (1분 36초)")
-            : K ("시작 후 15초 내 녹음 켜기\n정면 자세 그대로 2회 측정 (37초)"),
-        K ("녹음 파일 자동 판별 (7구역·5위치·폐루프)\n무틱 미리듣기 비교 후 [이 측정값 쓰기]")
+            ? (camTrackingNow ? K ("외장 녹음기(15초 대기) 또는 USB 직결\n목표 자세 0.8초 정지 시 측정음 자동 발사")
+                              : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n음성 안내대로 7구역 측정 (약 1분 36초)"))
+            : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n정면 자세 그대로 2회 측정 (약 37초)"),
+        K ("WAV 불러오면 웹캠 자세·배율 자동 매칭\n미리듣기 비교 후 원클릭 적용·트래킹 켜기")
     };
 
     for (int i = 0; i < 3; ++i)
@@ -412,23 +733,23 @@ void MeasurePanel::paint (juce::Graphics& g)
         g.setColour (ui::line());
         g.drawRoundedRectangle (c, 10.0f, 1.0f);
 
-        const juce::Rectangle<float> badge (c.getX() + 14.0f, c.getY() + 13.0f, 22.0f, 22.0f);
+        const juce::Rectangle<float> badge (c.getX() + 13.0f, c.getY() + 11.0f, 21.0f, 21.0f);
         g.setColour (ui::accent());
         g.fillEllipse (badge);
         g.setColour (juce::Colours::white);
-        g.setFont (ui::font (12.0f, true));
+        g.setFont (ui::font (11.8f, true));
         g.drawText (juce::String (i + 1), badge, juce::Justification::centred);
 
         g.setColour (ui::text());
-        g.setFont (ui::font (14.2f, true));
-        g.drawText (K (kStepTitles[i]), juce::Rectangle<float> (badge.getRight() + 9.0f, badge.getY(), c.getWidth() - 52.0f, 22.0f),
-                    juce::Justification::centredLeft);
+        g.setFont (ui::font (13.8f, true));
+        g.drawText (K (kStepTitles[i]), juce::Rectangle<float> (badge.getRight() + 8.0f, badge.getY(), c.getWidth() - 48.0f, 21.0f),
+                    juce::Justification::centredLeft, true);
 
         g.setColour (ui::sub());
-        g.setFont (ui::font (12.3f));
+        g.setFont (ui::font (12.0f));
         g.drawFittedText (stepTexts[i],
-                          juce::Rectangle<float> (c.getX() + 14.0f, badge.getBottom() + 7.0f, c.getWidth() - 28.0f, 40.0f).toNearestInt(),
-                          juce::Justification::topLeft, 2, 0.92f);
+                          juce::Rectangle<float> (c.getX() + 13.0f, badge.getBottom() + 6.0f, c.getWidth() - 26.0f, 38.0f).toNearestInt(),
+                          juce::Justification::topLeft, 2, 0.90f);
     }
 }
 
@@ -436,48 +757,55 @@ void MeasurePanel::resized()
 {
     auto r = getLocalBounds().reduced (22, 14);
     auto top = r.removeFromTop (32);
-    closeButton.setBounds (top.removeFromRight (84));
+    closeButton.setBounds (top.removeFromRight (74));
     top.removeFromRight (6);
-    closedLoopButton.setBounds (top.removeFromRight (94));
+    closedLoopButton.setBounds (top.removeFromRight (86));
     top.removeFromRight (8);
-    modeQuickButton.setBounds (top.removeFromRight (82));
-    modeTrack7Button.setBounds (top.removeFromRight (138));
+    modeVerifyButton.setBounds (top.removeFromRight (74));
+    modeQuickButton.setBounds (top.removeFromRight (74));
+    modeTrack7Button.setBounds (top.removeFromRight (92));
     r.removeFromTop (10);
 
-    poseStripArea = r.removeFromTop (60);
+    // Unified top strip: Left 174px webcam preview + Right interactive pose target gauge & 7-zone pills
+    auto topStrip = r.removeFromTop (98);
+    camPreviewArea = topStrip.removeFromLeft (174);
+    topStrip.removeFromLeft (10);
+    poseStripArea = topStrip;
     r.removeFromTop (10);
 
-    auto row = r.removeFromTop (138);
+    auto row = r.removeFromTop (126);
     const int gap = 10, w = (row.getWidth() - 2 * gap) / 3;
     for (int i = 0; i < 3; ++i)
     {
         cards[i] = i == 2 ? row : row.removeFromLeft (w);
         row.removeFromLeft (gap);
     }
-    auto buttonsOf = [] (juce::Rectangle<int> c) { return c.reduced (14, 12).removeFromBottom (34); };
+    auto buttonsOf = [] (juce::Rectangle<int> c) { return c.reduced (13, 10).removeFromBottom (32); };
+    camToggleButton.setBounds (buttonsOf (cards[0]));
     auto b2 = buttonsOf (cards[1]);
     playButton.setBounds (b2.removeFromLeft ((b2.getWidth() - 8) * 10 / 20));
     b2.removeFromLeft (8);
     liveButton.setBounds (b2);
-    analyzeButton.setBounds (buttonsOf (cards[2]).removeFromLeft (juce::jmin (168, cards[2].getWidth() - 28)));
+    analyzeButton.setBounds (buttonsOf (cards[2]).removeFromLeft (juce::jmin (168, cards[2].getWidth() - 26)));
 
     r.removeFromTop (10);
-    auto status = r.removeFromTop (36);
-    logButton.setBounds (status.removeFromRight (82));
+    auto status = r.removeFromTop (34);
+    logButton.setBounds (status.removeFromRight (80));
     status.removeFromRight (6);
     if (stopButton.isVisible())
     {
-        stopButton.setBounds (status.removeFromRight (92));
+        stopButton.setBounds (status.removeFromRight (88));
         status.removeFromRight (6);
     }
     if (useButton.isVisible())
     {
-        useButton.setBounds (status.removeFromRight (134));
+        const int useW = pendingCal.applied ? 186 : 132;
+        useButton.setBounds (status.removeFromRight (useW));
         status.removeFromRight (6);
     }
     if (previewAbButton.isVisible())
     {
-        previewAbButton.setBounds (status.removeFromRight (156));
+        previewAbButton.setBounds (status.removeFromRight (152));
         status.removeFromRight (8);
     }
     progress.setBounds (status);
@@ -505,6 +833,8 @@ void MeasurePanel::updateButtons()
     const bool hasBaseFile = proc.getMyEarsPositions() > 0 || ClearXtcProcessor::getMyEarsFile().existsAsFile();
     modeTrack7Button.setEnabled (! busy);
     modeQuickButton.setEnabled (! busy);
+    modeVerifyButton.setEnabled (! busy && hasBaseFile);
+    camToggleButton.setEnabled (! busy);
     playButton.setEnabled (! busy);
     analyzeButton.setEnabled (! busy);
     liveButton.setEnabled (! busy);
@@ -512,6 +842,7 @@ void MeasurePanel::updateButtons()
     closeButton.setEnabled (! busy);
     stopButton.setVisible (busy);
     const bool canUse = hasResultToUse() && ! busy;
+    useButton.setButtonText (pendingCal.applied ? K ("이 측정값 쓰기 · 트래킹 적용") : K ("이 측정값 쓰기"));
     useButton.setVisible (canUse);
     previewAbButton.setVisible (canUse && hasBaseFile);
     if (! getLocalBounds().isEmpty())
@@ -543,11 +874,20 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
     if (worker.joinable()) return;
     stopCandidatePreview();
     cancel = false; finished = false; elapsed = -1.0;
+    guidedStage = -1; guidedZone = -1; guidedHold01 = 0.0f; guidedInTarget = false; guidedUsedWebcam = false;
     running = kind;
     resultFile = juce::File();
+    pendingCal = xtc::meas::UnifiedOpticalCalibration {};
+    pendingCalWorker = xtc::meas::UnifiedOpticalCalibration {};
     applied = false;
     log.clear();
     if (kind == Kind::analyze) addLog (K ("녹음 파일: ") + wav.getFullPathName());
+    else if (kind == Kind::liveVerifyPlay || kind == Kind::liveVerifyUsb)
+    {
+        activeWaitLen = seq.wait;
+        addLog (K ("실시간 활성 XTC·트래킹 실측 검증을 시작합니다 (XTC가 켜진 상태 그대로 유지 · ")
+                + juce::String ((int) seq.wait) + K ("초 뒤 검증음 재생 · 원하는 자세에서 정지 유지)."));
+    }
     else if (kind == Kind::closedLoop)
     {
         const double wSec = juce::jmin (seq.wait, 15.0);
@@ -557,7 +897,7 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
     else
     {
         activeWaitLen = seq.wait;
-        const auto mName = selectedProtocol == xtc::meas::Protocol::tracking7 ? K ("7구역 트래킹 측정") : K ("빠른 정면 측정");
+        const auto mName = selectedProtocol == xtc::meas::Protocol::tracking7 ? K ("7구역 통합 측정") : K ("빠른 정면 측정");
         addLog (mName + K ("을 준비합니다. ") + juce::String ((int) seq.wait) + K ("초 뒤에 측정음이 나옵니다."));
     }
     worker = std::thread ([this, kind, wav] { work (kind, wav); });
@@ -571,12 +911,17 @@ bool MeasurePanel::pollJob()
     if (! worker.joinable()) return true;
     if (! finished.load()) return false;
     worker.join();
+    guidedStage = -1;
+    guidedZone  = -1;
+    guidedHold01 = 0.0f;
+    guidedUsedWebcam = false;
     juce::String text, reason;
     {
         const std::lock_guard<std::mutex> l (resultLock);
         text = resultText;
         reason = resultReason;
         resultFile = resultPending;
+        pendingCal = pendingCalWorker;
     }
     addLog (text);
     juce::StringArray lines;
@@ -588,12 +933,20 @@ bool MeasurePanel::pollJob()
     if (doneText.isNotEmpty() && reason.isEmpty())
     {
         const bool good = doneText.startsWith (K ("판정: 좋음"));
+        if (pendingCal.applied)
+            doneText << K (" · 웹캠 영점")
+                     << (pendingCal.scaleCalibrated ? (K ("·배율(") + juce::String (pendingCal.newScale, 2) + K ("×)")) : juce::String())
+                     << (pendingCal.mirrorFlipped ? K ("·좌우반전") : juce::String())
+                     << K (" 교정 준비됨");
         doneTone = good ? ui::Tone::good : ui::Tone::warn;
-        if (! good) showLog (true);
+        if (! good || text.contains (K ("실측 검증")) || text.contains (K ("폐루프 2단계")))
+            showLog (true);
     }
-    else if ((running == Kind::play || running == Kind::closedLoop) && reason.isEmpty())
+    else if ((running == Kind::play || running == Kind::closedLoop || running == Kind::liveVerifyPlay) && reason.isEmpty())
     {
-        doneText = K ("재생 완료 · 녹음을 멈추고 [녹음 파일 분석]을 누르세요");
+        doneText = (running == Kind::liveVerifyPlay)
+            ? K ("실측 검증음 재생 완료 · 녹음을 멈추고 [녹음 파일 분석]을 누르세요")
+            : K ("재생 완료 · 녹음을 멈추고 [녹음 파일 분석]을 누르세요 (웹캠 자세 자동 매칭)");
         doneTone = ui::Tone::good;
     }
     else
@@ -615,10 +968,29 @@ void MeasurePanel::updateProgress()
     {
         const double e = elapsed.load();
         const double waitSec = activeWaitLen.load() >= 0.0 ? activeWaitLen.load() : seq.wait;
-        if (e == -2.0) t = K ("음향 응답 및 다점 방 반사 캐시 계산 중...");
-        else if (running == Kind::analyze) t = K ("녹음 파일 읽고 측정 방식 자동 판별 중...");
+        if (e == -2.0) t = K ("음향 응답·방 반사 캐시 및 웹캠 교정 계산 중...");
+        else if (running == Kind::analyze) t = K ("녹음 파일 읽고 측정 방식·웹캠 자세 세션 자동 매칭 중...");
         else if (e < 0.0) t = K ("오디오 장치 준비 중...");
-        else if (e < waitSec) t = K ("시작까지 ") + juce::String ((int) std::ceil (waitSec - e)) + K ("초 · 녹음을 켜고 정면을 보세요");
+        else if (guidedUsedWebcam.load())
+        {
+            const int st = guidedStage.load();
+            const int zk = juce::jlimit (1, seq.positions, guidedZone.load() + 1);
+            if (st == (int) xtc::meas::GuidedStage::waitStart)
+                t = K ("시작까지 ") + juce::String (juce::jmax (1, (int) std::ceil (waitSec - e))) + K ("초 · 녹음을 켜고 정면을 보세요");
+            else if (st == (int) xtc::meas::GuidedStage::guidingPose)
+                t = K ("구역 ") + juce::String (zk) + "/" + juce::String (seq.positions)
+                  + (guidedInTarget.load() ? K (" · 자세 일치! 0.8초 정지 유지 중...") : K (" · 화면 목표 범위로 머리를 맞추세요"));
+            else if (st >= (int) xtc::meas::GuidedStage::lockingZone && st <= (int) xtc::meas::GuidedStage::sweepingR)
+                t = K ("구역 ") + juce::String (zk) + "/" + juce::String (seq.positions) + K (" 측정음 재생 중 · 움직이지 마세요");
+            else if (st == (int) xtc::meas::GuidedStage::finishing)
+                t = K ("통합 측정 마무리 중...");
+            else
+                t = K ("구역 ") + juce::String (zk) + "/" + juce::String (seq.positions) + K (" 완료 · 다음 구역 이동 준비");
+        }
+        else if (e < waitSec)
+        {
+            t = K ("시작까지 ") + juce::String ((int) std::ceil (waitSec - e)) + K ("초 · 녹음을 켜고 정면을 보세요");
+        }
         else
         {
             const double tot = activeTotalLen.load() > 1.0 ? activeTotalLen.load() : seq.length();
@@ -672,6 +1044,21 @@ void MeasurePanel::useMeasurement()
         doneText << K (" · 배치가 달라 이전 측정은 제외됨");
     addLog (K ("합쳐진 측정 회차: ") + juce::String (juce::jmax (1, merged.sittings)) + K ("회")
             + (merged.dropped > 0 ? K (" (스피커 배치가 다른 이전 측정 ") + juce::String (merged.dropped) + K ("회 제외)") : juce::String()));
+
+    if (pendingCal.applied)
+    {
+        proc.applyUnifiedHeadTrackCalibration (true, pendingCal.mirrorX, pendingCal.newScale,
+                                               pendingCal.hasZero, pendingCal.zeroCx, pendingCal.zeroCy,
+                                               pendingCal.zeroFaceW, pendingCal.zeroYawDeg);
+        juce::String htMsg = K ("헤드트래킹 통합 교정 적용 및 활성화 완료 (영점");
+        if (pendingCal.scaleCalibrated) htMsg << K (" · 거리배율 ") << juce::String (pendingCal.newScale, 2) << K ("×");
+        if (pendingCal.mirrorFlipped)   htMsg << K (" · 좌우반전 교정");
+        htMsg << K (" · 로그인 시 자동 실행, 끄면 해제)");
+        addLog (htMsg);
+        doneText << K (" · 트래킹 교정·활성화 완료");
+        pendingCal = xtc::meas::UnifiedOpticalCalibration {};
+    }
+
     doneTone = ui::Tone::good;
     updateButtons();
     updateProgress();
@@ -680,16 +1067,18 @@ void MeasurePanel::useMeasurement()
 void MeasurePanel::work (Kind kind, juce::File wav)
 {
     using namespace xtc::meas;
-    const Sequence runSeq = seq;
+    Sequence runSeq = seq;
     juce::String text, reason;
     juce::File result;
+    UnifiedOpticalCalibration workerCal;
     auto finish = [&]
     {
         {
             const std::lock_guard<std::mutex> l (resultLock);
-            resultText = text.trimEnd();
-            resultReason = reason;
-            resultPending = result;
+            resultText       = text.trimEnd();
+            resultReason     = reason;
+            resultPending    = result;
+            pendingCalWorker = workerCal;
         }
         finished = true;
     };
@@ -699,6 +1088,9 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         reason = why;
         finish();
     };
+
+    const std::string poseSessionPath = xtc::ht::measurePoseSessionFilePathUtf8 (
+        ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString());
 
     std::vector<std::vector<float>> rec;
     double fs = 0.0;
@@ -710,12 +1102,91 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         recordDir.createDirectory();
     };
 
-    // Optional live webcam sampling at each sweep zone for automatic acoustic-to-optical scale & zero calibration!
-    std::vector<float> camZoneX ((size_t) juce::jmax (1, runSeq.positions), 0.0f);
-    std::vector<int>   camZoneN ((size_t) juce::jmax (1, runSeq.positions), 0);
-    bool recenteredAtZone1 = false, recenteredAtZone5 = false;
+    xtc::ht::MeasurePoseSession liveSession;
+    bool hasLiveSession = false;
+    const auto liveVerifyMetaFile = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-live-verify.txt");
+    xtc::closedloop::LiveVerifyPosture verifyPosture {};
 
-    if (kind == Kind::closedLoop)
+    if (kind == Kind::liveVerifyPlay || kind == Kind::liveVerifyUsb)
+    {
+        // Play raw sweeps WITHOUT MeasuringFlag so audiodg.exe keeps XTC + 120 Hz Head Tracking ACTIVE!
+        xtc::closedloop::LiveVerifySpec vSpec;
+        vSpec.wait = runSeq.wait;
+        const Sequence vSeq = vSpec.toSequence();
+        activeWaitLen  = vSeq.wait;
+        activeTotalLen = vSeq.length();
+
+        std::string err, inName;
+        if (kind == Kind::liveVerifyUsb)
+        {
+            const auto want = env ("CLEARXTC_MEASURE_IN");
+            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findDeviceName (true, "H1");
+            if (inName.empty() && want.isEmpty()) inName = findDeviceName (true, "ZOOM");
+            if (inName.empty())
+                return fail (K ("USB로 연결된 녹음기(입력 장치)를 찾지 못했습니다. [측정음 재생]을 사용하거나 USB를 확인하세요."));
+        }
+        const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_lv_voice");
+        Prompts prompts;
+        if (makeVoicePrompts (U (voiceDir.getFullPathName()), vSeq.wait, vSeq.positions, err, Protocol::quickFront2) > 0)
+            loadPrompts (U (voiceDir.getFullPathName()), vSeq.positions, prompts);
+
+        double sumX = 0, sumZ = 0, sumYaw = 0, sumFps = 0; int nPose = 0;
+        bool sawHtOn = false, sawLocked = false;
+        err.clear();
+        const bool played = playAndRecord (U (xtcDevice()), inName, vSeq, &prompts,
+                                           kind == Kind::liveVerifyUsb ? &rec : nullptr, &fs, err,
+                                           [&] (double t)
+                                           {
+                                               elapsed = t;
+                                               xtc::ht::ControlBlock c {};
+                                               xtc::ht::PoseBlock p {};
+                                               if (proc.getHeadTrackState (c, p))
+                                               {
+                                                   if (c.enabled != 0) sawHtOn = true;
+                                                   const bool locked = (c.enabled != 0 && p.status == xtc::ht::kStatusTracking
+                                                                        && (xtc::ht::nowEpochMs() - p.frameMs) < 700);
+                                                   if (locked)
+                                                   {
+                                                       sawLocked = true;
+                                                       for (int zk = 0; zk < vSeq.positions; ++zk)
+                                                           if (t >= vSeq.startL (zk) && t <= vSeq.startR (zk) + vSeq.sweepSec)
+                                                           {
+                                                               sumX += p.xCm; sumZ += p.zCm; sumYaw += p.yawDeg; sumFps += p.fps; ++nPose;
+                                                           }
+                                                   }
+                                               }
+                                           }, &cancel);
+        if (! played)
+            return fail (S (err));
+
+        verifyPosture.valid    = true;
+        verifyPosture.htOn     = sawHtOn;
+        verifyPosture.htLocked = sawLocked;
+        if (nPose > 0)
+        {
+            verifyPosture.xCm    = (float) (sumX   / (double) nPose);
+            verifyPosture.zCm    = (float) (sumZ   / (double) nPose);
+            verifyPosture.yawDeg = (float) (sumYaw / (double) nPose);
+            verifyPosture.fps    = (float) (sumFps / (double) nPose);
+        }
+        ClearXtcProcessor::writeSignalFile (liveVerifyMetaFile,
+            juce::String (xtc::ht::nowEpochMs()) + " " + juce::String (verifyPosture.htOn ? 1 : 0) + " "
+            + juce::String (verifyPosture.htLocked ? 1 : 0) + " "
+            + juce::String (verifyPosture.xCm, 2) + " " + juce::String (verifyPosture.zCm, 2) + " "
+            + juce::String (verifyPosture.yawDeg, 2) + " " + juce::String (verifyPosture.fps, 1));
+
+        if (kind == Kind::liveVerifyPlay)
+        {
+            text << K ("실시간 활성 XTC·트래킹 검증음 재생이 끝났습니다. 녹음을 멈추고 [녹음 파일 분석]을 누르면 현재 자세의 대역별 실측 분리도(dB)를 보여줍니다.");
+            finish();
+            return;
+        }
+        if (rec.empty() || rec[0].empty())
+            return fail (K ("USB 녹음기에서 소리가 녹음되지 않았습니다."));
+        newRecordDir();
+        writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
+    }
+    else if (kind == Kind::closedLoop)
     {
         const auto baseFile = ClearXtcProcessor::getMyEarsFile();
         RawFile baseRaw;
@@ -791,46 +1262,129 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         else
             text << S (err) << "\n";
 
+        // Snapshot webcam state right before starting playback
+        xtc::ht::ControlBlock startCtrl {};
+        xtc::ht::PoseBlock startPose {};
+        proc.getHeadTrackState (startCtrl, startPose);
+        const int64_t nowStart = xtc::ht::nowEpochMs();
+        const bool webcamLockedAtStart = (startCtrl.enabled != 0 && startPose.status == xtc::ht::kStatusTracking
+                                          && (nowStart - startPose.frameMs) < 900);
+
+        std::vector<ZoneAccum> accum ((size_t) juce::jmax (1, runSeq.positions));
+        GuidedScheduleOut gSched;
         bool played = false;
         {
             MeasuringFlag flag;
             flag.beat();
             juce::Thread::sleep (400);
             err.clear();
-            played = playAndRecord (U (xtcDevice()), inName, runSeq, &prompts, kind == Kind::live ? &rec : nullptr, &fs, err,
-                                    [&] (double t)
-                                    {
-                                        elapsed = t;
-                                        flag.beat();
-                                        // Lock webcam zero-point automatically during Front sweeps (Zone 1 & Zone 5)!
-                                        xtc::ht::ControlBlock c {};
-                                        xtc::ht::PoseBlock p {};
-                                        if (proc.getHeadTrackState (c, p) && c.enabled != 0 && p.status == xtc::ht::kStatusTracking)
-                                        {
-                                            if (! recenteredAtZone1 && t >= runSeq.startL (0) + 0.3 && t <= runSeq.startL (0) + 1.2)
-                                            {
-                                                proc.triggerHeadTrackRecenter();
-                                                recenteredAtZone1 = true;
-                                            }
-                                            if (runSeq.positions >= 5 && ! recenteredAtZone5
-                                                && t >= runSeq.startL (4) + 0.3 && t <= runSeq.startL (4) + 1.2)
-                                            {
-                                                proc.triggerHeadTrackRecenter();
-                                                recenteredAtZone5 = true;
-                                            }
-                                            for (int zk = 0; zk < runSeq.positions; ++zk)
-                                                if (t >= runSeq.startL (zk) + 0.2 && t <= runSeq.startR (zk) + runSeq.sweepSec)
-                                                {
-                                                    camZoneX[(size_t) zk] += p.xCm;
-                                                    camZoneN[(size_t) zk] += 1;
-                                                }
-                                        }
-                                    }, &cancel);
+
+            if (webcamLockedAtStart)
+            {
+                guidedUsedWebcam = true;
+                played = playGuidedAndRecord (
+                    U (xtcDevice()), inName, runSeq, &prompts,
+                    [&] () -> GuidedPoseSample
+                    {
+                        xtc::ht::ControlBlock c {};
+                        xtc::ht::PoseBlock p {};
+                        GuidedPoseSample sOut;
+                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                        {
+                            sOut.camLocked = true;
+                            sOut.xCm       = p.xCm;
+                            sOut.zCm       = p.zCm;
+                            sOut.yawDeg    = p.yawDeg;
+                        }
+                        return sOut;
+                    },
+                    {} /* keep consistent coordinate frame across all zones; refined Front average zero is applied on [적용] */,
+                    gSched, kind == Kind::live ? &rec : nullptr, &fs, err,
+                    [&] (const GuidedProgress& gp)
+                    {
+                        elapsed        = gp.elapsedSec;
+                        guidedStage    = (int) gp.stage;
+                        guidedZone     = gp.zoneIndex;
+                        guidedHold01   = gp.holdProgress;
+                        guidedInTarget = gp.inTarget;
+                        guidedRelX     = gp.relXCm;
+                        guidedRelZ     = gp.relZCm;
+                        guidedRelYaw   = gp.relYawDeg;
+                        flag.beat();
+
+                        // Sample optical pose during the exact audible sweep window of this zone
+                        if (gp.zoneIndex >= 0 && gp.zoneIndex < (int) accum.size()
+                            && (gp.stage == GuidedStage::sweepingL || gp.stage == GuidedStage::gapLR || gp.stage == GuidedStage::sweepingR))
+                        {
+                            xtc::ht::ControlBlock c {};
+                            xtc::ht::PoseBlock p {};
+                            if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                                && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                            {
+                                accum[(size_t) gp.zoneIndex].add (p);
+                            }
+                        }
+                    }, &cancel);
+            }
+            else
+            {
+                guidedUsedWebcam = false;
+                played = playAndRecord (
+                    U (xtcDevice()), inName, runSeq, &prompts, kind == Kind::live ? &rec : nullptr, &fs, err,
+                    [&] (double t)
+                    {
+                        elapsed = t;
+                        flag.beat();
+                        xtc::ht::ControlBlock c {};
+                        xtc::ht::PoseBlock p {};
+                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                        {
+                            for (int zk = 0; zk < runSeq.positions; ++zk)
+                                if (t >= runSeq.startL (zk) + 0.15 && t <= runSeq.startR (zk) + runSeq.sweepSec)
+                                    accum[(size_t) zk].add (p);
+                        }
+                    }, &cancel);
+            }
         }
         if (! played)
             return fail (S (err));
-        if (recenteredAtZone1)
-            text << K ("웹캠 영점(0 cm · 0°)을 정면 측정 자세에 맞춰 자동으로 동기화했습니다.\n");
+
+        // Build & persist unified pose-schedule session for BOTH standalone WAV analysis and USB live capture!
+        liveSession.createdEpochMs   = xtc::ht::nowEpochMs();
+        liveSession.protocol         = (int) runSeq.protocol;
+        liveSession.webcamDriven     = (webcamLockedAtStart && gSched.usedPoseAutoTrigger
+                                        && gSched.actualStartL.size() == (size_t) runSeq.positions);
+        liveSession.mirrorXAtCapture = (startCtrl.mirrorX != 0);
+        liveSession.camDistAtCapture = startCtrl.cameraDistCm > 10.0f ? startCtrl.cameraDistCm : 90.0f;
+        liveSession.scaleAtCapture   = startCtrl.acousticScaleFactor > 0.1f ? startCtrl.acousticScaleFactor : 1.0f;
+        liveSession.sweepSec         = runSeq.sweepSec;
+        liveSession.gapLRSec         = runSeq.gapLRSec;
+        liveSession.zones.clear();
+        int validCamCount = 0;
+        for (int zk = 0; zk < runSeq.positions; ++zk)
+        {
+            const double stL = liveSession.webcamDriven ? gSched.actualStartL[(size_t) zk] : runSeq.startL (zk);
+            const double stR = liveSession.webcamDriven ? gSched.actualStartR[(size_t) zk] : runSeq.startR (zk);
+            auto zp = accum[(size_t) zk].finish (zk, stL, stR);
+            if (zp.camValid) ++validCamCount;
+            liveSession.zones.push_back (zp);
+        }
+        liveSession.webcamUsed = (validCamCount > 0);
+        hasLiveSession = true;
+
+        if (liveSession.webcamDriven)
+        {
+            runSeq.customStartL = gSched.actualStartL;
+            runSeq.customStartR = gSched.actualStartR;
+        }
+        xtc::ht::saveMeasurePoseSession (liveSession, poseSessionPath);
+
+        if (liveSession.webcamUsed)
+            text << K ("웹캠 자세 세션 기록 완료 (") << validCamCount << "/" << runSeq.positions
+                 << (liveSession.webcamDriven ? K ("구역 · 자세 잠금 자동 발사)\n") : K ("구역 · 타이머 연동)\n"));
+
         if (kind == Kind::play)
         {
             text << K ("측정음 재생이 끝났습니다. 녹음기 녹음을 멈추고 USB로 연결한 뒤 [녹음 파일 분석]을 누르세요.");
@@ -848,6 +1402,18 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             return fail (K ("녹음 파일을 읽지 못했습니다. WAV 파일(16/24/32비트)인지 확인하세요."));
         newRecordDir();
         wav.copyFileTo (recordDir.getChildFile (K ("녹음.wav")));
+
+        // Automatically load recent (< 4 hours) webcam pose-schedule sidecar recorded during [측정음 재생]
+        xtc::ht::MeasurePoseSession loaded;
+        if (xtc::ht::loadMeasurePoseSession (poseSessionPath, loaded))
+        {
+            const int64_t ageMs = xtc::ht::nowEpochMs() - loaded.createdEpochMs;
+            if (ageMs >= -60000 && ageMs <= 4LL * 3600LL * 1000LL)
+            {
+                liveSession    = std::move (loaded);
+                hasLiveSession = true;
+            }
+        }
     }
 
     elapsed = -2.0;
@@ -855,7 +1421,39 @@ void MeasurePanel::work (Kind kind, juce::File wav)
     const auto logFile  = recordDir.getChildFile (K ("분석 결과.txt"));
     const auto baseFile = ClearXtcProcessor::getMyEarsFile();
 
-    // 1) Auto-detect Closed-Loop 2nd-Stage Residual Calibration recording (4 sweeps at +4.80 s / 12.80 s cadence)
+    // 0) Auto-detect Live Active-XTC & Head-Tracking Real-Ear Verification (read-only: never modifies my-ears.xtch!)
+    if (kind == Kind::liveVerifyUsb || xtc::closedloop::isLiveVerifyRecording (rec, fs))
+    {
+        if (! verifyPosture.valid && liveVerifyMetaFile.existsAsFile())
+        {
+            std::istringstream iss (liveVerifyMetaFile.loadFileAsString().trim().toStdString());
+            int64_t ts = 0; int onI = 0, lkI = 0; float px = 0, pz = 0, py = 0, pf = 0;
+            if (iss >> ts >> onI >> lkI >> px >> pz >> py >> pf)
+            {
+                const int64_t ageMs = xtc::ht::nowEpochMs() - ts;
+                if (ageMs >= -60000 && ageMs <= 4LL * 3600LL * 1000LL)
+                {
+                    verifyPosture = { true, onI != 0, lkI != 0, px, pz, py, pf };
+                }
+            }
+        }
+        xtc::closedloop::LiveVerifySpec vSpec;
+        const auto vRep = xtc::closedloop::analyzeLiveVerify (std::move (rec), fs, vSpec, verifyPosture, &cancel);
+        if (! vRep.ok)
+        {
+            reason = S (vRep.error);
+            text << reason << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
+            logFile.replaceWithText (text);
+            finish();
+            return;
+        }
+        text << S (vRep.summaryText) << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
+        logFile.replaceWithText (text);
+        finish();
+        return;
+    }
+
+    // 1) Auto-detect Closed-Loop 2nd-Stage Residual Calibration recording
     if (baseFile != juce::File() && baseFile.existsAsFile()
         && (kind == Kind::closedLoop || xtc::closedloop::isClosedLoopRecording (rec, fs)))
     {
@@ -891,14 +1489,33 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             text << "\n" << reason;
         }
         logFile.replaceWithText (text);
-        showLog (true);
         finish();
         return;
     }
 
-    // 2) Open-loop ear measurement: exact runSeq for live USB, or automatic protocol detection (7-zone / 5-pos / 2-front) for WAV files!
-    const auto a = (kind == Kind::live) ? analyze (std::move (rec), fs, runSeq, 6.0, &cancel)
-                                        : analyzeAutoOpenLoop (rec, fs, 6.0, &cancel);
+    // 2) Open-loop ear measurement: exact runSeq for USB live, or auto-detect (trying saved pose-lock schedule first!) for WAV files
+    Sequence hintSeq;
+    const Sequence* hintPtr = nullptr;
+    if (kind == Kind::analyze && hasLiveSession && liveSession.webcamDriven && ! liveSession.zones.empty())
+    {
+        hintSeq = (liveSession.protocol == (int) Protocol::quickFront2)
+                ? Sequence::makeQuickFront2 (0.0)
+                : Sequence::makeTracking7 (0.0);
+        hintSeq.positions = (int) liveSession.zones.size();
+        hintSeq.sweepSec  = liveSession.sweepSec;
+        hintSeq.gapLRSec  = liveSession.gapLRSec;
+        hintSeq.customStartL.clear();
+        hintSeq.customStartR.clear();
+        for (const auto& z : liveSession.zones)
+        {
+            hintSeq.customStartL.push_back (z.actualStartL);
+            hintSeq.customStartR.push_back (z.actualStartR);
+        }
+        hintPtr = &hintSeq;
+    }
+
+    auto a = (kind == Kind::live) ? analyze (std::move (rec), fs, runSeq, 6.0, &cancel)
+                                  : analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, hintPtr);
     if (! a.error.empty())
     {
         reason = S (a.error);
@@ -908,21 +1525,35 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         return;
     }
 
-    // If USB live 7-zone ran while webcam was actively tracking lateral Zones 6 & 7, auto-calibrate camera scale to speed-of-sound!
-    if (kind == Kind::live && a.protocol == Protocol::tracking7 && a.pos.size() >= 7
-        && camZoneN[5] >= 4 && camZoneN[6] >= 4)
+    // 3) Pair with webcam pose session -> mirror polarity auto-check, speed-of-sound scale, Front-avg zero, webcam-grounded XTPM anchors!
+    const bool sessionMatches = hasLiveSession && liveSession.webcamUsed
+                             && liveSession.zones.size() == a.pos.size()
+                             && (kind == Kind::live || a.matchedHintSchedule
+                                 || ((int) a.protocol == liveSession.protocol && ! liveSession.webcamDriven));
+    if (sessionMatches)
     {
-        const float camSpanCm = (camZoneX[6] / (float) camZoneN[6]) - (camZoneX[5] / (float) camZoneN[5]);
-        const float acSpanCm  = a.pos[6].estXCm - a.pos[5].estXCm;
-        if (std::abs (camSpanCm) > 4.0f && std::abs (acSpanCm) > 5.0f && camSpanCm * acSpanCm > 0.0f)
+        std::vector<OpticalZoneSample> optZones;
+        optZones.reserve (liveSession.zones.size());
+        for (const auto& z : liveSession.zones)
         {
-            xtc::ht::ControlBlock curCtrl {};
-            xtc::ht::PoseBlock curPose {};
-            proc.getHeadTrackState (curCtrl, curPose);
-            const float baseScale = curCtrl.acousticScaleFactor > 0.1f ? curCtrl.acousticScaleFactor : 1.0f;
-            const float newScale  = juce::jlimit (0.45f, 2.4f, baseScale * (acSpanCm / camSpanCm));
-            proc.setHeadTrackAcousticScale (newScale);
-            text << S (format ("웹캠-음속 거리 배율 자동 교정 완료 (음향 실측 폭 %.1f cm 기준)\n", std::abs (acSpanCm)));
+            OpticalZoneSample os;
+            os.camValid   = z.camValid;
+            os.meanXCm    = z.meanXCm;
+            os.meanZCm    = z.meanZCm;
+            os.meanYawDeg = z.meanYawDeg;
+            os.stdXCm     = z.stdXCm;
+            os.stdYawDeg  = z.stdYawDeg;
+            os.rawCx      = z.rawCx;
+            os.rawCy      = z.rawCy;
+            os.rawFaceW   = z.rawFaceW;
+            os.rawYawDeg  = z.rawYawDeg;
+            optZones.push_back (os);
+        }
+        workerCal = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture);
+        if (workerCal.applied)
+        {
+            text << S (workerCal.summaryLog);
+            xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K ("자세_세션.txt")).getFullPathName()));
         }
     }
 

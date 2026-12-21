@@ -9,16 +9,19 @@
 #include <mutex>
 #include <thread>
 
-// Revamped In-Ear Measurement Panel:
+// Unified Head-Tracking + In-Ear Measurement Workspace:
+//   - Brings webcam preview, 1-click camera toggle, real-time pose target guidance, ear measurement,
+//     acoustic-optical calibration (mirrorX polarity, speed-of-sound scale, Front-averaged optical zero,
+//     webcam-grounded XTPM pose anchors), and 1-click apply + tracking activation into a single screen.
 //   - Modes:
-//       1) [7구역 트래킹 (권장)] (~1m 36s): Front-1, Yaw-L 12°, Yaw-R 12°, Lean-Fwd 8cm, Front-2, Shift-L 10cm, Shift-R 10cm.
-//          Builds both the pooled multi-sitting 150 ms front filter AND the 5 off-center 150 ms XTPM pose filters,
-//          plus auto-calibrates webcam zero-point & acoustic scale when a webcam is active during measurement!
-//       2) [빠른 정면] (~37s): 2 repeated front sweeps for fast stationary calibration + clock drift removal.
-//       3) [폐루프 보정] (~42s): C0-preconvolved in-ear residual verification & 2nd-stage calibration.
-//   - [녹음 파일 분석] automatically detects all 4 WAV formats (7-zone, legacy 5-pos, 2-front, closed-loop).
-//   - Glitch-free [새 측정 미리듣기] A/B toggle lets the listener compare the new .xtch on live music without
-//     touching Equalizer APO's config folder (zero reload ticks) before clicking [이 측정값 쓰기].
+//       1) [7구역 통합 (권장)]: Front-1, Yaw-L 12°, Yaw-R 12°, Lean-Fwd 8cm, Front-2, Shift-L 10cm, Shift-R 10cm.
+//          When webcam is locked: interactively waits in each zone and auto-fires sweeps after 0.8 s rock-still lock!
+//          When webcam is absent/off: falls back seamlessly to fixed voice-guided timer (~1m 36s).
+//       2) [빠른 정면]: 2 repeated front sweeps (~37s) for fast stationary calibration + clock drift removal.
+//       3) [폐루프 보정]: C0-preconvolved in-ear residual verification & 2nd-stage calibration (~42s).
+//   - Saves exact sweep schedule + optical zone poses to LucidField-measure-poses.txt on BOTH standalone recorder
+//     playback ([측정음 재생]) and USB live capture ([USB로 바로 측정]), so [녹음 파일 분석] automatically pairs
+//     WAV files with webcam calibration data!
 class MeasurePanel : public juce::Component, private juce::Timer
 {
 public:
@@ -41,8 +44,9 @@ public:
     static bool writeMeasuringFlag (juce::int64 untilMs);
 
 private:
-    enum class Kind { play, analyze, live, closedLoop };
-    void setMeasureProtocol (xtc::meas::Protocol proto);
+    enum class Kind { play, analyze, live, closedLoop, liveVerifyPlay, liveVerifyUsb };
+    enum class UiMode { tracking7, quickFront2, liveVerify };
+    void setUiMode (UiMode m);
     void start (Kind, const juce::File& wav = {});
     void work (Kind, juce::File wav);
     void timerCallback() override;
@@ -50,23 +54,29 @@ private:
     void chooseRecording();
     void toggleCandidatePreview();
     void stopCandidatePreview();
+    void toggleWebcam();
     void useMeasurement();
     void updateButtons();
     void addLog (const juce::String&);
     void showLog (bool);
     int  currentActiveZoneIndex() const;
+    void drawCameraPreview (juce::Graphics&, juce::Rectangle<float>);
+    void drawPoseGuideStrip (juce::Graphics&, juce::Rectangle<float>);
 
     ClearXtcProcessor& proc;
     juce::Label progress;
-    juce::TextButton modeTrack7Button, modeQuickButton;
+    juce::TextButton modeTrack7Button, modeQuickButton, modeVerifyButton;
+    juce::TextButton camToggleButton;
     juce::TextButton playButton, analyzeButton, liveButton, closedLoopButton, stopButton;
     juce::TextButton previewAbButton, useButton, closeButton, logButton;
     juce::TextEditor log;
     bool logShown = false;
+    juce::Rectangle<int> camPreviewArea;
     juce::Rectangle<int> poseStripArea;
     juce::Rectangle<int> cards[3];
     std::unique_ptr<juce::FileChooser> chooser;
 
+    UiMode uiMode = UiMode::tracking7;
     xtc::meas::Protocol selectedProtocol = xtc::meas::Protocol::tracking7;
     double defaultWaitSec = 15.0;
     xtc::meas::Sequence seq;
@@ -74,9 +84,26 @@ private:
     bool previewingCandidate = false;
     int64_t lastPreviewRenewMs = 0;
 
-    // Live webcam pose snapshot during measurement for visual pose guidance & automatic webcam scale calibration
-    xtc::ht::PoseBlock livePose {};
-    bool camTrackingNow = false;
+    // Live webcam snapshot & 160x90 preview frame inside the unified panel
+    xtc::ht::ControlBlock liveCtrl {};
+    xtc::ht::PoseBlock    livePose {};
+    bool camEnabledNow   = false;
+    bool camTrackerAlive = false;
+    bool camTrackingNow  = false;
+    juce::Image previewImage { juce::Image::ARGB, xtc::ht::kPreviewW, xtc::ht::kPreviewH, true };
+    uint8_t previewLuma[xtc::ht::kPreviewBytes] = {};
+    uint64_t previewSeq = 0;
+    bool hasPreviewFrame = false;
+
+    // Real-time interactive pose-lock telemetry from worker thread
+    std::atomic<int>   guidedStage      { -1 };
+    std::atomic<int>   guidedZone       { -1 };
+    std::atomic<float> guidedHold01     { 0.0f };
+    std::atomic<bool>  guidedInTarget   { false };
+    std::atomic<bool>  guidedUsedWebcam { false };
+    std::atomic<float> guidedRelX       { 0.0f };
+    std::atomic<float> guidedRelZ       { 0.0f };
+    std::atomic<float> guidedRelYaw     { 0.0f };
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };
@@ -86,6 +113,7 @@ private:
     juce::String resultText, resultReason;
     juce::File resultPending;
     juce::File resultFile;
+    xtc::meas::UnifiedOpticalCalibration pendingCalWorker, pendingCal;
     bool applied = false;
     juce::String doneText;
     ui::Tone doneTone = ui::Tone::sub;

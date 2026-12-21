@@ -1087,7 +1087,8 @@ int runTrackerDaemon()
     int64_t lastCamEnumMs = 0;
     int64_t prevFrameTickUs = 0;
     float   smoothedFps = 0.0f;
-    uint32_t lastRecenterTok = pcfg.recenterToken;
+    uint32_t lastRecenterTok   = pcfg.recenterToken;
+    uint32_t lastCustomZeroTok = ctrl.customZeroToken;
     std::string activePrefCam = ctrl.preferredCamera;
     std::vector<uint8_t> workLuma, normLuma;
     uint8_t previewBuf[xtc::ht::kPreviewBytes] = {};
@@ -1262,7 +1263,20 @@ int runTrackerDaemon()
             catch (...) {}
         }
 
-        // Step 3: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization
+        // Step 3a: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement (even without waiting for a face frame)
+        if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
+        {
+            lastCustomZeroTok = ctrl.customZeroToken;
+            pcfg.hasZero      = true;
+            pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
+            pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
+            pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.03f, 0.85f);
+            pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        }
+
+        // Step 3b: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization
         if (vision.trackingLocked && (ctrl.recenterToken != lastRecenterTok || ! pcfg.hasZero))
         {
             lastRecenterTok  = ctrl.recenterToken;

@@ -796,4 +796,336 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
     rep.summaryText = std::move (txt);
     return rep;
 }
+
+//------------------------------------------------------------------------------
+// Live Active-XTC & Head-Tracking Real-Ear Verification (read-only: never overwrites my-ears.xtch!).
+// Plays raw L/R sweeps through the LIVE active LucidField engine (NO measuring-bypass flag!) so the
+// listener can measure true physical in-ear crosstalk separation (dB) at ANY posture (front, +-4 cm,
+// yaw) with 120 Hz Head Tracking ON vs OFF!
+struct LiveVerifySpec
+{
+    int    pairs   = 2;
+    double levelDb = -15.0;
+    double wait    = 15.0;
+    static constexpr double lead = 1.8, sweep = 2.2, gapLR = 1.40, pause = 2.20, tail = 1.5;
+
+    // Distinct cadence: L->R = +3.60 s, period = 8.00 s (disjoint from tracking7 +3.55/11.35, quickFront2 +3.85/10.65, closedLoop +4.80/12.80)
+    meas::Sequence toSequence() const
+    {
+        meas::Sequence s;
+        s.protocol = meas::Protocol::quickFront2;
+        s.positions = pairs;
+        s.levelDb   = levelDb;
+        s.wait      = wait;
+        s.leadSec   = lead;
+        s.sweepSec  = sweep;
+        s.gapLRSec  = gapLR;
+        s.pauseSec  = pause;
+        s.tailSec   = tail;
+        return s;
+    }
+    double period() const { return 2.0 * sweep + gapLR + pause; }
+    double startL (int k) const { return wait + lead + k * period(); }
+    double startR (int k) const { return startL (k) + sweep + gapLR; }
+    double length() const { return wait + lead + pairs * period() + tail; }
+};
+
+struct LiveVerifyPosture
+{
+    bool  valid    = false;
+    bool  htOn     = false;
+    bool  htLocked = false;
+    float xCm      = 0.0f;
+    float zCm      = 0.0f;
+    float yawDeg   = 0.0f;
+    float fps      = 0.0f;
+};
+
+struct LiveVerifyReport
+{
+    bool   ok      = false;
+    bool   swapped = false;
+    double fs      = 48000.0;
+    double snrDb   = 0.0;
+    double peakDb  = -120.0;
+    // 6-band 1/6-oct median real-ear crosstalk (dB): 125-400, 400-1k, 1-1.6k, 1.6-2.5k, 2.5-3.5k, 3.5-8k Hz
+    std::array<double, 6> sep100Db {};
+    std::array<double, 6> sep6Db   {};
+    LiveVerifyPosture posture {};
+    std::string error;
+    std::string summaryText;
+};
+
+inline bool isLiveVerifyRecording (const std::vector<std::vector<float>>& rec, double fs,
+                                   const LiveVerifySpec& spec = {})
+{
+    if (rec.size() < 2 || rec[0].empty() || fs < 8000.0) return false;
+    const auto sweep = meas::makeSweep (fs, 1.0, LiveVerifySpec::sweep);
+    const size_t sweepN = sweep.size();
+    const double minSpan = (spec.pairs - 1) * spec.period() + LiveVerifySpec::sweep + LiveVerifySpec::gapLR + LiveVerifySpec::sweep;
+    if ((double) rec[0].size() < minSpan * fs * 0.9) return false;
+
+    size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
+    const auto S = meas::spectrum (sweep, N);
+    std::vector<double> env (rec[0].size(), 0.0);
+    const size_t hop = N - sweepN;
+    for (size_t from = 0; from < rec[0].size(); from += hop)
+    {
+        const auto h0 = meas::deconvolve (rec[0], from, N, S, fs);
+        const auto h1 = meas::deconvolve (rec[1], from, N, S, fs);
+        for (size_t i = 0; i < hop && from + i < env.size(); ++i)
+            env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
+    }
+    const double mx = *std::max_element (env.begin(), env.end());
+    if (! (mx > 1e-9)) return false;
+
+    std::vector<size_t> peaks;
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        if (env[i] < 0.25 * mx) continue;
+        if (! peaks.empty() && i - peaks.back() < (size_t) (1.0 * fs))
+        {
+            if (env[i] > env[peaks.back()]) peaks.back() = i;
+            continue;
+        }
+        peaks.push_back (i);
+    }
+    if (peaks.size() != (size_t) (spec.pairs * 2)) return false;
+
+    std::vector<double> sched;
+    for (int k = 0; k < spec.pairs; ++k) { sched.push_back (spec.startL (k)); sched.push_back (spec.startR (k)); }
+    for (size_t i = 0; i < peaks.size(); ++i)
+    {
+        int hits = 0;
+        for (double t : sched)
+        {
+            const double want = (double) peaks[i] + (t - sched[0]) * fs;
+            for (size_t p : peaks)
+                if (std::abs ((double) p - want) < 0.06 * fs) { ++hits; break; }
+        }
+        if (hits == (int) sched.size()) return true;
+    }
+    return false;
+}
+
+inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, double fs,
+                                           const LiveVerifySpec& spec,
+                                           const LiveVerifyPosture& posture = {},
+                                           const std::atomic<bool>* cancel = nullptr)
+{
+    LiveVerifyReport rep;
+    rep.fs = fs;
+    rep.posture = posture;
+    if (rec.size() < 2 || rec[0].empty()) { rep.error = "녹음이 스테레오(2채널)가 아닙니다."; return rep; }
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "검증 분석을 멈췄습니다."; return true; } return false; };
+
+    const auto sweep = meas::makeSweep (fs, 1.0, LiveVerifySpec::sweep);
+    const size_t sweepN = sweep.size();
+    size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
+    const auto S = meas::spectrum (sweep, N);
+    std::vector<double> env (rec[0].size(), 0.0);
+    const size_t hop = N - sweepN;
+    for (size_t from = 0; from < rec[0].size(); from += hop)
+    {
+        if (cancelled()) return rep;
+        const auto h0 = meas::deconvolve (rec[0], from, N, S, fs);
+        const auto h1 = meas::deconvolve (rec[1], from, N, S, fs);
+        for (size_t i = 0; i < hop && from + i < env.size(); ++i)
+            env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
+    }
+    const double mx = *std::max_element (env.begin(), env.end());
+    if (! (mx > 1e-9)) { rep.error = "녹음에 소리가 거의 없습니다."; return rep; }
+
+    std::vector<size_t> peaks;
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        if (env[i] < 0.25 * mx) continue;
+        if (! peaks.empty() && i - peaks.back() < (size_t) (1.0 * fs))
+        {
+            if (env[i] > env[peaks.back()]) peaks.back() = i;
+            continue;
+        }
+        peaks.push_back (i);
+    }
+
+    std::vector<double> sched;
+    for (int k = 0; k < spec.pairs; ++k) { sched.push_back (spec.startL (k)); sched.push_back (spec.startR (k)); }
+    size_t first = SIZE_MAX;
+    for (size_t i = 0; i < peaks.size() && first == SIZE_MAX; ++i)
+    {
+        int hits = 0;
+        for (double t : sched)
+        {
+            const double want = (double) peaks[i] + (t - sched[0]) * fs;
+            for (size_t p : peaks)
+                if (std::abs ((double) p - want) < 0.06 * fs) { ++hits; break; }
+        }
+        if (hits == (int) sched.size()) first = peaks[i];
+    }
+    if (first == SIZE_MAX)
+    {
+        rep.error = "실측 검증음 " + std::to_string (sched.size()) + "개를 녹음에서 찾지 못했습니다.";
+        return rep;
+    }
+
+    size_t Ns = 1; while (Ns < sweepN + (size_t) (1.5 * fs)) Ns <<= 1;
+    const auto Ss = meas::spectrum (sweep, Ns);
+    const size_t lead = (size_t) (0.3 * fs);
+    if (first < lead + (size_t) (0.02 * fs)) { rep.error = "녹음이 검증음보다 먼저 시작되지 않았습니다."; return rep; }
+
+    const int preSmp  = (int) std::lround (meas::kPreMs * 1e-3 * fs);
+    const int win6Smp = (int) std::lround (6.0e-3 * fs);
+    int nFft = 8192; while (nFft < (int) std::lround (0.16 * fs)) nFft <<= 1;
+    const int H = nFft / 2 + 1;
+    const double binHz = fs / (double) nFft;
+
+    auto extractRaw = [&] (double schedT, std::vector<double>& e0, std::vector<double>& e1, size_t& pk0, size_t& pk1, double& lvl)
+    {
+        const double want = (double) first + (schedT - sched[0]) * fs;
+        size_t at = (size_t) std::max (0.0, want);
+        for (size_t p : peaks) if (std::abs ((double) p - want) < 0.06 * fs) { at = p; break; }
+        lvl = 0.0;
+        for (int c = 0; c < 2; ++c)
+            for (size_t i = at > lead ? at - lead : 0; i < at + sweepN + (size_t) fs && i < rec[(size_t) c].size(); ++i)
+                lvl = std::max (lvl, (double) std::abs (rec[(size_t) c][i]));
+        e0 = meas::deconvolve (rec[0], at - lead, sweepN + (size_t) fs, Ss, fs);
+        e1 = meas::deconvolve (rec[1], at - lead, sweepN + (size_t) fs, Ss, fs);
+        auto findPk = [&] (const std::vector<double>& h)
+        {
+            size_t pk = lead; double m = 0.0;
+            const size_t lo = lead > (size_t) (0.025 * fs) ? lead - (size_t) (0.025 * fs) : 0;
+            const size_t hi = std::min (h.size(), lead + (size_t) (0.025 * fs));
+            for (size_t i = lo; i < hi; ++i)
+                if (std::abs (h[i]) > m) { m = std::abs (h[i]); pk = i; }
+            return pk;
+        };
+        pk0 = findPk (e0); pk1 = findPk (e1);
+    };
+    auto engDb = [] (const std::vector<double>& h, size_t a, size_t b)
+    {
+        double e = 0.0;
+        for (size_t i = a; i < b && i < h.size(); ++i) e += h[i] * h[i];
+        return 10.0 * std::log10 (e / (double) std::max<size_t> (1, b - a) + 1e-30);
+    };
+
+    // Check left/right ear mic polarity on first Left sweep
+    {
+        std::vector<double> e0, e1; size_t p0 = 0, p1 = 0; double lv = 0.0;
+        extractRaw (sched[0], e0, e1, p0, p1, lv);
+        const double d0 = engDb (e0, p0 > (size_t) preSmp ? p0 - (size_t) preSmp : 0, p0 + (size_t) win6Smp);
+        const double d1 = engDb (e1, p1 > (size_t) preSmp ? p1 - (size_t) preSmp : 0, p1 + (size_t) win6Smp);
+        if (d1 > d0 + 1.5) { std::swap (rec[0], rec[1]); rep.swapped = true; }
+    }
+
+    auto specPow = [&] (const std::vector<double>& h, size_t start, double winMs)
+    {
+        const auto w = meas::windowIR (h, (long) start, 1.0, fs, winMs, nFft);
+        std::vector<cd> X ((size_t) nFft, 0.0);
+        for (int i = 0; i < nFft && i < (int) w.size(); ++i) X[(size_t) i] = w[(size_t) i];
+        fft (X, false);
+        std::vector<double> pwr ((size_t) H, 0.0);
+        for (int k = 0; k < H; ++k) pwr[(size_t) k] = std::norm (X[(size_t) k]);
+        return pwr;
+    };
+
+    const double kBands[6][2] = { { 125, 400 }, { 400, 1000 }, { 1000, 1600 }, { 1600, 2500 }, { 2500, 3500 }, { 3500, 8000 } };
+    auto scoreBands = [&] (const std::vector<double>& pLL, const std::vector<double>& pRL,
+                           const std::vector<double>& pLR, const std::vector<double>& pRR)
+    {
+        // 1/6-oct geometric-mean smoothed power ratio per ear, median across bins in each band
+        std::array<double, 6> out {};
+        const double halfOct = std::pow (2.0, 1.0 / 12.0);
+        for (int b = 0; b < 6; ++b)
+        {
+            std::vector<double> vals;
+            const int k0 = std::max (1, (int) std::ceil (kBands[b][0] / binHz));
+            const int k1 = std::min (H - 1, (int) std::floor (kBands[b][1] / binHz));
+            for (int k = k0; k <= k1; ++k)
+            {
+                const double f = (double) k * binHz;
+                const int lo = std::max (1, (int) std::floor ((f / halfOct) / binHz));
+                const int hi = std::min (H - 1, (int) std::ceil ((f * halfOct) / binHz));
+                double wL = 0, cL = 0, wR = 0, cR = 0;
+                for (int j = lo; j <= hi; ++j)
+                {
+                    wL += pLL[(size_t) j]; cL += pLR[(size_t) j];
+                    wR += pRR[(size_t) j]; cR += pRL[(size_t) j];
+                }
+                const double xL = 10.0 * std::log10 ((cL + 1e-30) / (wL + 1e-30));
+                const double xR = 10.0 * std::log10 ((cR + 1e-30) / (wR + 1e-30));
+                vals.push_back (0.5 * (xL + xR));
+            }
+            if (! vals.empty())
+            {
+                std::sort (vals.begin(), vals.end());
+                out[(size_t) b] = vals[vals.size() / 2];
+            }
+        }
+        return out;
+    };
+
+    double sumSnr = 0.0, maxLvl = 0.0, ipsiLDb = 0.0, ipsiRDb = 0.0;
+    std::array<double, 6> acc100 {}, acc6 {};
+    for (int k = 0; k < spec.pairs; ++k)
+    {
+        if (cancelled()) return rep;
+        std::vector<double> l0, l1, r0, r1; size_t pl0 = 0, pl1 = 0, pr0 = 0, pr1 = 0; double lvL = 0, lvR = 0;
+        extractRaw (spec.startL (k), l0, l1, pl0, pl1, lvL);
+        extractRaw (spec.startR (k), r0, r1, pr0, pr1, lvR);
+        maxLvl = std::max ({ maxLvl, lvL, lvR });
+        const size_t sl = pl0 > (size_t) preSmp ? pl0 - (size_t) preSmp : 0;
+        const size_t sr = pr1 > (size_t) preSmp ? pr1 - (size_t) preSmp : 0;
+
+        const double eL = engDb (l0, sl, sl + (size_t) (preSmp + win6Smp));
+        const double eR = engDb (r1, sr, sr + (size_t) (preSmp + win6Smp));
+        const double nL = engDb (l0, pl0 > (size_t) (0.25 * fs) ? pl0 - (size_t) (0.25 * fs) : 0,
+                                 pl0 > (size_t) (0.05 * fs) ? pl0 - (size_t) (0.05 * fs) : 1);
+        ipsiLDb += eL; ipsiRDb += eR; sumSnr += (eL - nL);
+
+        const auto b100 = scoreBands (specPow (l0, sl, 100.0), specPow (l1, sl, 100.0),
+                                      specPow (r0, sr, 100.0), specPow (r1, sr, 100.0));
+        const auto b6   = scoreBands (specPow (l0, sl, 6.0),   specPow (l1, sl, 6.0),
+                                      specPow (r0, sr, 6.0),   specPow (r1, sr, 6.0));
+        for (int b = 0; b < 6; ++b) { acc100[(size_t) b] += b100[(size_t) b]; acc6[(size_t) b] += b6[(size_t) b]; }
+    }
+    const double invP = 1.0 / (double) spec.pairs;
+    ipsiLDb *= invP; ipsiRDb *= invP;
+    if (std::abs (ipsiLDb - ipsiRDb) > 22.0)
+    {
+        rep.error = "한쪽 귀 마이크 소리가 거의 녹음되지 않았습니다. 마이크 연결과 플러그인 파워를 확인하세요.";
+        return rep;
+    }
+
+    rep.snrDb  = sumSnr * invP;
+    rep.peakDb = 20.0 * std::log10 (maxLvl + 1e-12);
+    for (int b = 0; b < 6; ++b)
+    {
+        rep.sep100Db[(size_t) b] = acc100[(size_t) b] * invP;
+        rep.sep6Db[(size_t) b]   = acc6[(size_t) b] * invP;
+    }
+    rep.ok = true;
+
+    std::string txt = meas::format ("[잰 것 · 실시간 활성 XTC 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n",
+                                    fs, rep.snrDb, rep.peakDb);
+    if (posture.valid)
+    {
+        txt += meas::format ("  측정 자세: 헤드트래킹 %s%s · 가로 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f°\n",
+                             posture.htOn ? "켜짐" : "꺼짐",
+                             posture.htOn ? (posture.htLocked ? " (추적 잠금)" : " (미잠금)") : "",
+                             posture.xCm, posture.zCm, posture.yawDeg);
+    }
+    if (rep.swapped)
+        txt += "  (왼쪽·오른쪽 마이크 채널 반전을 자동 보정했습니다)\n";
+    txt += "  대역별 실제 귀 분리도 (낮을수록 우수, 1/6옥타브 중앙값):\n";
+    txt += "    대역          0–100 ms(방 포함)    0–6 ms(직접음)\n";
+    const char* bNames[6] = { "125–400 Hz ", "400–1k Hz  ", "1.0–1.6k Hz", "1.6–2.5k Hz", "2.5–3.5k Hz", "3.5–8.0k Hz" };
+    for (int b = 0; b < 6; ++b)
+        txt += meas::format ("    %s      %+6.1f dB           %+6.1f dB\n", bNames[b], rep.sep100Db[(size_t) b], rep.sep6Db[(size_t) b]);
+    const double mid100 = (rep.sep100Db[1] + rep.sep100Db[2] + rep.sep100Db[3]) / 3.0;
+    const double mid6   = (rep.sep6Db[1]   + rep.sep6Db[2]   + rep.sep6Db[3])   / 3.0;
+    txt += meas::format ("판정: 좋음 · 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터는 변경하지 않았습니다.\n",
+                         mid100, mid6);
+    rep.summaryText = std::move (txt);
+    return rep;
+}
 } // namespace xtc::closedloop

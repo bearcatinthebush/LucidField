@@ -801,6 +801,13 @@ int main()
                     snapshot ("panel_closed.png");
                     panel->setVisible (true);
                     snapshot ("panel_measure.png");
+                    if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("다크")))
+                    {
+                        dk->onClick();
+                        snapshot ("panel_measure_dark.png");
+                    }
+                    if (auto* lt = findButton (*ed, juce::String::fromUTF8 ("라이트")))
+                        lt->onClick();
                     // the smallest window: nothing may overlap or be cut off
                     const auto full = ed->getBounds();
                     if (auto* c = ed->getConstrainer())
@@ -1512,6 +1519,30 @@ int main()
             cp2.setHeadTrackMirrorX (true);
             cp2.getHeadTrackState (cAfter, pAfter);
             shmCtrlOk = (std::abs (cAfter.cameraDistCm - 105.0f) < 0.1f && cAfter.mirrorX == 1u);
+
+            // 4) Unified calibration atomic apply (customZeroToken + mirrorX + acousticScale) & MeasurePoseSession disk round-trip
+            cp2.applyUnifiedHeadTrackCalibration (false, false, 1.18f, true, 0.53f, 0.47f, 0.21f, -1.5f);
+            xtc::ht::ControlBlock cUni {};
+            xtc::ht::PoseBlock pUni {};
+            cp2.getHeadTrackState (cUni, pUni);
+            const auto pcfgUni = xtc::ht::loadPersistedConfig (htTmp.getFullPathName().toStdString());
+            const bool uniApplyOk = (cUni.customZeroToken >= 1u && cUni.mirrorX == 0u
+                                     && std::abs (cUni.acousticScaleFactor - 1.18f) < 0.01f
+                                     && std::abs (cUni.zeroCx - 0.53f) < 0.005f
+                                     && pcfgUni.hasZero && std::abs (pcfgUni.zeroFaceW - 0.21f) < 0.005f);
+
+            xtc::ht::MeasurePoseSession psIn, psOut;
+            psIn.createdEpochMs = 1797845000000LL;
+            psIn.protocol = 1; psIn.webcamDriven = true; psIn.webcamUsed = true;
+            psIn.mirrorXAtCapture = true; psIn.scaleAtCapture = 1.12f;
+            psIn.zones.push_back ({ 0, 2.125, 5.675, true, 0.1f, -0.2f, 0.3f, 0.15f, 0.25f, 0.51f, 0.49f, 0.19f, 0.2f, 42 });
+            const auto psFile = xtc::ht::measurePoseSessionFilePathUtf8 (htTmp.getFullPathName().toStdString());
+            const bool psRoundTrip = xtc::ht::saveMeasurePoseSession (psIn, psFile)
+                                  && xtc::ht::loadMeasurePoseSession (psFile, psOut)
+                                  && psOut.webcamDriven && psOut.zones.size() == 1
+                                  && std::abs (psOut.zones[0].actualStartL - 2.125) < 1e-4
+                                  && std::abs (psOut.zones[0].rawCx - 0.51f) < 1e-4;
+            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip;
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();

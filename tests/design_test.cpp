@@ -2,6 +2,7 @@
 #include "XtcDesign.h"
 #include "Limiter.h"
 #include "Measure.h"
+#include "ClosedLoop.h"
 #include "DynamicConvolver.h"
 #include <chrono>
 #include <cstdio>
@@ -1287,6 +1288,154 @@ int main (int argc, char** argv)
                          worstSinc16kDb, worstSinc20kDb, worstDelayErrSmp);
             check (worstSinc16kDb <= 0.10 && worstSinc16kDb <= 0.02 && worstDelayErrSmp < 0.005,
                    "32-tap Kaiser-windowed sinc fractional delay keeps 20 Hz-16 kHz ripple <= 0.02 dB across 0, 0.25, 0.5, 0.75, 1.25, 1.5 samples");
+
+            // 5) Unified Pose-Locked Auto-Trigger State Machine (including mirror-inverted camera sign tolerance & timeout fallback)
+            {
+                meas::PoseAutoTriggerState tr;
+                tr.resetSession();
+                tr.beginZone (0, 0.0);
+                // Fast shaking in Zone 0 must NOT fire
+                bool earlyFire = false;
+                for (int i = 0; i < 20; ++i)
+                {
+                    const double t = 0.05 * (double) i;
+                    auto ev = tr.update (meas::Protocol::tracking7, 0, t, true, (i % 2 == 0) ? 0.0f : 3.0f, 0.0f, 0.0f);
+                    if (ev.readyToFire) earlyFire = true;
+                }
+                // Hold rock-still at (0.4, 0.0, 0.5) for 0.90 s -> must fire cleanly!
+                bool z0Fired = false;
+                for (int i = 0; i < 25 && ! z0Fired; ++i)
+                {
+                    const double t = 1.10 + 0.05 * (double) i;
+                    auto ev = tr.update (meas::Protocol::tracking7, 0, t, true, 0.4f, 0.0f, 0.5f);
+                    if (ev.readyToFire) z0Fired = true;
+                }
+                tr.setFrontBaseline (0.4f, 0.0f, 0.5f);
+
+                // Zone 1 (yawLeft -12 deg) with pre-mirrored camera reporting +12.5 deg -> must infer sign=-1 after ~1.15 s!
+                tr.beginZone (1, 3.0);
+                bool z1MirrorFired = false;
+                for (int i = 0; i < 35 && ! z1MirrorFired; ++i)
+                {
+                    const double t = 3.0 + 0.05 * (double) i;
+                    auto ev = tr.update (meas::Protocol::tracking7, 1, t, true, 0.4f, 0.0f, 12.5f);
+                    if (ev.readyToFire) z1MirrorFired = true;
+                }
+                // Zone 2 (yawRight +12 deg) with same mirrored camera reporting -11.5 deg -> fires in 0.80 s!
+                tr.beginZone (2, 6.0);
+                bool z2Fired = false;
+                double z2Dur = 0.0;
+                for (int i = 0; i < 30 && ! z2Fired; ++i)
+                {
+                    const double t = 6.0 + 0.05 * (double) i;
+                    auto ev = tr.update (meas::Protocol::tracking7, 2, t, true, 0.4f, 0.0f, -11.5f);
+                    if (ev.readyToFire) { z2Fired = true; z2Dur = t - 6.0; }
+                }
+                // Zone 3 safety timeout fallback when listener stays at 0 cm
+                tr.beginZone (3, 9.0);
+                auto evTo = tr.update (meas::Protocol::tracking7, 3, 19.5, true, 0.4f, 0.0f, 0.5f);
+                std::printf ("  Unified PoseAutoTrigger: earlyFire=%s z0=%s z1MirrorFlip=%s (sign=%.0f) z2=%s (%.2fs) timeout=%s\n",
+                             earlyFire ? "YES" : "no", z0Fired ? "yes" : "NO", z1MirrorFired ? "yes" : "NO",
+                             tr.inferredSign, z2Fired ? "yes" : "NO", z2Dur, (evTo.readyToFire && evTo.timedOut) ? "yes" : "NO");
+                check (! earlyFire && z0Fired && z1MirrorFired && tr.inferredSign < -0.5f && z2Fired && z2Dur < 1.0 && evTo.readyToFire && evTo.timedOut,
+                       "PoseAutoTriggerState rejects motion, locks steady poses, handles pre-mirrored webcams, and never deadlocks");
+            }
+
+            // 6) Variable-schedule webcam-guided WAV analysis + inverted mirrorX & 1.25x scale acoustic-optical calibration + XTPM anchoring
+            {
+                auto varSeq = meas::Sequence::makeTracking7 (0.5);
+                const double gaps[7] = { 0.0, 4.2, 7.6, 5.1, 8.4, 4.5, 6.9 };
+                double cursor = 2.0;
+                for (int k = 0; k < 7; ++k)
+                {
+                    if (k > 0) cursor += varSeq.sweepSec + varSeq.gapLRSec + varSeq.sweepSec + gaps[k];
+                    varSeq.customStartL.push_back (cursor);
+                    varSeq.customStartR.push_back (cursor + varSeq.sweepSec + varSeq.gapLRSec);
+                }
+                std::vector<float> vL, vR;
+                meas::makeSequence (varSeq, fs, vL, vR, nullptr, true);
+                const size_t padV = (size_t) (0.8 * fs);
+                std::vector<std::vector<float>> recV (2, std::vector<float> (vL.size() + padV + 16384, 0.0f));
+                const size_t swV = (size_t) std::lround (varSeq.sweepSec * fs);
+                for (int k = 0; k < 7; ++k)
+                {
+                    const auto pl = synthPosePlant (trueX[k], trueZ[k], trueYaw[k]);
+                    const size_t sL = (size_t) std::lround (varSeq.startL (k) * fs);
+                    const size_t sR = (size_t) std::lround (varSeq.startR (k) * fs);
+                    auto addC = [&] (int ch, size_t at, const float* src, const std::vector<float>& ir)
+                    {
+                        size_t N = 1; while (N < swV + ir.size()) N <<= 1;
+                        std::vector<cd> A (N, 0.0), B (N, 0.0);
+                        for (size_t i = 0; i < swV; ++i) A[i] = src[i];
+                        for (size_t i = 0; i < ir.size(); ++i) B[i] = ir[i];
+                        fft (A, false); fft (B, false);
+                        for (size_t i = 0; i < N; ++i) A[i] *= B[i];
+                        fft (A, true);
+                        for (size_t i = 0; i < swV + ir.size() - 1 && at + i < recV[(size_t) ch].size(); ++i)
+                            recV[(size_t) ch][at + i] += (float) A[i].real();
+                    };
+                    addC (0, padV + sL, vL.data() + sL, pl.h[0]);
+                    addC (1, padV + sL, vL.data() + sL, pl.h[1]);
+                    addC (0, padV + sR, vR.data() + sR, pl.h[2]);
+                    addC (1, padV + sR, vR.data() + sR, pl.h[3]);
+                }
+
+                auto anVar = meas::analyzeAutoOpenLoop (recV, fs, 6.0, nullptr, &varSeq);
+                // Simulate uncalibrated webcam: mirrorX backwards (sign=-1), optical scale 0.80 (true scale should recover ~1.25!), front zero at cx=0.52/0.54
+                std::vector<meas::OpticalZoneSample> opt (7);
+                for (int k = 0; k < 7; ++k)
+                {
+                    opt[(size_t) k].camValid   = true;
+                    opt[(size_t) k].meanXCm    = -(float) trueX[k] * 0.80f + 0.5f;   // inverted & 0.8x scaled + offset
+                    opt[(size_t) k].meanZCm    =  (float) trueZ[k] + 0.2f;
+                    opt[(size_t) k].meanYawDeg = -(float) trueYaw[k] - 0.5f;         // inverted yaw
+                    opt[(size_t) k].rawCx      = (k == 0) ? 0.52f : (k == 4) ? 0.54f : 0.50f;
+                    opt[(size_t) k].rawCy      = 0.48f;
+                    opt[(size_t) k].rawFaceW   = 0.20f;
+                    opt[(size_t) k].rawYawDeg  = (k == 0) ? -1.0f : (k == 4) ? 1.0f : 0.0f;
+                }
+                const auto cal = meas::applyOpticalPoseCalibration (anVar, opt, false, 1.0f);
+                const auto offP = meas::buildOffCenterPoseSpectra (anVar, 25.9);
+                std::printf ("  Unified variable-schedule + optical cal: matchedHint=%s mirrorFlip=%s scale=%.3f (want ~1.25) zeroCx=%.3f (want 0.530) offPoses=%zu\n",
+                             anVar.matchedHintSchedule ? "yes" : "NO", cal.mirrorFlipped ? "yes" : "NO",
+                             cal.newScale, cal.zeroCx, offP.size());
+                check (anVar.error.empty() && anVar.matchedHintSchedule && anVar.commonTime
+                       && cal.applied && cal.mirrorFlipped && cal.mirrorX
+                       && cal.scaleCalibrated && std::abs (cal.newScale - 1.25f) < 0.14f
+                       && cal.hasZero && std::abs (cal.zeroCx - 0.53f) < 0.005f
+                       && offP.size() == 5
+                       && anVar.pos[6].hasCamPose && anVar.pos[6].camXCm > 8.0f && anVar.pos[1].camYawDeg < -10.0f,
+                       "Variable-schedule WAV analysis auto-matches hint, fixes inverted mirrorX, recovers acoustic scale, averages Front zero, and anchors XTPM");
+            }
+
+            // 7) Live Active-XTC Real-Ear Verification (read-only): distinct cadence + accurate -18 dB active separation readout
+            {
+                closedloop::LiveVerifySpec lv;
+                lv.wait = 0.5;
+                const auto lvSeq = lv.toSequence();
+                std::vector<float> sL, sR;
+                meas::makeSequence (lvSeq, fs, sL, sR, nullptr, true);
+                const size_t padLv = (size_t) (0.5 * fs);
+                std::vector<std::vector<float>> recLv (2, std::vector<float> (sL.size() + padLv + 2048, 0.0f));
+                const float contraGain = std::pow (10.0f, -18.0f / 20.0f);   // simulate active XTC achieving -18 dB cancellation
+                for (size_t i = 0; i < sL.size(); ++i)
+                {
+                    recLv[0][padLv + i]      += sL[i] + contraGain * sR[i];
+                    recLv[1][padLv + i + 10] += contraGain * sL[i] + sR[i];
+                }
+                const bool detLv = closedloop::isLiveVerifyRecording (recLv, fs, lv);
+                const bool detCl = closedloop::isClosedLoopRecording (recLv, fs);
+                const closedloop::LiveVerifyPosture posMeta { true, true, true, 4.1f, 0.2f, -0.5f, 120.0f };
+                const auto lvRep = closedloop::analyzeLiveVerify (recLv, fs, lv, posMeta);
+                std::printf ("  Live Active-XTC Verify: detected=%s (closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB (true -18.0 dB)\n",
+                             detLv ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
+                             lvRep.sep100Db[1], lvRep.sep6Db[1]);
+                check (detLv && ! detCl && lvRep.ok
+                       && std::abs (lvRep.sep100Db[1] + 18.0) < 0.8
+                       && std::abs (lvRep.sep6Db[1]   + 18.0) < 0.8
+                       && lvRep.summaryText.find ("+4.1 cm") != std::string::npos,
+                       "Live Active-XTC verification auto-detects cleanly without ClosedLoop collision and measures exact real-ear dB");
+            }
         }
 
         std::filesystem::remove_all (dir);

@@ -37,7 +37,7 @@
 namespace xtc::ht
 {
 constexpr uint32_t kMagic        = 0x43584854u;   // "CXHT"
-constexpr uint32_t kVersion      = 1u;
+constexpr uint32_t kVersion      = 2u;
 constexpr int      kPreviewW     = 160;
 constexpr int      kPreviewH     = 90;
 constexpr int      kPreviewBytes = kPreviewW * kPreviewH;
@@ -63,6 +63,11 @@ struct ControlBlock
     uint32_t mirrorX             = 0;        // 1 = invert horizontal & yaw sign (for pre-mirrored cameras)
     float    cameraDistCm        = 90.0f;    // nominal camera-to-face distance (30..280 cm)
     float    acousticScaleFactor = 1.0f;     // auto-calibrated ratio against in-ear speed-of-sound measurement
+    uint32_t customZeroToken     = 0;        // increment to apply exact calibrated (zeroCx, zeroCy, zeroFaceW, zeroYawDeg)
+    float    zeroCx              = 0.5f;
+    float    zeroCy              = 0.5f;
+    float    zeroFaceW           = 0.18f;
+    float    zeroYawDeg          = 0.0f;
     char     preferredCamera[128]= {};       // "" = auto (real hardware UVC camera first), else exact/partial name
 };
 
@@ -209,6 +214,130 @@ inline std::string configFilePathUtf8 (const std::string& folder = defaultSignal
 inline std::string candidateAbFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
     return (std::filesystem::u8path (folder) / "LucidField-candidate-ab.txt").u8string();
+}
+
+inline std::string measurePoseSessionFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-measure-poses.txt").u8string();
+}
+
+// Per-zone optical pose & sample-accurate sweep timing captured during unified head-tracking + ear measurement.
+// Saved during BOTH standalone recorder playback ([측정음 재생]) and USB live capture so standalone WAV analysis
+// gets exact variable sweep timestamps, mirror polarity auto-check, speed-of-sound scale calibration, and XTPM anchors.
+struct RecordedZonePose
+{
+    int    zoneIndex    = 0;
+    double actualStartL = 0.0;
+    double actualStartR = 0.0;
+    bool   camValid     = false;
+    float  meanXCm      = 0.0f;
+    float  meanZCm      = 0.0f;
+    float  meanYawDeg   = 0.0f;
+    float  stdXCm       = 0.0f;
+    float  stdYawDeg    = 0.0f;
+    float  rawCx        = 0.5f;
+    float  rawCy        = 0.5f;
+    float  rawFaceW     = 0.18f;
+    float  rawYawDeg    = 0.0f;
+    int    samples      = 0;
+};
+
+struct MeasurePoseSession
+{
+    int64_t createdEpochMs   = 0;
+    int     protocol         = 1;     // xtc::meas::Protocol (tracking7=1, quickFront2=2)
+    bool    webcamDriven     = false; // true if pose-locked auto-trigger timing was used
+    bool    webcamUsed       = false; // true if webcam tracked during sweeps
+    bool    mirrorXAtCapture = false;
+    float   camDistAtCapture = 90.0f;
+    float   scaleAtCapture   = 1.0f;
+    double  sweepSec         = 2.4;
+    double  gapLRSec         = 1.15;
+    std::vector<RecordedZonePose> zones;
+};
+
+inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::string& filePathUtf8)
+{
+    std::error_code ec;
+    const auto target = std::filesystem::u8path (filePathUtf8);
+    if (target.has_parent_path())
+        std::filesystem::create_directories (target.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path (filePathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        o << "version=1\n"
+          << "created_ms=" << s.createdEpochMs << "\n"
+          << "protocol=" << s.protocol << "\n"
+          << "webcam_driven=" << (s.webcamDriven ? 1 : 0) << "\n"
+          << "webcam_used=" << (s.webcamUsed ? 1 : 0) << "\n"
+          << "mirror_x=" << (s.mirrorXAtCapture ? 1 : 0) << "\n"
+          << "cam_dist_cm=" << s.camDistAtCapture << "\n"
+          << "scale=" << s.scaleAtCapture << "\n"
+          << "sweep_sec=" << s.sweepSec << "\n"
+          << "gap_lr_sec=" << s.gapLRSec << "\n"
+          << "zone_count=" << s.zones.size() << "\n";
+        for (const auto& z : s.zones)
+        {
+            char line[512];
+            std::snprintf (line, sizeof (line),
+                           "zone=%d %.6f %.6f %d %.4f %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.4f %d\n",
+                           z.zoneIndex, z.actualStartL, z.actualStartR, z.camValid ? 1 : 0,
+                           z.meanXCm, z.meanZCm, z.meanYawDeg, z.stdXCm, z.stdYawDeg,
+                           z.rawCx, z.rawCy, z.rawFaceW, z.rawYawDeg, z.samples);
+            o << line;
+        }
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePoseSession& out)
+{
+    out = MeasurePoseSession {};
+    std::ifstream in (std::filesystem::u8path (filePathUtf8));
+    if (! in) return false;
+    std::string line;
+    int version = 0;
+    while (std::getline (in, line))
+    {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find ('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr (0, eq);
+        const std::string v = line.substr (eq + 1);
+        if      (k == "version")       version              = std::atoi (v.c_str());
+        else if (k == "created_ms")    out.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
+        else if (k == "protocol")      out.protocol         = std::atoi (v.c_str());
+        else if (k == "webcam_driven") out.webcamDriven     = (v == "1");
+        else if (k == "webcam_used")   out.webcamUsed       = (v == "1");
+        else if (k == "mirror_x")      out.mirrorXAtCapture = (v == "1");
+        else if (k == "cam_dist_cm")   out.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+        else if (k == "scale")         out.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
+        else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+        else if (k == "zone")
+        {
+            RecordedZonePose z {};
+            int validInt = 0;
+            std::istringstream iss (v);
+            if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
+                    >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
+                    >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
+            {
+                z.camValid = (validInt != 0);
+                out.zones.push_back (z);
+            }
+        }
+    }
+    return version == 1 && ! out.zones.empty();
 }
 
 inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())

@@ -363,6 +363,397 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     return ok;
 }
 
+bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
+                          const Sequence& s, const Prompts* prompts,
+                          const std::function<GuidedPoseSample()>& readPose,
+                          const std::function<void (int zoneIndex)>& onZoneLock,
+                          GuidedScheduleOut& outSchedule,
+                          std::vector<std::vector<float>>* rec, double* recFs, std::string& error,
+                          const std::function<void (const GuidedProgress&)>& progress,
+                          const std::atomic<bool>* cancel)
+{
+    outSchedule = GuidedScheduleOut {};
+    if (s.positions <= 0) { error = "잘못된 측정 구역 수입니다."; return false; }
+
+    Com com;
+    Ptr<IMMDevice> outDev;
+    outDev.p = findDevice (eRender, outPart);
+    if (! outDev) { error = "출력 장치를 찾지 못했습니다: " + outPart; return false; }
+    Stream out;
+    if (! out.open (outDev.p, error)) return false;
+    const double fsOut = out.wf->nSamplesPerSec;
+    const int chOut = out.wf->nChannels;
+    Ptr<IAudioRenderClient> rr;
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했습니다."; return false; }
+
+    Stream in;
+    Ptr<IMMDevice> inDev;
+    Ptr<IAudioCaptureClient> cap;
+    int chIn = 0;
+    if (rec != nullptr)
+    {
+        inDev.p = findDevice (eCapture, inPart);
+        if (! inDev) { error = "입력 장치를 찾지 못했습니다: " + inPart; return false; }
+        if (! in.open (inDev.p, error)) return false;
+        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "입력 장치를 열지 못했습니다."; return false; }
+        chIn = in.wf->nChannels;
+        *recFs = in.wf->nSamplesPerSec;
+        rec->assign ((size_t) std::max (chIn, 2), {});
+        in.client->Start();
+    }
+
+    const double amp = std::pow (10.0, s.levelDb / 20.0);
+    const auto sweepD = makeSweep (fsOut, amp, s.sweepSec);
+    std::vector<float> sweepF (sweepD.size());
+    for (size_t i = 0; i < sweepD.size(); ++i) sweepF[i] = (float) sweepD[i];
+
+    auto makeBeep = [fsOut] (double freqHz, double durSec = 0.12)
+    {
+        const size_t n = std::max<size_t> (1, (size_t) std::lround (durSec * fsOut));
+        std::vector<float> b (n);
+        for (size_t i = 0; i < n; ++i)
+            b[i] = (float) (0.035 * std::sin (kPi * (double) i / (double) n) * std::sin (2.0 * kPi * freqHz * (double) i / fsOut));
+        return b;
+    };
+    auto resamplePrompt = [fsOut, amp] (const Prompt* p, double maxLenSec) -> std::vector<float>
+    {
+        if (p == nullptr || p->x.empty() || p->fs <= 0.0 || maxLenSec < 0.4) return {};
+        double pk = 0.0;
+        for (double v : p->x) pk = std::max (pk, std::abs (v));
+        if (pk <= 0.0) return {};
+        size_t b = 0, e = p->x.size();
+        while (b < e && std::abs (p->x[b]) < 0.01 * pk) ++b;
+        while (e > b && std::abs (p->x[e - 1]) < 0.01 * pk) --e;
+        const size_t m = std::min ((size_t) ((double) (e - b) * fsOut / p->fs), (size_t) (maxLenSec * fsOut));
+        const size_t fade = (size_t) (0.05 * fsOut);
+        std::vector<float> y (m);
+        for (size_t i = 0; i < m; ++i)
+        {
+            const double t = (double) b + (double) i * p->fs / fsOut;
+            const size_t i0 = (size_t) t;
+            const double fr = t - (double) i0;
+            const double v = i0 + 1 < e ? p->x[i0] * (1.0 - fr) + p->x[i0 + 1] * fr : p->x[std::min (i0, e - 1)];
+            const double env = (m - i < fade) ? (double) (m - i) / (double) fade : 1.0;
+            y[i] = (float) (v * amp / pk * env);
+        }
+        return y;
+    };
+
+    const auto beepMove  = makeBeep (660.0, 0.12);
+    const auto beepLock  = makeBeep (880.0, 0.12);
+    const auto beepCount = makeBeep (1000.0, 0.12);
+    const auto beepEnd1  = makeBeep (990.0, 0.12);
+
+    // Continuous ring queue of scheduled stereo samples; guarantees exact sample-clock timestamps & zero clicks
+    std::vector<float> qL, qR;
+    size_t qRead = 0;
+    uint64_t totalRendered = 0;
+    auto compactQueue = [&]
+    {
+        if (qRead > 32768 && qRead * 2 >= qL.size())
+        {
+            qL.erase (qL.begin(), qL.begin() + (ptrdiff_t) qRead);
+            qR.erase (qR.begin(), qR.begin() + (ptrdiff_t) qRead);
+            qRead = 0;
+        }
+    };
+    auto queuedFrames = [&] () -> size_t { return qL.size() - qRead; };
+    auto futureFrameIndex = [&] () -> uint64_t { return totalRendered + (uint64_t) queuedFrames(); };
+    auto appendSilence = [&] (double sec)
+    {
+        const size_t n = (size_t) std::max<long> (0L, std::lround (sec * fsOut));
+        qL.insert (qL.end(), n, 0.0f);
+        qR.insert (qR.end(), n, 0.0f);
+    };
+    auto appendMono = [&] (const std::vector<float>& clip)
+    {
+        qL.insert (qL.end(), clip.begin(), clip.end());
+        qR.insert (qR.end(), clip.begin(), clip.end());
+    };
+    auto appendSingleSpeaker = [&] (const std::vector<float>& clip, bool leftSpeaker)
+    {
+        if (leftSpeaker)
+        {
+            qL.insert (qL.end(), clip.begin(), clip.end());
+            qR.insert (qR.end(), clip.size(), 0.0f);
+        }
+        else
+        {
+            qL.insert (qL.end(), clip.size(), 0.0f);
+            qR.insert (qR.end(), clip.begin(), clip.end());
+        }
+    };
+
+    // Build initial wait buffer (spoken prompt + 3-2-1 countdown beeps)
+    if (s.wait >= 4.0)
+    {
+        const size_t waitN = (size_t) std::lround (s.wait * fsOut);
+        std::vector<float> wBuf (waitN, 0.0f);
+        const auto sp = resamplePrompt (prompts ? &prompts->start : nullptr, std::max (0.5, s.wait - 3.6));
+        const size_t oSp = (size_t) std::lround (0.3 * fsOut);
+        for (size_t i = 0; i < sp.size() && oSp + i < waitN; ++i) wBuf[oSp + i] += sp[i];
+        for (int c = 3; c >= 1; --c)
+        {
+            const size_t ob = (size_t) std::lround ((s.wait - (double) c) * fsOut);
+            for (size_t i = 0; i < beepCount.size() && ob + i < waitN; ++i) wBuf[ob + i] += beepCount[i];
+        }
+        appendMono (wBuf);
+    }
+    else if (s.wait > 0.05)
+    {
+        appendSilence (s.wait);
+    }
+    const uint64_t waitEndFrame = futureFrameIndex();
+
+    outSchedule.actualStartL.assign ((size_t) s.positions, 0.0);
+    outSchedule.actualStartR.assign ((size_t) s.positions, 0.0);
+    outSchedule.usedPoseAutoTrigger = true;
+
+    PoseAutoTriggerState trig;
+    trig.resetSession();
+
+    GuidedStage stage = (waitEndFrame > 0) ? GuidedStage::waitStart : GuidedStage::guidingPose;
+    int zone = 0;
+    uint64_t stageStartFrame = 0;
+    uint64_t zonePromptEndFrame = 0;
+    uint64_t curSweepLStart = 0, curSweepLEnd = 0, curSweepRStart = 0, curSweepREnd = 0, curTailEnd = 0;
+    uint64_t finishEndFrame = 0;
+    bool zonePromptQueued = false;
+    bool lockCbFired = false;
+
+    auto queueZonePrompt = [&] (int zIdx)
+    {
+        appendMono (beepMove);
+        appendSilence (0.18);
+        if (zIdx > 0 && prompts != nullptr && zIdx < (int) prompts->move.size())
+        {
+            const auto mp = resamplePrompt (&prompts->move[(size_t) zIdx], 5.5);
+            if (! mp.empty()) appendMono (mp);
+            else { appendSilence (0.12); appendMono (beepMove); }
+        }
+        appendSilence (0.25);
+        zonePromptEndFrame = futureFrameIndex();
+        zonePromptQueued = true;
+    };
+
+    if (stage == GuidedStage::guidingPose)
+    {
+        queueZonePrompt (0);
+        trig.beginZone (0, 0.0);
+    }
+
+    const UINT32 lowLatencyCap = std::max<UINT32> (256, std::min<UINT32> (out.frames, (UINT32) std::lround (0.045 * fsOut)));
+    out.client->Start();
+    ULONGLONG lastProgress = 0;
+    bool ok = true;
+    bool done = false;
+
+    while (! done)
+    {
+        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄습니다."; ok = false; break; }
+
+        UINT32 pad = 0;
+        if (FAILED (out.client->GetCurrentPadding (&pad)))
+        {
+            error = "측정음 출력 장치가 중간에 끊겼습니다(TV나 스피커가 꺼졌거나 장치가 바뀌었을 수 있음). 다시 측정하세요.";
+            ok = false;
+            break;
+        }
+
+        // Exact real-time audible frame index in the room (accounts for WASAPI output buffer padding)
+        const uint64_t audibleFrame = totalRendered > (uint64_t) pad ? (totalRendered - (uint64_t) pad) : 0;
+        const double audibleSec = (double) audibleFrame / fsOut;
+
+        GuidedPoseSample ps {};
+        if (readPose) ps = readPose();
+
+        PoseAutoTriggerState::EvalResult eval {};
+        if (stage == GuidedStage::waitStart)
+        {
+            if (audibleFrame >= waitEndFrame)
+            {
+                stage = GuidedStage::guidingPose;
+                stageStartFrame = audibleFrame;
+                zone = 0;
+                zonePromptQueued = false;
+                queueZonePrompt (0);
+                trig.beginZone (0, audibleSec);
+            }
+        }
+        else if (stage == GuidedStage::guidingPose)
+        {
+            if (! zonePromptQueued)
+                queueZonePrompt (zone);
+
+            // Evaluate pose once the spoken guide has finished playing so user doesn't trigger mid-prompt
+            const bool promptDone = (audibleFrame >= zonePromptEndFrame);
+            if (promptDone)
+            {
+                if (trig.activeZone != zone)
+                    trig.beginZone (zone, audibleSec);
+                eval = trig.update (s.protocol, zone, audibleSec, ps.camLocked, ps.xCm, ps.zCm, ps.yawDeg);
+            }
+            else
+            {
+                trig.beginZone (zone, audibleSec);
+                eval.relXCm    = trig.hasBaseZero ? (ps.xCm - trig.baseX) * trig.inferredSign : 0.0f;
+                eval.relZCm    = trig.hasBaseZero ? (ps.zCm - trig.baseZ) : 0.0f;
+                eval.relYawDeg = trig.hasBaseZero ? (ps.yawDeg - trig.baseYaw) * trig.inferredSign : 0.0f;
+            }
+
+            if (promptDone && eval.readyToFire)
+            {
+                if (zone == 0 && ps.camLocked && ! trig.hasBaseZero)
+                    trig.setFrontBaseline (ps.xCm, ps.zCm, ps.yawDeg);
+                if (onZoneLock && ! lockCbFired)
+                {
+                    onZoneLock (zone);
+                    lockCbFired = true;
+                }
+
+                // Queue lock chime + 0.45 s quiet settle (>0.3 s deconvolution pre-window) + L sweep + gap + R sweep + 1.05 s tail
+                appendMono (beepLock);
+                appendSilence (0.45);
+                curSweepLStart = futureFrameIndex();
+                appendSingleSpeaker (sweepF, true);
+                curSweepLEnd = futureFrameIndex();
+                appendSilence (s.gapLRSec);
+                curSweepRStart = futureFrameIndex();
+                appendSingleSpeaker (sweepF, false);
+                curSweepREnd = futureFrameIndex();
+                appendSilence (1.05);
+                curTailEnd = futureFrameIndex();
+
+                outSchedule.actualStartL[(size_t) zone] = (double) curSweepLStart / fsOut;
+                outSchedule.actualStartR[(size_t) zone] = (double) curSweepRStart / fsOut;
+
+                stage = GuidedStage::lockingZone;
+                stageStartFrame = audibleFrame;
+            }
+        }
+        else if (stage == GuidedStage::lockingZone || stage == GuidedStage::sweepingL
+                 || stage == GuidedStage::gapLR || stage == GuidedStage::sweepingR || stage == GuidedStage::postTail)
+        {
+            if (audibleFrame < curSweepLStart)      stage = GuidedStage::lockingZone;
+            else if (audibleFrame < curSweepLEnd)   stage = GuidedStage::sweepingL;
+            else if (audibleFrame < curSweepRStart) stage = GuidedStage::gapLR;
+            else if (audibleFrame < curSweepREnd)   stage = GuidedStage::sweepingR;
+            else if (audibleFrame < curTailEnd)     stage = GuidedStage::postTail;
+            else
+            {
+                ++zone;
+                lockCbFired = false;
+                if (zone < s.positions)
+                {
+                    stage = GuidedStage::guidingPose;
+                    stageStartFrame = audibleFrame;
+                    zonePromptQueued = false;
+                    queueZonePrompt (zone);
+                    trig.beginZone (zone, audibleSec);
+                }
+                else
+                {
+                    // Queue completion chime (3 beeps) + spoken end prompt + tail
+                    appendMono (beepEnd1); appendSilence (0.08);
+                    appendMono (beepEnd1); appendSilence (0.08);
+                    appendMono (beepEnd1); appendSilence (0.35);
+                    if (prompts != nullptr)
+                    {
+                        const auto ep = resamplePrompt (&prompts->end, 5.0);
+                        if (! ep.empty()) appendMono (ep);
+                    }
+                    appendSilence (std::max (0.6, s.tailSec));
+                    finishEndFrame = futureFrameIndex();
+                    stage = GuidedStage::finishing;
+                    stageStartFrame = audibleFrame;
+                }
+            }
+        }
+        else if (stage == GuidedStage::finishing)
+        {
+            if (audibleFrame >= finishEndFrame && queuedFrames() == 0)
+                done = true;
+        }
+
+        // Keep WASAPI render buffer fed cleanly (short 45 ms lead-ahead while waiting for pose, full buffer during sweeps)
+        const bool keepLowLatency = (stage == GuidedStage::guidingPose);
+        const UINT32 targetFill = keepLowLatency ? lowLatencyCap : out.frames;
+        if (pad < targetFill)
+        {
+            const UINT32 want = targetFill - pad;
+            if (queuedFrames() < (size_t) want)
+            {
+                const size_t deficit = (size_t) want - queuedFrames();
+                qL.insert (qL.end(), deficit, 0.0f);
+                qR.insert (qR.end(), deficit, 0.0f);
+            }
+            BYTE* p = nullptr;
+            if (want > 0 && SUCCEEDED (rr->GetBuffer (want, &p)))
+            {
+                float* f = (float*) p;
+                for (UINT32 i = 0; i < want; ++i)
+                {
+                    const float lSmp = qL[qRead + i];
+                    const float rSmp = qR[qRead + i];
+                    for (int c = 0; c < chOut; ++c)
+                        f[(size_t) i * chOut + c] = (c == 0) ? lSmp : (c == 1) ? rSmp : 0.0f;
+                }
+                rr->ReleaseBuffer (want, 0);
+                qRead += want;
+                totalRendered += want;
+                compactQueue();
+            }
+        }
+
+        if (cap)
+        {
+            UINT32 psN = 0;
+            HRESULT hr = S_OK;
+            while (SUCCEEDED (hr = cap->GetNextPacketSize (&psN)) && psN > 0)
+            {
+                BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0;
+                if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
+                const float* f = (const float*) d;
+                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                for (UINT32 i = 0; i < fr; ++i)
+                    for (int c = 0; c < chIn; ++c)
+                        (*rec)[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * chIn + c]);
+                cap->ReleaseBuffer (fr);
+            }
+            if (FAILED (hr))
+            {
+                error = "녹음 장치가 중간에 끊겼습니다(USB 연결을 확인하세요). 다시 측정하세요.";
+                ok = false;
+                break;
+            }
+        }
+
+        const ULONGLONG nowTick = GetTickCount64();
+        if (progress && nowTick - lastProgress >= 40)
+        {
+            lastProgress = nowTick;
+            GuidedProgress gp;
+            gp.stage        = stage;
+            gp.zoneIndex    = std::clamp (zone, 0, s.positions - 1);
+            gp.elapsedSec   = audibleSec;
+            gp.stageSec     = audibleFrame >= stageStartFrame ? (double) (audibleFrame - stageStartFrame) / fsOut : 0.0;
+            gp.holdProgress = eval.holdProgress;
+            gp.inTarget     = eval.inTarget;
+            gp.camLocked    = ps.camLocked;
+            gp.relXCm       = eval.relXCm;
+            gp.relZCm       = eval.relZCm;
+            gp.relYawDeg    = eval.relYawDeg;
+            progress (gp);
+        }
+        Sleep (5);
+    }
+
+    out.client->Stop();
+    if (cap) in.client->Stop();
+    if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
+    return ok;
+}
+
 int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions, std::string& error, Protocol protocol)
 {
     Com com;

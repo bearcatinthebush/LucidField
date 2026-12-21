@@ -517,6 +517,55 @@ void ClearXtcProcessor::setHeadTrackAcousticScale (float scale)
     headTrackCtrlShm.writeControl (ctrl);
 }
 
+void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
+                                                          bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg)
+{
+    acousticScale = juce::jlimit (0.35f, 2.8f, acousticScale);
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable())
+        headTrackCtrlShm.open (mapFile, true);
+    if (! headTrackAudioShm.isOpen())
+        headTrackAudioShm.open (mapFile, false);
+
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.enabled             = enableTracking;
+    pcfg.mirrorX             = mirrorX;
+    pcfg.acousticScaleFactor = acousticScale;
+    if (hasZero)
+    {
+        pcfg.hasZero    = true;
+        pcfg.zeroCx     = juce::jlimit (0.05f, 0.95f, zeroCx);
+        pcfg.zeroCy     = juce::jlimit (0.05f, 0.95f, zeroCy);
+        pcfg.zeroFaceW  = juce::jlimit (0.03f, 0.85f, zeroFaceW);
+        pcfg.zeroYawDeg = juce::jlimit (-45.0f, 45.0f, zeroYawDeg);
+    }
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+    htConfigEnabled.store (enableTracking, std::memory_order_relaxed);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs           = xtc::ht::nowEpochMs();
+    ctrl.enabled             = enableTracking ? 1u : 0u;
+    ctrl.mirrorX             = mirrorX ? 1u : 0u;
+    ctrl.acousticScaleFactor = acousticScale;
+    if (hasZero)
+    {
+        ++ctrl.customZeroToken;
+        if (ctrl.customZeroToken == 0) ctrl.customZeroToken = 1u;
+        ctrl.zeroCx     = pcfg.zeroCx;
+        ctrl.zeroCy     = pcfg.zeroCy;
+        ctrl.zeroFaceW  = pcfg.zeroFaceW;
+        ctrl.zeroYawDeg = pcfg.zeroYawDeg;
+    }
+    headTrackCtrlShm.writeControl (ctrl);
+
+   #if JUCE_WINDOWS
+    xtc::ht::ensureTrackerProcessState (enableTracking, headTrackCtrlShm);
+   #endif
+}
+
 void ClearXtcProcessor::setHeadTrackPreferredCamera (const juce::String& camName)
 {
     const juce::ScopedLock sl (htCtrlLock);
