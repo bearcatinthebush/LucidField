@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.22)
+project(ClearXTC VERSION 1.0.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
+include(FetchContent)
+FetchContent_Declare(JUCE
+    URL https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.4.zip
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(JUCE)
+
+juce_add_plugin(ClearXTC
+    COMPANY_NAME "ClearXTC"
+    PLUGIN_MANUFACTURER_CODE Clxt
+    PLUGIN_CODE Cxtc
+    FORMATS VST3 Standalone
+    PRODUCT_NAME "ClearXTC"
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
+    IS_MIDI_EFFECT FALSE
+    VST3_CATEGORIES Fx Spatial
+    COPY_PLUGIN_AFTER_BUILD FALSE)
+
+target_sources(ClearXTC PRIVATE
+    Source/PluginProcessor.cpp
+    Source/PluginEditor.cpp
+    Source/MeasurePanel.cpp
+    Source/MeasureAudio.cpp)
+# in-ear measurement in the panel: WASAPI (COM) and the Windows voice (SAPI)
+target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32)
+
+target_compile_definitions(ClearXTC PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0)
+
+target_link_libraries(ClearXTC
+    PRIVATE juce::juce_audio_utils juce::juce_dsp
+    PUBLIC juce::juce_recommended_config_flags
+           juce::juce_recommended_lto_flags
+           juce::juce_recommended_warning_flags)
+
+# Measured HRTFs (SADIE II, University of York, Apache-2.0, built by sadie_extract) are no longer
+# embedded in the plugin: since 2026-12-18 it uses only the listener's own in-ear measurement. The
+# file data/sadie_hrir.xtch stays for the design tests and the tools.
+
+# Tool: extract horizontal-plane HRIRs from SADIE II zips
+juce_add_console_app(sadie_extract PRODUCT_NAME "sadie_extract")
+target_sources(sadie_extract PRIVATE tools/extract_sadie.cpp)
+target_compile_definitions(sadie_extract PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(sadie_extract PRIVATE juce::juce_audio_formats PUBLIC juce::juce_recommended_config_flags)
+
+# Developer tool: plays test noise, records the real output (loopback) and checks that XTC is applied
+add_executable(loopback_check tools/loopback_check.cpp)
+target_include_directories(loopback_check PRIVATE Source)
+target_link_libraries(loopback_check PRIVATE ole32)
+
+# Stand-alone numerical test of the filter design (no JUCE needed)
+add_executable(head_size_study tools/head_size_study.cpp)
+target_include_directories(head_size_study PRIVATE Source)
+
+add_executable(tuning_study tools/tuning_study.cpp)
+target_include_directories(tuning_study PRIVATE Source)
+
+add_executable(xtc_design_test tests/design_test.cpp)
+target_include_directories(xtc_design_test PRIVATE Source)
+target_compile_definitions(xtc_design_test PRIVATE CLEARXTC_HRTF_FILE="data/sadie_hrir.xtch")
+
+# Developer tool: CPU cost of the filtering path (old stereo 4096-tap convolution vs delay + mono FIR)
+juce_add_console_app(cpu_bench PRODUCT_NAME "cpu_bench")
+target_sources(cpu_bench PRIVATE tools/cpu_bench.cpp)
+target_include_directories(cpu_bench PRIVATE Source)
+target_compile_definitions(cpu_bench PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(cpu_bench PRIVATE juce::juce_dsp juce::juce_events
+    PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
+
+# Test: runs the real processor (startup, latency, large blocks, bypass, state) without a host.
+# Links the plugin's shared code, so it reuses its JUCE build and configuration.
+juce_add_console_app(processor_test PRODUCT_NAME "processor_test")
+target_sources(processor_test PRIVATE tests/processor_test.cpp)
+target_link_libraries(processor_test PRIVATE ClearXTC)
+target_include_directories(processor_test PRIVATE Source $<TARGET_PROPERTY:ClearXTC,INCLUDE_DIRECTORIES>)
+target_compile_definitions(processor_test PRIVATE $<TARGET_PROPERTY:ClearXTC,COMPILE_DEFINITIONS>)
+
+# Personal measurement, command line (the panel does the same): plays sweeps, records in-ear mics
+# (or reads a recorder's WAV), writes the "my ears" HRTF file; selftest for CI. Windows only; no JUCE.
+add_executable(xtc_measure tools/xtc_measure.cpp Source/MeasureAudio.cpp)
+target_include_directories(xtc_measure PRIVATE Source)
+target_link_libraries(xtc_measure PRIVATE ole32 shell32 sapi advapi32)
+
+# Native 120 Hz optical head-tracking companion daemon (Media Foundation + Windows.Media.FaceAnalysis,
+# zero external DLLs; runs windowless in Session 1 and streams lock-free pose to audiodg.exe via shared memory).
+add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp)
+target_include_directories(ClearXtcTracker PRIVATE Source)
+target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 windowsapp)
+
+if(TARGET ClearXTC_VST3)
+    add_dependencies(ClearXTC_VST3 ClearXtcTracker)
+    add_custom_command(TARGET ClearXTC_VST3 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:ClearXtcTracker>"
+            "$<TARGET_FILE_DIR:ClearXTC_VST3>/ClearXtcTracker.exe"
+        COMMENT "Bundling ClearXtcTracker.exe alongside ClearXTC.vst3")
+endif()

@@ -1,0 +1,204 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "XtcDesign.h"
+#include "Limiter.h"
+#include "EngineBridge.h"
+#include "HeadTrackBridge.h"
+#include "DynamicConvolver.h"
+#include "SpatialSeparator.h"
+
+class ClearXtcProcessor : public juce::AudioProcessor,
+                          private juce::AudioProcessorValueTreeState::Listener,
+                          private juce::Thread
+{
+public:
+    ClearXtcProcessor();
+    ~ClearXtcProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "ClearXTC"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return tailSeconds.load(); }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+    juce::AudioProcessorValueTreeState apvts;
+
+    static constexpr double kSpeakerHalfAngleDeg = 25.9;
+
+    struct Curves
+    {
+        std::vector<float> f, spkD, spkDR, match, sep, sepWorst, ref;
+        int latency = 0, numPlants = 0, numMeasured = 0, activeTaps = 0, numPoseBins = 1;
+        double sampleRate = 0.0;
+    };
+    Curves getCurves() const;
+    int getCurveVersion() const { return curveVersion.load(); }
+    float getLimiterGainDb() const { return limiterGainDb.load(); }
+    float getDiffuseRatio() const noexcept { return spatialSeparator.getDiffuseRatio(); }
+    int getMyEarsPositions() const { return myEarsCount.load(); }
+    int getMyEarsSittings() const { return mySittings.load(); }
+    int getActiveTaps() const { return activeFilterTaps.load(); }
+    int getActivePoseBins() const { return activePoseBins.load(); }
+    bool hasMyEarsReadError() const { return myEarsReadError.load(); }
+
+    // Snapshot of real-time telemetry: prefers the live system audio engine (audiodg.exe) via shared memory
+    // when this processor is merely an idle panel instance inside Equalizer APO's Editor.exe.
+    xtc::bridge::EngineTelemetry getLiveTelemetry (bool& fromExternalEngine) const;
+
+    // 120 Hz Optical Head-Tracking control & telemetry (cross-session via C:\ProgramData\ClearXTC)
+    bool isHeadTrackingEnabled() const;
+    void setHeadTrackingEnabled (bool enable);
+    void triggerHeadTrackRecenter();
+    void setHeadTrackMirrorX (bool mirror);
+    void setHeadTrackCameraDistCm (float distCm);
+    void setHeadTrackAcousticScale (float scale);
+    void setHeadTrackPreferredCamera (const juce::String& camName);
+    void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
+    bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
+    bool readHeadTrackPreview (uint8_t* dstGray160x90, uint64_t& lastSeq) const;
+    // Test / simulation injection hook (when no external webcam process is running in unit tests)
+    void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg) noexcept;
+
+    // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
+    static juce::File getCandidateAbFile();
+    static bool setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs = 8000);
+    static void clearCandidateAbPreview();
+    bool isCandidateAbActive() const noexcept { return candidateAbActive.load (std::memory_order_relaxed); }
+
+    static juce::File getMyEarsFile();
+    static juce::File getSignalFolder();
+    static bool writeSignalFile (const juce::File& file, const juce::String& text);
+    static juce::File getMeasuringFlagFile();
+    static juce::File getCompareFlagFile();
+    static juce::File getEngineStatusFile();
+    static juce::File getLiveTelemetryFile();
+    static juce::File getHeadTrackMapFile();
+
+    bool isMeasureBypassed() const { return measureBypass.load(); }
+    void setCompareOff (bool off) { localCompareOff = off; }
+    bool isCompareOff() const { return localCompareOff.load() || compareOff.load(); }
+    void editorOpened() noexcept { activeEditors.fetch_add (1, std::memory_order_relaxed); }
+    void editorClosed() noexcept { activeEditors.fetch_sub (1, std::memory_order_relaxed); }
+    void syncDisplaySampleRate (double externalRate) noexcept;
+
+private:
+    void parameterChanged (const juce::String& parameterID, float newValue) override;
+    void run() override;
+    void checkMeasuringFlag();
+    void checkCompareFlag();
+    void checkCandidateAbFile();
+    void checkHeadTrackBridge();
+    void writeEngineStatus();
+    void publishTelemetry (bool fromAudioThread, int64_t nowMs) noexcept;
+    void checkMyEarsFile();
+
+    juce::CriticalSection designLock;
+    xtc::Params readParams (double sampleRate, const xtc::MeasuredSet* setOverride = nullptr) const;
+    void redesign (bool loadNow = false);
+    void updateAudioHeadPose (int64_t nowMs) noexcept;
+
+    float processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit);
+    float processChain (float* L, float* R, int n, double& outDeltaSum2);
+    juce::AudioBuffer<float> scratch;
+    juce::AudioBuffer<float> sideBuf;
+    juce::AudioBuffer<float> dryBuf;
+    std::vector<float> sideMonoIn;
+
+    xtc::MeasuredSet myEars;
+    xtc::MeasuredSet candidateEars;
+    juce::String activeCandidatePath;
+    std::atomic<bool> candidateAbActive { false };
+
+    std::atomic<int> myEarsCount { 0 }, mySittings { 0 }, activeFilterTaps { 0 }, activePoseBins { 1 };
+    std::atomic<bool> myEarsReadError { false };
+    juce::Time myEarsTime;
+    juce::int64 myEarsSize = -1;
+
+    std::atomic<bool> measureBypass { false };
+    juce::int64 measureUntil = 0;
+    std::atomic<bool> compareOff { false }, localCompareOff { false };
+    juce::int64 compareUntil = 0;
+    float wetMix = 1.0f;
+    juce::SmoothedValue<float> dryGain;
+    LookaheadLimiter dryLimiter;
+
+    std::atomic<juce::uint32> blocksProcessed { 0 };
+    juce::uint32 blocksSeen = 0;
+    juce::String lastEngineStatus;
+    const bool engineStatusWriter;
+    const bool eqApoGuiHost;
+    std::atomic<int> activeEditors { 0 };
+
+    // Real-time smoothed metering state (updated lock-free on audio thread)
+    std::atomic<float> meterMidLin2 { 0.0f }, meterSideLin2 { 0.0f }, meterDeltaLin2 { 0.0f }, meterOutPeak { 0.0f };
+    std::atomic<int64_t> lastAudioBlockMs { 0 };
+    std::atomic<bool> hostBypassActive { false };
+    uint32_t cachedHostPid = 0;
+    uint32_t cachedInstanceId = 0;
+    char cachedHostName[48] = {};
+    xtc::bridge::SharedTelemetryMap engineTelemetryOut;
+    mutable xtc::bridge::SharedTelemetryMap externalTelemetryIn;
+
+    // Cross-session 120 Hz optical head-tracking shared memory + hold/glide audio state:
+    //   headTrackAudioShm: read-only lock-free mapping dedicated exclusively to audio/designer read (never closed at runtime)
+    //   headTrackCtrlShm:  writable GUI/control mapping protected by htCtrlLock
+    mutable juce::CriticalSection htCtrlLock;
+    xtc::ht::HeadTrackSharedMap headTrackAudioShm;
+    mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
+    void readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
+    std::atomic<bool> htConfigEnabled { false };
+    std::atomic<bool> simPoseEnabled { false };
+    std::atomic<float> simXCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
+
+    std::atomic<bool>  liveHtOn { false }, liveHtLocked { false };
+    std::atomic<float> liveTrackXCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
+    std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
+    int64_t lastValidPoseMs = 0;
+    float   heldXCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
+
+    xtc::dyn::DynamicSideConvolver dynamicConvolver;
+    xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 1 << 16 };
+    juce::SmoothedValue<float> outGain;
+    LookaheadLimiter limiter;
+    xtc::SpatialSeparator spatialSeparator;
+    std::vector<float> diffWeights;
+    std::atomic<float> limiterGainDb { 0.0f };
+
+    std::atomic<bool> dirty { true };
+    std::atomic<double> currentSampleRate { 0.0 };
+    std::atomic<double> displaySampleRate { 0.0 };
+    std::atomic<int> reportedLatencySamples { 456 };
+    int maxBlock = 512;
+    bool prepared = false;
+    std::atomic<double> tailSeconds { 0.1 };
+
+    mutable juce::SpinLock curveLock;
+    Curves curves;
+    std::atomic<int> curveVersion { 0 };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClearXtcProcessor)
+};

@@ -1,0 +1,1269 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include "MeasureAudio.h"
+
+namespace
+{
+const char* kParamIds[] = { "output" };
+
+constexpr double kWideEnvelopeDb = 6.0;
+constexpr double kBassEnvelopeDb = 12.0;
+
+constexpr const char* kMyEarsFileName        = "ClearXTC-my-ears.xtch";
+constexpr const char* kMeasuringFileName     = "ClearXTC-measuring.flag";
+constexpr const char* kCompareFileName       = "ClearXTC-compare-off.flag";
+constexpr const char* kCandidateAbFileName   = "ClearXTC-candidate-ab.txt";
+constexpr const char* kEngineStatusFileName  = "ClearXTC-engine.txt";
+constexpr const char* kLiveTelemetryFileName = "ClearXTC-live-v4.bin";
+constexpr const char* kHeadTrackMapFileName  = "ClearXTC-headtrack-v1.bin";
+
+juce::String exeName()
+{
+    return juce::File::getSpecialLocation (juce::File::hostApplicationPath).getFileName();
+}
+
+bool cmdLineHasEditPipe()
+{
+   #if JUCE_WINDOWS
+    const auto* cmd = GetCommandLineW();
+    return cmd != nullptr && juce::String (cmd).containsIgnoreCase ("--edit-pipe");
+   #else
+    return false;
+   #endif
+}
+
+bool isEqualizerApoGuiHost()
+{
+    if (juce::SystemStats::getEnvironmentVariable ("CLEARXTC_ENGINE_STATUS", {}) == "1")
+        return false;
+    if (juce::SystemStats::getEnvironmentVariable ("CLEARXTC_FORCE_EQAPO_GUI", {}) == "1")
+        return true;
+    const auto exe = exeName();
+    return exe.equalsIgnoreCase ("Editor.exe")
+        || (exe.equalsIgnoreCase ("EqualizerAPOHost.exe") && cmdLineHasEditPipe());
+}
+
+bool inAudioEngine()
+{
+    if (juce::SystemStats::getEnvironmentVariable ("CLEARXTC_ENGINE_STATUS", {}) == "1")
+        return true;
+    const auto exe = exeName();
+    if (exe.equalsIgnoreCase ("audiodg.exe"))
+        return true;
+    if (exe.equalsIgnoreCase ("EqualizerAPOHost.exe") && ! cmdLineHasEditPipe())
+        return true;
+    return false;
+}
+
+void clearBadSamples (juce::AudioBuffer<float>& b)
+{
+    for (int c = 0; c < 2; ++c)
+    {
+        auto* x = b.getWritePointer (c);
+        for (int i = 0, n = b.getNumSamples(); i < n; ++i)
+            if (! (std::abs (x[i]) <= 1000.0f))
+                x[i] = std::isfinite (x[i]) ? std::copysign (1000.0f, x[i]) : 0.0f;
+    }
+}
+
+juce::AudioParameterFloatAttributes withUnit (const juce::String& unit, int decimals)
+{
+    return juce::AudioParameterFloatAttributes()
+        .withLabel (unit)
+        .withStringFromValueFunction ([unit, decimals] (float v, int) { return juce::String (v, decimals) + " " + unit; })
+        .withValueFromStringFunction ([] (const juce::String& s) { return s.getFloatValue(); });
+}
+
+inline float energyToDb (float e) noexcept
+{
+    return e > 1.0e-10f ? 10.0f * std::log10 (e) : -96.0f;
+}
+
+inline float ampToDb (float a) noexcept
+{
+    return a > 1.0e-5f ? 20.0f * std::log10 (a) : -96.0f;
+}
+} // namespace
+
+juce::AudioProcessorValueTreeState::ParameterLayout ClearXtcProcessor::createLayout()
+{
+    using namespace juce;
+    std::vector<std::unique_ptr<RangedAudioParameter>> p;
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "output", 1 }, "Output",
+                                                        NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f, withUnit ("dB", 1)));
+    return { p.begin(), p.end() };
+}
+
+ClearXtcProcessor::ClearXtcProcessor()
+    : AudioProcessor (BusesProperties()
+                          .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      juce::Thread ("ClearXTC designer"),
+      apvts (*this, nullptr, "PARAMS", createLayout()),
+      engineStatusWriter (inAudioEngine()),
+      eqApoGuiHost (isEqualizerApoGuiHost())
+{
+    setLatencySamples (reportedLatencySamples.load());
+   #if JUCE_WINDOWS
+    cachedHostPid = (uint32_t) GetCurrentProcessId();
+   #endif
+    static std::atomic<uint32_t> sNextInstance { 1 };
+    cachedInstanceId = (cachedHostPid << 8) ^ (sNextInstance.fetch_add (1, std::memory_order_relaxed) * 2654435761u);
+    if (cachedInstanceId == 0)
+        cachedInstanceId = 1;
+    const auto h = exeName();
+    const auto* hu = h.toRawUTF8();
+    const size_t hl = std::min (std::strlen (hu), sizeof (cachedHostName) - 1);
+    std::memcpy (cachedHostName, hu, hl);
+    cachedHostName[hl] = '\0';
+
+    if (engineStatusWriter)
+        engineTelemetryOut.open (getLiveTelemetryFile(), true);
+
+    checkHeadTrackBridge();
+    checkMyEarsFile();
+    checkMeasuringFlag();
+    checkCompareFlag();
+    checkCandidateAbFile();
+    if (engineStatusWriter)
+        publishTelemetry (false, juce::Time::currentTimeMillis());
+
+    for (auto* id : kParamIds)
+        apvts.addParameterListener (id, this);
+    startThread (juce::Thread::Priority::low);
+}
+
+ClearXtcProcessor::~ClearXtcProcessor()
+{
+    stopThread (2000);
+    if (engineStatusWriter)
+        engineTelemetryOut.unpublish (cachedInstanceId);
+    for (auto* id : kParamIds)
+        apvts.removeParameterListener (id, this);
+}
+
+bool ClearXtcProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
+        && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+}
+
+xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::MeasuredSet* setOverride) const
+{
+    xtc::Params p;
+    p.sampleRate     = sampleRate;
+    p.halfAngleDeg   = kSpeakerHalfAngleDeg;
+    p.measured       = setOverride != nullptr ? setOverride : &myEars;
+    p.headModel      = xtc::kMeasuredOriginalIndex;
+    p.fitIterations  = xtc::kOwnEarsFitIterations;
+    p.maxBoostDb     = kWideEnvelopeDb;
+    p.minGainDb      = -kWideEnvelopeDb;
+    p.bassEnvelopeDb = kBassEnvelopeDb;
+    p.finePerEar     = true;
+    return p;
+}
+
+void ClearXtcProcessor::parameterChanged (const juce::String& parameterID, float)
+{
+    if (parameterID != "output")
+        dirty = true;
+}
+
+void ClearXtcProcessor::syncDisplaySampleRate (double externalRate) noexcept
+{
+    if (externalRate < 8000.0 || (! eqApoGuiHost && prepared))
+        return;
+    const double prevDisp = displaySampleRate.exchange (externalRate, std::memory_order_relaxed);
+    double curCurveSr = 0.0;
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        curCurveSr = curves.sampleRate;
+    }
+    if (std::abs (prevDisp - externalRate) > 1.0 && std::abs (curCurveSr - externalRate) > 1.0)
+        dirty = true;
+}
+
+void ClearXtcProcessor::redesign (bool loadNow)
+{
+    const juce::ScopedLock sl (designLock);
+    const double liveRate = currentSampleRate.load();
+    const bool hasAudioRate = liveRate > 0.0;
+    const double extRate = displaySampleRate.load (std::memory_order_relaxed);
+    const bool useExtForCurves = ! loadNow
+                              && ((eqApoGuiHost && activeEditors.load (std::memory_order_relaxed) > 0) || ! hasAudioRate)
+                              && extRate >= 8000.0;
+
+    const bool useCand = candidateAbActive.load (std::memory_order_relaxed) && ! candidateEars.empty();
+    const xtc::MeasuredSet& activeSet = useCand ? candidateEars : myEars;
+    const double designRate = useExtForCurves ? extRate : (hasAudioRate ? liveRate : (activeSet.gridFs > 0.0 ? activeSet.gridFs : 48000.0));
+
+    dirty = false;
+    const auto params = readParams (designRate, &activeSet);
+    xtc::Result r;
+    const bool active = ! activeSet.empty();
+    if (active)
+        r = xtc::design (params);
+    else
+    {
+        int s = 1;
+        while (designRate > 48000.0 * s * 1.5) s *= 2;
+        r.latency = xtc::Params().delay48k * s;
+        r.hd.assign ((size_t) r.latency + 1, 0.0f);
+        r.hd[(size_t) r.latency] = 1.0f;
+        r.hs = r.hd;
+    }
+
+    int scale = 1;
+    while (designRate > 48000.0 * scale * 1.5) scale *= 2;
+    jassert (r.latency == xtc::Params().delay48k * scale);
+    juce::ignoreUnused (scale);
+    jassert (r.hdR.empty() || r.hdR.size() == r.hd.size());
+
+    const int numPoseBins = active ? (1 + (int) r.poseBank.size()) : 1;
+    activeFilterTaps = active ? (int) r.hd.size() : 0;
+    activePoseBins   = numPoseBins;
+    tailSeconds      = (double) r.hd.size() / designRate;
+
+    if (hasAudioRate && std::abs (designRate - liveRate) < 1.0)
+    {
+        std::vector<xtc::dyn::PoseFilterTapSet> bank;
+        bank.reserve ((size_t) numPoseBins);
+        {
+            xtc::dyn::PoseFilterTapSet center;
+            center.kind = xtc::dyn::kPoseCenter;
+            center.hd   = r.hd;
+            center.hdR  = r.hdR.empty() ? r.hd : r.hdR;
+            bank.push_back (std::move (center));
+        }
+        for (const auto& pf : r.poseBank)
+        {
+            if ((int) bank.size() >= xtc::dyn::kMaxPoseBins) break;
+            xtc::dyn::PoseFilterTapSet item;
+            item.kind   = pf.kind;
+            item.xCm    = pf.xCm;
+            item.zCm    = pf.zCm;
+            item.yawDeg = pf.yawDeg;
+            item.hd     = pf.hd;
+            item.hdR    = pf.hdR.empty() ? pf.hd : pf.hdR;
+            bank.push_back (std::move (item));
+        }
+        dynamicConvolver.loadPoseBank (bank);
+    }
+
+    Curves c;
+    c.f = r.freqs; c.spkD = r.spkD; c.spkDR = r.spkDR; c.match = r.sideMatch;
+    c.sep = r.separation; c.sepWorst = r.sepWorst; c.ref = r.stereoRef;
+    const int limLat = (prepared && ! useExtForCurves) ? limiter.getLatency() : (int) std::round (1.5e-3 * designRate);
+    c.latency     = r.latency + limLat;
+    c.numPlants   = r.numPlants;
+    c.numMeasured = (int) activeSet.subjects.size();
+    c.activeTaps  = activeFilterTaps.load();
+    c.numPoseBins = numPoseBins;
+    c.sampleRate  = designRate;
+    if (! prepared)
+    {
+        reportedLatencySamples = c.latency;
+        setLatencySamples (c.latency);
+    }
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        curves = std::move (c);
+    }
+    ++curveVersion;
+}
+
+ClearXtcProcessor::Curves ClearXtcProcessor::getCurves() const
+{
+    const juce::SpinLock::ScopedLockType lock (curveLock);
+    return curves;
+}
+
+juce::File ClearXtcProcessor::getMyEarsFile()
+{
+    const auto env = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_MYEARS_FILE", {});
+    if (env.isNotEmpty())
+        return juce::File (env);
+   #if JUCE_WINDOWS
+    const auto cfg = juce::WindowsRegistry::getValue (R"(HKEY_LOCAL_MACHINE\SOFTWARE\EqualizerAPO\ConfigPath)");
+    if (cfg.isNotEmpty())
+        return juce::File (cfg).getChildFile (kMyEarsFileName);
+   #endif
+    return {};
+}
+
+juce::File ClearXtcProcessor::getSignalFolder()
+{
+    const auto dir = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SIGNAL_DIR", {});
+    if (dir.isNotEmpty())
+        return juce::File (dir);
+    const auto ears = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_MYEARS_FILE", {});
+    if (ears.isNotEmpty())
+        return juce::File (ears).getParentDirectory();
+    return juce::File::getSpecialLocation (juce::File::commonApplicationDataDirectory).getChildFile ("ClearXTC");
+}
+
+bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::String& text)
+{
+    if (file == juce::File() || ! file.getParentDirectory().createDirectory())
+        return false;
+    const auto tmp = file.getSiblingFile (file.getFileName() + "." + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".new");
+    const bool ok = tmp.replaceWithText (text) && xtc::meas::moveFileOver (tmp.getFullPathName().toStdString(), file.getFullPathName().toStdString());
+    tmp.deleteFile();
+    return ok;
+}
+
+juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
+juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
+juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
+juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
+juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
+juce::File ClearXtcProcessor::getHeadTrackMapFile()  { return getSignalFolder().getChildFile (kHeadTrackMapFileName); }
+
+bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs)
+{
+    if (candidateXtch == juce::File() || ! candidateXtch.existsAsFile())
+        return false;
+    const int64_t until = juce::Time::currentTimeMillis() + juce::jmax<int64_t> (1500, durationMs);
+    return writeSignalFile (getCandidateAbFile(), juce::String (until) + "\n" + candidateXtch.getFullPathName());
+}
+
+void ClearXtcProcessor::clearCandidateAbPreview()
+{
+    writeSignalFile (getCandidateAbFile(), "0\n");
+    getCandidateAbFile().deleteFile();
+}
+
+//==============================================================================
+// 120 Hz Optical Head-Tracking Control & Shared-Memory Bridge
+void ClearXtcProcessor::readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const
+{
+    if (! headTrackCtrlShm.readControl (ctrl))
+    {
+        ctrl = xtc::ht::ControlBlock {};
+        ctrl.updatedMs           = xtc::ht::nowEpochMs();
+        ctrl.enabled             = pcfg.enabled ? 1u : 0u;
+        ctrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
+        ctrl.cameraDistCm        = pcfg.cameraDistCm;
+        ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        ctrl.recenterToken       = pcfg.recenterToken;
+        std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+    }
+}
+
+void ClearXtcProcessor::checkHeadTrackBridge()
+{
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto pcfg      = xtc::ht::loadPersistedConfig (sigFolder);
+    htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+
+    if (! engineStatusWriter)
+    {
+        const juce::ScopedLock sl (htCtrlLock);
+        if (! headTrackCtrlShm.isOpenWritable())
+            headTrackCtrlShm.open (mapFile, true);
+        if (headTrackCtrlShm.isOpenWritable())
+        {
+            xtc::ht::ControlBlock ctrl {};
+            if (! headTrackCtrlShm.readControl (ctrl))
+            {
+                readOrInitControlBlock (pcfg, ctrl);
+                headTrackCtrlShm.writeControl (ctrl);
+            }
+           #if JUCE_WINDOWS
+            if (ctrl.enabled != 0)
+                xtc::ht::ensureTrackerProcessState (true, headTrackCtrlShm);
+           #endif
+        }
+    }
+
+    // Open dedicated read-only audio-thread mapping once (never closed/unmapped while processor lives!)
+    if (! headTrackAudioShm.isOpen())
+        headTrackAudioShm.open (mapFile, false);
+}
+
+bool ClearXtcProcessor::isHeadTrackingEnabled() const
+{
+    if (simPoseEnabled.load (std::memory_order_relaxed))
+        return true;
+    const juce::ScopedLock sl (htCtrlLock);
+    xtc::ht::ControlBlock ctrl {};
+    if (headTrackCtrlShm.isOpen() && headTrackCtrlShm.readControl (ctrl))
+        return ctrl.enabled != 0;
+    if (headTrackAudioShm.isOpen() && headTrackAudioShm.readControl (ctrl))
+        return ctrl.enabled != 0;
+    return htConfigEnabled.load (std::memory_order_relaxed);
+}
+
+void ClearXtcProcessor::setHeadTrackingEnabled (bool enable)
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable())
+        headTrackCtrlShm.open (mapFile, true);
+    if (! headTrackAudioShm.isOpen())
+        headTrackAudioShm.open (mapFile, false);
+
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.enabled = enable;
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+    htConfigEnabled.store (enable, std::memory_order_relaxed);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs = xtc::ht::nowEpochMs();
+    ctrl.enabled   = enable ? 1u : 0u;
+    headTrackCtrlShm.writeControl (ctrl);
+
+   #if JUCE_WINDOWS
+    xtc::ht::ensureTrackerProcessState (enable, headTrackCtrlShm);
+   #endif
+}
+
+void ClearXtcProcessor::triggerHeadTrackRecenter()
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable())
+        headTrackCtrlShm.open (mapFile, true);
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs = xtc::ht::nowEpochMs();
+    ++ctrl.recenterToken;
+    pcfg.recenterToken = ctrl.recenterToken;
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::setHeadTrackMirrorX (bool mirror)
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.mirrorX = mirror;
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs = xtc::ht::nowEpochMs();
+    ctrl.mirrorX   = mirror ? 1u : 0u;
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::setHeadTrackCameraDistCm (float distCm)
+{
+    distCm = juce::jlimit (30.0f, 280.0f, distCm);
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.cameraDistCm = distCm;
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs    = xtc::ht::nowEpochMs();
+    ctrl.cameraDistCm = distCm;
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::setHeadTrackAcousticScale (float scale)
+{
+    scale = juce::jlimit (0.35f, 2.8f, scale);
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.acousticScaleFactor = scale;
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs           = xtc::ht::nowEpochMs();
+    ctrl.acousticScaleFactor = scale;
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::setHeadTrackPreferredCamera (const juce::String& camName)
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.preferredCamera = camName.toStdString();
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs = xtc::ht::nowEpochMs();
+    std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::renewHeadTrackPreviewLease (int64_t durationMs)
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.previewUntilMs = xtc::ht::nowEpochMs() + juce::jmax<int64_t> (500, durationMs);
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+bool ClearXtcProcessor::getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto mapFile = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! engineStatusWriter)
+    {
+        if (! headTrackCtrlShm.isOpenWritable())
+            headTrackCtrlShm.open (mapFile, true);
+    }
+    else if (! headTrackCtrlShm.isOpen())
+    {
+        headTrackCtrlShm.open (mapFile, false);
+    }
+    const bool cOk = headTrackCtrlShm.readControl (outCtrl);
+    const bool pOk = headTrackCtrlShm.readPose (outPose);
+    if (! cOk)
+    {
+        const auto pcfg = xtc::ht::loadPersistedConfig (getSignalFolder().getFullPathName().toStdString());
+        outCtrl.enabled             = pcfg.enabled ? 1u : 0u;
+        outCtrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
+        outCtrl.cameraDistCm        = pcfg.cameraDistCm;
+        outCtrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        std::snprintf (outCtrl.preferredCamera, sizeof (outCtrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+    }
+    return cOk || pOk;
+}
+
+bool ClearXtcProcessor::readHeadTrackPreview (uint8_t* dstGray160x90, uint64_t& lastSeq) const
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    if (! headTrackCtrlShm.isOpen())
+        return false;
+    int64_t fm = 0;
+    return headTrackCtrlShm.readPreview (dstGray160x90, lastSeq, fm);
+}
+
+void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg) noexcept
+{
+    simXCm.store (xCm, std::memory_order_relaxed);
+    simZCm.store (zCm, std::memory_order_relaxed);
+    simYawDeg.store (yawDeg, std::memory_order_relaxed);
+    simPoseEnabled.store (enable, std::memory_order_release);
+}
+
+void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
+{
+    if (measureBypass.load (std::memory_order_relaxed))
+    {
+        heldXCm = heldZCm = heldYawDeg = 0.0f;
+        liveHtOn.store (false, std::memory_order_relaxed);
+        liveHtLocked.store (false, std::memory_order_relaxed);
+        dynamicConvolver.setTargetPose (0.0f, 0.0f, 0.0f);
+        wavefrontTracker.setHeadOffset (false, 0.0f, 0.0f);
+        liveTrackXCm.store (0.0f, std::memory_order_relaxed);
+        liveTrackZCm.store (0.0f, std::memory_order_relaxed);
+        liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
+        liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        return;
+    }
+
+    const bool cmpBypass = isCompareOff();
+    if (simPoseEnabled.load (std::memory_order_acquire))
+    {
+        heldXCm    = simXCm.load (std::memory_order_relaxed);
+        heldZCm    = simZCm.load (std::memory_order_relaxed);
+        heldYawDeg = simYawDeg.load (std::memory_order_relaxed);
+        liveHtOn.store (true, std::memory_order_relaxed);
+        liveHtLocked.store (true, std::memory_order_relaxed);
+        liveTrackFps.store (120.0f, std::memory_order_relaxed);
+        dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg);
+        wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
+        liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
+        liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
+        liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
+        liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        return;
+    }
+
+    bool htOn = htConfigEnabled.load (std::memory_order_relaxed);
+    xtc::ht::ControlBlock ctrl {};
+    xtc::ht::PoseBlock pose {};
+    bool havePose = false;
+    if (headTrackAudioShm.isOpen())
+    {
+        if (headTrackAudioShm.readControl (ctrl))
+            htOn = (ctrl.enabled != 0);
+        havePose = headTrackAudioShm.readPose (pose);
+    }
+
+    liveHtOn.store (htOn, std::memory_order_relaxed);
+    if (! htOn)
+    {
+        heldXCm = heldZCm = heldYawDeg = 0.0f;
+        lastValidPoseMs = 0;
+        liveHtLocked.store (false, std::memory_order_relaxed);
+        liveTrackFps.store (0.0f, std::memory_order_relaxed);
+        dynamicConvolver.setTargetPose (0.0f, 0.0f, 0.0f);
+        wavefrontTracker.setHeadOffset (false, 0.0f, 0.0f);
+        liveTrackXCm.store (0.0f, std::memory_order_relaxed);
+        liveTrackZCm.store (0.0f, std::memory_order_relaxed);
+        liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
+        liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        return;
+    }
+
+    const int64_t epochNow = xtc::ht::nowEpochMs();
+    const bool freshLock = havePose && pose.status == xtc::ht::kStatusTracking
+                        && pose.frameMs > 0 && (epochNow - pose.frameMs) < 650;
+    if (freshLock)
+    {
+        heldXCm         = pose.xCm;
+        heldZCm         = pose.zCm;
+        heldYawDeg      = pose.yawDeg;
+        lastValidPoseMs = nowMs;
+        liveHtLocked.store (true, std::memory_order_relaxed);
+        liveTrackFps.store (pose.fps, std::memory_order_relaxed);
+    }
+    else
+    {
+        liveHtLocked.store (false, std::memory_order_relaxed);
+        liveTrackFps.store (havePose && (epochNow - pose.heartbeatMs) < 1800 ? pose.fps : 0.0f, std::memory_order_relaxed);
+        // Hold last valid pose for 1.8 s during brief face occlusion (drinking water / hand movement), then glide softly to center
+        if (lastValidPoseMs == 0 || (nowMs - lastValidPoseMs) > 1800)
+        {
+            heldXCm    *= 0.96f;
+            heldZCm    *= 0.96f;
+            heldYawDeg *= 0.96f;
+            if (std::abs (heldXCm) < 0.02f)    heldXCm = 0.0f;
+            if (std::abs (heldZCm) < 0.02f)    heldZCm = 0.0f;
+            if (std::abs (heldYawDeg) < 0.02f) heldYawDeg = 0.0f;
+        }
+    }
+
+    dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg);
+    wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
+    liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
+    liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
+    liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
+    liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+}
+
+//==============================================================================
+void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) noexcept
+{
+    if (! engineStatusWriter)
+        return;
+    if (! fromAudioThread && ! engineTelemetryOut.isOpen())
+        engineTelemetryOut.open (getLiveTelemetryFile(), true);
+
+    xtc::bridge::EngineTelemetry t {};
+    t.heartbeatMs    = nowMs;
+    t.lastAudioMs    = lastAudioBlockMs.load (std::memory_order_relaxed);
+    t.hostPid        = cachedHostPid;
+    t.instanceId     = cachedInstanceId;
+    t.sampleRate     = (uint32_t) std::lround (currentSampleRate.load (std::memory_order_relaxed));
+    t.activeTaps     = (uint32_t) juce::jmax (0, activeFilterTaps.load (std::memory_order_relaxed));
+    t.latencySamples = (uint32_t) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed));
+    t.earsPositions  = (uint32_t) juce::jmax (0, myEarsCount.load (std::memory_order_relaxed));
+    t.sittingsMerged = (uint32_t) juce::jmax (0, mySittings.load (std::memory_order_relaxed));
+    uint32_t fl      = xtc::bridge::kFlagInAudioEngine;
+    if (isCompareOff())                          fl |= xtc::bridge::kFlagCompareOff;
+    if (measureBypass.load())                    fl |= xtc::bridge::kFlagMeasuring;
+    if (hostBypassActive.load())                 fl |= xtc::bridge::kFlagHostBypassed;
+    if (myEarsReadError.load())                  fl |= xtc::bridge::kFlagFileReadError;
+    if (liveHtOn.load (std::memory_order_relaxed))      fl |= xtc::bridge::kFlagHeadTrackOn;
+    if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
+    if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
+    t.flags          = fl;
+    t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
+    t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
+    t.sideInRmsDb    = energyToDb (meterSideLin2.load (std::memory_order_relaxed));
+    t.xtcDeltaRmsDb  = energyToDb (meterDeltaLin2.load (std::memory_order_relaxed));
+    t.outPeakDb      = ampToDb (meterOutPeak.load (std::memory_order_relaxed));
+    t.limiterGrDb    = limiterGainDb.load (std::memory_order_relaxed);
+    std::memcpy (t.hostName, cachedHostName, sizeof (t.hostName));
+    t.poseBins       = (uint32_t) juce::jmax (1, activePoseBins.load (std::memory_order_relaxed));
+    t.trackXCm       = liveTrackXCm.load (std::memory_order_relaxed);
+    t.trackZCm       = liveTrackZCm.load (std::memory_order_relaxed);
+    t.trackYawDeg    = liveTrackYawDeg.load (std::memory_order_relaxed);
+    t.trackDelayUs   = liveTrackDelayUs.load (std::memory_order_relaxed);
+    t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
+    engineTelemetryOut.publish (t);
+}
+
+xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExternalEngine) const
+{
+    const int64_t now = juce::Time::currentTimeMillis();
+    const int64_t localAudio = lastAudioBlockMs.load (std::memory_order_relaxed);
+
+    if (! engineStatusWriter && (eqApoGuiHost || localAudio == 0 || now - localAudio > 500))
+    {
+        if (externalTelemetryIn.open (getLiveTelemetryFile(), false))
+        {
+            xtc::bridge::EngineTelemetry ext {};
+            if (externalTelemetryIn.read (ext) && ext.heartbeatMs > 0 && (now - ext.heartbeatMs) < 2200)
+            {
+                if (ext.lastAudioMs == 0 || (now - ext.lastAudioMs) > 450)
+                {
+                    ext.midRmsDb      = -96.0f;
+                    ext.sideInRmsDb   = -96.0f;
+                    ext.xtcDeltaRmsDb = -96.0f;
+                    ext.outPeakDb     = -96.0f;
+                    ext.limiterGrDb   = 0.0f;
+                }
+                fromExternalEngine = true;
+                return ext;
+            }
+        }
+        if (eqApoGuiHost)
+        {
+            fromExternalEngine = true;
+            xtc::bridge::EngineTelemetry inactive {};
+            inactive.heartbeatMs    = now;
+            inactive.sampleRate     = (uint32_t) std::lround (currentSampleRate.load() > 0.0 ? currentSampleRate.load() : 48000.0);
+            inactive.activeTaps     = (uint32_t) juce::jmax (0, activeFilterTaps.load (std::memory_order_relaxed));
+            inactive.latencySamples = (uint32_t) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed));
+            inactive.earsPositions  = (uint32_t) juce::jmax (0, myEarsCount.load (std::memory_order_relaxed));
+            inactive.sittingsMerged = (uint32_t) juce::jmax (0, mySittings.load (std::memory_order_relaxed));
+            inactive.poseBins       = (uint32_t) juce::jmax (1, activePoseBins.load (std::memory_order_relaxed));
+            inactive.flags          = xtc::bridge::kFlagEngineNotRunning
+                                    | (isCompareOff() ? xtc::bridge::kFlagCompareOff : 0u)
+                                    | (measureBypass.load() ? xtc::bridge::kFlagMeasuring : 0u)
+                                    | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u);
+            inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
+            return inactive;
+        }
+    }
+
+    fromExternalEngine = engineStatusWriter;
+    xtc::bridge::EngineTelemetry t {};
+    t.heartbeatMs    = now;
+    t.lastAudioMs    = localAudio;
+    t.hostPid        = cachedHostPid;
+    t.instanceId     = cachedInstanceId;
+    t.sampleRate     = (uint32_t) std::lround (currentSampleRate.load (std::memory_order_relaxed));
+    t.activeTaps     = (uint32_t) juce::jmax (0, activeFilterTaps.load (std::memory_order_relaxed));
+    t.latencySamples = (uint32_t) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed));
+    t.earsPositions  = (uint32_t) juce::jmax (0, myEarsCount.load (std::memory_order_relaxed));
+    t.sittingsMerged = (uint32_t) juce::jmax (0, mySittings.load (std::memory_order_relaxed));
+    uint32_t fl      = engineStatusWriter ? xtc::bridge::kFlagInAudioEngine : 0u;
+    if (isCompareOff())         fl |= xtc::bridge::kFlagCompareOff;
+    if (measureBypass.load())   fl |= xtc::bridge::kFlagMeasuring;
+    if (hostBypassActive.load())fl |= xtc::bridge::kFlagHostBypassed;
+    if (myEarsReadError.load()) fl |= xtc::bridge::kFlagFileReadError;
+    if (liveHtOn.load (std::memory_order_relaxed))     fl |= xtc::bridge::kFlagHeadTrackOn;
+    if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
+    if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
+    t.flags          = fl;
+    t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
+    const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
+    t.midRmsDb       = activeAudio ? energyToDb (meterMidLin2.load (std::memory_order_relaxed)) : -96.0f;
+    t.sideInRmsDb    = activeAudio ? energyToDb (meterSideLin2.load (std::memory_order_relaxed)) : -96.0f;
+    t.xtcDeltaRmsDb  = activeAudio ? energyToDb (meterDeltaLin2.load (std::memory_order_relaxed)) : -96.0f;
+    t.outPeakDb      = activeAudio ? ampToDb (meterOutPeak.load (std::memory_order_relaxed)) : -96.0f;
+    t.limiterGrDb    = activeAudio ? limiterGainDb.load (std::memory_order_relaxed) : 0.0f;
+    std::memcpy (t.hostName, cachedHostName, sizeof (t.hostName));
+    t.poseBins       = (uint32_t) juce::jmax (1, activePoseBins.load (std::memory_order_relaxed));
+    t.trackXCm       = liveTrackXCm.load (std::memory_order_relaxed);
+    t.trackZCm       = liveTrackZCm.load (std::memory_order_relaxed);
+    t.trackYawDeg    = liveTrackYawDeg.load (std::memory_order_relaxed);
+    t.trackDelayUs   = liveTrackDelayUs.load (std::memory_order_relaxed);
+    t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
+    return t;
+}
+
+void ClearXtcProcessor::writeEngineStatus()
+{
+    if (! engineStatusWriter)
+        return;
+    if (lastAudioBlockMs.load (std::memory_order_relaxed) == 0)
+    {
+        xtc::bridge::EngineTelemetry cur {};
+        if (engineTelemetryOut.read (cur) && cur.instanceId != 0 && cur.instanceId != cachedInstanceId && cur.lastAudioMs > 0
+            && (juce::Time::currentTimeMillis() - cur.heartbeatMs) < 1500)
+            return;
+    }
+    const auto n = blocksProcessed.load();
+    const bool audio = n != blocksSeen;
+    blocksSeen = n;
+    const juce::String state = juce::String ("compare_off=") + (compareOff.load() ? "1" : "0")
+                             + "\nmeasuring=" + (measureBypass.load() ? "1" : "0")
+                             + "\nears_loaded=" + juce::String (myEarsCount.load())
+                             + "\nsittings=" + juce::String (mySittings.load())
+                             + "\ntaps=" + juce::String (activeFilterTaps.load())
+                             + "\nposes=" + juce::String (activePoseBins.load())
+                             + "\nheadtrack=" + (liveHtOn.load (std::memory_order_relaxed) ? "1" : "0");
+    if (state == lastEngineStatus)
+        return;
+    if (writeSignalFile (getEngineStatusFile(), "host=" + exeName() + "\n" + state + "\naudio=" + (audio ? "1" : "0")
+                                                + "\ntime=" + juce::String (juce::Time::currentTimeMillis()) + "\n"))
+        lastEngineStatus = state;
+}
+
+void ClearXtcProcessor::checkCompareFlag()
+{
+    const auto f = getCompareFlagFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        compareUntil = 0;
+    else if (const auto t = f.loadFileAsString().trim(); t.isNotEmpty() && t.containsOnly ("0123456789"))
+        compareUntil = t.getLargeIntValue();
+    compareOff = compareUntil > juce::Time::currentTimeMillis();
+}
+
+void ClearXtcProcessor::checkMeasuringFlag()
+{
+    const auto f = getMeasuringFlagFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        measureUntil = 0;
+    else if (const auto t = f.loadFileAsString().trim(); t.isNotEmpty() && t.containsOnly ("0123456789"))
+        measureUntil = t.getLargeIntValue();
+    measureBypass = measureUntil > juce::Time::currentTimeMillis();
+}
+
+void ClearXtcProcessor::checkCandidateAbFile()
+{
+    const auto f = getCandidateAbFile();
+    int64_t until = 0;
+    juce::String candPath;
+    if (f != juce::File() && f.existsAsFile())
+    {
+        juce::StringArray lines = juce::StringArray::fromLines (f.loadFileAsString());
+        if (lines.size() >= 2)
+        {
+            const auto t = lines[0].trim();
+            if (t.isNotEmpty() && t.containsOnly ("0123456789"))
+                until = t.getLargeIntValue();
+            candPath = lines[1].trim();
+        }
+    }
+    const bool wantCand = (until > juce::Time::currentTimeMillis() && candPath.isNotEmpty() && juce::File (candPath).existsAsFile());
+    if (wantCand)
+    {
+        if (! candidateAbActive.load() || candPath != activeCandidatePath)
+        {
+            juce::MemoryBlock mb;
+            xtc::MeasuredSet loaded;
+            if (juce::File (candPath).loadFileAsData (mb) && xtc::loadMeasuredSet (mb.getData(), mb.getSize(), loaded, true) && ! loaded.empty())
+            {
+                {
+                    const juce::ScopedLock sl (designLock);
+                    candidateEars       = std::move (loaded);
+                    activeCandidatePath = candPath;
+                    candidateAbActive.store (true, std::memory_order_release);
+                }
+                dirty = true;
+            }
+        }
+    }
+    else if (candidateAbActive.load())
+    {
+        {
+            const juce::ScopedLock sl (designLock);
+            candidateAbActive.store (false, std::memory_order_release);
+            candidateEars = xtc::MeasuredSet();
+            activeCandidatePath.clear();
+        }
+        dirty = true;
+    }
+}
+
+void ClearXtcProcessor::checkMyEarsFile()
+{
+    const auto f = getMyEarsFile();
+    if (f == juce::File() || ! f.existsAsFile())
+    {
+        myEarsReadError = false;
+        return;
+    }
+    const auto t = f.getLastModificationTime();
+    const auto size = f.getSize();
+    if (t == myEarsTime && size == myEarsSize && ! myEarsReadError.load())
+        return;
+    juce::MemoryBlock mb;
+    if (! f.loadFileAsData (mb))
+    {
+        myEarsReadError = true;
+        return;
+    }
+    myEarsTime = t;
+    myEarsSize = size;
+    xtc::MeasuredSet fresh;
+    if (! xtc::loadMeasuredSet (mb.getData(), mb.getSize(), fresh, true) || fresh.empty())
+    {
+        myEarsReadError = true;
+        return;
+    }
+    myEarsReadError = false;
+    {
+        const juce::ScopedLock sl (designLock);
+        myEars = std::move (fresh);
+        myEarsCount = (int) myEars.subjects.size();
+        mySittings = myEars.sittings;
+    }
+    dirty = true;
+}
+
+void ClearXtcProcessor::run()
+{
+    for (int tick = 0; ! threadShouldExit(); ++tick)
+    {
+        wait (40);
+        if (tick % 6 == 0)  checkMeasuringFlag();
+        if (tick % 3 == 0)  checkCandidateAbFile();
+        if (tick % 12 == 0)
+        {
+            if (engineStatusWriter)
+            {
+                if (! headTrackAudioShm.isOpen())
+                    headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);
+                const auto pcfg = xtc::ht::loadPersistedConfig (getSignalFolder().getFullPathName().toStdString());
+                htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+            }
+            else if (activeEditors.load (std::memory_order_relaxed) > 0)
+            {
+                checkHeadTrackBridge();
+            }
+        }
+        if (tick % 25 == 0) checkMyEarsFile();
+        if (dirty.load())
+            redesign();
+        if (tick % 2 == 0)
+        {
+            checkCompareFlag();
+            writeEngineStatus();
+            if (engineStatusWriter)
+            {
+                const int64_t nowMs = juce::Time::currentTimeMillis();
+                if (nowMs - lastAudioBlockMs.load (std::memory_order_relaxed) > 250)
+                    updateAudioHeadPose (nowMs);
+                publishTelemetry (false, nowMs);
+            }
+        }
+    }
+}
+
+void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    const juce::ScopedLock sl (designLock);
+    currentSampleRate = sampleRate;
+    maxBlock = juce::jmax (1, samplesPerBlock);
+    const juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maxBlock, 2 };
+    const juce::dsp::ProcessSpec mono { sampleRate, (juce::uint32) maxBlock, 1 };
+
+    int scale = 1;
+    while (sampleRate > 48000.0 * scale * 1.5) scale *= 2;
+    const int xtcDelay = xtc::Params().delay48k * scale;
+
+    limiter.prepare (sampleRate);
+    spatialSeparator.prepare (sampleRate);
+    dynamicConvolver.prepare (sampleRate);
+    wavefrontTracker.prepare (sampleRate);
+    diffWeights.assign ((size_t) maxBlock, 0.0f);
+    sideMonoIn.assign ((size_t) maxBlock, 0.0f);
+    redesign (true);
+    dynamicConvolver.reset();
+
+    centreDelay.prepare (mono);
+    centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    centreDelay.setDelay ((float) xtcDelay);
+    centreDelay.reset();
+
+    sideRefDelay.prepare (mono);
+    sideRefDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    sideRefDelay.setDelay ((float) xtcDelay);
+    sideRefDelay.reset();
+    scratch.setSize (2, maxBlock);
+    sideBuf.setSize (2, maxBlock);
+
+    const int latency = xtcDelay + limiter.getLatency();
+    reportedLatencySamples = latency;
+    setLatencySamples (latency);
+
+    bypassDelay.prepare (spec);
+    bypassDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    bypassDelay.setDelay ((float) xtcDelay);
+    bypassDelay.reset();
+    dryLimiter.prepare (sampleRate);
+    jassert (dryLimiter.getLatency() == limiter.getLatency());
+    dryBuf.setSize (2, maxBlock);
+
+    outGain.reset (sampleRate, 0.05);
+    outGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+    wetMix = measureBypass.load() || isCompareOff() ? 0.0f : 1.0f;
+    dryGain.reset (sampleRate, 0.02);
+    dryGain.setCurrentAndTargetValue (measureBypass.load() ? 1.0f : outGain.getTargetValue());
+    prepared = true;
+
+    if (engineStatusWriter)
+        publishTelemetry (false, juce::Time::currentTimeMillis());
+}
+
+float ClearXtcProcessor::processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        const float g = dryGain.getNextValue();
+        bypassDelay.pushSample (0, inL[i]);
+        bypassDelay.pushSample (1, inR[i]);
+        outL[i] = bypassDelay.popSample (0) * g;
+        outR[i] = bypassDelay.popSample (1) * g;
+    }
+    dryLimiter.setCeiling (limit ? juce::Decibels::decibelsToGain (-0.3f) : 1.0e6f);
+    return dryLimiter.process (outL, outR, n);
+}
+
+void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    if (eqApoGuiHost && activeEditors.load (std::memory_order_relaxed) > 0)
+    {
+        buffer.clear();
+        return;
+    }
+    if (buffer.getNumChannels() < 2 || ! prepared)
+        return;
+    clearBadSamples (buffer);
+    ++blocksProcessed;
+    hostBypassActive.store (false, std::memory_order_relaxed);
+
+    const int64_t nowMs = juce::Time::currentTimeMillis();
+    updateAudioHeadPose (nowMs);
+
+    const int n = buffer.getNumSamples();
+    double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
+    float blkPeak = 0.0f;
+    float blkMinGain = 1.0f;
+
+    const bool measuring = measureBypass.load();
+    const float target = measuring || isCompareOff() ? 0.0f : 1.0f;
+    dryGain.setTargetValue (measuring ? 1.0f : juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+
+    if (wetMix == 1.0f && target == 1.0f)
+    {
+        dryGain.setCurrentAndTargetValue (dryGain.getTargetValue());
+        for (int pos = 0; pos < n; pos += maxBlock)
+        {
+            const int m = juce::jmin (maxBlock, n - pos);
+            float* ioL = buffer.getWritePointer (0, pos);
+            float* ioR = buffer.getWritePointer (1, pos);
+            float* dL  = dryBuf.getWritePointer (0);
+            float* dR  = dryBuf.getWritePointer (1);
+            processDry (ioL, ioR, dL, dR, m, true);
+            double chainDelta2 = 0.0;
+            blkMinGain = juce::jmin (blkMinGain, processChain (ioL, ioR, m, chainDelta2));
+            sumDelta2 += chainDelta2;
+            for (int i = 0; i < m; ++i)
+            {
+                const float mid  = 0.5f * (dL[i] + dR[i]);
+                const float side = 0.5f * (dL[i] - dR[i]);
+                sumMid2   += (double) mid * (double) mid;
+                sumSide2  += (double) side * (double) side;
+                blkPeak    = juce::jmax (blkPeak, juce::jmax (std::abs (ioL[i]), std::abs (ioR[i])));
+            }
+        }
+    }
+    else
+    {
+        const float step = 1.0f / (0.02f * (float) currentSampleRate.load());
+        for (int pos = 0; pos < n; pos += maxBlock)
+        {
+            const int m = juce::jmin (maxBlock, n - pos);
+            for (int c = 0; c < 2; ++c)
+                scratch.copyFrom (c, 0, buffer, c, pos, m);
+            double chainDelta2 = 0.0;
+            const float gWet = processChain (scratch.getWritePointer (0), scratch.getWritePointer (1), m, chainDelta2);
+            float* io[] = { buffer.getWritePointer (0, pos), buffer.getWritePointer (1, pos) };
+            const float gDry = processDry (io[0], io[1], dryBuf.getWritePointer (0), dryBuf.getWritePointer (1), m, ! measuring);
+            blkMinGain = juce::jmin (blkMinGain, wetMix >= 0.5f ? gWet : gDry);
+            const float* wet[] = { scratch.getReadPointer (0), scratch.getReadPointer (1) };
+            const float* dry[] = { dryBuf.getReadPointer (0), dryBuf.getReadPointer (1) };
+            for (int i = 0; i < m; ++i)
+            {
+                wetMix = target > wetMix ? juce::jmin (target, wetMix + step) : juce::jmax (target, wetMix - step);
+                const float outL = dry[0][i] + wetMix * (wet[0][i] - dry[0][i]);
+                const float outR = dry[1][i] + wetMix * (wet[1][i] - dry[1][i]);
+                const float mid  = 0.5f * (dry[0][i] + dry[1][i]);
+                const float side = 0.5f * (dry[0][i] - dry[1][i]);
+                sumMid2   += (double) mid * (double) mid;
+                sumSide2  += (double) side * (double) side;
+                blkPeak    = juce::jmax (blkPeak, juce::jmax (std::abs (outL), std::abs (outR)));
+                io[0][i]   = outL;
+                io[1][i]   = outR;
+            }
+            sumDelta2 += chainDelta2 * (double) (wetMix * wetMix);
+        }
+    }
+
+    if (n > 0)
+    {
+        const float sr = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
+        const float alpha = 1.0f - std::exp (-(float) n / (0.11f * sr));
+        auto smooth = [alpha] (std::atomic<float>& st, float cur)
+        {
+            const float prev = st.load (std::memory_order_relaxed);
+            st.store (cur > prev ? prev + 0.55f * (cur - prev) : prev + alpha * (cur - prev), std::memory_order_relaxed);
+        };
+        smooth (meterMidLin2,   (float) (sumMid2 / (double) n));
+        smooth (meterSideLin2,  (float) (sumSide2 / (double) n));
+        smooth (meterDeltaLin2, (float) (sumDelta2 / (double) n));
+        const float prevPk = meterOutPeak.load (std::memory_order_relaxed);
+        meterOutPeak.store (blkPeak > prevPk ? blkPeak : prevPk * (1.0f - 0.5f * alpha), std::memory_order_relaxed);
+
+        const float gr = juce::Decibels::gainToDecibels (blkMinGain, -60.0f);
+        const float decayDb = 15.0f * (float) n / sr;
+        limiterGainDb.store (juce::jmin (0.0f, juce::jmin (gr, limiterGainDb.load (std::memory_order_relaxed) + decayDb)),
+                             std::memory_order_relaxed);
+    }
+
+    lastAudioBlockMs.store (nowMs, std::memory_order_relaxed);
+    if (engineStatusWriter)
+        publishTelemetry (true, nowMs);
+}
+
+float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDeltaSum2)
+{
+    outDeltaSum2 = 0.0;
+    const bool sepActive = activeFilterTaps.load (std::memory_order_relaxed) > 0;
+
+    outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
+    for (int pos = 0; pos < n; pos += maxBlock)
+    {
+        const int m = juce::jmin (maxBlock, n - pos);
+        float* dIn = sideMonoIn.data();
+        float* sbL = sideBuf.getWritePointer (0);
+        float* sbR = sideBuf.getWritePointer (1);
+        for (int i = 0; i < m; ++i)
+        {
+            const float rawL = L[pos + i];
+            const float rawR = R[pos + i];
+            diffWeights[(size_t) i] = sepActive ? spatialSeparator.pushInputAndGetDiffuseWeight (rawL, rawR) : 0.0f;
+            const float s = 0.5f * (rawL + rawR);
+            const float d = 0.5f * (rawL - rawR);
+            centreDelay.pushSample (0, s);
+            sideRefDelay.pushSample (0, d);
+            L[pos + i] = centreDelay.popSample (0);
+            R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
+            dIn[i]     = d;
+        }
+        dynamicConvolver.process (dIn, sbL, sbR, m);
+        for (int i = 0; i < m; ++i)
+        {
+            const float g    = outGain.getNextValue();
+            const float s    = L[pos + i];
+            const float dRef = R[pos + i];
+            if (sepActive)
+                spatialSeparator.processSideSample (diffWeights[(size_t) i], s, g, sbL[i], sbR[i]);
+            const float dl = (sbL[i] - dRef) * g;
+            const float dr = (dRef - sbR[i]) * g;
+            outDeltaSum2 += 0.5 * ((double) dl * (double) dl + (double) dr * (double) dr);
+            L[pos + i] = (s + sbL[i]) * g;
+            R[pos + i] = (s - sbR[i]) * g;
+        }
+        wavefrontTracker.processInPlace (L + pos, R + pos, m);
+        liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+    }
+
+    return limiter.process (L, R, n);
+}
+
+void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    if (eqApoGuiHost && activeEditors.load (std::memory_order_relaxed) > 0)
+    {
+        buffer.clear();
+        return;
+    }
+    if (buffer.getNumChannels() < 2 || ! prepared)
+        return;
+    clearBadSamples (buffer);
+    ++blocksProcessed;
+    hostBypassActive.store (true, std::memory_order_relaxed);
+
+    const int64_t nowMs = juce::Time::currentTimeMillis();
+    updateAudioHeadPose (nowMs);
+
+    const int n = buffer.getNumSamples();
+    double sumMid2 = 0.0, sumSide2 = 0.0;
+    float blkPeak = 0.0f;
+    for (int pos = 0; pos < n; pos += maxBlock)
+    {
+        const int m = juce::jmin (maxBlock, n - pos);
+        for (int c = 0; c < 2; ++c)
+            scratch.copyFrom (c, 0, buffer, c, pos, m);
+        double unusedDelta2 = 0.0;
+        processChain (scratch.getWritePointer (0), scratch.getWritePointer (1), m, unusedDelta2);
+        dryGain.setCurrentAndTargetValue (1.0f);
+        float* io[] = { buffer.getWritePointer (0, pos), buffer.getWritePointer (1, pos) };
+        processDry (io[0], io[1], io[0], io[1], m, false);
+        for (int i = 0; i < m; ++i)
+        {
+            const float mid  = 0.5f * (io[0][i] + io[1][i]);
+            const float side = 0.5f * (io[0][i] - io[1][i]);
+            sumMid2  += (double) mid * (double) mid;
+            sumSide2 += (double) side * (double) side;
+            blkPeak   = juce::jmax (blkPeak, juce::jmax (std::abs (io[0][i]), std::abs (io[1][i])));
+        }
+    }
+    if (n > 0)
+    {
+        meterMidLin2.store   ((float) (sumMid2 / (double) n), std::memory_order_relaxed);
+        meterSideLin2.store  ((float) (sumSide2 / (double) n), std::memory_order_relaxed);
+        meterOutPeak.store   (blkPeak, std::memory_order_relaxed);
+    }
+    meterDeltaLin2.store (0.0f, std::memory_order_relaxed);
+    limiterGainDb.store (0.0f, std::memory_order_relaxed);
+    lastAudioBlockMs.store (nowMs, std::memory_order_relaxed);
+    if (engineStatusWriter)
+        publishTelemetry (true, nowMs);
+}
+
+void ClearXtcProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    if (auto xml = apvts.copyState().createXml())
+        copyXmlToBinary (*xml, dest);
+}
+
+void ClearXtcProcessor::setStateInformation (const void* data, int size)
+{
+    if (auto xml = getXmlFromBinary (data, size))
+        if (xml->hasTagName (apvts.state.getType()))
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            for (int i = tree.getNumChildren(); --i >= 0;)
+            {
+                const auto id = tree.getChild (i).getProperty ("id").toString();
+                if (apvts.getParameter (id) == nullptr)
+                    tree.removeChild (i, nullptr);
+            }
+            apvts.replaceState (tree);
+        }
+    if (curveVersion.load() == 0)
+        dirty = true;
+}
+
+juce::AudioProcessorEditor* ClearXtcProcessor::createEditor()
+{
+    if (curveVersion.load() == 0)
+        redesign (false);
+    return new ClearXtcEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new ClearXtcProcessor();
+}

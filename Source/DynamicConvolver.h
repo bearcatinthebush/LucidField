@@ -1,0 +1,872 @@
+#pragma once
+
+// Zero-Latency Real-Time Dynamic XTC DSP Engine:
+//   1. DynamicSideConvolver: Two-stage Gardner zero-latency partitioned mono-to-stereo convolver
+//      (64 direct taps + 7x64 FFT-128 + Qx512 FFT-1024) supporting convex multi-pose 2x2 filter-bank
+//      interpolation (Center, Yaw-L, Yaw-R, Lean-Fwd, Shift-L, Shift-R) with dual-IFFT block crossfading,
+//      zero audio-thread heap allocations, and < 1e-6 static equivalence to linear convolution.
+//   2. SpeakerWavefrontTracker: Zero-base-latency causal sub-sample 3rd-order Lagrange fractional delay +
+//      energy-normalized 1/r level pre-compensator that locks direct-sound arrival times of both speakers
+//      to the listener's tracked head center (xCm, zCm) across +-60 cm movement.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace xtc::dyn
+{
+constexpr int kMaxPoseBins = 6;
+
+enum PoseKind : uint32_t
+{
+    kPoseCenter     = 0,
+    kPoseYawLeft    = 1,
+    kPoseYawRight   = 2,
+    kPoseLeanFwd    = 3,
+    kPoseShiftLeft  = 4,
+    kPoseShiftRight = 5
+};
+
+struct PoseFilterTapSet
+{
+    uint32_t           kind   = kPoseCenter;
+    float              xCm    = 0.0f;
+    float              zCm    = 0.0f;
+    float              yawDeg = 0.0f;
+    std::vector<float> hd;
+    std::vector<float> hdR;
+};
+
+//------------------------------------------------------------------------------
+// Ultra-fast template-sized Real FFT (N = 128 or N = 1024) via N/2-point complex radix-2 FFT + static twiddles
+template <int N>
+class FastRealFft
+{
+    static_assert ((N & (N - 1)) == 0 && N >= 16, "N must be a power of 2 >= 16");
+    static constexpr int H  = N / 2;
+    static constexpr int K  = H + 1;
+    using cf = std::complex<float>;
+
+    struct Tables
+    {
+        std::array<int, H> bitRev {};
+        std::array<cf, H>  cTwFwd {};   // exp(-2*pi*i * m / H)
+        std::array<cf, K>  rTw {};      // exp(-2*pi*i * k / N)
+
+        Tables() noexcept
+        {
+            constexpr double pi = 3.14159265358979323846;
+            int bits = 0;
+            while ((1 << bits) < H) ++bits;
+            for (int i = 0; i < H; ++i)
+            {
+                int r = 0, x = i;
+                for (int b = 0; b < bits; ++b) { r = (r << 1) | (x & 1); x >>= 1; }
+                bitRev[(size_t) i] = r;
+            }
+            for (int m = 0; m < H; ++m)
+            {
+                const double a = -2.0 * pi * (double) m / (double) H;
+                cTwFwd[(size_t) m] = cf ((float) std::cos (a), (float) std::sin (a));
+            }
+            for (int k = 0; k < K; ++k)
+            {
+                const double a = -2.0 * pi * (double) k / (double) N;
+                rTw[(size_t) k] = cf ((float) std::cos (a), (float) std::sin (a));
+            }
+        }
+    };
+
+    static const Tables& tab() noexcept
+    {
+        static const Tables t;
+        return t;
+    }
+
+    static void cfftHalf (cf* a, bool inverse) noexcept
+    {
+        const auto& tb = tab();
+        for (int i = 0; i < H; ++i)
+        {
+            const int j = tb.bitRev[(size_t) i];
+            if (i < j) std::swap (a[i], a[j]);
+        }
+        for (int len = 2; len <= H; len <<= 1)
+        {
+            const int half = len >> 1;
+            const int step = H / len;
+            for (int i = 0; i < H; i += len)
+            {
+                for (int j = 0, m = 0; j < half; ++j, m += step)
+                {
+                    const cf w = inverse ? std::conj (tb.cTwFwd[(size_t) m]) : tb.cTwFwd[(size_t) m];
+                    const cf u = a[i + j];
+                    const cf v = a[i + j + half] * w;
+                    a[i + j]        = u + v;
+                    a[i + j + half] = u - v;
+                }
+            }
+        }
+        if (inverse)
+        {
+            constexpr float invH = 1.0f / (float) H;
+            for (int i = 0; i < H; ++i) a[i] *= invH;
+        }
+    }
+
+public:
+    static void rfft (const float* inReal, cf* outSpec) noexcept
+    {
+        const auto& tb = tab();
+        cf z[H];
+        for (int i = 0; i < H; ++i)
+            z[i] = cf (inReal[2 * i], inReal[2 * i + 1]);
+        cfftHalf (z, false);
+
+        outSpec[0] = cf (z[0].real() + z[0].imag(), 0.0f);
+        outSpec[H] = cf (z[0].real() - z[0].imag(), 0.0f);
+        for (int k = 1; k < H; ++k)
+        {
+            const cf zk  = z[k];
+            const cf zkc = std::conj (z[H - k]);
+            const cf even = 0.5f * (zk + zkc);
+            const cf odd  = cf (0.0f, -0.5f) * (zk - zkc) * tb.rTw[(size_t) k];
+            outSpec[k] = even + odd;
+        }
+    }
+
+    static void irfft (const cf* inSpec, float* outReal) noexcept
+    {
+        const auto& tb = tab();
+        cf z[H];
+        z[0] = cf (0.5f * (inSpec[0].real() + inSpec[H].real()),
+                   0.5f * (inSpec[0].real() - inSpec[H].real()));
+        for (int k = 1; k < H; ++k)
+        {
+            const cf xk  = inSpec[k];
+            const cf xkc = std::conj (inSpec[H - k]);
+            const cf even = 0.5f * (xk + xkc);
+            const cf odd  = cf (0.0f, 0.5f) * (xk - xkc) * std::conj (tb.rTw[(size_t) k]);
+            z[k] = even + odd;
+        }
+        cfftHalf (z, true);
+        for (int i = 0; i < H; ++i)
+        {
+            outReal[2 * i]     = z[i].real();
+            outReal[2 * i + 1] = z[i].imag();
+        }
+    }
+};
+
+//------------------------------------------------------------------------------
+// Computes smooth convex weights w[0..numPoses-1] (w_m >= 0, sum w_m == 1) from (xCm, zCm, yawDeg)
+inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
+                                float xCm, float zCm, float yawDeg,
+                                float* outWeights) noexcept
+{
+    for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
+    if (numPoses <= 1 || poses == nullptr)
+    {
+        outWeights[0] = 1.0f;
+        return;
+    }
+
+    float offSum = 0.0f;
+    for (int m = 1; m < numPoses; ++m)
+    {
+        const auto& p = poses[m];
+        float a = 0.0f;
+        switch (p.kind)
+        {
+            case kPoseYawLeft:
+                if (yawDeg < -0.15f && p.yawDeg < -1.0f)
+                    a = std::clamp (yawDeg / p.yawDeg, 0.0f, 1.0f);
+                break;
+            case kPoseYawRight:
+                if (yawDeg > +0.15f && p.yawDeg > +1.0f)
+                    a = std::clamp (yawDeg / p.yawDeg, 0.0f, 1.0f);
+                break;
+            case kPoseLeanFwd:
+                if (zCm > +0.5f && p.zCm > +1.5f)
+                    a = std::clamp (zCm / p.zCm, 0.0f, 1.0f);
+                break;
+            case kPoseShiftLeft:
+                if (xCm < -0.4f && p.xCm < -1.5f)
+                    a = std::clamp (xCm / p.xCm, 0.0f, 1.0f);
+                break;
+            case kPoseShiftRight:
+                if (xCm > +0.4f && p.xCm > +1.5f)
+                    a = std::clamp (xCm / p.xCm, 0.0f, 1.0f);
+                break;
+            default:
+                break;
+        }
+        outWeights[m] = a;
+        offSum += a;
+    }
+    if (offSum > 1.0f)
+    {
+        const float inv = 1.0f / offSum;
+        for (int m = 1; m < numPoses; ++m) outWeights[m] *= inv;
+        outWeights[0] = 0.0f;
+    }
+    else
+    {
+        outWeights[0] = 1.0f - offSum;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Zero-Latency Two-Stage Partitioned Mono-to-Stereo Dynamic Convolver
+class DynamicSideConvolver
+{
+public:
+    static constexpr int kB0   = 64;
+    static constexpr int kB1   = 64;
+    static constexpr int kN1   = 128;
+    static constexpr int kK1   = kN1 / 2 + 1;   // 65
+    static constexpr int kP1   = 7;             // taps 64..511
+    static constexpr int kRing1= 8;             // power of 2 >= kP1
+    static constexpr int kB2   = 512;
+    static constexpr int kN2   = 1024;
+    static constexpr int kK2   = kN2 / 2 + 1;   // 513
+    static constexpr int kMaxP2= 32;            // up to 512 + 32*512 = 16896 taps (192 kHz!)
+    static constexpr int kRing2= 32;            // power of 2 >= kMaxP2
+
+    using cf = std::complex<float>;
+
+    struct FilterBank
+    {
+        int numPoses = 0;
+        int numP2    = 0;
+        int tapCount = 0;
+        std::array<PoseFilterTapSet, kMaxPoseBins> meta;
+        // Reversed 64-tap head for contiguous dot-product: headRev[m][k] = h[63 - k]
+        float headRevL[kMaxPoseBins][kB0] = {};
+        float headRevR[kMaxPoseBins][kB0] = {};
+        // Stage 1 spectra: [pose][part 0..6][bin 0..64]
+        std::vector<cf> h1L, h1R;   // size kMaxPoseBins * kP1 * kK1
+        // Stage 2 spectra: [pose][part 0..kMaxP2-1][bin 0..512]
+        std::vector<cf> h2L, h2R;   // size kMaxPoseBins * kMaxP2 * kK2
+
+        void allocateOnce()
+        {
+            h1L.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            h1R.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            h2L.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            h2R.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+        }
+    };
+
+    struct Stage2Scratch
+    {
+        float prevBlk2[kB2] = {}, curBlk2[kB2] = {};
+        float outStage2L[kB2] = {}, outStage2R[kB2] = {};
+        float in1024[kN2] = {}, td2[kN2] = {};
+        float oldL[kB2] = {}, oldR[kB2] = {}, newL[kB2] = {}, newR[kB2] = {};
+        cf    accL[kK2] = {}, accR[kK2] = {};
+    };
+
+    DynamicSideConvolver()
+        : banks (3),
+          x1Ring (kRing1),
+          x2Ring (kRing2),
+          s2 (std::make_unique<Stage2Scratch>())
+    {
+        for (auto& b : banks) b.allocateOnce();
+    }
+
+    void prepare (double sampleRate) noexcept
+    {
+        sr = std::max (8000.0, sampleRate);
+        // ~24 ms weight smoothing time constant across 64-sample sub-blocks
+        weightStepAlpha = 1.0f - std::exp (-64.0f / (0.024f * (float) sr));
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        std::memset (xHist0, 0, sizeof (xHist0));
+        pos0 = 0;
+        std::memset (prevBlk1, 0, sizeof (prevBlk1));
+        std::memset (curBlk1, 0, sizeof (curBlk1));
+        std::memset (outStage1L, 0, sizeof (outStage1L));
+        std::memset (outStage1R, 0, sizeof (outStage1R));
+        for (auto& r : x1Ring) r.fill (cf (0.0f, 0.0f));
+        pos1 = 0; w1 = 0;
+
+        std::memset (s2->prevBlk2, 0, sizeof (s2->prevBlk2));
+        std::memset (s2->curBlk2, 0, sizeof (s2->curBlk2));
+        std::memset (s2->outStage2L, 0, sizeof (s2->outStage2L));
+        std::memset (s2->outStage2R, 0, sizeof (s2->outStage2R));
+        for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
+        pos2 = 0; w2 = 0;
+
+        curWeights.fill (0.0f);     curWeights[0] = 1.0f;
+        prevS1Weights = curWeights;
+        prevS2Weights = curWeights;
+        targetWeights = curWeights;
+        bankChanged.store (false, std::memory_order_release);
+        refreshDirectHead (banks[(size_t) activeBank.load (std::memory_order_acquire)], curWeights, curHeadRevL, curHeadRevR);
+        prevHeadRevL = curHeadRevL;
+        prevHeadRevR = curHeadRevR;
+    }
+
+    // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
+    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses)
+    {
+        const int curIdx     = activeBank.load (std::memory_order_acquire);
+        const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
+        int nextIdx = 0;
+        for (int c = 0; c < 3; ++c)
+            if (c != curIdx && c != readingIdx) { nextIdx = c; break; }
+        auto& b = banks[(size_t) nextIdx];
+
+        const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
+        b.numPoses = M;
+        int maxLen = 0;
+        for (int m = 0; m < M; ++m)
+            maxLen = std::max ({ maxLen, (int) poses[(size_t) m].hd.size(), (int) poses[(size_t) m].hdR.size() });
+        b.tapCount = maxLen;
+        const int remAfter512 = std::max (0, maxLen - 512);
+        b.numP2 = std::min (kMaxP2, (remAfter512 + kB2 - 1) / kB2);
+
+        std::fill (b.h1L.begin(), b.h1L.end(), cf (0.0f, 0.0f));
+        std::fill (b.h1R.begin(), b.h1R.end(), cf (0.0f, 0.0f));
+        std::fill (b.h2L.begin(), b.h2L.end(), cf (0.0f, 0.0f));
+        std::fill (b.h2R.begin(), b.h2R.end(), cf (0.0f, 0.0f));
+        std::memset (b.headRevL, 0, sizeof (b.headRevL));
+        std::memset (b.headRevR, 0, sizeof (b.headRevR));
+
+        float pad1[kN1] = {};
+        float pad2[kN2] = {};
+        for (int m = 0; m < M; ++m)
+        {
+            b.meta[(size_t) m].kind   = poses[(size_t) m].kind;
+            b.meta[(size_t) m].xCm    = poses[(size_t) m].xCm;
+            b.meta[(size_t) m].zCm    = poses[(size_t) m].zCm;
+            b.meta[(size_t) m].yawDeg = poses[(size_t) m].yawDeg;
+
+            const auto& srcL = poses[(size_t) m].hd;
+            const auto& srcR = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
+            auto atL = [&] (int idx) { return idx < (int) srcL.size() ? srcL[(size_t) idx] : 0.0f; };
+            auto atR = [&] (int idx) { return idx < (int) srcR.size() ? srcR[(size_t) idx] : 0.0f; };
+
+            for (int k = 0; k < kB0; ++k)
+            {
+                b.headRevL[m][k] = atL (kB0 - 1 - k);
+                b.headRevR[m][k] = atR (kB0 - 1 - k);
+            }
+
+            for (int p = 0; p < kP1; ++p)
+            {
+                const int base = kB0 + p * kB1;
+                std::memset (pad1, 0, sizeof (pad1));
+                for (int k = 0; k < kB1; ++k) pad1[k] = atL (base + k);
+                FastRealFft<kN1>::rfft (pad1, &b.h1L[(size_t) ((m * kP1 + p) * kK1)]);
+
+                std::memset (pad1, 0, sizeof (pad1));
+                for (int k = 0; k < kB1; ++k) pad1[k] = atR (base + k);
+                FastRealFft<kN1>::rfft (pad1, &b.h1R[(size_t) ((m * kP1 + p) * kK1)]);
+            }
+
+            for (int q = 0; q < b.numP2; ++q)
+            {
+                const int base = 512 + q * kB2;
+                std::memset (pad2, 0, sizeof (pad2));
+                for (int k = 0; k < kB2; ++k) pad2[k] = atL (base + k);
+                FastRealFft<kN2>::rfft (pad2, &b.h2L[(size_t) ((m * kMaxP2 + q) * kK2)]);
+
+                std::memset (pad2, 0, sizeof (pad2));
+                for (int k = 0; k < kB2; ++k) pad2[k] = atR (base + k);
+                FastRealFft<kN2>::rfft (pad2, &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)]);
+            }
+        }
+
+        activeBank.store (nextIdx, std::memory_order_release);
+        bankChanged.store (true, std::memory_order_release);
+    }
+
+    int getNumPoses() const noexcept
+    {
+        return banks[(size_t) activeBank.load (std::memory_order_acquire)].numPoses;
+    }
+
+    void setTargetPose (float xCm, float zCm, float yawDeg) noexcept
+    {
+        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        float w[kMaxPoseBins];
+        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w);
+        for (int m = 0; m < kMaxPoseBins; ++m)
+            targetWeights[(size_t) m] = w[m];
+    }
+
+    // Processes `n` mono side input samples `inSide[0..n-1]` -> stereo side outputs `outL[0..n-1], outR[0..n-1]`
+    void process (const float* inSide, float* outL, float* outR, int n) noexcept
+    {
+        const int bIdx = activeBank.load (std::memory_order_acquire);
+        audioReadingBank.store (bIdx, std::memory_order_release);
+        const auto& b = banks[(size_t) bIdx];
+        if (b.numPoses <= 0)
+        {
+            std::memset (outL, 0, (size_t) n * sizeof (float));
+            std::memset (outR, 0, (size_t) n * sizeof (float));
+            return;
+        }
+
+        if (bankChanged.exchange (false, std::memory_order_acq_rel))
+        {
+            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+            prevHeadRevL = curHeadRevL;
+            prevHeadRevR = curHeadRevR;
+        }
+
+        for (int i = 0; i < n; ++i)
+        {
+            // Trigger Stage 1 (every 64 samples, right before sample pos1==0 of the new 64-sample sub-block)
+            if (pos1 == kB1)
+            {
+                stepStage1 (b);
+                pos1 = 0;
+            }
+            // Trigger Stage 2 (every 512 samples, right before sample pos2==0 of the new 512-sample block)
+            if (pos2 == kB2)
+            {
+                stepStage2 (b);
+                pos2 = 0;
+            }
+
+            const float x = inSide[i];
+
+            // Double-mirrored 64-sample ring for branch-free contiguous SIMD dot product
+            xHist0[pos0]        = x;
+            xHist0[pos0 + kB0]  = x;
+            const float* xp = &xHist0[pos0 + 1];   // xp[0] = x[n-63] .. xp[63] = x[n]
+            pos0 = (pos0 + 1) & (kB0 - 1);
+
+            float dirL = 0.0f, dirR = 0.0f;
+            if (! headCrossfading)
+            {
+                for (int k = 0; k < kB0; ++k)
+                {
+                    dirL += xp[k] * curHeadRevL[(size_t) k];
+                    dirR += xp[k] * curHeadRevR[(size_t) k];
+                }
+            }
+            else
+            {
+                const float mix = ((float) pos1 + 0.5f) * (1.0f / (float) kB1);
+                const float om  = 1.0f - mix;
+                float nL = 0.0f, nR = 0.0f, pL = 0.0f, pR = 0.0f;
+                for (int k = 0; k < kB0; ++k)
+                {
+                    const float xk = xp[k];
+                    pL += xk * prevHeadRevL[(size_t) k];
+                    pR += xk * prevHeadRevR[(size_t) k];
+                    nL += xk * curHeadRevL[(size_t) k];
+                    nR += xk * curHeadRevR[(size_t) k];
+                }
+                dirL = om * pL + mix * nL;
+                dirR = om * pR + mix * nR;
+            }
+
+            curBlk1[pos1] = x;
+            s2->curBlk2[pos2] = x;
+
+            outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
+            outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+
+            ++pos1;
+            ++pos2;
+        }
+    }
+
+private:
+    using WeightArr = std::array<float, kMaxPoseBins>;
+
+    static float weightL1Diff (const WeightArr& a, const WeightArr& b, int M) noexcept
+    {
+        float d = 0.0f;
+        for (int m = 0; m < M; ++m) d += std::abs (a[(size_t) m] - b[(size_t) m]);
+        return d;
+    }
+
+    static void refreshDirectHead (const FilterBank& b, const WeightArr& w,
+                                   std::array<float, kB0>& dstL, std::array<float, kB0>& dstR) noexcept
+    {
+        dstL.fill (0.0f);
+        dstR.fill (0.0f);
+        for (int m = 0; m < b.numPoses; ++m)
+        {
+            const float wm = w[(size_t) m];
+            if (wm <= 1.0e-7f) continue;
+            for (int k = 0; k < kB0; ++k)
+            {
+                dstL[(size_t) k] += wm * b.headRevL[m][k];
+                dstR[(size_t) k] += wm * b.headRevR[m][k];
+            }
+        }
+    }
+
+    void evalStage1 (const FilterBank& b, const WeightArr& w, float* dst64L, float* dst64R) noexcept
+    {
+        cf accL[kK1] = {}, accR[kK1] = {};
+        for (int p = 0; p < kP1; ++p)
+        {
+            const auto& X = x1Ring[(size_t) ((w1 - p) & (kRing1 - 1))];
+            if (b.numPoses == 1 || w[0] > 0.99999f)
+            {
+                const cf* hL = &b.h1L[(size_t) (p * kK1)];
+                const cf* hR = &b.h1R[(size_t) (p * kK1)];
+                for (int k = 0; k < kK1; ++k)
+                {
+                    accL[k] += X[(size_t) k] * hL[k];
+                    accR[k] += X[(size_t) k] * hR[k];
+                }
+            }
+            else
+            {
+                for (int m = 0; m < b.numPoses; ++m)
+                {
+                    const float wm = w[(size_t) m];
+                    if (wm <= 1.0e-7f) continue;
+                    const cf* hL = &b.h1L[(size_t) ((m * kP1 + p) * kK1)];
+                    const cf* hR = &b.h1R[(size_t) ((m * kP1 + p) * kK1)];
+                    for (int k = 0; k < kK1; ++k)
+                    {
+                        const cf xw = X[(size_t) k] * wm;
+                        accL[k] += xw * hL[k];
+                        accR[k] += xw * hR[k];
+                    }
+                }
+            }
+        }
+        float td[kN1];
+        FastRealFft<kN1>::irfft (accL, td);
+        std::memcpy (dst64L, td + kB1, kB1 * sizeof (float));
+        FastRealFft<kN1>::irfft (accR, td);
+        std::memcpy (dst64R, td + kB1, kB1 * sizeof (float));
+    }
+
+    void stepStage1 (const FilterBank& b) noexcept
+    {
+        // Advance pose weights smoothly every 64 samples (1.33 ms @ 48k)
+        prevS1Weights = curWeights;
+        float sumW = 0.0f;
+        for (int m = 0; m < b.numPoses; ++m)
+        {
+            curWeights[(size_t) m] += weightStepAlpha * (targetWeights[(size_t) m] - curWeights[(size_t) m]);
+            if (curWeights[(size_t) m] < 1.0e-6f) curWeights[(size_t) m] = 0.0f;
+            sumW += curWeights[(size_t) m];
+        }
+        if (sumW > 1.0e-6f)
+        {
+            const float inv = 1.0f / sumW;
+            for (int m = 0; m < b.numPoses; ++m) curWeights[(size_t) m] *= inv;
+        }
+        else
+        {
+            curWeights[0] = 1.0f;
+        }
+
+        headCrossfading = (b.numPoses > 1 && weightL1Diff (curWeights, prevS1Weights, b.numPoses) > 1.0e-5f);
+        if (headCrossfading)
+        {
+            prevHeadRevL = curHeadRevL;
+            prevHeadRevR = curHeadRevR;
+            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+        }
+
+        // Overlap-save 128-pt FFT on [prevBlk1, curBlk1]
+        float in128[kN1];
+        std::memcpy (in128,       prevBlk1, kB1 * sizeof (float));
+        std::memcpy (in128 + kB1, curBlk1,  kB1 * sizeof (float));
+        std::memcpy (prevBlk1,    curBlk1,  kB1 * sizeof (float));
+
+        w1 = (w1 + 1) & (kRing1 - 1);
+        FastRealFft<kN1>::rfft (in128, x1Ring[(size_t) w1].data());
+
+        if (! headCrossfading)
+        {
+            evalStage1 (b, curWeights, outStage1L, outStage1R);
+        }
+        else
+        {
+            float oldL[kB1], oldR[kB1], newL[kB1], newR[kB1];
+            evalStage1 (b, prevS1Weights, oldL, oldR);
+            evalStage1 (b, curWeights,    newL, newR);
+            for (int r = 0; r < kB1; ++r)
+            {
+                const float mix = ((float) r + 0.5f) * (1.0f / (float) kB1);
+                outStage1L[r] = (1.0f - mix) * oldL[r] + mix * newL[r];
+                outStage1R[r] = (1.0f - mix) * oldR[r] + mix * newR[r];
+            }
+        }
+    }
+
+    void evalStage2 (const FilterBank& b, const WeightArr& w, float* dst512L, float* dst512R) noexcept
+    {
+        if (b.numP2 <= 0)
+        {
+            std::memset (dst512L, 0, kB2 * sizeof (float));
+            std::memset (dst512R, 0, kB2 * sizeof (float));
+            return;
+        }
+        auto* accL = s2->accL;
+        auto* accR = s2->accR;
+        for (int k = 0; k < kK2; ++k) { accL[k] = cf (0.0f, 0.0f); accR[k] = cf (0.0f, 0.0f); }
+        for (int q = 0; q < b.numP2; ++q)
+        {
+            const auto& X = x2Ring[(size_t) ((w2 - q) & (kRing2 - 1))];
+            if (b.numPoses == 1 || w[0] > 0.99999f)
+            {
+                const cf* hL = &b.h2L[(size_t) (q * kK2)];
+                const cf* hR = &b.h2R[(size_t) (q * kK2)];
+                for (int k = 0; k < kK2; ++k)
+                {
+                    accL[k] += X[(size_t) k] * hL[k];
+                    accR[k] += X[(size_t) k] * hR[k];
+                }
+            }
+            else
+            {
+                for (int m = 0; m < b.numPoses; ++m)
+                {
+                    const float wm = w[(size_t) m];
+                    if (wm <= 1.0e-7f) continue;
+                    const cf* hL = &b.h2L[(size_t) ((m * kMaxP2 + q) * kK2)];
+                    const cf* hR = &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)];
+                    for (int k = 0; k < kK2; ++k)
+                    {
+                        const cf xw = X[(size_t) k] * wm;
+                        accL[k] += xw * hL[k];
+                        accR[k] += xw * hR[k];
+                    }
+                }
+            }
+        }
+        FastRealFft<kN2>::irfft (accL, s2->td2);
+        std::memcpy (dst512L, s2->td2 + kB2, kB2 * sizeof (float));
+        FastRealFft<kN2>::irfft (accR, s2->td2);
+        std::memcpy (dst512R, s2->td2 + kB2, kB2 * sizeof (float));
+    }
+
+    void stepStage2 (const FilterBank& b) noexcept
+    {
+        std::memcpy (s2->in1024,       s2->prevBlk2, kB2 * sizeof (float));
+        std::memcpy (s2->in1024 + kB2, s2->curBlk2,  kB2 * sizeof (float));
+        std::memcpy (s2->prevBlk2,     s2->curBlk2,  kB2 * sizeof (float));
+
+        w2 = (w2 + 1) & (kRing2 - 1);
+        FastRealFft<kN2>::rfft (s2->in1024, x2Ring[(size_t) w2].data());
+
+        const bool xfade = (b.numPoses > 1 && weightL1Diff (curWeights, prevS2Weights, b.numPoses) > 1.0e-5f);
+        if (! xfade)
+        {
+            evalStage2 (b, curWeights, s2->outStage2L, s2->outStage2R);
+        }
+        else
+        {
+            evalStage2 (b, prevS2Weights, s2->oldL, s2->oldR);
+            evalStage2 (b, curWeights,    s2->newL, s2->newR);
+            for (int r = 0; r < kB2; ++r)
+            {
+                const float mix = ((float) r + 0.5f) * (1.0f / (float) kB2);
+                s2->outStage2L[r] = (1.0f - mix) * s2->oldL[r] + mix * s2->newL[r];
+                s2->outStage2R[r] = (1.0f - mix) * s2->oldR[r] + mix * s2->newR[r];
+            }
+        }
+        prevS2Weights = curWeights;
+    }
+
+    std::vector<FilterBank> banks;
+    std::atomic<int>  activeBank { 0 };
+    std::atomic<int>  audioReadingBank { 0 };
+    std::atomic<bool> bankChanged { false };
+
+    double sr = 48000.0;
+    float  weightStepAlpha = 0.05f;
+    bool   headCrossfading = false;
+
+    WeightArr curWeights {}, prevS1Weights {}, prevS2Weights {}, targetWeights {};
+    std::array<float, kB0> curHeadRevL {}, curHeadRevR {}, prevHeadRevL {}, prevHeadRevR {};
+
+    float xHist0[2 * kB0] = {};
+    int   pos0 = 0;
+
+    float prevBlk1[kB1] = {}, curBlk1[kB1] = {};
+    float outStage1L[kB1] = {}, outStage1R[kB1] = {};
+    std::vector<std::array<cf, kK1>> x1Ring;
+    int   pos1 = 0, w1 = 0;
+
+    std::vector<std::array<cf, kK2>> x2Ring;
+    std::unique_ptr<Stage2Scratch>   s2;
+    int   pos2 = 0, w2 = 0;
+};
+
+//------------------------------------------------------------------------------
+// Zero-Base-Latency Causal Sub-Sample Speaker Wavefront Pre-Compensator
+// Delays ONLY the closer speaker via 4-point 3rd-order Lagrange cubic interpolation so both speakers
+// arrive at the listener's moved head center at the exact same microsecond, with 0.00 ms extra base latency!
+class SpeakerWavefrontTracker
+{
+public:
+    static constexpr int kRingSize = 512;   // supports up to >450 samples (>2.3 ms = +-90 cm @ 192 kHz!)
+    static constexpr int kRingMask = kRingSize - 1;
+
+    SpeakerWavefrontTracker()
+        : ringL (kRingSize, 0.0f),
+          ringR (kRingSize, 0.0f)
+    {}
+
+    void prepare (double sampleRate) noexcept
+    {
+        sr = std::max (8000.0, sampleRate);
+        // 22 ms smooth per-sample delay glide + Doppler-free slew cap
+        alpha = 1.0f - std::exp (-1.0f / (0.022f * (float) sr));
+        maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
+        maxDelaySamples   = (float) (kRingSize - 8);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        std::fill (ringL.begin(), ringL.end(), 0.0f);
+        std::fill (ringR.begin(), ringR.end(), 0.0f);
+        writePos  = 0;
+        curDiffSmp = 0.0f;
+        tgtDiffSmp = 0.0f;
+        curGainL = 1.0f; curGainR = 1.0f;
+        tgtGainL = 1.0f; tgtGainR = 1.0f;
+    }
+
+    // Updates target wavefront delay & 1/r level balance from tracked head center (xCm: +right, zCm: +forward)
+    void setHeadOffset (bool active, float xCm, float zCm, double speakerDistCm = 200.0, double halfAngleDeg = 25.9) noexcept
+    {
+        if (! active)
+        {
+            tgtDiffSmp = 0.0f;
+            tgtGainL   = 1.0f;
+            tgtGainR   = 1.0f;
+            return;
+        }
+        constexpr double deg2rad = 3.14159265358979323846 / 180.0;
+        constexpr double cCmPerS = 34300.0;
+        const double spkX = speakerDistCm * std::sin (halfAngleDeg * deg2rad);
+        const double spkZ = speakerDistCm * std::cos (halfAngleDeg * deg2rad);
+        const double x = std::clamp ((double) xCm, -65.0, 65.0);
+        const double z = std::clamp ((double) zCm, -45.0, 45.0);
+
+        const double dL = std::hypot (spkX + x, std::max (35.0, spkZ - z));
+        const double dR = std::hypot (spkX - x, std::max (35.0, spkZ - z));
+        // Positive diffSec => Left speaker is farther (listener moved RIGHT) => delay closer Right speaker!
+        const double diffSec = (dL - dR) / cCmPerS;
+        tgtDiffSmp = std::clamp ((float) (diffSec * sr), -maxDelaySamples, maxDelaySamples);
+
+        const double dMean = 0.5 * (dL + dR);
+        float gL = std::clamp ((float) (dL / std::max (20.0, dMean)), 0.84f, 1.19f);
+        float gR = std::clamp ((float) (dR / std::max (20.0, dMean)), 0.84f, 1.19f);
+        const float pwrNorm = 1.0f / std::sqrt (0.5f * (gL * gL + gR * gR));
+        tgtGainL = gL * pwrNorm;
+        tgtGainR = gR * pwrNorm;
+    }
+
+    float getAppliedDelayDiffUs() const noexcept
+    {
+        return (float) ((double) curDiffSmp / sr * 1.0e6);
+    }
+
+    static float readLagrange3 (const float* ring, int wPos, float delaySamples) noexcept
+    {
+        if (delaySamples <= 1.0e-6f)
+            return ring[wPos & kRingMask];
+        // Center 4-point stencil [d0-1, d0, d0+1, d0+2] around delaySamples; fall back to [0, 1, 2, 3] for d < 1
+        int d0 = (int) std::floor (delaySamples);
+        float u = delaySamples - (float) d0;
+        int i0;
+        if (d0 >= 1)
+        {
+            i0 = d0 - 1;
+            u += 1.0f;   // u in [1.0, 2.0) -> optimal flat passband center interval of 3rd-order Lagrange!
+        }
+        else
+        {
+            i0 = 0;      // u in [0.0, 1.0) -> strictly causal [0, 1, 2, 3] taps!
+        }
+        const float y0 = ring[(wPos - i0)     & kRingMask];
+        const float y1 = ring[(wPos - i0 - 1) & kRingMask];
+        const float y2 = ring[(wPos - i0 - 2) & kRingMask];
+        const float y3 = ring[(wPos - i0 - 3) & kRingMask];
+
+        const float um0 = u;
+        const float um1 = u - 1.0f;
+        const float um2 = u - 2.0f;
+        const float um3 = u - 3.0f;
+
+        const float c0 = -um1 * um2 * um3 * (1.0f / 6.0f);
+        const float c1 =  um0 * um2 * um3 * 0.5f;
+        const float c2 = -um0 * um1 * um3 * 0.5f;
+        const float c3 =  um0 * um1 * um2 * (1.0f / 6.0f);
+        return c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3;
+    }
+
+    void processInPlace (float* L, float* R, int n) noexcept
+    {
+        float* rL = ringL.data();
+        float* rR = ringR.data();
+        // Fast bit-exact identity bypass when tracking is off and settled at 0
+        if (std::abs (tgtDiffSmp) <= 1.0e-6f && std::abs (curDiffSmp) <= 1.0e-6f
+            && std::abs (tgtGainL - 1.0f) <= 1.0e-6f && std::abs (curGainL - 1.0f) <= 1.0e-6f)
+        {
+            curDiffSmp = 0.0f;
+            curGainL = curGainR = 1.0f;
+            for (int i = 0; i < n; ++i)
+            {
+                writePos = (writePos + 1) & kRingMask;
+                rL[writePos] = L[i];
+                rR[writePos] = R[i];
+            }
+            return;
+        }
+
+        for (int i = 0; i < n; ++i)
+        {
+            writePos = (writePos + 1) & kRingMask;
+            rL[writePos] = L[i];
+            rR[writePos] = R[i];
+
+            const float step = std::clamp (alpha * (tgtDiffSmp - curDiffSmp), -maxDeltaPerSample, maxDeltaPerSample);
+            curDiffSmp += step;
+            curGainL   += alpha * (tgtGainL - curGainL);
+            curGainR   += alpha * (tgtGainR - curGainR);
+
+            const float dL = curDiffSmp < 0.0f ? -curDiffSmp : 0.0f;
+            const float dR = curDiffSmp > 0.0f ?  curDiffSmp : 0.0f;
+
+            L[i] = readLagrange3 (rL, writePos, dL) * curGainL;
+            R[i] = readLagrange3 (rR, writePos, dR) * curGainR;
+        }
+    }
+
+private:
+    double sr = 48000.0;
+    float  alpha = 0.001f;
+    float  maxDeltaPerSample = 0.0014f;
+    float  maxDelaySamples   = 500.0f;
+
+    std::vector<float> ringL;
+    std::vector<float> ringR;
+    int   writePos = 0;
+
+    float curDiffSmp = 0.0f, tgtDiffSmp = 0.0f;
+    float curGainL = 1.0f, curGainR = 1.0f;
+    float tgtGainL = 1.0f, tgtGainR = 1.0f;
+};
+
+} // namespace xtc::dyn

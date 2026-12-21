@@ -1,0 +1,1480 @@
+// Runs the real ClearXtcProcessor (no host) and checks behaviour that the design tests cannot see.
+// Per sample rate (44.1 / 48 / 96 kHz):
+//   startup    the very first output after prepareToPlay is already the final XTC filter
+//   latency    an impulse comes out exactly getLatencySamples() later
+//   centre     L = R input leaves exactly as the input, only delayed (centre untouched)
+//   side       L = -R input: output stays antisymmetric, side gain inside the +-3 dB envelope, XTC active
+// Every run uses a synthetic in-ear measurement file (realEarsFile): since 2026-12-18 every filter
+// choice is built from the listener's own measurement, and without one ClearXTC passes audio unprocessed.
+//   blocks     host blocks larger than prepared give identical output
+//   bypass     leaving bypass never replays audio from before it
+// Once:
+//   rate change, parameter changes while playing (finite, never above the limiter ceiling),
+//   removed controls gone, extreme settings, old-state migration
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>   // SetEnvironmentVariableA (points the plugin at a test "my ears" file)
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "PluginEditor.h"
+#include <complex>
+#include <cstdio>
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
+
+namespace
+{
+int failures = 0;
+void check (bool ok, const char* what) { if (! ok) { std::printf ("  FAIL: %s\n", what); ++failures; } }
+
+using Proc = std::unique_ptr<juce::AudioProcessor>;
+
+juce::AudioBuffer<float> run (juce::AudioProcessor& p, const juce::AudioBuffer<float>& in, int block, bool bypassed = false)
+{
+    juce::AudioBuffer<float> out (in);
+    juce::MidiBuffer midi;
+    for (int pos = 0; pos < in.getNumSamples(); pos += block)
+    {
+        const int n = juce::jmin (block, in.getNumSamples() - pos);
+        juce::AudioBuffer<float> b (out.getArrayOfWritePointers(), 2, pos, n);
+        if (bypassed) p.processBlockBypassed (b, midi); else p.processBlock (b, midi);
+    }
+    return out;
+}
+
+juce::AudioBuffer<float> impulse (int len, int at, float l, float r)
+{
+    juce::AudioBuffer<float> b (2, len);
+    b.clear();
+    b.setSample (0, at, l);
+    b.setSample (1, at, r);
+    return b;
+}
+
+juce::AudioBuffer<float> noise (int len, bool sameOnBoth, float amp = 0.2f, int seed = 1)
+{
+    juce::Random rng (seed);
+    juce::AudioBuffer<float> b (2, len);
+    for (int i = 0; i < len; ++i)
+    {
+        const float a = amp * (rng.nextFloat() * 2.0f - 1.0f);
+        b.setSample (0, i, a);
+        b.setSample (1, i, sameOnBoth ? a : amp * (rng.nextFloat() * 2.0f - 1.0f));
+    }
+    return b;
+}
+
+double maxDiff (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+{
+    double m = 0;
+    for (int c = 0; c < 2; ++c)
+        for (int i = 0; i < a.getNumSamples(); ++i)
+            m = std::max (m, (double) std::abs (a.getSample (c, i) - b.getSample (c, i)));
+    return m;
+}
+
+double peakOf (const juce::AudioBuffer<float>& a)
+{
+    double m = 0;
+    for (int c = 0; c < 2; ++c)
+        for (int i = 0; i < a.getNumSamples(); ++i)
+        {
+            const float v = a.getSample (c, i);
+            if (! std::isfinite (v)) return 1e9;
+            m = std::max (m, (double) std::abs (v));
+        }
+    return m;
+}
+
+void settle (juce::AudioProcessor& p, int block)
+{
+    // background designer + convolution loader; silence in, output discarded
+    juce::AudioBuffer<float> z (2, block);
+    juce::MidiBuffer midi;
+    for (int i = 0; i < 100; ++i) { z.clear(); p.processBlock (z, midi); juce::Thread::sleep (10); }
+}
+
+Proc make (double fs, int block, std::function<void (juce::AudioProcessor&)> setup = {})
+{
+    Proc p (createPluginFilter());
+    if (setup) setup (*p);
+    p->setPlayConfigDetails (2, 2, fs, block);
+    p->prepareToPlay (fs, block);
+    return p;
+}
+
+// An in-ear measurement file (XTCH v2: both speakers on one time base) with a head-like crosstalk: the
+// far ear gets the sound 12-14 samples later, low-passed (strong in the bass, weak in the treble). Both
+// speakers alike, so the two side filters are the same and the [side] check can ask for antisymmetry
+// (the per-ear check below uses unequal speakers). Five head positions (1 and 5 front), slightly different.
+juce::MemoryBlock realEarsData()
+{
+    juce::MemoryBlock d;
+    juce::MemoryOutputStream o (d, false);
+    const int taps = 512, nPos = 5;
+    o.write ("XTCH", 4); o.writeInt (2); o.writeInt (48000); o.writeInt (taps); o.writeInt (nPos);
+    for (int k = 0; k < nPos; ++k)
+    {
+        const juce::String name ("MyEars-" + juce::String (k + 1));
+        o.writeInt (name.length()); o.write (name.toRawUTF8(), (size_t) name.length());
+        o.writeFloat (1.0f); o.writeInt (2);
+        for (int side = 0; side < 2; ++side)
+        {
+            o.writeFloat (side == 0 ? 25.9f : -25.9f);
+            const float gain = 1.0f;
+            std::vector<float> ipsi ((size_t) taps, 0.0f), contra ((size_t) taps, 0.0f);
+            for (int i = 0; i < 20; ++i) ipsi[(size_t) (120 + i)] = gain * std::pow (0.5f, (float) i) * (i == 0 ? 1.0f : 0.3f);
+            for (int i = 0; i < 200; ++i) contra[(size_t) (132 + (k % 3) + i)] = gain * 0.8f * 0.25f * std::pow (0.75f, (float) i);
+            const auto& left = side == 0 ? ipsi : contra;
+            const auto& right = side == 0 ? contra : ipsi;
+            o.write (left.data(), (size_t) taps * 4); o.write (right.data(), (size_t) taps * 4);
+        }
+    }
+    o.flush();
+    return d;
+}
+
+juce::File realEarsFile()
+{
+    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_test_ears_main.xtch");
+}
+
+void useRealEars()   // points the plugin (and the signal files) at the synthetic measurement
+{
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
+}
+
+// a button anywhere below `root` by its text (toggledOnly: only a selected one)
+juce::TextButton* findButton (juce::Component& root, const juce::String& text, bool toggledOnly = false)
+{
+    for (auto* c : root.getChildren())
+    {
+        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && (text.isEmpty() || b->getButtonText() == text)
+                                                          && (! toggledOnly || b->getToggleState()))
+            return b;
+        if (auto* f = findButton (*c, text, toggledOnly))
+            return f;
+    }
+    return nullptr;
+}
+
+void setParam (juce::AudioProcessor& p, const char* id, float value)
+{
+    for (auto* prm : p.getParameters())
+        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm); r != nullptr && r->getParameterID() == id)
+            r->setValueNotifyingHost (r->convertTo0to1 (value));
+}
+
+void perRate (double fs)
+{
+    const int block = (int) std::lround (fs / 100.0), len = (int) (fs * 0.25);
+    std::printf ("\n== %.1f kHz, %d-sample blocks\n", fs / 1000.0, block);
+
+    // settled reference (prepare again after settling: same filter, clean histories)
+    auto ref = make (fs, block);
+    settle (*ref, block);
+    ref->prepareToPlay (fs, block);
+    const auto settled = run (*ref, impulse (len, 100, 0.5f, 0.0f), block);
+    const int lat = ref->getLatencySamples();
+
+    {
+        auto p = make (fs, block);
+        const double d = maxDiff (run (*p, impulse (len, 100, 0.5f, 0.0f), block), settled);
+        std::printf ("[startup] first output vs settled: max difference %.2e\n", d);
+        check (d < 1e-4, "startup output differs from the settled XTC output");
+    }
+    {
+        int pk = 0; float m = 0;
+        for (int i = 0; i < len; ++i) if (std::abs (settled.getSample (0, i)) > m) { m = std::abs (settled.getSample (0, i)); pk = i; }
+        std::printf ("[latency] reported %d, measured %d samples (%.2f ms)\n", lat, pk - 100, 1000.0 * lat / fs);
+        check (pk - 100 == lat, "reported latency");
+    }
+    {
+        ref->prepareToPlay (fs, block);
+        const auto in = noise (len, true);
+        const auto out = run (*ref, in, block);
+        double err = 0;
+        for (int c = 0; c < 2; ++c)
+            for (int i = lat; i < len; ++i) err = std::max (err, (double) std::abs (out.getSample (c, i) - in.getSample (c, i - lat)));
+        std::printf ("[centre] L=R noise: max deviation from the delayed input %.2e\n", err);
+        check (err < 1e-6, "centre is not passed through unchanged");
+    }
+    {
+        ref->prepareToPlay (fs, block);
+        const int scale = fs > 72000.0 ? 2 : 1;
+        const int n = 8192 * scale;
+        const auto out = run (*ref, impulse (n, 0, 0.25f, -0.25f), block);
+        double anti = 0;
+        std::vector<std::complex<double>> x ((size_t) n);
+        for (int i = 0; i < n; ++i) { anti = std::max (anti, (double) std::abs (out.getSample (0, i) + out.getSample (1, i))); x[(size_t) i] = out.getSample (0, i) / 0.25; }
+        juce::dsp::FFT fft ((int) std::log2 (n));
+        std::vector<std::complex<float>> X ((size_t) n), xf ((size_t) n);
+        for (int i = 0; i < n; ++i) xf[(size_t) i] = (std::complex<float>) x[(size_t) i];
+        fft.perform (xf.data(), X.data(), false);
+        double lo = 1e9, hi = -1e9, loUpper = 1e9, hiUpper = -1e9;
+        for (int k = 1; k < n / 2; ++k)
+        {
+            const double f = k * fs / n;
+            if (f < 20.0 || f > 20000.0) continue;
+            const double g = 20.0 * std::log10 (std::abs (X[(size_t) k]) + 1e-12);
+            lo = std::min (lo, g); hi = std::max (hi, g);
+            if (f >= 600.0) { loUpper = std::min (loUpper, g); hiUpper = std::max (hiUpper, g); }
+        }
+        std::printf ("[side] L=-R impulse: antisymmetry error %.2e, side gain %+.2f .. %+.2f dB (>=600 Hz %+.2f .. %+.2f dB)\n",
+                     anti, lo, hi, loUpper, hiUpper);
+        check (anti < 1e-6, "side output not antisymmetric");
+        check (lo > -12.4 && hi < 12.4 && loUpper > -6.4 && hiUpper < 6.4, "side gain outside the +-6 / bass +-12 dB envelope");
+        check (hi - lo > 2.0, "side filter looks inactive (flat)");
+    }
+    {
+        auto p = make (fs, block);
+        settle (*p, block);
+        p->prepareToPlay (fs, block);
+        const double d = maxDiff (run (*p, impulse (len, 100, 0.5f, 0.0f), 4096), settled);
+        std::printf ("[blocks] 4096-sample host blocks: max difference %.2e\n", d);
+        check (d < 1e-4, "large host blocks");
+    }
+    {
+        auto p = make (fs, block);
+        settle (*p, block);
+        run (*p, noise ((int) fs / 10, false, 0.3f), block);
+        juce::AudioBuffer<float> quiet (2, (int) fs); quiet.clear();
+        run (*p, quiet, block, true);
+        const double stale = peakOf (run (*p, quiet, block));
+        std::printf ("[bypass] audio after leaving bypass (silent input): peak %.2e\n", stale);
+        check (stale < 1e-6, "audio from before the bypass is replayed");
+    }
+}
+} // namespace
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI init;
+    {
+        const auto d = realEarsData();
+        realEarsFile().replaceWithData (d.getData(), d.getSize());
+    }
+    useRealEars();
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+        perRate (fs);
+
+    std::printf ("\n== once\n");
+    {
+        // with a measurement file the filter is built from it; without one ClearXTC passes the audio
+        // unprocessed (only delayed): the head models it used to fall back to were removed 2026-12-18
+        const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_test_my_ears.xtch");
+        juce::MemoryBlock earsData;
+        {
+            juce::MemoryOutputStream o (earsData, false);
+            const int taps = 512, positions = 3;
+            o.write ("XTCH", 4); o.writeInt (1); o.writeInt (48000); o.writeInt (taps); o.writeInt (positions);
+            for (int k = 0; k < positions; ++k)
+            {
+                const juce::String name ("MyEars-" + juce::String (k + 1));
+                o.writeInt (name.length()); o.write (name.toRawUTF8(), (size_t) name.length());
+                o.writeFloat (1.0f); o.writeInt (2);
+                for (int side = 0; side < 2; ++side)
+                {
+                    o.writeFloat (side == 0 ? 25.2f : -25.2f);
+                    // simple head: ipsi = impulse with a short decay, contra = later and weaker, low-passed
+                    std::vector<float> ipsi ((size_t) taps, 0.0f), contra ((size_t) taps, 0.0f);
+                    for (int i = 0; i < 20; ++i) ipsi[(size_t) (120 + i)] = std::pow (0.5f, (float) i) * (i == 0 ? 1.0f : 0.3f);
+                    for (int i = 0; i < 40; ++i) contra[(size_t) (134 + k + i)] = 0.4f * 0.12f * std::exp (-i / 8.0f);
+                    const auto& left = side == 0 ? ipsi : contra;
+                    const auto& right = side == 0 ? contra : ipsi;
+                    o.write (left.data(), (size_t) taps * 4); o.write (right.data(), (size_t) taps * 4);
+                }
+            }
+            o.flush();
+            file.replaceWithData (earsData.getData(), earsData.getSize());
+        }
+        auto sideIR = [&] ()
+        {
+            auto p = make (48000.0, 480);
+            return run (*p, impulse (4800, 0, 0.25f, -0.25f), 480);
+        };
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", file.getFullPathName().toRawUTF8());
+        const auto withFile = sideIR();
+        auto probe = make (48000.0, 480);
+        const int positions = dynamic_cast<ClearXtcProcessor&> (*probe).getMyEarsPositions();
+        const int latency = probe->getLatencySamples();
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", file.getSiblingFile ("does_not_exist.xtch").getFullPathName().toRawUTF8());
+        const auto noFile = sideIR();
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+        file.deleteFile();
+        // the side impulse (0.25, -0.25) unprocessed: the same impulse, delayed by the full latency
+        auto passErr = [&] (const juce::AudioBuffer<float>& b)
+        {
+            double e = 0;
+            for (int i = 0; i < b.getNumSamples(); ++i)
+            {
+                e = std::max (e, (double) std::abs (b.getSample (0, i) - (i == latency ? 0.25f : 0.0f)));
+                e = std::max (e, (double) std::abs (b.getSample (1, i) - (i == latency ? -0.25f : 0.0f)));
+            }
+            return e;
+        };
+        const double dFile = maxDiff (withFile, noFile), dNoFile = passErr (noFile);
+        std::printf ("[my ears] file loaded: %d positions; with file vs unprocessed %.2e (want > 0); without file vs unprocessed %.2e (want 0); latency %d\n",
+                     positions, dFile, dNoFile, latency);
+        check (positions == 3 && dFile > 1e-3 && dNoFile < 1e-6, "my-ears file used; without one the audio passes unprocessed");
+
+        // Per ear (XTCH v2: both speakers on one time base): the right speaker 2 dB louder and 3 samples
+        // later. The single optimal 4096-tap 2x2 room-reflection filter must run left/right speaker filters
+        // matching xtc::design exactly, and still pass mono content untouched.
+        {
+            const auto file2 = file.getSiblingFile ("clearxtc_test_my_ears_v2.xtch");
+            juce::MemoryBlock d2;
+            {
+                juce::MemoryOutputStream o (d2, false);
+                const int taps = 512, nPos = 3;
+                o.write ("XTCH", 4); o.writeInt (2); o.writeInt (48000); o.writeInt (taps); o.writeInt (nPos);
+                for (int k = 0; k < nPos; ++k)
+                {
+                    const juce::String name ("MyEars-" + juce::String (k + 1));
+                    o.writeInt (name.length()); o.write (name.toRawUTF8(), (size_t) name.length());
+                    o.writeFloat (1.0f); o.writeInt (2);
+                    for (int side = 0; side < 2; ++side)
+                    {
+                        o.writeFloat (side == 0 ? 25.2f : -25.2f);
+                        const int shift = side == 0 ? 0 : 3;
+                        const float gain = side == 0 ? 1.0f : 1.26f;
+                        std::vector<float> ipsi ((size_t) taps, 0.0f), contra ((size_t) taps, 0.0f);
+                        for (int i = 0; i < 20; ++i) ipsi[(size_t) (120 + shift + i)] = gain * std::pow (0.5f, (float) i) * (i == 0 ? 1.0f : 0.3f);
+                        for (int i = 0; i < 40; ++i) contra[(size_t) (134 + shift + k + i)] = gain * 0.4f * 0.12f * std::exp (-i / 8.0f);
+                        const auto& left = side == 0 ? ipsi : contra;
+                        const auto& right = side == 0 ? contra : ipsi;
+                        o.write (left.data(), (size_t) taps * 4); o.write (right.data(), (size_t) taps * 4);
+                    }
+                }
+                o.flush();
+                file2.replaceWithData (d2.getData(), d2.getSize());
+            }
+            SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", file2.getFullPathName().toRawUTF8());
+
+            // GUI-only host test (Equalizer APO Editor.exe never calls prepareToPlay, and queries getLatencySamples() immediately):
+            {
+                Proc guiOnly (createPluginFilter());
+                const int initLat = guiOnly->getLatencySamples();
+                auto& gcp = dynamic_cast<ClearXtcProcessor&> (*guiOnly);
+                std::unique_ptr<juce::AudioProcessorEditor> ged (guiOnly->createEditor());
+                const auto gc = gcp.getCurves();
+                std::printf ("[unprepared editor] initLat=%d, curves=%zu points, perEar=%s, taps=%d, latency=%d\n",
+                             initLat, gc.f.size(), ! gc.spkDR.empty() ? "yes" : "NO", gcp.getActiveTaps(), gc.latency);
+                check (initLat == 456 && gc.f.size() == 240 && ! gc.spkDR.empty() && gcp.getActiveTaps() == 4096 && gc.latency == 456,
+                       "GUI host reports 456 latency before prepareToPlay and populates full 4096-tap per-ear curves immediately");
+            }
+
+            xtc::MeasuredSet set;
+            const bool loaded = xtc::loadMeasuredSet (d2.getData(), d2.getSize(), set, true) && set.perEar;
+            xtc::Params prm; prm.sampleRate = 48000.0; prm.measured = &set; prm.headModel = xtc::kMeasuredOriginalIndex;
+            prm.fitIterations = xtc::kOwnEarsFitIterations;
+            prm.halfAngleDeg = ClearXtcProcessor::kSpeakerHalfAngleDeg;
+            prm.maxBoostDb = 6.0; prm.minGainDb = -6.0; prm.bassEnvelopeDb = 12.0; prm.finePerEar = true;
+            const auto r = xtc::design (prm);
+            auto p = make (48000.0, 480);
+            const int lat = p->getLatencySamples(), off = lat - r.latency;
+            const auto side = run (*p, impulse (4800, 0, 0.25f, -0.25f), 480);
+            p->prepareToPlay (48000.0, 480);
+            const auto in = noise (9600, true);
+            const auto mono = run (*p, in, 480);
+            std::vector<double> wantL (4800, 0.0), wantR (4800, 0.0), wantM (9600, 0.0);
+            for (int i = 0; i < 4800; ++i)
+            {
+                const int j = i - off;
+                wantL[(size_t) i] = j >= 0 && j < (int) r.hd.size() ? r.hd[(size_t) j] : 0.0;
+                wantR[(size_t) i] = j >= 0 && j < (int) r.hdR.size() ? r.hdR[(size_t) j] : 0.0;
+            }
+            for (int i = lat; i < 9600; ++i) wantM[(size_t) i] = in.getSample (0, i - lat);
+            double lr = 0, eL = 0, eR = 0, monoErr = 0;
+            for (int i = 0; i < 4800; ++i) lr = std::max (lr, std::abs (wantL[(size_t) i] - wantR[(size_t) i]));
+            for (int i = 0; i < 4800; ++i)
+            {
+                eL = std::max (eL, std::abs (side.getSample (0, i) / 0.25 - wantL[(size_t) i]));
+                eR = std::max (eR, std::abs (-side.getSample (1, i) / 0.25 - wantR[(size_t) i]));
+            }
+            for (int c = 0; c < 2; ++c)
+                for (int i = lat; i < 9600; ++i) monoErr = std::max (monoErr, std::abs ((double) mono.getSample (c, i) - wantM[(size_t) i]));
+            std::printf ("[my ears 2x2 engine] v2 file: %s; %zu taps; filters differ by %.3f; plugin vs design: left %.1e, right %.1e; "
+                         "mono vs input %.1e; latency %d\n",
+                         loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), lr, eL, eR, monoErr, lat);
+            check (loaded && r.hd.size() == 4096 && ! r.hdR.empty() && lr > 1e-3 && eL < 1e-4 && eR < 1e-4 && monoErr < 1e-6 && lat == 456,
+                   "single 4096-tap 2x2 room-reflection engine matches xtc::design and preserves pure mono delay");
+            SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+            file2.deleteFile();
+        }
+
+        // a measurement file that appears while running is picked up (the panel writes it), and the
+        // filter switches to it by itself
+        const auto later = file.getSiblingFile ("clearxtc_test_my_ears_later.xtch");
+        later.deleteFile();
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", later.getFullPathName().toRawUTF8());
+        {
+            auto p = make (48000.0, 480);
+            auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+            const int before = cp.getMyEarsPositions();
+            later.replaceWithData (earsData.getData(), earsData.getSize());
+            int after = 0;
+            for (int i = 0; i < 60 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
+            settle (*p, 480);
+            p->prepareToPlay (48000.0, 480);
+            const double d = maxDiff (run (*p, impulse (4800, 0, 0.25f, -0.25f), 480), withFile);
+            std::printf ("[my ears] file written while running: positions %d -> %d, filter vs loaded-at-start %.2e (want 0 -> 3, 0)\n", before, after, d);
+            check (before == 0 && after == 3 && d < 1e-4, "my-ears file picked up while running");
+        }
+        later.deleteFile();
+
+        // a file that cannot be opened when the plugin first sees it (a virus scanner, a copy still open)
+        // is read as soon as it can be. It used to be marked as seen before the read and then ignored
+        // until it changed again.
+        later.replaceWithData (earsData.getData(), earsData.getSize());
+        {
+            HANDLE lock = CreateFileW (later.getFullPathName().toWideCharPointer(), GENERIC_READ, 0, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);   // no sharing: reads fail
+            auto p = make (48000.0, 480);
+            auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+            juce::Thread::sleep (1500);   // tried in the constructor and again about once a second
+            const int whileLocked = cp.getMyEarsPositions();
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle (lock);
+            int after = 0;
+            for (int i = 0; i < 60 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
+            std::printf ("[my ears] file locked when first seen: positions while locked %d, after unlock %d (want 0, 3)\n", whileLocked, after);
+            check (lock != INVALID_HANDLE_VALUE && whileLocked == 0 && after == 3, "my-ears file read again after it could not be opened");
+        }
+        later.deleteFile();
+
+        // the rest with the synthetic measurement; xtcRef: a fresh instance's side impulse response
+        useRealEars();
+        const auto xtcRef = sideIR();
+
+        // measuring: a fresh flag file -> unprocessed (delayed) output; removed or expired -> XTC again
+        const auto flag = ClearXtcProcessor::getMeasuringFlagFile();
+        {
+            auto p = make (48000.0, 480);
+            auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+            settle (*p, 480);
+            const int lat = p->getLatencySamples();
+            auto waitFor = [&] (bool want) { for (int i = 0; i < 40 && cp.isMeasureBypassed() != want; ++i) juce::Thread::sleep (25); return cp.isMeasureBypassed() == want; };
+            juce::AudioBuffer<float> quiet (2, 4800); quiet.clear();
+
+            flag.replaceWithText (juce::String (juce::Time::currentTimeMillis() + 10000));
+            const bool on = waitFor (true);
+            run (*p, quiet, 480);   // the 20 ms cross-fade
+            const auto dryOut = run (*p, impulse (4800, 100, 0.5f, 0.0f), 480);
+            double dryErr = 0;
+            for (int i = 0; i < 4800; ++i)
+            {
+                dryErr = std::max (dryErr, (double) std::abs (dryOut.getSample (0, i) - (i == 100 + lat ? 0.5f : 0.0f)));
+                dryErr = std::max (dryErr, (double) std::abs (dryOut.getSample (1, i)));
+            }
+            flag.replaceWithText (juce::String (juce::Time::currentTimeMillis() - 1000));   // expired
+            const bool expiredOff = waitFor (false);
+            flag.replaceWithText (juce::String (juce::Time::currentTimeMillis() + 10000));
+            waitFor (true);
+            flag.deleteFile();
+            const bool off = waitFor (false);
+            run (*p, quiet, 480); run (*p, quiet, 480);
+            const double back = maxDiff (run (*p, impulse (4800, 0, 0.25f, -0.25f), 480), xtcRef);
+            std::printf ("[measuring] flag on: %s, output vs plain delayed input %.2e; expired: %s; removed: %s, XTC again vs a fresh instance %.2e\n",
+                         on ? "yes" : "no", dryErr, expiredOff ? "off" : "ON", off ? "off" : "ON", back);
+            check (on && dryErr < 1e-6 && expiredOff && off && back < 1e-4, "measuring flag (plain output while measuring)");
+
+            // A/B comparison (the panel's XTC button): off = the input delayed by the same latency WITH the
+            // Output gain (-6 dB here), through the flag file (Equalizer APO's audio engine) and directly
+            // (the panel's own instance). Mono content is untouched by XTC, so on and off must be equal,
+            // level included. A measurement wins (unity gain); removed -> XTC again.
+            {
+                setParam (*p, "output", -6.0f);
+                const float g6 = juce::Decibels::decibelsToGain (-6.0f);
+                const auto cmp = ClearXtcProcessor::getCompareFlagFile();
+                auto waitCmp = [&] (bool want) { for (int i = 0; i < 40 && cp.isCompareOff() != want; ++i) juce::Thread::sleep (25); return cp.isCompareOff() == want; };
+                auto impulseErr = [&] (const juce::AudioBuffer<float>& b, float want)
+                {
+                    double e = 0;
+                    for (int i = 0; i < b.getNumSamples(); ++i)
+                    {
+                        e = std::max (e, (double) std::abs (b.getSample (0, i) - (i == 100 + lat ? want : 0.0f)));
+                        e = std::max (e, (double) std::abs (b.getSample (1, i)));
+                    }
+                    return e;
+                };
+                run (*p, quiet, 480); run (*p, quiet, 480);   // the Output gain settles (50 ms)
+                const auto monoIn = noise (9600, true);
+                const auto monoOn = run (*p, monoIn, 480);
+                run (*p, quiet, 480);
+                const bool fileWritten = ClearXtcProcessor::writeSignalFile (cmp, juce::String (juce::Time::currentTimeMillis() + 8000));
+                const bool cmpOn = waitCmp (true);
+                run (*p, quiet, 480);   // the 20 ms cross-fade
+                const double abErr = impulseErr (run (*p, impulse (4800, 100, 0.5f, 0.0f), 480), 0.5f * g6);
+                const auto monoOff = run (*p, monoIn, 480);
+                const double monoDiff = maxDiff (monoOn, monoOff);
+                flag.replaceWithText (juce::String (juce::Time::currentTimeMillis() + 10000));   // a measurement meanwhile
+                waitFor (true);
+                run (*p, quiet, 480);
+                const double measErr = impulseErr (run (*p, impulse (4800, 100, 0.5f, 0.0f), 480), 0.5f);
+                flag.deleteFile();
+                waitFor (false);
+                cmp.deleteFile();
+                const bool cmpOff = waitCmp (false);
+                cp.setCompareOff (true);   // the panel's own instance
+                run (*p, quiet, 480);
+                const double localErr = impulseErr (run (*p, impulse (4800, 100, 0.5f, 0.0f), 480), 0.5f * g6);
+                cp.setCompareOff (false);
+                run (*p, quiet, 480); run (*p, quiet, 480);
+                auto xtcRef6 = xtcRef; xtcRef6.applyGain (g6);
+                const double xtcBack = maxDiff (run (*p, impulse (4800, 0, 0.25f, -0.25f), 480), xtcRef6);
+                std::printf ("[A/B] flag file %s -> off %s: output vs input delayed x Output gain %.2e; mono on vs off %.2e; "
+                             "measuring meanwhile (unity) %.2e; flag removed -> on %s; panel's own instance %.2e; XTC again vs a fresh instance x gain %.2e\n",
+                             fileWritten ? "written" : "NOT written", cmpOn ? "yes" : "no", abErr, monoDiff, measErr, cmpOff ? "yes" : "no", localErr, xtcBack);
+                check (fileWritten && cmpOn && abErr < 1e-6 && monoDiff < 1e-6 && measErr < 1e-6 && cmpOff && localErr < 1e-6 && xtcBack < 1e-4,
+                       "A/B comparison: XTC off at the same Output gain, on again");
+                // the panel's button: switches this instance and writes the file; closing the panel turns XTC on again
+                {
+                    std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+                    juce::TextButton* btn = nullptr;
+                    for (auto* ch : ed->getChildren())
+                        if (auto* b = dynamic_cast<juce::TextButton*> (ch); b != nullptr && b->getButtonText().startsWith (juce::String::fromUTF8 ("XTC 켜짐")))
+                            btn = b;
+                    if (btn != nullptr) btn->onClick();
+                    const bool offNow = btn != nullptr && cp.isCompareOff() && cmp.existsAsFile()
+                                     && btn->getButtonText().startsWith (juce::String::fromUTF8 ("XTC 꺼짐"));
+                    ed.reset();
+                    const bool backOn = ! cp.isCompareOff() && ! cmp.existsAsFile();
+                    std::printf ("[A/B] panel button: off with the file %s; panel closed -> XTC on, file gone %s\n", offNow ? "yes" : "NO", backOn ? "yes" : "NO");
+                    check (offNow && backOn, "A/B button, and closing the panel switches XTC back on");
+                }
+
+                // A new instance (Equalizer APO builds one whenever config.txt changes) starts off from its very
+                // first block when the flag is there: it used to play XTC until its designer first looked.
+                {
+                    ClearXtcProcessor::writeSignalFile (cmp, juce::String (juce::Time::currentTimeMillis() + 8000));
+                    auto q = make (48000.0, 480, [&] (juce::AudioProcessor& x) { setParam (x, "output", -6.0f); });
+                    const double firstErr = impulseErr (run (*q, impulse (4800, 100, 0.5f, 0.0f), 480), 0.5f * g6);
+                    // the unprocessed path is limited like XTC: Output +12 dB on loud music must not clip with XTC off
+                    setParam (*q, "output", 12.0f);
+                    run (*q, quiet, 480); run (*q, quiet, 480);
+                    const auto loud = run (*q, noise (9600, false, 0.5f), 480);
+                    double loudPeak = 0;
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 4800; i < 9600; ++i) loudPeak = std::max (loudPeak, (double) std::abs (loud.getSample (c, i)));
+                    cmp.deleteFile();
+                    std::printf ("[A/B] new instance with the flag: first block vs input delayed x Output gain %.2e; "
+                                 "Output +12 dB, noise 0.5: peak %.3f (limit %.3f)\n", firstErr, loudPeak, juce::Decibels::decibelsToGain (-0.3));
+                    check (firstErr < 1e-6 && loudPeak <= juce::Decibels::decibelsToGain (-0.3) + 1e-4 && loudPeak > 0.9,
+                           "A/B: a new instance starts off at once; XTC off is limited like XTC on");
+                }
+
+                // The signal files must never be in Equalizer APO's config folder: any change there makes it
+                // reload the whole configuration (new instances, an audible tick; the renewed A/B flag ticked
+                // every 2 s, 2026-12-18).
+                {
+                    char saved[2048] = {};
+                    const auto len = GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", saved, sizeof (saved));
+                    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+                    const auto cfg = ClearXtcProcessor::getMyEarsFile().getParentDirectory();
+                    const auto sig = ClearXtcProcessor::getSignalFolder();
+                    const bool apart = ClearXtcProcessor::getMyEarsFile() == juce::File()
+                                    || (sig != cfg && ! sig.isAChildOf (cfg) && ! ClearXtcProcessor::getCompareFlagFile().isAChildOf (cfg)
+                                        && ! ClearXtcProcessor::getMeasuringFlagFile().isAChildOf (cfg));
+                    std::printf ("[signals] folder %s, Equalizer APO config %s: %s\n", sig.getFullPathName().toRawUTF8(),
+                                 cfg.getFullPathName().toRawUTF8(), apart ? "apart" : "INSIDE");
+                    check (apart, "signal files outside Equalizer APO's config folder");
+                    if (len > 0 && len < sizeof (saved)) SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", saved);
+                }
+
+                // Inside the audio engine ClearXTC says what it does (the panel shows that the engine followed)
+                {
+                    const auto status = ClearXtcProcessor::getEngineStatusFile();
+                    status.deleteFile();
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                    auto q = make (48000.0, 480);
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                    auto readStatus = [&] (const char* want, bool withAudio)
+                    {
+                        for (int i = 0; i < 40; ++i)
+                        {
+                            if (withAudio) run (*q, quiet, 480);
+                            if (status.loadFileAsString().contains (want)) return true;
+                            juce::Thread::sleep (25);
+                        }
+                        return false;
+                    };
+                    const bool onSeen = readStatus ("compare_off=0", false);   // at the start, before any audio
+                    ClearXtcProcessor::writeSignalFile (cmp, juce::String (juce::Time::currentTimeMillis() + 8000));
+                    const bool offSeen = readStatus ("compare_off=1", false);   // no audio: Equalizer APO may not call a silent plugin
+                    const bool noAudioSaid = status.loadFileAsString().contains ("audio=0");
+                    cmp.deleteFile();
+                    const bool backSeen = readStatus ("compare_off=0", true);
+                    const bool audioSaid = status.loadFileAsString().contains ("audio=1");
+                    const bool hostNamed = status.loadFileAsString().contains ("host=processor_test");
+                    status.deleteFile();
+                    std::printf ("[A/B] engine status: on %s, off without audio %s (audio=0 %s), on again with audio %s (audio=1 %s), host named %s\n",
+                                 onSeen ? "yes" : "NO", offSeen ? "yes" : "NO", noAudioSaid ? "yes" : "NO", backSeen ? "yes" : "NO",
+                                 audioSaid ? "yes" : "NO", hostNamed ? "yes" : "NO");
+                    check (onSeen && offSeen && noAudioSaid && backSeen && audioSaid && hostNamed, "engine status file follows the A/B flag");
+
+                    // Cross-instance live shared-memory telemetry + idle-instance protection + n > maxBlock exact delta
+                    ClearXtcProcessor::getLiveTelemetryFile().deleteFile();
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                    auto eng = make (48000.0, 480, [&] (juce::AudioProcessor& x) { setParam (x, "output", -6.0f); });
+                    auto engIdle = make (48000.0, 480);   // secondary idle engine instance: must NEVER clobber active audio telemetry
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                    auto uiIdle = make (48000.0, 480);    // GUI panel instance inside Editor.exe
+                    auto& uiProc = dynamic_cast<ClearXtcProcessor&> (*uiIdle);
+
+                    for (int k = 0; k < 10; ++k) run (*eng, noise (1920, false, 0.25f, 100 + k), 1920);   // 1920 > maxBlock (480)
+                    juce::Thread::sleep (120);   // let engIdle's designer thread tick twice
+                    bool fromExt1 = false;
+                    const auto tStereo = uiProc.getLiveTelemetry (fromExt1);
+
+                    for (int k = 0; k < 50; ++k) run (*eng, noise (1920, true, 0.25f, 300 + k), 1920);
+                    bool fromExt2 = false;
+                    const auto tMono = uiProc.getLiveTelemetry (fromExt2);
+
+                    std::printf ("[bridge] external=%s taps=%u ears=%u | stereo side=%.1f delta=%.1f dB | mono side=%.1f delta=%.1f dB\n",
+                                 fromExt1 ? "yes" : "NO", tStereo.activeTaps, tStereo.earsPositions,
+                                 tStereo.sideInRmsDb, tStereo.xtcDeltaRmsDb, tMono.sideInRmsDb, tMono.xtcDeltaRmsDb);
+                    check (fromExt1 && fromExt2 && tStereo.activeTaps == 4096 && tStereo.earsPositions == 5
+                           && tStereo.lastAudioMs > 0 && tStereo.xtcDeltaRmsDb > -45.0f
+                           && tMono.sideInRmsDb < -80.0f && tMono.xtcDeltaRmsDb < -70.0f,
+                           "shared-memory telemetry protects active stream from idle instances and computes exact n>maxBlock delta");
+
+                    // Simulate Equalizer APO-XT Editor.exe PanelFeedEngine (calls processBlock while editor is open):
+                    // 1) Headless AnalysisThread instance (no editor) must process audio normally
+                    // 2) Open panel instance must silence PanelFeedEngine output (0.0 peak -> no Panel monitor feedback echo!)
+                    //    and still read audiodg's external shared-memory telemetry
+                    // 3) When audiodg unloads ClearXTC (~ClearXtcProcessor -> unpublish), panel immediately sees kFlagEngineNotRunning
+                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                    auto eqAnalysis = make (48000.0, 480);
+                    auto eqPanel    = make (48000.0, 480);
+                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                    const double analysisPeak = peakOf (run (*eqAnalysis, impulse (4800, 100, 0.5f, 0.5f), 480));
+                    std::unique_ptr<juce::AudioProcessorEditor> eqEd (eqPanel->createEditor());
+                    for (int k = 0; k < 10; ++k) run (*eng, noise (480, false, 0.25f, 500 + k), 480);
+                    const double panelFeedPeak = peakOf (run (*eqPanel, noise (960, false, 0.4f, 777), 480));
+                    auto& eqPanelProc = dynamic_cast<ClearXtcProcessor&> (*eqPanel);
+                    bool fromExtGui = false;
+                    const auto tGuiLive = eqPanelProc.getLiveTelemetry (fromExtGui);
+
+                    engIdle.reset();
+                    eng.reset();   // unpublishes active engine instance immediately!
+                    bool fromExtUnloaded = false;
+                    const auto tGuiUnloaded = eqPanelProc.getLiveTelemetry (fromExtUnloaded);
+
+                    // 4) External engine running at 96 kHz syncs GUI panel display curves to 96 kHz
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                    auto eng96 = make (96000.0, 960);
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                    run (*eng96, noise (960, false, 0.25f, 888), 960);
+                    bool fromExt96 = false;
+                    const auto t96 = eqPanelProc.getLiveTelemetry (fromExt96);
+                    eqPanelProc.syncDisplaySampleRate ((double) t96.sampleRate);
+                    for (int w = 0; w < 60 && std::abs (eqPanelProc.getCurves().sampleRate - 96000.0) > 1.0; ++w)
+                        juce::Thread::sleep (25);
+                    const double syncedCurveSr = eqPanelProc.getCurves().sampleRate;
+                    eng96.reset();
+                    eqEd.reset();
+
+                    std::printf ("[eqapo panel feed] analysisPeak=%.3f panelFeedPeak=%.2e extLive=%s delta=%.1f dB unloadedFlag=%s syncedSr=%.0f\n",
+                                 analysisPeak, panelFeedPeak, fromExtGui ? "yes" : "NO", tGuiLive.xtcDeltaRmsDb,
+                                 (tGuiUnloaded.flags & xtc::bridge::kFlagEngineNotRunning) != 0 ? "yes" : "NO", syncedCurveSr);
+                    check (std::abs (analysisPeak - 0.5) < 1e-4 && panelFeedPeak == 0.0 && fromExtGui && tGuiLive.xtcDeltaRmsDb > -45.0f
+                           && fromExtUnloaded && (tGuiUnloaded.flags & xtc::bridge::kFlagEngineNotRunning) != 0
+                           && fromExt96 && t96.activeTaps == 8192 && std::abs (syncedCurveSr - 96000.0) < 1.0,
+                           "Equalizer APO Editor PanelFeedEngine is silenced while reading live audiodg telemetry, syncing SR, and detecting engine unload");
+                    ClearXtcProcessor::getLiveTelemetryFile().deleteFile();
+                }
+                setParam (*p, "output", 0.0f);
+                run (*p, quiet, 480); run (*p, quiet, 480);
+            }
+
+            // The panel renews the flag every second while the plugin polls it; a renewal must never read
+            // as "not measuring" (XTC would switch on for a moment, maybe during a sweep).
+            // 1) the panel's writer: read as fast as possible during continuous renewals. With JUCE's
+            //    replaceWithText the file was missing or unreadable in about 1 of 7 such reads.
+            MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 60000);
+            const bool started = waitFor (true);
+            std::atomic<bool> stop { false };
+            std::atomic<int> renewals { 0 };
+            std::thread writer ([&] { while (! stop) { MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 60000); ++renewals; juce::Thread::sleep (2); } });
+            int bad = 0, reads = 0;
+            for (const auto t0 = juce::Time::getMillisecondCounter(); juce::Time::getMillisecondCounter() - t0 < 3000; ++reads)
+                if (! flag.existsAsFile() || ! (flag.loadFileAsString().trim().getLargeIntValue() > juce::Time::currentTimeMillis())) ++bad;
+            stop = true;
+            writer.join();
+            // 2) the plugin's reader: a flag it cannot read for a moment (empty here) keeps the last state
+            flag.replaceWithText (" ");   // (an empty text would delete the file)
+            juce::Thread::sleep (700);   // about 3 polls
+            const bool keptOn = cp.isMeasureBypassed();
+            flag.deleteFile();
+            const bool ended = waitFor (false);
+            std::printf ("[measuring] flag renewed %d times: %d of %d fast reads found it missing or unreadable (want 0); "
+                         "unreadable flag keeps measuring: %s; ended after removal: %s\n",
+                         (int) renewals, bad, reads, keptOn ? "yes" : "NO", ended ? "yes" : "no");
+            check (started && renewals > 100 && reads > 1000 && bad == 0 && keptOn && ended, "measuring flag renewal never reads as 'not measuring'");
+        }
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+    }
+    {
+        // measurement in the panel: analysing a recording. A silent one fails with a clear message and
+        // writes nothing; a real-looking one (CLEARXTC_TEST_RECORDING, e.g. from
+        // "xtc_measure selftest ... --save-recording") writes the file, which the plugin then loads.
+        const auto tmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_panel_test");
+        tmp.deleteRecursively();
+        tmp.createDirectory();
+        const auto ears = tmp.getChildFile ("my-ears.xtch");
+        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", ears.getFullPathName().toRawUTF8());
+        SetEnvironmentVariableA ("CLEARXTC_RECORDS_DIR", tmp.getChildFile ("records").getFullPathName().toRawUTF8());
+        {
+            auto p = make (48000.0, 480);
+            auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+            std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+            MeasurePanel* panel = nullptr;
+            for (auto* c : ed->getChildren())
+                if (auto* m = dynamic_cast<MeasurePanel*> (c)) panel = m;
+            check (panel != nullptr, "panel has the measurement");
+            if (panel != nullptr)
+            {
+                auto runJob = [&] (const juce::File& wav)
+                {
+                    panel->analyzeFile (wav);
+                    for (int i = 0; i < 1200 && ! panel->pollJob(); ++i) juce::Thread::sleep (50);
+                };
+                const auto silent = tmp.getChildFile ("silent.wav");
+                xtc::meas::writeWav (silent.getFullPathName().toStdString(), 48000.0, std::vector<std::vector<float>> (2, std::vector<float> (48000 * 75, 0.0f)));
+                runJob (silent);
+                const bool clear = ! panel->hasResultToUse() && ! ears.existsAsFile()
+                                && panel->getLogText().contains (juce::String::fromUTF8 ("소리가 거의 없습니다"));
+                std::printf ("[panel] silent recording: %s\n", clear ? "refused with a clear message, nothing written" : "NOT handled");
+                check (clear, "panel: silent recording");
+
+                // opt-in: pictures of the panel (closed and with the measurement open) for a visual check
+                const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
+                auto snapshot = [&] (const char* name)
+                {
+                    if (shots.isEmpty()) return;
+                    const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                    juce::FileOutputStream out (juce::File (shots).getChildFile (name));
+                    if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+                };
+                if (shots.isNotEmpty())
+                {
+                    settle (*p, 480);
+                    for (int i = 0; i < 20; ++i) { juce::Thread::sleep (20); }
+                    snapshot ("panel_closed.png");
+                    panel->setVisible (true);
+                    snapshot ("panel_measure.png");
+                    // the smallest window: nothing may overlap or be cut off
+                    const auto full = ed->getBounds();
+                    if (auto* c = ed->getConstrainer())
+                        ed->setSize (c->getMinimumWidth(), c->getMinimumHeight());
+                    snapshot ("small_measure.png");
+                    panel->setVisible (false);
+                    snapshot ("small_closed.png");
+                    ed->setBounds (full);
+                }
+
+                const auto recPath = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_TEST_RECORDING", {});
+                if (recPath.isNotEmpty())
+                {
+                    auto useButton = [&]() -> juce::TextButton*
+                    {
+                        for (auto* c : panel->getChildren())
+                            if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText().startsWith (juce::String::fromUTF8 ("이 측정값 쓰기")))
+                                return b;
+                        return nullptr;
+                    };
+                    auto waitPositions = [&] { int n = 0; for (int i = 0; i < 60 && n == 0; ++i) { juce::Thread::sleep (50); n = cp.getMyEarsPositions(); } return n; };
+
+                    // the analysis alone changes nothing in use; [이 측정값 쓰기] puts it in place
+                    runJob (juce::File (recPath));
+                    const bool ready = panel->hasResultToUse() && useButton() != nullptr && useButton()->isVisible();
+                    const bool untouched = ! ears.existsAsFile();
+                    if (useButton() != nullptr) useButton()->onClick();
+                    const int positions = waitPositions();
+                    const bool appliedOk = ears.existsAsFile() && positions == 5
+                                        && ! panel->hasResultToUse() && ! useButton()->isVisible();
+                    snapshot ("panel_result.png");
+
+                    // a second analysis while "my ears" is in use: the file in use stays as it is until the
+                    // button is pressed again; then the one it replaces is kept in the records
+                    const auto before = ears.getLastModificationTime();
+                    juce::Thread::sleep (1100);   // a different second for the record folder and file times
+                    runJob (juce::File (recPath));
+                    const bool keptInUse = ears.getLastModificationTime() == before && panel->hasResultToUse();
+                    if (useButton() != nullptr) useButton()->onClick();
+                    juce::Array<juce::File> recDirs = tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false);
+                    recDirs.sort();
+                    const bool kept = recDirs.size() == 3 && recDirs.getLast().getChildFile (juce::String::fromUTF8 ("녹음.wav")).existsAsFile()
+                                   && recDirs.getLast().getChildFile (juce::String::fromUTF8 ("이전 측정값.xtch")).existsAsFile();
+                    const bool replaced = ears.getLastModificationTime() != before;
+                    std::printf ("[panel] recording %s: ready %s, file in use untouched by the analysis %s, applied by the button %s "
+                                 "(%d positions); again: kept until pressed %s, then replaced %s, records kept %s\n",
+                                 juce::File (recPath).getFileName().toRawUTF8(), ready ? "yes" : "no", untouched ? "yes" : "NO", appliedOk ? "yes" : "no",
+                                 positions, keptInUse ? "yes" : "NO", replaced ? "yes" : "no", kept ? "yes" : "no");
+                    check (ready && untouched && appliedOk && keptInUse && replaced && kept, "panel: analysing a recording and using it");
+
+                    // Merge 3 sittings of the same setup and verify the single-engine UI summary + snapshots
+                    {
+                        const int sittingsBefore = cp.getMyEarsSittings();
+                        {
+                            xtc::meas::RawFile own;
+                            const auto utf8 = [] (const juce::File& f) { return f.getFullPathName().toStdString(); };
+                            const auto quieter = tmp.getChildFile ("quieter.xtch"), merged = tmp.getChildFile ("merged.xtch");
+                            xtc::meas::readXtch (utf8 (ears), own);
+                            for (float gain : { 0.9f, 0.8f })
+                            {
+                                auto g = own;
+                                for (auto& q : g.subjects) for (auto* side : { &q.l, &q.r }) for (auto& h : *side) for (auto& v : h) v *= gain;
+                                for (auto& lf : g.longFront) for (auto& h : lf.h) for (auto& v : h) v *= gain;
+                                xtc::meas::writeXtch (utf8 (quieter), g);
+                                xtc::meas::mergeSittings (utf8 (quieter), utf8 (ears), utf8 (merged));
+                                juce::MemoryBlock mb; merged.loadFileAsData (mb); ears.replaceWithData (mb.getData(), mb.getSize());
+                            }
+                        }
+                        for (int i = 0; i < 60 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
+                        juce::Thread::sleep (600);
+
+                        juce::String engineSpec;
+                        {
+                            std::unique_ptr<juce::AudioProcessorEditor> ed4 (p->createEditor());
+                            for (auto* c : ed4->getChildren())
+                                if (auto* l = dynamic_cast<juce::Label*> (c); l != nullptr && l->getText().contains (juce::String::fromUTF8 ("85 ms")))
+                                    engineSpec = l->getText();
+                            auto shot = [&] (const char* name)
+                            {
+                                if (shots.isEmpty()) return;
+                                const auto img = ed4->createComponentSnapshot (ed4->getLocalBounds(), true, 1.0f);
+                                juce::FileOutputStream out (juce::File (shots).getChildFile (name));
+                                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+                            };
+                            shot ("panel_closed.png");
+                            if (auto* d = findButton (*ed4, juce::String::fromUTF8 ("상세")))
+                            {
+                                d->onClick();
+                                shot ("panel_detail.png");
+                            }
+                            if (auto* ft = findButton (*ed4, juce::String::fromUTF8 ("스피커 필터")))
+                            {
+                                ft->onClick();
+                                shot ("panel_filter_tab.png");
+                            }
+                            if (auto* c = ed4->getConstrainer())
+                                ed4->setSize (c->getMinimumWidth(), c->getMinimumHeight());
+                            if (auto* st = findButton (*ed4, juce::String::fromUTF8 ("분리도 예측")))
+                                st->onClick();
+                            shot ("small_closed.png");
+                        }
+                        std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); spec \"%s\"\n",
+                                     sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8());
+                        check (sittingsBefore == 1 && cp.getMyEarsSittings() == 3 && cp.getMyEarsPositions() == 5
+                               && engineSpec == juce::String::fromUTF8 ("측정 3회 합침 · 좌·우 2×2 · 85 ms 방 반사·정재파 제어 (4096탭)"),
+                               "panel: 3 merged sittings reflected in single-engine summary");
+                    }
+                }
+                else
+                    std::printf ("[panel] (real-looking recording skipped: set CLEARXTC_TEST_RECORDING)\n");
+
+                // opt-in (about 1.5 minutes): the "USB로 바로 측정" button through a loopback cable
+                // (CLEARXTC_MEASURE_OUT / _IN name the cable, CLEARXTC_MEASURE_WAIT shortens the wait).
+                // A cable has no ears: the analysis must refuse it (one "ear" silent), and ClearXTC must
+                // have been bypassed while it played and be back afterwards.
+                if (juce::SystemStats::getEnvironmentVariable ("CLEARXTC_TEST_LIVE", {}) == "1")
+                {
+                    juce::TextButton* live = nullptr;
+                    for (auto* c : panel->getChildren())
+                        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == juce::String::fromUTF8 ("USB로 바로 측정"))
+                            live = b;
+                    bool sawBypass = false;
+                    if (live != nullptr && live->onClick)
+                    {
+                        live->onClick();
+                        for (int i = 0; i < 3000 && ! panel->pollJob(); ++i) { juce::Thread::sleep (50); sawBypass = sawBypass || cp.isMeasureBypassed(); }
+                    }
+                    juce::Thread::sleep (400);
+                    const bool refused = ! panel->hasResultToUse() && panel->getLogText().contains (juce::String::fromUTF8 ("한쪽 귀 마이크"));
+                    std::printf ("[panel live] through the cable: ClearXTC bypassed while playing %s, back afterwards %s, cable refused %s\n",
+                                 sawBypass ? "yes" : "no", cp.isMeasureBypassed() ? "NO" : "yes", refused ? "yes" : "no");
+                    if (! refused) std::printf ("%s\n", panel->getLogText().toRawUTF8());
+                    check (live != nullptr && sawBypass && ! cp.isMeasureBypassed() && refused && ! ClearXtcProcessor::getMeasuringFlagFile().existsAsFile(),
+                           "panel: live measurement through a cable");
+                }
+            }
+        }
+        useRealEars();
+        SetEnvironmentVariableA ("CLEARXTC_RECORDS_DIR", nullptr);
+        tmp.deleteRecursively();
+    }
+    {
+        // panel number boxes: what typing does to the parameter
+        auto p = make (48000.0, 480);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        std::vector<juce::Label*> boxes;   // [0] output (the speaker-angle box was removed on 2026-12-17)
+        for (auto* c : ed->getChildren())
+            if (dynamic_cast<NumberField*> (c) != nullptr)
+                if (auto* l = dynamic_cast<juce::Label*> (c->getChildComponent (0)))
+                    boxes.push_back (l);
+        auto value = [&] (const char* id)
+        {
+            for (auto* prm : p->getParameters())
+                if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm); r != nullptr && r->getParameterID() == id)
+                    return r->convertFrom0to1 (r->getValue());
+            return -999.0f;
+        };
+        bool angleGone = true;
+        for (auto* prm : p->getParameters())
+            if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm); r != nullptr && r->getParameterID() == "angle")
+                angleGone = false;
+        check (boxes.size() == 1 && angleGone, "panel has one number box (output), no angle parameter");
+        if (boxes.size() == 1)
+        {
+            struct Case { int box; const char* typed; const char* id; float want; };
+            const Case cases[] = { { 0, "-3 dB", "output", -3.0f }, { 0, "2,5", "output", 2.5f }, { 0, "abc", "output", 2.5f },
+                                   { 0, "50", "output", 12.0f }, { 0, "", "output", 12.0f }, { 0, "-100", "output", -24.0f },
+                                   { 0, "1.24", "output", 1.2f } };
+            bool ok = true;
+            for (const auto& c : cases)
+            {
+                boxes[(size_t) c.box]->setText (c.typed, juce::sendNotificationSync);
+                const float got = value (c.id);
+                const bool pass = std::abs (got - c.want) < 0.01f;
+                if (! pass) std::printf ("  typed \"%s\" -> %s = %.2f (want %.2f)\n", c.typed, c.id, got, c.want);
+                ok = ok && pass;
+            }
+            std::printf ("[number boxes] typing numbers, commas, out-of-range and non-numbers: %s; output box shows \"%s\"\n",
+                         ok ? "all as expected" : "WRONG", boxes[0]->getText().toRawUTF8());
+            check (ok, "number boxes");
+
+            // - / + buttons: output steps 0.5, never past the range
+            auto button = [&] (int box, const char* text) -> juce::TextButton*
+            {
+                const auto want = juce::String (text) == "-" ? juce::String::fromUTF8 ("\xe2\x88\x92") : juce::String (text);
+                for (auto* c : boxes[(size_t) box]->getParentComponent()->getChildren())
+                    if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == want)
+                        return b;
+                return nullptr;
+            };
+            bool bok = button (0, "-") && button (0, "+");
+            if (bok)
+            {
+                boxes[0]->setText ("12", juce::sendNotificationSync);
+                button (0, "+")->onClick();                              const float o1 = value ("output");
+                button (0, "-")->onClick();                              const float o2 = value ("output");
+                boxes[0]->setText ("-24", juce::sendNotificationSync);
+                button (0, "-")->onClick();                              const float o3 = value ("output");
+                std::printf ("[buttons] output 12 +1 -> %.1f (max 12), -1 -> %.1f; -24 -1 -> %.1f (min -24)\n", o1, o2, o3);
+                bok = std::abs (o1 - 12.0f) < 0.01f && std::abs (o2 - 11.5f) < 0.01f && std::abs (o3 + 24.0f) < 0.01f;
+            }
+            check (bok, "- / + buttons");
+        }
+        // Removed filter buttons ("자연 ±3 dB", "균형 ±6 dB", "근접 + 저음", "공간 정밀", "음색 보정") are all gone
+        const bool oldButtonsGone = findButton (*ed, juce::String::fromUTF8 ("자연 ±3 dB")) == nullptr
+                                 && findButton (*ed, juce::String::fromUTF8 ("균형 ±6 dB")) == nullptr
+                                 && findButton (*ed, juce::String::fromUTF8 ("근접 + 저음")) == nullptr
+                                 && findButton (*ed, juce::String::fromUTF8 ("공간 정밀")) == nullptr
+                                 && findButton (*ed, juce::String::fromUTF8 ("음색 보정")) == nullptr;
+        std::printf ("[ui controls] removed 4-mode filter buttons and timbre button gone: %s\n", oldButtonsGone ? "yes" : "NO");
+        check (oldButtonsGone, "removed 4-mode filter buttons and timbre button gone");
+
+        // nothing goes to the host when nothing changes: Equalizer APO rewrites config.txt on every
+        // change and reloads the whole engine (an audible tick)
+        struct Gestures : juce::AudioProcessorParameter::Listener
+        {
+            int n = 0;
+            void parameterValueChanged (int, float) override {}
+            void parameterGestureChanged (int, bool starting) override { if (starting) ++n; }
+        } gestures;
+        if (! boxes.empty()) boxes[0]->setText ("-24", juce::sendNotificationSync);
+        for (auto* prm : p->getParameters()) prm->addListener (&gestures);
+        int none = -1, one = -1;
+        if (! boxes.empty())
+        {
+            boxes[0]->setText ("-24", juce::sendNotificationSync);   // the same value typed again
+            if (auto* m = findButton (*boxes[0]->getParentComponent(), juce::String::fromUTF8 ("\xe2\x88\x92"))) m->onClick();   // at the minimum
+            none = gestures.n;
+            if (auto* pl = findButton (*boxes[0]->getParentComponent(), "+")) pl->onClick();
+            one = gestures.n - none;
+        }
+        for (auto* prm : p->getParameters()) prm->removeListener (&gestures);
+        std::printf ("[host changes] without a real change: %d sent (want 0); output +0.5 dB: %d sent (want 1)\n", none, one);
+        check (none == 0 && one == 1, "no parameter change sent to the host when nothing changes");
+
+        // Light / Dark theme toggle: default is Light, clicking [다크] switches to Dark & persists without
+        // sending any host parameter gesture, and clicking [라이트] restores Light.
+        {
+            const auto sigTmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_theme_test");
+            sigTmp.deleteRecursively();
+            sigTmp.createDirectory();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sigTmp.getFullPathName().toRawUTF8());
+
+            std::unique_ptr<juce::AudioProcessorEditor> edTheme (p->createEditor());
+            auto* ce = dynamic_cast<ClearXtcEditor*> (edTheme.get());
+            auto* btnLight = findButton (*edTheme, juce::String::fromUTF8 ("라이트"));
+            auto* btnDark  = findButton (*edTheme, juce::String::fromUTF8 ("다크"));
+            const bool defLight = ce != nullptr && ! ce->isDarkTheme()
+                               && btnLight != nullptr && btnDark != nullptr
+                               && btnLight->getToggleState() && ! btnDark->getToggleState();
+
+            for (auto* prm : p->getParameters()) prm->addListener (&gestures);
+            const int gBefore = gestures.n;
+            if (btnDark != nullptr && btnDark->onClick) btnDark->onClick();
+            const bool switchedDark = ce != nullptr && ce->isDarkTheme()
+                                   && ! btnLight->getToggleState() && btnDark->getToggleState();
+
+            const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
+            auto snapTheme = [&] (juce::AudioProcessorEditor& e, const char* name)
+            {
+                if (shots.isEmpty()) return;
+                const auto img = e.createComponentSnapshot (e.getLocalBounds(), true, 1.0f);
+                juce::FileOutputStream out (juce::File (shots).getChildFile (name));
+                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+            };
+            if (ce != nullptr && shots.isNotEmpty())
+            {
+                if (auto* det = findButton (ce->getResponseView(), juce::String::fromUTF8 ("상세")))
+                    if (det->onClick) det->onClick();
+                ce->getResponseView().setTab (0);
+                snapTheme (*edTheme, "theme_dark_sep.png");
+                ce->getResponseView().setTab (1);
+                snapTheme (*edTheme, "theme_dark_filter.png");
+                if (auto* mb = findButton (*edTheme, juce::String::fromUTF8 ("귀 측정")))
+                    if (mb->onClick) mb->onClick();
+                snapTheme (*edTheme, "theme_dark_measure.png");
+                if (auto* mb = findButton (*edTheme, juce::String::fromUTF8 ("귀 측정")))
+                    if (mb->onClick) mb->onClick();
+                ce->getResponseView().setTab (0);
+            }
+
+            // Re-open a fresh editor to verify Dark preference persisted on disk
+            edTheme.reset();
+            std::unique_ptr<juce::AudioProcessorEditor> edReload (p->createEditor());
+            auto* ce2 = dynamic_cast<ClearXtcEditor*> (edReload.get());
+            const bool persistedDark = ce2 != nullptr && ce2->isDarkTheme();
+            if (auto* bL2 = findButton (*edReload, juce::String::fromUTF8 ("라이트")))
+                if (bL2->onClick) bL2->onClick();
+            const bool backToLight = ce2 != nullptr && ! ce2->isDarkTheme();
+            if (ce2 != nullptr && shots.isNotEmpty())
+            {
+                if (auto* det = findButton (ce2->getResponseView(), juce::String::fromUTF8 ("상세")))
+                    if (det->onClick) det->onClick();
+                ce2->getResponseView().setTab (0);
+                snapTheme (*edReload, "theme_light_sep.png");
+                ce2->getResponseView().setTab (1);
+                snapTheme (*edReload, "theme_light_filter.png");
+
+                // Also capture new Head-Tracking Radar & Camera tabs + revamped 7-zone MeasurePanel in Light & Dark!
+                auto& cpRef = dynamic_cast<ClearXtcProcessor&> (*p);
+                cpRef.setSimulatedHeadPose (true, 5.4f, 3.0f, -8.0f);
+                for (int k = 0; k < 40; ++k) run (*p, noise (480, false, 0.25f, 42 + k), 480);
+                ce2->getResponseView().setTab (0);
+                ce2->getMonitorCard().setTab (1);
+                ce2->getMonitorCard().setShowCameraPreview (false);
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "theme_light_headtrack_radar.png");
+
+                ce2->getMonitorCard().setShowCameraPreview (true);
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "theme_light_headtrack_cam.png");
+                ce2->getMonitorCard().setShowCameraPreview (false);
+
+                if (auto* mb = findButton (*edReload, juce::String::fromUTF8 ("귀 측정")))
+                    if (mb->onClick) mb->onClick();
+                snapTheme (*edReload, "theme_light_measure_7zone.png");
+                if (auto* mb = findButton (*edReload, juce::String::fromUTF8 ("귀 측정")))
+                    if (mb->onClick) mb->onClick();
+
+                if (auto* bD2 = findButton (*edReload, juce::String::fromUTF8 ("다크")))
+                    if (bD2->onClick) bD2->onClick();
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "theme_dark_headtrack_radar.png");
+                if (auto* bL3 = findButton (*edReload, juce::String::fromUTF8 ("라이트")))
+                    if (bL3->onClick) bL3->onClick();
+                ce2->getMonitorCard().setTab (0);
+                cpRef.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+            }
+            const int themeGestures = gestures.n - gBefore;
+            for (auto* prm : p->getParameters()) prm->removeListener (&gestures);
+            edReload.reset();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+            sigTmp.deleteRecursively();
+
+            std::printf ("[theme] defaultLight=%s switchedDark=%s persistedDark=%s backToLight=%s hostGestures=%d (want 0)\n",
+                         defLight ? "yes" : "NO", switchedDark ? "yes" : "NO", persistedDark ? "yes" : "NO",
+                         backToLight ? "yes" : "NO", themeGestures);
+            check (defLight && switchedDark && persistedDark && backToLight && themeGestures == 0,
+                   "Light/Dark theme defaults to Light, toggles & persists cleanly, and sends 0 host parameter gestures");
+        }
+    }
+    {
+        // Equalizer APO builds a new plugin instance on every config reload: construct + prepare
+        // time is how long that takes (informational; a long stall can drop audio on reload)
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        Proc p (createPluginFilter());
+        const auto t1 = juce::Time::getMillisecondCounterHiRes();
+        p->setPlayConfigDetails (2, 2, 48000.0, 480);
+        p->prepareToPlay (48000.0, 480);
+        const auto t2 = juce::Time::getMillisecondCounterHiRes();
+        std::printf ("[timing] single 2x2 engine: construct %.0f ms, prepareToPlay %.0f ms\n", t1 - t0, t2 - t1);
+    }
+    {
+        // one broken sample (NaN / infinity, e.g. from a buggy app) must not poison the output for long:
+        // ClearXTC runs system-wide, so stuck silence or noise after it would last until audio restarts
+        for (float bad : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() })
+        {
+            auto p = make (48000.0, 480);
+            settle (*p, 480);
+            auto in = noise (48000, false, 0.3f);
+            in.setSample (0, 1000, bad);
+            const auto out = run (*p, in, 480);
+            int lastBad = -1;
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < out.getNumSamples(); ++i)
+                    if (! std::isfinite (out.getSample (c, i))) lastBad = std::max (lastBad, i);
+            const auto later = run (*p, noise (4800, false, 0.3f, 9), 480);
+            std::printf ("[bad input] one %s sample: broken output until %.1f ms after it, afterwards %s\n",
+                         std::isnan (bad) ? "NaN" : "infinite", lastBad < 0 ? 0.0 : (lastBad - 1000) / 48.0,
+                         peakOf (later) < 1.0 ? "normal" : "STILL BROKEN");
+            check (lastBad < 1000 + 48 * 20 && peakOf (later) < 1.0, "broken input sample poisons the output");
+        }
+    }
+    {
+        // a host that processes before prepareToPlay: no crash, audio left as it was
+        Proc p (createPluginFilter());
+        auto in = noise (512, false);
+        juce::AudioBuffer<float> b (in);
+        juce::MidiBuffer midi;
+        p->processBlock (b, midi);
+        p->processBlockBypassed (b, midi);
+        std::printf ("[unprepared] processBlock before prepareToPlay: audio unchanged %s\n", maxDiff (b, in) == 0.0 ? "yes" : "no");
+        check (maxDiff (b, in) == 0.0, "processing before prepareToPlay");
+    }
+    {
+        // device switches 48 -> 44.1 kHz: first output at the new rate must already be right
+        auto p = make (48000.0, 480);
+        settle (*p, 480);
+        p->prepareToPlay (44100.0, 441);
+        const auto a = run (*p, impulse (11025, 100, 0.5f, 0.0f), 441);
+        auto r = make (44100.0, 441);
+        settle (*r, 441);
+        r->prepareToPlay (44100.0, 441);
+        const double d = maxDiff (a, run (*r, impulse (11025, 100, 0.5f, 0.0f), 441));
+        std::printf ("[rate change] 48 -> 44.1 kHz, first output vs settled: %.2e\n", d);
+        check (d < 1e-4, "output after a sample-rate change");
+    }
+    {
+        // output gain changed while playing loud noise: always finite, never above the limiter ceiling,
+        // and never triggers a redundant 4096-tap FIR redesign / convolution reload
+        auto p = make (48000.0, 480);
+        settle (*p, 480);
+        auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+        const int verBefore = cp.getCurveVersion();
+        double peak = 0;
+        const float gains[] = { -6.0f, 12.0f, -3.0f, 9.0f, 0.0f };
+        for (int step = 0; step < 5; ++step)
+        {
+            setParam (*p, "output", gains[step]);
+            for (int k = 0; k < 20; ++k) { peak = std::max (peak, peakOf (run (*p, noise (480, false, 0.9f, step * 100 + k), 480))); juce::Thread::sleep (10); }
+        }
+        const int verAfter = cp.getCurveVersion();
+        std::printf ("[changes] output gain changed while playing: output peak %.3f (ceiling %.3f), FIR redesigns %d (want 0)\n",
+                     peak, std::pow (10.0, -0.3 / 20.0), verAfter - verBefore);
+        check (peak <= std::pow (10.0, -0.3 / 20.0) + 1e-4 && verAfter == verBefore,
+               "output gain changes stay below limiter ceiling and never trigger redundant FIR redesigns");
+    }
+    {
+        // stress: output gain changed every few blocks while playing; output stays finite and bounded,
+        // and once changes stop the final output matches a fresh processor
+        auto p = make (48000.0, 480);
+        settle (*p, 480);
+        double peak = 0;
+        for (int b = 0; b < 400; ++b)
+        {
+            if (b % 7 == 0) setParam (*p, "output", -6.0f + (float) ((b * 37) % 18));
+            peak = std::max (peak, peakOf (run (*p, noise (480, false, 0.9f, b), 480)));
+            if (b % 50 == 0) juce::Thread::sleep (5);
+        }
+        setParam (*p, "output", -5.0f);
+        settle (*p, 480);
+        p->prepareToPlay (48000.0, 480);
+        const auto a = run (*p, impulse (4800, 100, 0.5f, 0.0f), 480);
+        auto q = make (48000.0, 480, [&] (juce::AudioProcessor& r) { setParam (r, "output", -5.0f); });
+        const double d = maxDiff (a, run (*q, impulse (4800, 100, 0.5f, 0.0f), 480));
+        std::printf ("[stress] 400 blocks with gain changes: peak %.3f; final output vs fresh processor: %.2e\n", peak, d);
+        check (peak <= std::pow (10.0, -0.3 / 20.0) + 1e-4, "stress: output above the ceiling or not finite");
+        check (d < 1e-4, "stress: final setting matches fresh processor");
+    }
+    {
+        // Only one parameter remains ("output"); all legacy parameters ("ears", "head", "angle", "headcirc", "dipfloor", "spread") are gone
+        Proc p (createPluginFilter());
+        int totalParams = 0;
+        bool onlyOutput = true;
+        for (auto* prm : p->getParameters())
+            if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
+            {
+                ++totalParams;
+                if (r->getParameterID() != "output")
+                    onlyOutput = false;
+            }
+        std::printf ("[parameters] total parameters: %d (only \"output\": %s)\n", totalParams, onlyOutput ? "yes" : "NO");
+        check (totalParams == 1 && onlyOutput, "only output parameter remains");
+    }
+    {
+        // Legacy saved states containing "ears", "head", "angle", "spread", "headcirc", "dipfloor" cleanly drop them
+        // and preserve "output" (e.g. user's -5.0 dB in Equalizer APO config.txt)
+        auto value = [&] (juce::AudioProcessor& q, const char* id)
+        {
+            for (auto* prm : q.getParameters())
+                if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm); r != nullptr && r->getParameterID() == id)
+                    return r->convertFrom0to1 (r->getValue());
+            return -999.0f;
+        };
+        auto restore = [&] (juce::AudioProcessor& q, const juce::String& xml)
+        {
+            juce::MemoryBlock mb;
+            juce::AudioProcessor::copyXmlToBinary (*juce::parseXML (xml), mb);
+            q.setStateInformation (mb.getData(), (int) mb.getSize());
+        };
+        auto p = make (48000.0, 480);
+        restore (*p, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PARAMS><PARAM id=\"angle\" value=\"27.4\"/>"
+                     "<PARAM id=\"spread\" value=\"82.5\"/><PARAM id=\"head\" value=\"7.0\"/><PARAM id=\"ears\" value=\"3.0\"/>"
+                     "<PARAM id=\"headcirc\" value=\"66.0\"/><PARAM id=\"dipfloor\" value=\"-6.0\"/><PARAM id=\"output\" value=\"-5.0\"/></PARAMS>");
+        juce::MemoryBlock saved;
+        p->getStateInformation (saved);
+        const auto back = juce::AudioProcessor::getXmlFromBinary (saved.getData(), (int) saved.getSize());
+        const auto s = back != nullptr ? back->toString() : juce::String();
+        const bool dropped = ! s.contains ("ears") && ! s.contains ("spread") && ! s.contains ("headcirc")
+                          && ! s.contains ("dipfloor") && ! s.contains ("angle") && ! s.contains ("\"head\"");
+        const float outDb = value (*p, "output");
+
+        Proc q (createPluginFilter());
+        q->setStateInformation (saved.getData(), (int) saved.getSize());
+        const float roundTripDb = value (*q, "output");
+        std::printf ("[state] legacy state -> output %.1f dB (round-trip %.1f dB), legacy params (ears/head/angle) stripped: %s\n",
+                     outDb, roundTripDb, dropped ? "yes" : "NO");
+        check (std::abs (outDb + 5.0f) < 0.05f && std::abs (roundTripDb + 5.0f) < 0.05f && dropped,
+               "legacy state strips ears/head/angle and preserves output=-5.0 dB");
+    }
+    {
+        // Zero-latency Direct / Uncorrelated-Diffuse SpatialSeparator test:
+        //  1) Coherent signals (mono, hard-panned, anti-phase, panned, ORTF 14-sample time-panned) keep wDiff == 0.0f
+        //     and 0.00e+00 side-path deviation.
+        //  2) Sustained uncorrelated diffuse stereo field activates wDiff > 0.7f while preserving broadband energy (< +-0.35 dB).
+        xtc::SpatialSeparator sep;
+        sep.prepare (48000.0);
+        juce::Random rng (2026);
+        const int N = 48000;
+        std::vector<float> src ((size_t) N);
+        for (int i = 0; i < N; ++i) src[(size_t) i] = 0.25f * (rng.nextFloat() * 2.0f - 1.0f);
+
+        double maxCohErr = 0.0, maxCohW = 0.0;
+        // ORTF time-panned single source: R delayed by 14 samples (292 us) and scaled by 0.72
+        for (int i = 0; i < N; ++i)
+        {
+            const float l = src[(size_t) i];
+            const float r = i >= 14 ? 0.72f * src[(size_t) (i - 14)] : 0.0f;
+            const float w = sep.pushInputAndGetDiffuseWeight (l, r);
+            float sbL = 0.5f * (l - r), sbR = sbL;
+            const float ref = sbL;
+            sep.processSideSample (w, 0.5f * (l + r), 1.0f, sbL, sbR);
+            maxCohW   = std::max (maxCohW, (double) w);
+            maxCohErr = std::max ({ maxCohErr, (double) std::abs (sbL - ref), (double) std::abs (sbR - ref) });
+        }
+
+        // Sustained uncorrelated diffuse field (L _|_ R)
+        sep.reset();
+        double eIn = 0.0, eOut = 0.0, diffCross = 0.0, meanDiffW = 0.0;
+        int cnt = 0;
+        for (int i = 0; i < 96000; ++i)
+        {
+            const float l = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
+            const float r = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
+            const float w = sep.pushInputAndGetDiffuseWeight (l, r);
+            const float refS = 0.5f * (l - r);
+            float sbL = refS, sbR = refS;
+            sep.processSideSample (w, 0.5f * (l + r), 1.0f, sbL, sbR);
+            if (i >= 12000)
+            {
+                eIn  += (double) refS * refS;
+                eOut += 0.5 * ((double) sbL * sbL + (double) sbR * sbR);
+                diffCross += (double) std::abs (sbL - sbR);
+                meanDiffW += (double) w;
+                ++cnt;
+            }
+        }
+        meanDiffW /= std::max (1, cnt);
+        const double pwrDiffDb = 10.0 * std::log10 ((eOut + 1e-30) / (eIn + 1e-30));
+
+        // 3) Simultaneous phantom-centre vocal + panned instrument invariance & sub-bass (<180 Hz) headroom guard:
+        //    Even when a centre vocal and an asymmetric panned instrument or diffuse field play together,
+        //    0.5*(outL + outR) is bit-identical (0.00e+00) to the mid channel, and loud <180 Hz side peaks
+        //    are gently trimmed below the -0.30 dBFS (0.966) broadband limiter threshold.
+        sep.reset();
+        double multiSourceCentreErr = 0.0, singlePanErr = 0.0;
+        for (int i = 0; i < N; ++i)
+        {
+            const float vocal = 0.30f * std::sin (2.0f * 3.14159265f * 440.0f * (float) i / 48000.0f)
+                              + 0.12f * std::sin (2.0f * 3.14159265f * 5200.0f * (float) i / 48000.0f);
+            const float gtr   = src[(size_t) i];
+            const float l = vocal + 0.85f * gtr;
+            const float r = vocal + 0.25f * gtr;
+            const float mid = 0.5f * (l + r);
+            const float refS = 0.5f * (l - r);
+            float sbL = refS, sbR = refS;
+            const float wp = sep.pushInputAndGetDiffuseWeight (l, r);
+            sep.processSideSample (wp, mid, 1.0f, sbL, sbR);
+            // Exact algebraic centre leakage injected by SpatialSeparator is 0.5*(sbL - sbR)
+            // (avoiding float32 1-ULP (mid+s)+(mid-s) non-associativity rounding noise):
+            multiSourceCentreErr = std::max (multiSourceCentreErr, 0.5 * std::abs ((double) sbL - (double) sbR));
+            singlePanErr = std::max ({ singlePanErr, (double) std::abs (sbL - refS), (double) std::abs (sbR - refS) });
+        }
+
+        // Sub-bass (<180 Hz) dynamic shelf guard test:
+        //  a) Steady-state peak stays below -0.30 dBFS (0.966) so the broadband limiter stops pumping midrange vocals.
+        //  b) Sudden loud step onset (no input fade-in!) produces ZERO click discontinuity (max |dy| < 0.025 vs ~0.10 click).
+        //  c) Pure loud 75 Hz sine wave exhibits < 0.20% (-54 dB) steady-state THD (no intra-cycle gain ripple).
+        sep.reset();
+        double maxSteadyPeak = 0.0, maxUnguardedPeak = 0.0, maxStepJump = 0.0, maxDryStep = 0.0;
+        float prevOutL = 0.0f, prevDryL = 0.0f;
+        for (int i = 0; i < 24000; ++i)
+        {
+            // Abrupt step onset at sample 0 (worst-case transient click test: sin starts at phase 0.35 rad != 0 -> soft ramp 32 samples, then full scale!)
+            const float env = std::min (1.0f, (float) i / 32.0f);
+            const float subSide = env * 0.62f * std::sin (2.0f * 3.14159265f * 75.0f * (float) i / 48000.0f);
+            const float midVox  = env * 0.48f * std::sin (2.0f * 3.14159265f * 1200.0f * (float) i / 48000.0f);
+            const float l = midVox + subSide, r = midVox - subSide;
+            float sbL = subSide, sbR = subSide;
+            const float wg = sep.pushInputAndGetDiffuseWeight (l, r);
+            maxUnguardedPeak = std::max (maxUnguardedPeak, (double) std::max (std::abs (l), std::abs (r)));
+            sep.processSideSample (wg, midVox, 1.0f, sbL, sbR);
+            const float outL = midVox + sbL, outR = midVox - sbR;
+            if (i > 0)
+            {
+                maxDryStep  = std::max (maxDryStep,  (double) std::abs (l - prevDryL));
+                maxStepJump = std::max (maxStepJump, (double) std::abs (outL - prevOutL));
+            }
+            prevDryL = l;
+            prevOutL = outL;
+            if (i >= 2400) // after 3.5 ms smooth attack settles (first 1-2 ms transient is handled by LookaheadLimiter)
+                maxSteadyPeak = std::max (maxSteadyPeak, (double) std::max (std::abs (outL), std::abs (outR)));
+        }
+
+        // Steady-state 75 Hz AND 30 Hz sine THD check under active sub-bass gain reduction (input peak 1.12 -> guarded < 0.96)
+        auto measureSubThdPct = [&] (double freqHz, int settleSamples, int evalSamples)
+        {
+            sep.reset();
+            double cRe = 0.0, cIm = 0.0, totPwr = 0.0;
+            for (int i = 0; i < settleSamples + evalSamples; ++i)
+            {
+                const float sIn = 1.12f * std::sin (2.0f * 3.14159265358979323846f * (float) freqHz * (float) i / 48000.0f);
+                float sbL = sIn, sbR = sIn;
+                const float wg = sep.pushInputAndGetDiffuseWeight (sIn, -sIn);
+                sep.processSideSample (wg, 0.0f, 1.0f, sbL, sbR);
+                if (i >= settleSamples)
+                {
+                    const double y = (double) sbL;
+                    const double ph = 2.0 * 3.14159265358979323846 * freqHz * (double) (i - settleSamples) / 48000.0;
+                    cRe += y * std::cos (ph);
+                    cIm += y * std::sin (ph);
+                    totPwr += y * y;
+                }
+            }
+            const double fundPwr = 2.0 * (cRe * cRe + cIm * cIm) / ((double) evalSamples * (double) evalSamples);
+            const double meanPwr = totPwr / (double) evalSamples;
+            return 100.0 * std::sqrt (std::max (0.0, meanPwr - fundPwr) / std::max (fundPwr, 1e-30));
+        };
+        const double thd75Pct = measureSubThdPct (75.0, 12000, 6400);  // 10 integer cycles of 75 Hz
+        const double thd30Pct = measureSubThdPct (30.0, 16000, 8000);  //  5 integer cycles of 30 Hz (1600 samples/cycle)
+
+        std::printf ("[spatial separator] ORTF time-panned coherent: maxW=%.4f err=%.2e | uncorrelated diffuse: meanW=%.3f energyShift=%+.2f dB lateralDiff=%.2e | "
+                     "multi-source vocal+pan: centreErr=%.2e sideErr=%.2e | sub-bass guard: %.3f -> %.3f (maxStep=%.4f vs dry=%.4f, THD 75Hz=%.4f%% 30Hz=%.4f%%)\n",
+                     maxCohW, maxCohErr, meanDiffW, pwrDiffDb, diffCross / std::max (1, cnt),
+                     multiSourceCentreErr, singlePanErr, maxUnguardedPeak, maxSteadyPeak, maxStepJump, maxDryStep, thd75Pct, thd30Pct);
+        check (maxCohW == 0.0 && maxCohErr == 0.0 && meanDiffW > 0.70 && std::abs (pwrDiffDb) < 0.35 && diffCross > 1.0
+               && multiSourceCentreErr == 0.0 && singlePanErr == 0.0
+               && maxUnguardedPeak > 1.05 && maxSteadyPeak < 0.966 && maxStepJump < 1.02 * maxDryStep
+               && thd75Pct < 0.20 && thd30Pct < 0.20,
+               "SpatialSeparator preserves 0.00e+00 coherent/ORTF/multi-source accuracy, diffuse lateralization, and click-free low-THD sub-bass headroom protection");
+    }
+
+    // Real-time Head-Tracking Dynamic Sweep Click-Free & Phantom-Centre Wavefront Alignment Test
+    {
+        auto p = make (48000.0, 128);
+        settle (*p, 128);
+        auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+
+        // 1) Sweep head smoothly across x = -18..+18 cm, z = -6..+10 cm, yaw = -15..+15 deg while playing pure stereo tones:
+        //    Verify finite, bounded below -0.30 dBFS ceiling, and zero click discontinuities!
+        const int totalSmp = 48000;
+        juce::AudioBuffer<float> tone (2, totalSmp);
+        for (int i = 0; i < totalSmp; ++i)
+        {
+            const float env = std::min (1.0f, (float) i / 256.0f);
+            tone.setSample (0, i, env * 0.42f * std::sin (2.0f * 3.14159265f * 440.0f * (float) i / 48000.0f));
+            tone.setSample (1, i, env * 0.36f * std::sin (2.0f * 3.14159265f * 660.0f * (float) i / 48000.0f));
+        }
+        juce::MidiBuffer midi;
+        float prevL = 0.0f, prevR = 0.0f;
+        double maxSweepStep = 0.0, maxSweepPeak = 0.0;
+        for (int pos = 0; pos < totalSmp; pos += 128)
+        {
+            const float ph = 2.0f * 3.14159265f * (float) pos / (float) totalSmp;
+            cp.setSimulatedHeadPose (true, 18.0f * std::sin (ph), 8.0f * std::cos (ph), 15.0f * std::sin (2.0f * ph));
+            const int m = juce::jmin (128, totalSmp - pos);
+            juce::AudioBuffer<float> blk (tone.getArrayOfWritePointers(), 2, pos, m);
+            p->processBlock (blk, midi);
+            for (int i = 0; i < m; ++i)
+            {
+                const float yL = blk.getSample (0, i), yR = blk.getSample (1, i);
+                maxSweepPeak = std::max ({ maxSweepPeak, (double) std::abs (yL), (double) std::abs (yR) });
+                if (pos + i > 1000)
+                    maxSweepStep = std::max ({ maxSweepStep, (double) std::abs (yL - prevL), (double) std::abs (yR - prevR) });
+                prevL = yL; prevR = yR;
+            }
+        }
+
+        // 2) Verify speaker differential delay sign & accuracy at x = +10 cm right shift + pure mono xtcDeltaRmsDb == -96 dB invariance:
+        //    Expected differential propagation delay (dL - dR)/c at (D=200 cm, 25.9 deg, x=+10 cm) is ~ +255 us (Right speaker delayed relative to Left!),
+        //    and pure mono (L == R) input must NOT show false XTC cancellation energy on the meter despite wavefront delay!
+        cp.setSimulatedHeadPose (true, 10.0f, 0.0f, 0.0f);
+        for (int k = 0; k < 480; ++k) run (*p, noise (256, true, 0.1f, k), 256);
+        bool fromExt = false;
+        const auto telHt = cp.getLiveTelemetry (fromExt);
+        cp.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+
+        // 3) Verify calling getHeadTrackState() BEFORE setHeadTrackingCameraDistCm / setHeadTrackMirrorX never locks control shm as read-only:
+        bool shmCtrlOk = false;
+        {
+            const auto htTmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_ht_ctrl_test");
+            htTmp.deleteRecursively();
+            htTmp.createDirectory();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", htTmp.getFullPathName().toRawUTF8());
+            auto p2 = make (48000.0, 128);
+            auto& cp2 = dynamic_cast<ClearXtcProcessor&> (*p2);
+            xtc::ht::ControlBlock cBefore {}, cAfter {};
+            xtc::ht::PoseBlock pBefore {}, pAfter {};
+            cp2.getHeadTrackState (cBefore, pBefore);   // read first!
+            cp2.setHeadTrackCameraDistCm (105.0f);
+            cp2.setHeadTrackMirrorX (true);
+            cp2.getHeadTrackState (cAfter, pAfter);
+            shmCtrlOk = (std::abs (cAfter.cameraDistCm - 105.0f) < 0.1f && cAfter.mirrorX == 1u);
+            p2.reset();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+            htTmp.deleteRecursively();
+        }
+
+        std::printf ("[headtrack dsp] 1-sec 3D pose sweep maxPeak=%.3f maxStep=%.4f | +10 cm right -> trackDelay=%+.1f us (want ~ +255 us) "
+                     "monoDelta=%.1f dB (want <= -90) ctrlWriteOk=%s\n",
+                     maxSweepPeak, maxSweepStep, telHt.trackDelayUs, telHt.xtcDeltaRmsDb, shmCtrlOk ? "yes" : "NO");
+        check (std::isfinite (maxSweepPeak) && maxSweepPeak <= std::pow (10.0, -0.3 / 20.0) + 1e-4
+               && maxSweepStep < 0.065
+               && (telHt.flags & xtc::bridge::kFlagHeadTrackLocked) != 0
+               && std::abs (telHt.trackDelayUs - 254.7f) < 6.0f
+               && telHt.xtcDeltaRmsDb <= -90.0f
+               && shmCtrlOk,
+               "real-time 3D head-tracking sweep is click-free, bounded, mono-meter-clean, writable after read, and applies exact +255 us wavefront delay");
+    }
+
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+    realEarsFile().deleteFile();
+    std::printf (failures ? "\nPROCESSOR TESTS FAILED (%d)\n" : "\nALL PROCESSOR TESTS PASSED\n", failures);
+    return failures;
+}

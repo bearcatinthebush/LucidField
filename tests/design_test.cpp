@@ -1,0 +1,1265 @@
+// ClearXTC design tests — evaluates the ACTUAL FIRs (after truncation/windowing).
+#include "XtcDesign.h"
+#include "Limiter.h"
+#include "Measure.h"
+#include "DynamicConvolver.h"
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+
+using namespace xtc;
+
+static cd firResponse (const std::vector<float>& h, double w, int delay)
+{
+    cd acc = 0;
+    for (size_t n = 0; n < h.size(); ++n) acc += double (h[n]) * std::polar (1.0, -w * double (n));
+    return acc * std::polar (1.0, w * double (delay));
+}
+
+static double impulseError (const std::vector<float>& h, int at)
+{
+    double e = 0;
+    for (size_t n = 0; n < h.size(); ++n) e = std::max (e, std::abs (h[n] - (int (n) == at ? 1.0 : 0.0)));
+    return e;
+}
+
+struct Score { double sep = -999, match = 0; };
+
+// worst crosstalk and worst |side/centre| over [fLo, fHi] (1/6-octave grid) for one plant.
+// Frequencies where this plant's exact inverse would exceed the envelope ceiling are skipped:
+// there the design deliberately trades depth for a flat envelope (BACCH principle).
+static Score evaluate (const Result& r, const Plant& pl, const Params& p, double fLo, double fHi)
+{
+    Score s;
+    const double ceiling = std::pow (10.0, p.maxBoostDb / 20.0);
+    for (double f = fLo; f <= fHi * 1.0001; f *= std::pow (2.0, 1.0 / 6.0))
+    {
+        const double w = 2 * kPi * f / p.sampleRate;
+        const cd hd = firResponse (r.hd, w, r.latency);
+        const cd g = plantG (pl, p, 2 * kPi * f);
+        const double floorLin = std::pow (10.0, p.minGainDb / 20.0);
+        const double ideal = std::abs ((1.0 + g) / (1.0 - g));
+        if (ideal > 0.8 * ceiling || ideal < floorLin / 0.8) continue;   // envelope deliberately active
+        const cd rs = 1.0 + g, rd = (1.0 - g) * hd;
+        s.sep = std::max (s.sep, db (std::abs (rs - rd) / std::abs (rs + rd)));
+        s.match = std::max (s.match, std::abs (db (std::abs (rd) / std::abs (rs))));
+    }
+    return s;
+}
+
+int main (int argc, char** argv)
+{
+    int failures = 0;
+    auto check = [&] (bool ok, const char* what) { if (! ok) { std::printf ("  FAIL: %s\n", what); ++failures; } };
+
+    // ---- measured HRTFs ----------------------------------------------------
+    MeasuredSet ms;
+    {
+        const char* path = argc > 1 ? argv[1] : CLEARXTC_HRTF_FILE;
+        std::ifstream f (path, std::ios::binary);
+        std::vector<char> blob ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+        if (! blob.empty() && loadMeasuredSet (blob.data(), blob.size(), ms))
+        {
+            std::printf ("Loaded %zu measured HRTF sets from %s\n", ms.subjects.size(), path);
+            for (auto& s : ms.subjects) std::printf ("  %-16s estimated ITD radius %.2f cm%s\n", s.name.c_str(), s.radiusM * 100, s.dummyHead ? " (dummy head)" : "");
+        }
+        else
+        {
+            // a failure, not a note: from 2026-12-18 to 12-20 the default path was empty, and runs without
+            // an argument skipped every own-ear check below and still said "all passed"
+            std::printf ("No measured HRTF file (%s): run from the project folder or pass its path\n", path);
+            check (false, "measured HRTF file loaded");
+        }
+    }
+
+    // ---- 0. latency sweep (informational) -------------------------------------
+    {
+        std::printf ("\n[latency sweep @48k] single large East-Asian head, 200 Hz-16 kHz / blend worst measured head, 200 Hz-5 kHz\n");
+        for (int d : { 64, 128, 192, 256, 384, 512, 1024 })
+        {
+            Params p1; p1.headModel = 1; p1.delay48k = d;
+            const auto r1 = design (p1);
+            const auto s1 = evaluate (r1, buildPlants (p1)[0], p1, 200, 16000);
+            Params pb; pb.delay48k = d; pb.measured = &ms;
+            const auto rb = design (pb);
+            double worst = -999;
+            for (const auto& pl : buildPlants (pb)) worst = std::max (worst, evaluate (rb, pl, pb, 200, 5000).sep);
+            std::printf ("  delay %4d smp (%5.2f ms): single %6.1f dB / %.2f dB   blend worst %6.1f dB\n", d, d / 48.0, s1.sep, s1.match, worst);
+        }
+    }
+
+    // ---- 1. latency: short modelling delay must match the long one ----------
+    {
+        std::printf ("\n[latency] blend with default vs 1024-sample modelling delay @48k\n");
+        Params a; a.measured = &ms;
+        Params b = a; b.delay48k = 1024;
+        const auto ra = design (a), rb = design (b);
+        double worstDiff = 0;
+        for (double f = 150; f < 20000; f *= std::pow (2.0, 1.0 / 12.0))   // below: boost-capped bass
+        {
+            const double w = 2 * kPi * f / 48000.0;
+            const cd ha = firResponse (ra.hd, w, ra.latency), hb = firResponse (rb.hd, w, rb.latency);
+            worstDiff = std::max (worstDiff, std::abs (ha - hb) / std::max (std::abs (hb), 1e-6));
+        }
+        std::printf ("  latency %d smp (%.2f ms); worst relative difference to long design: %.4f (%.1f dB)\n",
+                     ra.latency, ra.latency / 48.0, worstDiff, db (worstDiff));
+        check (worstDiff < 0.08, "short-delay design deviates (>0.7 dB)");
+    }
+
+    // ---- 2. single sphere heads ------------------------------------------------
+    std::printf ("\n[single sphere heads] 200 Hz-16 kHz\n");
+    for (int i = 1; i <= (int) headModels().size(); ++i)
+    {
+        Params p; p.headModel = i;
+        const auto r = design (p);
+        const auto plants = buildPlants (p);
+        const auto s = evaluate (r, plants[0], p, 200, 16000);
+        std::printf ("  %-40s crosstalk %6.1f dB  side/centre %.3f dB\n", headModels()[(size_t) i - 1].name, s.sep, s.match);
+        // limited by the soft boost knee near 200 Hz, far deeper above
+        check (s.sep < -28 && s.match < 0.7 && impulseError (r.hs, r.latency) < 1e-6, "single head");
+    }
+
+    // ---- 3. robust minimax blend, scored on every head ---------------------------
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        Params p; p.sampleRate = sr; p.measured = &ms;
+        const auto r = design (p);
+        const auto plants = buildPlants (p);
+        double peak = 0, dip = 1e9;
+        for (double f = 20; f < sr / 2; f *= 1.02)
+        {
+            const double m = std::abs (firResponse (r.hd, 2 * kPi * f / sr, r.latency));
+            peak = std::max (peak, m); dip = std::min (dip, m);
+        }
+        std::printf ("  side-channel gain range: %+.2f .. %+.2f dB (envelope %+.1f .. %+.1f dB)\n", db (dip), db (peak), p.minGainDb, p.maxBoostDb);
+        check (db (dip) > p.minGainDb - 0.3, "envelope floor");
+        std::printf ("\n[robust blend @ %.0f Hz] %zu plants, latency %d smp, max diff gain %.1f dB\n", sr, plants.size(), r.latency, db (peak));
+        check (impulseError (r.hs, r.latency) < 1e-6, "centre not a pure delay");
+        // BACCH flat-envelope check: max(|H_s|=1, |H_d|) never exceeds the ceiling anywhere
+        std::printf ("  loudspeaker envelope max: %+.2f dB (ceiling %+.1f dB)\n", db (std::max (1.0, peak)), p.maxBoostDb);
+        check (db (peak) < p.maxBoostDb + 0.3, "envelope ceiling");
+        Score worstSph, worstMeas;
+        for (size_t k = 0; k < plants.size(); ++k)
+        {
+            const auto s = evaluate (r, plants[k], p, 200, p.fadeStartHz);
+            auto& w = plants[k].measured ? worstMeas : worstSph;
+            w.sep = std::max (w.sep, s.sep); w.match = std::max (w.match, s.match);
+            if (sr == 48000.0 && (plants[k].measured || plants[k].earOffset == 10.0))
+            {
+                const auto hi = evaluate (r, plants[k], p, p.fadeStartHz, 12000);
+                char hiText[64];
+                if (hi.sep <= -999) std::snprintf (hiText, sizeof hiText, "n/a (envelope limits all bins)");
+                else std::snprintf (hiText, sizeof hiText, "%6.1f dB, %5.2f dB", hi.sep, hi.match);
+                std::printf ("  %-42.42s 0.2-3.5k: crosstalk %6.1f dB, side/centre %5.2f dB | 3.5-12k: %s\n",
+                             plants[k].label.c_str(), s.sep, s.match, hiText);
+            }
+        }
+        const bool anySphere = worstSph.sep > -999;   // spheres are only in the fit without measured data
+        if (anySphere) std::printf ("  WORST sphere  : crosstalk %.1f dB, side/centre %.2f dB\n", worstSph.sep, worstSph.match);
+        if (! ms.empty()) std::printf ("  WORST measured: crosstalk %.1f dB, side/centre %.2f dB\n", worstMeas.sep, worstMeas.match);
+        if (anySphere) check (worstSph.sep < -17.0, "blend sphere crosstalk");
+        if (! ms.empty())
+        {
+            check (worstMeas.sep < -7.0, "blend measured crosstalk (worst head, worst frequency)");
+            double hfDev = 0;   // above the fade band the difference filter must be exactly bypass
+            for (double f = p.fadeEndHz * 1.05; f < std::min (20000.0, sr / 2); f *= 1.05)
+                hfDev = std::max (hfDev, std::abs (firResponse (r.hd, 2 * kPi * f / sr, r.latency) - 1.0));
+            std::printf ("  above %.0f Hz: max |H_d - 1| = %.4f (%.2f dB)\n", p.fadeEndHz, hfDev, db (1.0 + hfDev));
+            check (hfDev < 0.02, "HF not bypass");
+        }
+    }
+
+    // ---- 4. limiter ---------------------------------------------------------------
+    {
+        std::printf ("\n[limiter]\n");
+        LookaheadLimiter lim; lim.prepare (48000.0, -0.3f);
+        const int n = 48000, la = lim.getLatency();
+        std::vector<float> L (n), R (n), L0, R0;
+        for (int i = 0; i < n; ++i) { L[i] = 0.5f * std::sin (0.05f * i); R[i] = 0.5f * std::sin (0.031f * i); }
+        L0 = L; R0 = R;
+        lim.process (L.data(), R.data(), n);
+        double err = 0;
+        for (int i = la; i < n; ++i) err = std::max (err, (double) std::abs (L[i] - L0[i - la]) + std::abs (R[i] - R0[i - la]));
+        std::printf ("  below ceiling: max deviation from pure delay %.2e\n", err);
+        check (err == 0.0, "limiter not transparent below ceiling");
+
+        LookaheadLimiter lim2; lim2.prepare (48000.0, -0.3f);
+        for (int i = 0; i < n; ++i) { L[i] = 2.0f * std::sin (0.05f * i) * (i % 4800 < 100 ? 2.0f : 1.0f); R[i] = -L[i]; }
+        lim2.process (L.data(), R.data(), n);
+        double pk = 0; for (int i = 0; i < n; ++i) pk = std::max (pk, (double) std::max (std::abs (L[i]), std::abs (R[i])));
+        std::printf ("  +12 dBFS bursts: output peak %.2f dBFS (ceiling -0.30)\n", db (pk));
+        check (db (pk) <= -0.29, "limiter overshoot");
+    }
+
+    // ---- 4b. custom head size (circumference -> radius, design stays within the envelope) ----
+    {
+        const double r57 = radiusFromCircumferenceM (57.0), r65 = radiusFromCircumferenceM (65.0);
+        std::printf ("\n[custom head size] 57 cm -> %.2f cm, 65 cm -> %.2f cm ITD radius\n", r57 * 100, r65 * 100);
+        check (std::abs (r57 - algaziRadiusM (headModels()[1])) < 1e-9 && r65 > 0.099 && r65 < 0.103, "circumference mapping");
+        if (! ms.empty())
+        {
+            Params p; p.measured = &ms; p.headModel = kLargeHeadIndex; p.userRadiusM = r65; p.halfAngleDeg = 27.4;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = design (p);
+            const double tMs = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+            std::printf ("  design time %.0f ms (runs at load and on every setting change)\n", tMs);
+            check (tMs < 1500.0, "design too slow");
+            double peak = 0, dip = 1e9;
+            for (double f = 20; f < 24000; f *= 1.02)
+            {
+                const double m = std::abs (firResponse (r.hd, 2 * kPi * f / 48000.0, r.latency));
+                peak = std::max (peak, m); dip = std::min (dip, m);
+            }
+            double worst = -999;
+            const auto plants = buildPlants (p);
+            for (const auto& pl : plants) worst = std::max (worst, evaluate (r, pl, p, 200, p.fadeStartHz).sep);
+            std::printf ("  65 cm design: %zu plants, side gain %+.2f .. %+.2f dB, worst crosstalk %.1f dB\n", plants.size(), db (dip), db (peak), worst);
+            check (impulseError (r.hs, r.latency) < 1e-6 && db (peak) < p.maxBoostDb + 0.3 && db (dip) > p.minGainDb - 0.3 && worst < -8.0, "custom head design");
+        }
+    }
+
+    // ---- 4c. my-ears path (measured positions are the only plants) stays inside the envelope ----
+    // A real measurement (2026-12-17) had 5 head positions that disagreed; the old smoothing (mean of
+    // the unwrapped phase) and the FIR cut then dug -24 dB into the side filter (+-3 dB envelope).
+    // Stand-in: groups of 5 different SADIE heads, each with a different room reflection on its
+    // interaural ratio (G * (1 + r e^-jwt): like reflections inside the 6 ms measurement window).
+    if (ms.subjects.size() >= 10)
+    {
+      for (double env : { 3.0, 6.0 })   // +-6 dB: the plugin's "my ears, side envelope +-6 dB (test)"
+      {
+        double lo = 0.0, hi = 0.0;
+        for (size_t g = 0; g + 5 <= ms.subjects.size(); g += 5)
+        {
+            MeasuredSet five = ms;
+            five.ownEars = true;   // as an in-ear file (deep-bass phase taper)
+            five.subjects.assign (ms.subjects.begin() + (long) g, ms.subjects.begin() + (long) g + 5);
+            for (size_t k = 0; k < 5; ++k)
+            {
+                const double tau = 1.1e-3 + 0.6e-3 * double (k), r = 0.6;
+                for (size_t a = 0; a < five.subjects[k].azDeg.size(); ++a)
+                    for (size_t b = 0; b < five.subjects[k].logMag[a].size(); ++b)
+                    {
+                        const cd refl = 1.0 + r * std::polar (1.0, -2.0 * kPi * double (b) * five.gridFs / double (five.gridN) * tau);
+                        five.subjects[k].logMag[a][b] += (float) std::log (std::abs (refl));
+                        five.subjects[k].phase[a][b] += (float) std::arg (refl);
+                    }
+            }
+            for (size_t k = 0; k < 5; ++k) five.subjects[k].priority = ownEarPositionWeight ((int) k + 1);
+            Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+            p.fitIterations = kOwnEarsFitIterations;   // as the plugin's my-ears mode
+            p.maxBoostDb = env; p.minGainDb = -env;
+            const auto r = design (p);
+            for (double f = 20; f < 24000; f *= 1.02)
+            {
+                const double m = db (std::abs (firResponse (r.hd, 2 * kPi * f / 48000.0, r.latency)));
+                lo = std::min (lo, m); hi = std::max (hi, m);
+            }
+        }
+        std::printf ("\n[my-ears path, groups of 5 different heads] side gain %+.2f .. %+.2f dB (envelope %+.1f .. %+.1f dB)\n",
+                     lo, hi, -env, env);
+        check (hi < env + 0.3 && lo > -env - 0.3, "my-ears design envelope");
+      }
+    }
+
+    // ---- 4d. my-ears deep bass: a contra/ipsi ratio slightly above 1 below 150 Hz -----------------
+    // The user's second measurement (2026-12-17) read +0.4 dB at 20-40 Hz, where the 6 ms window
+    // resolves nothing. The target phase then ran toward -120 degrees at 20 Hz, the FIR collapsed onto
+    // the envelope floor and side bass was CUT by 3 dB (6.5 dB at +-6) instead of getting the ceiling.
+    // Stand-in: groups of 5 SADIE heads with |G| raised to at least +0.4 dB below 150 Hz.
+    if (ms.subjects.size() >= 10)
+    {
+      for (double env : { 3.0, 6.0 })
+      {
+        double worstOwn = 1e9, worstRaw = 1e9;
+        for (size_t g = 0; g + 5 <= ms.subjects.size(); g += 5)
+        {
+            MeasuredSet five = ms;
+            five.subjects.assign (ms.subjects.begin() + (long) g, ms.subjects.begin() + (long) g + 5);
+            for (auto& s : five.subjects)
+                for (auto& lm : s.logMag)
+                    for (size_t b = 0; b < lm.size() && double (b) * five.gridFs / double (five.gridN) < 150.0; ++b)
+                        lm[b] = std::max (lm[b], (float) std::log (std::pow (10.0, 0.4 / 20.0)));
+            for (size_t k = 0; k < 5; ++k) five.subjects[k].priority = ownEarPositionWeight ((int) k + 1);
+            for (bool own : { true, false })   // false: the same data without the taper (the old behaviour)
+            {
+                five.ownEars = own;
+                Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+                p.fitIterations = kOwnEarsFitIterations;
+                p.maxBoostDb = env; p.minGainDb = -env;
+                const auto r = design (p);
+                double lo = 1e9;
+                for (double f = 20; f <= 60; f *= 1.05)
+                    lo = std::min (lo, db (std::abs (firResponse (r.hd, 2 * kPi * f / 48000.0, r.latency))));
+                (own ? worstOwn : worstRaw) = std::min (own ? worstOwn : worstRaw, lo);
+            }
+        }
+        std::printf ("\n[my-ears deep bass, ratio +0.4 dB below 150 Hz, envelope +-%.0f dB] lowest side gain 20-60 Hz: "
+                     "%+.2f dB (without the phase taper %+.2f dB)\n", env, worstOwn, worstRaw);
+        check (worstOwn > env - 1.0, "my-ears deep bass reaches the ceiling (not cut)");
+      }
+    }
+
+    // ---- 4e. my-ears per ear: two speaker filters (XTCH v2 data) --------------------------------
+    // Stand-in for a room / speaker pair that is not symmetric: a SADIE head at 5 positions, the right
+    // speaker 2 dB louder and 60 us later at both ears (x = S G at the left ear, y = G / S at the
+    // right ear). The symmetric shuffler cannot follow that; the per-ear fit must (inside kPerEarBand,
+// checked at 0.4-2 kHz). With S = 1 the two
+    // filters must be the same.
+    if (ms.subjects.size() >= 2)
+    {
+        for (double env : { 3.0, 6.0 })
+            for (bool imbalance : { true, false })
+            {
+                const auto& base = ms.subjects[1];
+                size_t ai = 0;
+                for (size_t a = 0; a < base.azDeg.size(); ++a) if (std::abs (base.azDeg[a] - 25.9) < std::abs (base.azDeg[ai] - 25.9)) ai = a;
+                MeasuredSet five = ms;
+                five.ownEars = true; five.perEar = true;
+                five.subjects.assign (5, base);
+                const double sDb = imbalance ? 2.0 : 0.0, tau = imbalance ? 60e-6 : 0.0;
+                for (size_t k = 0; k < 5; ++k)
+                {
+                    auto& s = five.subjects[k];
+                    s.position = (int) k + 1; s.priority = ownEarPositionWeight ((int) k + 1);
+                    s.azDeg = { base.azDeg[ai] }; s.logMag = { base.logMag[ai] }; s.phase = { base.phase[ai] };
+                    s.xLogMag = s.yLogMag = base.logMag[ai]; s.xPhase = s.yPhase = base.phase[ai];
+                    for (size_t b = 0; b < s.xLogMag.size(); ++b)
+                    {
+                        const double lS = sDb / 20.0 * std::log (10.0), pS = -2.0 * kPi * double (b) * five.gridFs / double (five.gridN) * tau;
+                        s.xLogMag[b] += (float) lS; s.xPhase[b] += (float) pS;
+                        s.yLogMag[b] -= (float) lS; s.yPhase[b] -= (float) pS;
+                    }
+                }
+                {
+                    // the same as raw responses at the two front positions (the pooled fit reads these)
+                    const int N = five.gridN;
+                    FrontResponses fr;
+                    for (size_t q = 0; q < 4; ++q)
+                    {
+                        std::vector<cd> X ((size_t) N, 0.0);
+                        for (int b = 0; b <= N / 2; ++b)
+                        {
+                            const double f = double (b) * five.gridFs / double (N);
+                            const auto& s = five.subjects[0];
+                            // x = right / left speaker at the left ear, y = left / right speaker at the right ear
+                            const cd own = std::polar (1.0, -2.0 * kPi * f * 120.0 / five.gridFs);
+                            X[(size_t) b] = q == 0 || q == 3 ? own : q == 2 ? own * five.ratio (s.xLogMag, s.xPhase, f) : own * five.ratio (s.yLogMag, s.yPhase, f);
+                            if (b > 0 && b < N / 2) X[(size_t) (N - b)] = std::conj (X[(size_t) b]);
+                        }
+                        X[(size_t) N / 2] = X[(size_t) N / 2].real();
+                        fft (X, true);
+                        fr.h[q].resize (1024);
+                        for (size_t i = 0; i < 1024; ++i) fr.h[q][i] = (float) X[i].real();
+                    }
+                    five.front = { fr, fr };
+                    five.sittings = 1;
+                }
+                double xtSym = 0, xtPer = 0, lo = 0, hi = 0, maxDiff = 0; int n = 0;
+                for (bool perEar : { false, true })
+                {
+                    Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+                    p.fitIterations = kOwnEarsFitIterations; p.maxBoostDb = env; p.minGainDb = -env; p.perEar = perEar;
+                    const auto r = design (p);
+                    check (perEar == ! r.hdR.empty(), "per-ear design gives two filters only when asked");
+                    const auto& hR = r.hdR.empty() ? r.hd : r.hdR;
+                    std::vector<double> xts;
+                    for (double f = 400; f <= 2000; f *= std::pow (2.0, 1.0 / 24.0))
+                    {
+                        const double w = 2 * kPi * f / 48000.0;
+                        const cd a = firResponse (r.hd, w, r.latency), b = firResponse (hR, w, r.latency);
+                        for (const auto& s : five.subjects)
+                        {
+                            const cd X = five.ratio (s.xLogMag, s.xPhase, f), Y = five.ratio (s.yLogMag, s.yPhase, f);
+                            const cd u = a - X * b, v = Y * a - b;
+                            xts.push_back (db (std::abs ((1.0 + X) - u) / std::abs ((1.0 + X) + u)));
+                            xts.push_back (db (std::abs ((1.0 + Y) + v) / std::abs ((1.0 + Y) - v)));
+                        }
+                        if (perEar) maxDiff = std::max (maxDiff, std::abs (db (std::abs (a / b))) + std::abs (std::arg (a / b)));
+                    }
+                    std::nth_element (xts.begin(), xts.begin() + (long) (xts.size() / 2), xts.end());
+                    (perEar ? xtPer : xtSym) = xts[xts.size() / 2];
+                    if (perEar)
+                        for (double f = 20; f < 24000; f *= 1.02)
+                            for (const auto* h : { &r.hd, &hR })
+                            {
+                                const double m = db (std::abs (firResponse (*h, 2 * kPi * f / 48000.0, r.latency)));
+                                lo = std::min (lo, m); hi = std::max (hi, m); ++n;
+                            }
+                }
+                std::printf ("\n[my-ears per ear, envelope +-%.0f dB, right speaker %+.0f dB / %.0f us] crosstalk 0.4-2 kHz (median): "
+                             "symmetric %.1f dB, per ear %.1f dB; side gains %+.2f .. %+.2f dB; left/right filter difference %.3f\n",
+                             env, sDb, tau * 1e6, xtSym, xtPer, lo, hi, maxDiff);
+                check (hi < env + 0.3 && lo > -env - 0.3, "per-ear filters inside the envelope");
+                // kPerEarLambda = 1 holds the pair together (the user's own asymmetry changed from one sitting
+                // to the next), so a steady imbalance is followed only in part: 1.4 / 3.6 dB here (+-3 / +-6)
+                if (imbalance) check (xtPer < xtSym - 1.0, "per-ear filters cancel an unbalanced speaker pair better");
+                else check (maxDiff < 0.01, "per-ear filters are the same for a symmetric pair");
+
+                // 4e2. Pooled fit (Params::finePerEar, the plugin's filter choice 3): follows the steady
+                // imbalance more closely than the robust fit, also above 2 kHz where that one ends; same
+                // envelope and latency; the same filter twice for a symmetric pair.
+                {
+                    Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+                    p.fitIterations = kOwnEarsFitIterations; p.maxBoostDb = env; p.minGainDb = -env;
+                    const auto robust = design (p);
+                    p.finePerEar = true;
+                    const auto fine = design (p);
+                    auto xtBand = [&] (const Result& r, double f0, double f1)
+                    {
+                        std::vector<double> xts;
+                        for (double f = f0; f <= f1; f *= std::pow (2.0, 1.0 / 24.0))
+                        {
+                            const double w = 2 * kPi * f / 48000.0;
+                            const cd a = firResponse (r.hd, w, r.latency), b = firResponse (r.hdR, w, r.latency);
+                            for (const auto& s : five.subjects)
+                            {
+                                const cd X = five.ratio (s.xLogMag, s.xPhase, f), Y = five.ratio (s.yLogMag, s.yPhase, f);
+                                const cd u = a - X * b, v = Y * a - b;
+                                xts.push_back (db (std::abs ((1.0 + X) - u) / std::abs ((1.0 + X) + u)));
+                                xts.push_back (db (std::abs ((1.0 + Y) + v) / std::abs ((1.0 + Y) - v)));
+                            }
+                        }
+                        std::nth_element (xts.begin(), xts.begin() + (long) (xts.size() / 2), xts.end());
+                        return xts[xts.size() / 2];
+                    };
+                    double fLo = 0, fHi = 0, fDiff = 0, above = 0;
+                    for (double f = 20; f < 24000; f *= 1.02)
+                    {
+                        const cd a = firResponse (fine.hd, 2 * kPi * f / 48000.0, fine.latency), b = firResponse (fine.hdR, 2 * kPi * f / 48000.0, fine.latency);
+                        for (const cd& h : { a, b }) { fLo = std::min (fLo, db (std::abs (h))); fHi = std::max (fHi, db (std::abs (h))); }
+                        fDiff = std::max (fDiff, std::abs (a - b));
+                        if (f > 6500.0) above = std::max (above, std::max (std::abs (a - 1.0), std::abs (b - 1.0)));
+                    }
+                    const double loR = xtBand (robust, 400, 2000), loF = xtBand (fine, 400, 2000), hiR = xtBand (robust, 2500, 4000), hiF = xtBand (fine, 2500, 4000);
+                    std::printf ("[fine per ear, envelope +-%.0f dB, right speaker %+.0f dB / %.0f us] crosstalk 0.4-2 kHz %.1f -> %.1f dB, "
+                                 "2.5-4 kHz %.1f -> %.1f dB; side %+.2f .. %+.2f dB; above 6.5 kHz off bypass by %.3f; left/right difference %.3f\n",
+                                 env, sDb, tau * 1e6, loR, loF, hiR, hiF, fLo, fHi, above, fDiff);
+                    check (fHi < env + 0.3 && fLo > -env - 0.3 && above < 0.03, "fine per ear: inside the envelope, bypass above the fade");
+                    check (fine.hd.size() == (size_t) kFineTaps48k && fine.hdR.size() == (size_t) kFineTaps48k && fine.latency == robust.latency, "fine per ear: 4096 taps, same latency");
+                    if (imbalance) check (loF < loR - 1.0 && hiF < hiR - 1.0, "fine per ear follows an unbalanced speaker pair more closely");
+                    else check (fDiff < 0.01, "fine per ear: the same filter twice for a symmetric pair");
+                }
+
+                // 4f. BACCH style (Params::exactSpot, head choice 5 at +-3 dB): front posture only, per ear at
+                // every frequency, kExactSpotLambda, 2048 taps, side within +-env up to 1.6 kHz and within
+                // +-kExactSpotHiDb above 2.5 kHz (a wider envelope narrows there). Follows the steady
+                // imbalance much more closely.
+                {
+                    Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+                    p.fitIterations = kOwnEarsFitIterations; p.maxBoostDb = env; p.minGainDb = -env; p.exactSpot = true;
+                    const auto r = design (p);
+                    const auto& hR = r.hdR.empty() ? r.hd : r.hdR;
+                    std::vector<double> xts;
+                    double loHi = 0, hiHi = 0, loLo = 0, hiLo = 0, diffE = 0;
+                    for (double f = 400; f <= 2000; f *= std::pow (2.0, 1.0 / 24.0))
+                    {
+                        const double w = 2 * kPi * f / 48000.0;
+                        const cd a = firResponse (r.hd, w, r.latency), b = firResponse (hR, w, r.latency);
+                        for (const auto& s : five.subjects)
+                        {
+                            const cd X = five.ratio (s.xLogMag, s.xPhase, f), Y = five.ratio (s.yLogMag, s.yPhase, f);
+                            const cd u = a - X * b, v = Y * a - b;
+                            xts.push_back (db (std::abs ((1.0 + X) - u) / std::abs ((1.0 + X) + u)));
+                            xts.push_back (db (std::abs ((1.0 + Y) + v) / std::abs ((1.0 + Y) - v)));
+                        }
+                        diffE = std::max (diffE, std::abs (db (std::abs (a / b))) + std::abs (std::arg (a / b)));
+                    }
+                    for (double f = 20; f < 24000; f *= 1.02)
+                        for (const auto* h : { &r.hd, &hR })
+                        {
+                            const double m = db (std::abs (firResponse (*h, 2 * kPi * f / 48000.0, r.latency)));
+                            if (f < kExactSpotTaperHz[0]) { loLo = std::min (loLo, m); hiLo = std::max (hiLo, m); }
+                            if (f > kExactSpotTaperHz[1] * 1.1) { loHi = std::min (loHi, m); hiHi = std::max (hiHi, m); }
+                        }
+                    std::nth_element (xts.begin(), xts.begin() + (long) (xts.size() / 2), xts.end());
+                    const double xtE = xts[xts.size() / 2];
+                    std::printf ("[BACCH style, envelope +-%.0f dB, right speaker %+.0f dB / %.0f us] %zu taps, latency %d; crosstalk 0.4-2 kHz "
+                                 "(median) %.1f dB (robust per ear %.1f); side below 1.6 kHz %+.2f .. %+.2f dB, above 2.75 kHz %+.2f .. %+.2f dB; "
+                                 "left/right difference %.3f\n", env, sDb, tau * 1e6, r.hd.size(), r.latency, xtE, xtPer, loLo, hiLo, loHi, hiHi, diffE);
+                    check (r.hd.size() == 2048 && r.hdR.size() == 2048 && r.latency == Params().delay48k, "BACCH style: 2048 taps, same latency");
+                    const double envHi = std::min (env, kExactSpotHiDb);
+                    check (hiLo < env + 0.3 && loLo > -env - 0.3 && hiHi < envHi + 0.3 && loHi > -envHi - 0.3,
+                           "BACCH style: side within the envelope, +-3 dB above 2.5 kHz");
+                    if (imbalance) check (xtE < xtPer - 3.0, "BACCH style follows an unbalanced speaker pair more closely");
+                    else check (diffE < 0.01, "BACCH style: the same filter twice for a symmetric pair");
+                }
+
+                // 4g. Bass envelope (Params::bassEnvelopeDb, head choices 7 and 8: +-6 dB with +-12 dB at
+                // 100-300 Hz): the side may reach +-12 dB only there, stays within +-6 dB below 50 Hz and
+                // above 600 Hz, the bass gets deeper and 0.7-2 kHz (above the taper) gets no worse.
+                if (env == 6.0)
+                    for (bool exact : { false, true })
+                    {
+                        auto xtBand = [&] (const Result& r, double f0, double f1)
+                        {
+                            const auto& hR = r.hdR.empty() ? r.hd : r.hdR;
+                            std::vector<double> xts;
+                            for (double f = f0; f <= f1; f *= std::pow (2.0, 1.0 / 24.0))
+                            {
+                                const double w = 2 * kPi * f / 48000.0;
+                                const cd a = firResponse (r.hd, w, r.latency), b = firResponse (hR, w, r.latency);
+                                for (const auto& s : five.subjects)
+                                {
+                                    const cd X = five.ratio (s.xLogMag, s.xPhase, f), Y = five.ratio (s.yLogMag, s.yPhase, f);
+                                    const cd u = a - X * b, v = Y * a - b;
+                                    xts.push_back (db (std::abs ((1.0 + X) - u) / std::abs ((1.0 + X) + u)));
+                                    xts.push_back (db (std::abs ((1.0 + Y) + v) / std::abs ((1.0 + Y) - v)));
+                                }
+                            }
+                            std::nth_element (xts.begin(), xts.begin() + (long) (xts.size() / 2), xts.end());
+                            return xts[xts.size() / 2];
+                        };
+                        Params p; p.measured = &five; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9;
+                        p.fitIterations = kOwnEarsFitIterations; p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.exactSpot = exact;
+                        const auto r6 = design (p);
+                        p.bassEnvelopeDb = 12.0;
+                        const auto rB = design (p);
+                        const auto& hR = rB.hdR.empty() ? rB.hd : rB.hdR;
+                        double bandHi = -1e9, outHi = 0, outLo = 0;
+                        for (double f = 20; f < 24000; f *= 1.02)
+                            for (const auto* h : { &rB.hd, &hR })
+                            {
+                                const double m = db (std::abs (firResponse (*h, 2 * kPi * f / 48000.0, rB.latency)));
+                                if (f >= kBassEnvelopeHz[1] && f <= kBassEnvelopeHz[2]) bandHi = std::max (bandHi, std::abs (m));
+                                if (f < kBassEnvelopeHz[0] * 0.9 || f > kBassEnvelopeHz[3] * 1.1) { outHi = std::max (outHi, m); outLo = std::min (outLo, m); }
+                            }
+                        const double bass6 = xtBand (r6, 125, 300), bassB = xtBand (rB, 125, 300);
+                        const double mid6 = xtBand (r6, 700, 2000), midB = xtBand (rB, 700, 2000);
+                        std::printf ("[bass envelope +-12 dB, %s, right speaker %+.0f dB / %.0f us] crosstalk 125-300 Hz %.1f -> %.1f dB, "
+                                     "0.7-2 kHz %.1f -> %.1f dB; side at 100-300 Hz up to %.2f dB, outside 45-660 Hz %+.2f .. %+.2f dB\n",
+                                     exact ? "BACCH style" : "robust", sDb, tau * 1e6, bass6, bassB, mid6, midB, bandHi, outLo, outHi);
+                        check (bandHi < 12.3 && outHi < 6.3 && outLo > -6.3, "bass envelope: +-12 dB only at 100-300 Hz");
+                        check (bassB < bass6 - 1.0, "bass envelope: deeper bass");
+                        check (midB < std::max (mid6, -40.0) + 0.5, "bass envelope: 0.7-2 kHz no worse");
+                        check (rB.latency == r6.latency && rB.hd.size() == r6.hd.size(), "bass envelope: same taps and latency");
+                    }
+            }
+        // exactSpot is ignored outside own-ear sets: a lab head set gives the very same filter
+        {
+            Params a; a.measured = &ms;
+            Params b = a; b.exactSpot = true; b.finePerEar = true;
+            const auto ra = design (a), rb = design (b);
+            double d = ra.hd.size() == rb.hd.size() ? 0.0 : 1.0;
+            for (size_t i = 0; i < ra.hd.size() && i < rb.hd.size(); ++i) d = std::max (d, (double) std::abs (ra.hd[i] - rb.hd[i]));
+            std::printf ("[BACCH style, fine per ear] ignored for the lab head set: difference %.1e\n", d);
+            check (d == 0.0, "exactSpot and finePerEar change nothing outside own-ear sets");
+        }
+        // a 0 dB ceiling with the bass envelope asked for: nothing to scale, a finite filter (no 0/0)
+        {
+            Params a; a.measured = &ms; a.maxBoostDb = 0.0; a.minGainDb = -3.0; a.bassEnvelopeDb = 12.0;
+            const auto r = design (a);
+            bool finite = ! r.hd.empty();
+            for (float v : r.hd) finite = finite && std::isfinite (v);
+            std::printf ("[bass envelope] 0 dB ceiling: filter finite %s\n", finite ? "yes" : "NO");
+            check (finite, "bass envelope with a 0 dB ceiling gives a finite filter");
+        }
+    }
+
+    // ---- 4h. several sittings in one file (meas::mergeSittings) and the pooled fit from them ----------
+    // A made-up room: at each ear the near speaker, the far one 12 samples later and softer, and four
+    // reflections per path, strong and late like the user's. Every sitting moves each reflection by up to
+    // 1 sample and 10 %; another speaker set-up puts them elsewhere.
+    {
+        using namespace xtc::meas;
+        const auto dir = std::filesystem::temp_directory_path() / "clearxtc_merge_test";
+        std::filesystem::remove_all (dir);
+        std::filesystem::create_directories (dir);
+        auto path = [&] (const std::string& n) { return (dir / (n + ".xtch")).u8string(); };
+        uint32_t seed = 1;
+        auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (double) (seed >> 8) / 16777216.0; };   // 0..1
+        auto sitting = [&] (uint32_t room, uint32_t sit)
+        {
+            RawFile f; f.version = 2; f.fs = 48000; f.taps = 1024;
+            for (int n = 1; n <= 5; ++n)
+            {
+                RawSubject q; q.name = "MyEars-" + std::to_string (n); q.az = { 25.9f, -25.9f };
+                q.l.assign (2, std::vector<float> (1024, 0.0f)); q.r = q.l;
+                for (int path4 = 0; path4 < 4; ++path4)
+                {
+                    const bool far = path4 == 1 || path4 == 2;
+                    auto& h = path4 == 0 ? q.l[0] : path4 == 1 ? q.r[0] : path4 == 2 ? q.l[1] : q.r[1];
+                    auto add = [&] (double at, double g, double width)   // a short low-passed pulse at a fractional time
+                    {
+                        for (int i = std::max (0, (int) at - 12); i < std::min (1024, (int) at + 13); ++i)
+                        {
+                            const double x = (i - at) / width;
+                            h[(size_t) i] += (float) (g * std::exp (-x * x));
+                        }
+                    };
+                    add (far ? 132.0 : 120.0, far ? 0.35 : 1.0, far ? 3.0 : 1.5);
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        seed = room * 1000u + (uint32_t) (path4 * 10 + r); rnd(); rnd();
+                        double at = 170.0 + 220.0 * rnd(), g = (0.1 + 0.2 * rnd()) * (room == 1 ? 1.0 : -2.0);
+                        seed = sit * 100000u + (uint32_t) (n * 100 + path4 * 10 + r); rnd(); rnd();
+                        at += 2.0 * rnd() - 1.0; g *= 0.9 + 0.2 * rnd();
+                        add (at, g, 1.5);
+                    }
+                }
+                f.subjects.push_back (std::move (q));
+            }
+            return f;
+        };
+        auto load = [&] (const std::string& n)
+        {
+            std::ifstream f (pathOf (path (n)), std::ios::binary);
+            std::vector<char> blob ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+            MeasuredSet s;
+            if (! loadMeasuredSet (blob.data(), blob.size(), s, true)) s = MeasuredSet();
+            return s;
+        };
+        for (uint32_t s = 1; s <= 7; ++s) writeXtch (path ("s" + std::to_string (s)), sitting (1, s));
+        writeXtch (path ("other"), sitting (2, 1));
+
+        const auto r1 = mergeSittings (path ("s1"), path ("missing"), path ("m1"));   // the first one: no file in use yet
+        const auto r2 = mergeSittings (path ("s2"), path ("m1"), path ("m2"));
+        const auto r3 = mergeSittings (path ("s3"), path ("m2"), path ("m3"));
+        const auto rAgain = mergeSittings (path ("s3"), path ("m3"), path ("again"));
+        const auto rOther = mergeSittings (path ("other"), path ("m3"), path ("mOther"));
+        // Phase-coherent common-lag gate (+-65 us):
+        //  a) Negative test: an identical waveform shifted by +12 samples (250 us) on the right speaker alone
+        //     (changed Dirac/speaker alignment) must NOT merge, because lag-0 summation would cancel at 2 kHz.
+        //  b) Positive test: a normal re-sitting shifted by +1 sample on L and +3 samples on R (21-62 us, ~1-2 cm
+        //     natural seating offset within the same speaker setup) MUST still merge without being discarded.
+        {
+            auto shifted = sitting (1, 1);
+            for (auto& q : shifted.subjects)
+                for (size_t i = 0; i < q.az.size(); ++i)
+                    if (q.az[i] < 0.0f)
+                    {
+                        std::rotate (q.l[i].rbegin(), q.l[i].rbegin() + 12, q.l[i].rend());
+                        std::rotate (q.r[i].rbegin(), q.r[i].rbegin() + 12, q.r[i].rend());
+                    }
+            writeXtch (path ("shiftedR"), shifted);
+            const auto rShifted = mergeSittings (path ("s3"), path ("shiftedR"), path ("mShifted"));
+            check (rShifted.ok && rShifted.sittings == 1 && rShifted.dropped == 1,
+                   "phase-coherent sittingSimilarity rejects relative L/R speaker delay shifts (>65 us)");
+
+            auto normalResit = sitting (1, 2);
+            for (auto& q : normalResit.subjects)
+                for (size_t i = 0; i < q.az.size(); ++i)
+                {
+                    const int d = q.az[i] > 0.0f ? 1 : 3;   // +21 us L, +62.5 us R (~1.4 cm re-sitting offset)
+                    std::rotate (q.l[i].rbegin(), q.l[i].rbegin() + d, q.l[i].rend());
+                    std::rotate (q.r[i].rbegin(), q.r[i].rbegin() + d, q.r[i].rend());
+                }
+            writeXtch (path ("normalResit"), normalResit);
+            const auto rResit = mergeSittings (path ("s3"), path ("normalResit"), path ("mResit"));
+            check (rResit.ok && rResit.sittings == 2 && rResit.dropped == 0,
+                   "phase-coherent sittingSimilarity keeps normal 1-2 cm re-sittings of the same setup");
+        }
+        auto r7 = r3;
+        for (uint32_t s = 4; s <= 7; ++s) r7 = mergeSittings (path ("s" + std::to_string (s)), path ("m" + std::to_string (s - 1)), path ("m" + std::to_string (s)));
+        const bool bad = mergeSittings (path ("missing"), path ("m3"), path ("mBad")).ok;
+        const auto one = load ("s3"), three = load ("m3"), other = load ("mOther"), seven = load ("m7");
+        std::printf ("\n[sittings] merged 1st/2nd/3rd: %d %d %d; same one again: %d; 7th: %d (want 5); another set-up: %d, dropped %d; "
+                     "loaded: %zu positions, %d sittings, %zu front responses; missing file refused: %s\n",
+                     r1.sittings, r2.sittings, r3.sittings, rAgain.sittings, r7.sittings, rOther.sittings, rOther.dropped,
+                     three.subjects.size(), three.sittings, three.front.size(), bad ? "NO" : "yes");
+        check (r1.ok && r1.sittings == 1 && r2.sittings == 2 && r3.sittings == 3 && rAgain.sittings == 3 && r7.ok && r7.sittings == kMaxSittings
+               && rOther.ok && rOther.sittings == 1 && rOther.dropped == 3 && ! bad, "sittings of one set-up are pooled, others dropped");
+        check (three.subjects.size() == 5 && three.sittings == 3 && three.front.size() == 6 && one.sittings == 1 && other.sittings == 1
+               && seven.sittings == kMaxSittings && seven.front.size() == 2 * (size_t) kMaxSittings, "a merged file loads: five positions, every sitting's front responses");
+
+        // the robust choices do not see the earlier sittings
+        Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
+        p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.bassEnvelopeDb = 12.0;
+        auto with = [&] (const MeasuredSet& s, bool fine, double rate = 48000.0) { Params q = p; q.measured = &s; q.finePerEar = fine; q.sampleRate = rate; return design (q); };
+        const auto robustOne = with (one, false), robustThree = with (three, false);
+        check (robustOne.hd == robustThree.hd && robustOne.hdR == robustThree.hdR, "earlier sittings change nothing in the other choices");
+
+        // scored at a sitting none of them has seen (median of both ears, front positions, 400 Hz-2.5 kHz)
+        const auto unseen = load ("s7");
+        auto crosstalk = [&] (const Result& r, double rate = 48000.0)
+        {
+            std::vector<double> v;
+            for (double f = 400; f <= 2500; f *= std::pow (2.0, 1.0 / 48.0))
+            {
+                const cd a = firResponse (r.hd, 2 * kPi * f / rate, r.latency), b = firResponse (r.hdR, 2 * kPi * f / rate, r.latency);
+                for (const auto& h : unseen.front)
+                {
+                    cd H[4];
+                    for (size_t q = 0; q < 4; ++q) H[q] = firResponse (h.h[q], 2 * kPi * f / 48000.0, 0);
+                    v.push_back (db (std::abs (H[0] * (1.0 - a) + H[2] * (1.0 + b)) / std::abs (H[0] * (1.0 + a) + H[2] * (1.0 - b))));
+                    v.push_back (db (std::abs (H[3] * (1.0 - b) + H[1] * (1.0 + a)) / std::abs (H[3] * (1.0 + b) + H[1] * (1.0 - a))));
+                }
+            }
+            std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
+            return v[v.size() / 2];
+        };
+        const auto fineThree = with (three, true);
+        // the panel's curves describe the real crosstalk at the sittings the filter was made from
+        {
+            auto median = [] (std::vector<double> v) { std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end()); return v[v.size() / 2]; };
+            std::vector<double> shown, shownOff, real, realOff;
+            for (size_t i = 0; i < fineThree.freqs.size(); ++i)
+                if (const double f = fineThree.freqs[i]; f >= 400 && f <= 2500)
+                {
+                    shown.push_back (fineThree.separation[i]); shownOff.push_back (fineThree.stereoRef[i]);
+                    // the same by direct evaluation: energy over 1/6 octave around f
+                    std::vector<std::array<double, 4>> e (three.front.size(), { 0, 0, 0, 0 });
+                    for (int i9 = -4; i9 <= 4; ++i9)
+                    {
+                        const double w = 2 * kPi * f * std::pow (2.0, i9 / 54.0) / 48000.0;
+                        const cd a = firResponse (fineThree.hd, w, fineThree.latency), b = firResponse (fineThree.hdR, w, fineThree.latency);
+                        for (size_t j = 0; j < e.size(); ++j)
+                        {
+                            const cd l = firResponse (three.front[j].h[0], w, 0), r = firResponse (three.front[j].h[2], w, 0);
+                            e[j][0] += std::norm (l * (1.0 - a) + r * (1.0 + b)); e[j][1] += std::norm (l * (1.0 + a) + r * (1.0 - b));
+                            e[j][2] += std::norm (r); e[j][3] += std::norm (l);
+                        }
+                    }
+                    for (const auto& q : e) { real.push_back (0.5 * db (q[0] / q[1])); realOff.push_back (0.5 * db (q[2] / q[3])); }
+                }
+            const double s = median (shown), so = median (shownOff), r = median (real), ro = median (realOff);
+            std::printf ("[sittings] panel curves 0.4-2.5 kHz (median): XTC on %.1f dB (real %.1f), off %.1f dB (real %.1f)\n", s, r, so, ro);
+            check (std::abs (s - r) < 1.5 && std::abs (so - ro) < 1.0, "the panel shows the pooled fit's real crosstalk");
+        }
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            (void) with (seven, true);
+            const auto t1 = std::chrono::steady_clock::now();
+            (void) with (seven, false);
+            const auto t2 = std::chrono::steady_clock::now();
+            const auto ms1 = [] (auto a, auto b) { return (double) std::chrono::duration_cast<std::chrono::microseconds> (b - a).count() / 1000.0; };
+            std::printf ("[sittings] design time with five sittings: %.0f ms (robust choice %.0f ms)\n", ms1 (t0, t1), ms1 (t1, t2));
+        }
+        const double xR = crosstalk (robustThree), x1 = crosstalk (with (one, true)), x3 = crosstalk (fineThree);
+        double over = 0, under = 0, above = 0, overAt = 0, underAt = 0;   // outside the envelope (dB)
+        for (double f = 20; f < 24000; f *= 1.01)
+            for (const auto* h : { &fineThree.hd, &fineThree.hdR })
+            {
+                const cd v = firResponse (*h, 2 * kPi * f / 48000.0, fineThree.latency);
+                const double t = std::clamp (std::min (std::log (f / 50.0) / std::log (2.0), std::log (600.0 / f) / std::log (2.0)), 0.0, 1.0);
+                const double g = db (std::abs (v)), env = 6.0 + 6.0 * t;
+                if (g - env > over) { over = g - env; overAt = f; }
+                if (-env - g > under) { under = -env - g; underAt = f; }
+                if (f > 6500.0) above = std::max (above, std::abs (v - 1.0));
+            }
+        std::printf ("[sittings] crosstalk at a new sitting, 0.4-2.5 kHz: robust %.1f dB, pooled fit from 1 sitting %.1f, from 3 %.1f; "
+                     "side over the envelope by %.2f dB (%.0f Hz), under it by %.2f dB (%.0f Hz); off bypass above 6.5 kHz by %.3f\n", xR, x1, x3, over, overAt, under, underAt, above);
+        check (x1 < xR - 3.0 && x3 < x1 - 0.5, "the pooled fit is deeper at a new sitting, more so from several");
+        check (over < 0.3 && under < 1.5 && above < 0.03, "pooled fit inside the envelope, bypass above the fade");
+        // the same filter at other sample rates. 47990 Hz reads the fit between its bins like 44.1 kHz does, with
+        // a delay and length as good as the same: there the filter itself must agree. (Rms, not the largest difference:
+        // where a filter passes close to zero its phase flips between two bins, and either way round is right.)
+        for (double rate : { 47990.0, 44100.0, 96000.0 })
+        {
+            const auto r = with (three, true, rate);
+            double sum = 0; int n = 0;
+            for (double f = 100; f < 6000; f *= 1.01, ++n)
+                sum += std::norm (firResponse (r.hd, 2 * kPi * f / rate, r.latency) - firResponse (fineThree.hd, 2 * kPi * f / 48000.0, fineThree.latency));
+            const double rms = std::sqrt (sum / n);
+            const double x = crosstalk (r, rate);
+            std::printf ("[sittings] %.2f kHz: rms difference to 48 kHz %.4f, crosstalk %.1f dB\n", rate / 1000.0, rms, x);
+            check (std::abs (x - x3) < 0.7 && rms < (rate == 44100.0 ? 0.2 : 0.03), "pooled fit: the same filter at other sample rates");
+        }
+        std::filesystem::remove_all (dir);
+    }
+
+    // ---- 4i. 150 ms XTCL trailer, XTCF cache, ChirpDft, and late-reflection cancellation ------------
+    {
+        using namespace xtc::meas;
+        // Bluestein ChirpDft round-trip at non-power-of-two even sizes (2730 at 48 kHz->8 kHz, 2730 at 44.1 kHz->7.35 kHz)
+        {
+            ChirpDft dft (2730);
+            std::vector<double> x (2730);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin (0.031 * double (i)) + 0.4 * std::cos (0.713 * double (i) + 0.3);
+            const auto y = dft.irfft (dft.rfft (x.data(), x.size()));
+            double err = 0.0;
+            for (size_t i = 0; i < x.size(); ++i) err = std::max (err, std::abs (x[i] - y[i]));
+            std::printf ("\n[ChirpDft] 2730-point rfft/irfft round-trip max error: %.2e\n", err);
+            check (err < 1e-12, "ChirpDft exact round-trip");
+        }
+
+        const auto dir = std::filesystem::temp_directory_path() / "clearxtc_long_test";
+        std::filesystem::remove_all (dir);
+        std::filesystem::create_directories (dir);
+        auto path = [&] (const std::string& n) { return (dir / (n + ".xtch")).u8string(); };
+        uint32_t seed = 42;
+        auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (double) (seed >> 8) / 16777216.0; };
+        auto longSitting = [&] (uint32_t sit, bool withLong)
+        {
+            RawFile f; f.version = 2; f.fs = 48000; f.taps = 1024; f.longTaps = withLong ? 8192 : 0;
+            for (int n = 1; n <= 5; ++n)
+            {
+                RawSubject q; q.name = "MyEars-" + std::to_string (n); q.az = { 25.9f, -25.9f };
+                q.l.assign (2, std::vector<float> (1024, 0.0f)); q.r = q.l;
+                FrontResponses lf;
+                for (auto& h : lf.h) h.assign (8192, 0.0f);
+                for (int path4 = 0; path4 < 4; ++path4)
+                {
+                    const bool isFar = path4 == 1 || path4 == 2;
+                    auto& hs = path4 == 0 ? q.l[0] : path4 == 1 ? q.r[0] : path4 == 2 ? q.l[1] : q.r[1];
+                    auto& hl = lf.h[(size_t) path4];
+                    auto addLong = [&] (double at, double g, double width)
+                    {
+                        for (int i = std::max (0, (int) at - 36); i < std::min (8192, (int) at + 37); ++i)
+                        {
+                            const double x = (i - at) / width;
+                            hl[(size_t) i] += (float) (g * std::exp (-x * x));
+                        }
+                    };
+                    addLong (isFar ? 132.0 : 120.0, isFar ? 0.42 : 1.0, isFar ? 3.2 : 1.5);
+                    // early reflection inside 6 ms + four strong low-mid room reflections at 12..38 ms
+                    for (int r = 0; r < 5; ++r)
+                    {
+                        seed = 9000u + (uint32_t) (path4 * 20 + r); rnd(); rnd();
+                        double at = r == 0 ? 220.0 + 80.0 * rnd() : 700.0 + 1200.0 * rnd();
+                        double g = (r == 0 ? 0.22 : 0.16 + 0.14 * rnd()) * (r % 2 == 0 ? 1.0 : -1.0);
+                        seed = sit * 100000u + (uint32_t) (n * 100 + path4 * 20 + r); rnd(); rnd();
+                        at += 1.2 * rnd() - 0.6; g *= 0.94 + 0.12 * rnd();
+                        addLong (at, g, r == 0 ? 2.0 : 7.5);   // broader width = < 1.5 kHz reflection
+                    }
+                    std::vector<double> hd (hl.begin(), hl.end());
+                    hs = windowIR (hd, 0, 1.0, 48000.0, 6.0, 1024);
+                }
+                if (withLong && ownEarPerEarWeight (n) > 0.0) f.longFront.push_back (std::move (lf));
+                f.subjects.push_back (std::move (q));
+            }
+            return f;
+        };
+        auto load = [&] (const std::string& n)
+        {
+            std::ifstream f (pathOf (path (n)), std::ios::binary);
+            std::vector<char> blob ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+            MeasuredSet s;
+            if (! loadMeasuredSet (blob.data(), blob.size(), s, true)) s = MeasuredSet();
+            return s;
+        };
+
+        for (uint32_t s = 1; s <= 4; ++s)
+        {
+            writeXtch (path ("l" + std::to_string (s)), longSitting (s, true));
+            writeXtch (path ("sh" + std::to_string (s)), longSitting (s, false));
+        }
+        const auto mL1 = mergeSittings (path ("l1"), path ("missing"), path ("mL1"));
+        const auto mL2 = mergeSittings (path ("l2"), path ("mL1"), path ("mL2"));
+        const auto mL3 = mergeSittings (path ("l3"), path ("mL2"), path ("mL3"));
+        const auto mMix = mergeSittings (path ("l3"), path ("sh1"), path ("mMix"));   // short-only file must not mix into long
+        const auto mS1 = mergeSittings (path ("sh1"), path ("missing"), path ("mS1"));
+        const auto mS2 = mergeSittings (path ("sh2"), path ("mS1"), path ("mS2"));
+        const auto mS3 = mergeSittings (path ("sh3"), path ("mS2"), path ("mS3"));
+        (void) mL1; (void) mL2; (void) mS1; (void) mS2;
+
+        const auto setLong = load ("mL3"), setShort = load ("mS3"), unseenLong = load ("l4");
+        check (mL3.ok && mL3.sittings == 3 && setLong.longFront.size() == 6 && ! setLong.cachedFineHL.empty()
+               && mMix.ok && mMix.sittings == 1 && mS3.ok && mS3.sittings == 3 && setShort.longFront.empty(),
+               "XTCL and XTCF trailers merge across long sittings and reject short-only mixes");
+
+        Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
+        p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.bassEnvelopeDb = 12.0;
+        for (int choice = 0; choice < 3; ++choice)
+        {
+            Params ql = p, qs = p;
+            if (choice == 0) { ql.maxBoostDb = qs.maxBoostDb = 3.0; ql.minGainDb = qs.minGainDb = -3.0; ql.bassEnvelopeDb = qs.bassEnvelopeDb = 0.0; }
+            if (choice == 1) { ql.bassEnvelopeDb = qs.bassEnvelopeDb = 0.0; }
+            ql.measured = &setLong; qs.measured = &setShort;
+            const auto rl = design (ql), rs = design (qs);
+            check (rl.hd == rs.hd && rl.hdR == rs.hdR, "XTCL/XTCF trailers leave legacy choices 0-2 bit-identical");
+
+            // Unified 2x2 direct modes 0-2 (2048 taps, front6 fit unaffected by XTCL/XTCF trailers)
+            ql.direct2x2 = qs.direct2x2 = true;
+            const auto d2L = design (ql), d2S = design (qs);
+            check (d2L.hd.size() == 2048 && d2L.hd == d2S.hd && d2L.hdR == d2S.hdR,
+                   "direct2x2 modes 0-2 produce 2048-tap coupled 2x2 filters independent of XTCL/XTCF");
+        }
+
+        // Cached vs uncached choice 3 design + timing
+        Params pf = p; pf.measured = &setLong; pf.finePerEar = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto resCached = design (pf);
+        const auto t1 = std::chrono::steady_clock::now();
+        auto setUncached = setLong; setUncached.cachedFineHL.clear(); setUncached.cachedFineHR.clear();
+        Params pfu = pf; pfu.measured = &setUncached;
+        const auto resUncached = design (pfu);
+        const auto t2 = std::chrono::steady_clock::now();
+        Params pfs = pf; pfs.measured = &setShort;
+        const auto resShort = design (pfs);
+        Params pfr = p; pfr.measured = &setLong;
+        const auto resRobust = design (pfr);
+
+        double cacheDiff = 0.0;
+        for (size_t i = 0; i < resCached.hd.size(); ++i)
+            cacheDiff = std::max ({ cacheDiff, (double) std::abs (resCached.hd[i] - resUncached.hd[i]),
+                                    (double) std::abs (resCached.hdR[i] - resUncached.hdR[i]) });
+        const double msCached = (double) std::chrono::duration_cast<std::chrono::microseconds> (t1 - t0).count() / 1000.0;
+        const double msUncached = (double) std::chrono::duration_cast<std::chrono::microseconds> (t2 - t1).count() / 1000.0;
+
+        // Score 0-100 ms crosstalk at 200-1400 Hz on unseen sitting l4 (which has the 12-38 ms reflections)
+        auto score100ms = [&] (const Result& r)
+        {
+            const int N = 16384;
+            auto spec = [&] (const std::vector<float>& h, int shift)
+            {
+                std::vector<cd> X ((size_t) N, 0.0);
+                for (size_t i = 0; i < h.size() && i < (size_t) N; ++i)
+                    X[(size_t) (((int) i - shift + N) % N)] = h[i];
+                fft (X, false);
+                return X;
+            };
+            const auto HL = spec (r.hd, r.latency), HR = spec (r.hdR, r.latency);
+            std::vector<double> vals;
+            for (const auto& fr : unseenLong.longFront)
+            {
+                std::array<std::vector<cd>, 4> P;
+                for (size_t q = 0; q < 4; ++q)
+                {
+                    const std::vector<double> hd (fr.h[q].begin(), fr.h[q].end());
+                    const auto hw = windowIR (hd, 0, 1.0, 48000.0, 100.0, 8192);
+                    P[q] = spec (hw, 0);
+                }
+                for (int k = (int) std::ceil (200.0 * N / 48000.0); k <= (int) (1400.0 * N / 48000.0); ++k)
+                {
+                    const cd a = HL[(size_t) k], b = HR[(size_t) k];
+                    vals.push_back (db (std::abs (P[0][(size_t) k] * (1.0 - a) + P[2][(size_t) k] * (1.0 + b))
+                                        / std::max (std::abs (P[0][(size_t) k] * (1.0 + a) + P[2][(size_t) k] * (1.0 - b)), 1e-12)));
+                    vals.push_back (db (std::abs (P[3][(size_t) k] * (1.0 - b) + P[1][(size_t) k] * (1.0 + a))
+                                        / std::max (std::abs (P[3][(size_t) k] * (1.0 + b) + P[1][(size_t) k] * (1.0 - a)), 1e-12)));
+                }
+            }
+            std::nth_element (vals.begin(), vals.begin() + (long) (vals.size() / 2), vals.end());
+            return vals[vals.size() / 2];
+        };
+        const double xtRob = score100ms (resRobust), xtSh = score100ms (resShort), xtLg = score100ms (resCached);
+        std::printf ("[long XTCL/XTCF] cached %.1f ms vs uncached %.0f ms (diff %.2e); unseen 0-100 ms crosstalk 0.2-1.4 kHz: "
+                     "robust %.1f dB, short-only %.1f dB, long %.1f dB\n", msCached, msUncached, cacheDiff, xtRob, xtSh, xtLg);
+        check (cacheDiff < 1e-4 && msCached < 150.0 && msCached * 4.0 < msUncached, "XTCF cache reproduces fitLong accurately and fast");
+        check (xtLg < xtSh - 2.5 && xtLg < xtRob - 4.0, "long XTCL fit cancels late low-mid reflections on an unseen sitting");
+
+        // Verify 3.5-6 kHz polar log-cosine fade and >= 6 kHz bypass have zero complex-cancellation notches or Gibbs overshoot
+        {
+            const int N = 16384;
+            bool fadeClean = true;
+            for (const auto* h : { &resCached.hd, &resCached.hdR })
+            {
+                std::vector<cd> X ((size_t) N, 0.0);
+                for (size_t i = 0; i < h->size() && i < (size_t) N; ++i) X[i] = (*h)[i];
+                fft (X, false);
+                for (int k = 1; k <= N / 2; ++k)
+                {
+                    const double fk = double (k) * 48000.0 / double (N);
+                    if (fk < 3500.0) continue;
+                    const double a = fk >= 6000.0 ? 0.0
+                                   : 0.5 * (1.0 + std::cos (kPi * (std::log (fk) - std::log (3500.0)) / (std::log (6000.0) - std::log (3500.0))));
+                    const double boundDb = 6.0 * a + 0.25;
+                    const double mDb = db (std::abs (X[(size_t) k]));
+                    if (std::abs (mDb) > boundDb) fadeClean = false;
+                }
+            }
+            check (fadeClean, "3.5-24 kHz fade band stays strictly inside tapered envelope cone without cancellation notches");
+        }
+        std::filesystem::remove_all (dir);
+    }
+
+    // ---- 4e. 7-Zone Multi-Pose Measurement (XTPM) + DynamicConvolver & WavefrontTracker Benchmark ----
+    {
+        std::printf ("\n[7-zone head-tracking XTPM & dynamic convolver]\n");
+        const double fs = 48000.0;
+        const auto dir = std::filesystem::temp_directory_path() / "clearxtc_ht_test";
+        std::filesystem::remove_all (dir);
+        std::filesystem::create_directories (dir);
+
+        // 1) Verify DynamicSideConvolver bit-exactness (< 1e-6) against direct 4096-tap linear convolution across block sizes 1, 17, 64, 480, 2048
+        {
+            const int L = 4096, Nsig = 6000;
+            std::vector<float> hL ((size_t) L), hR ((size_t) L), sig ((size_t) Nsig), refL ((size_t) Nsig, 0.0f), refR ((size_t) Nsig, 0.0f);
+            for (int i = 0; i < L; ++i)
+            {
+                const double t = (double) (i - 384) / fs;
+                hL[(size_t) i] = (float) ((i == 384 ? 0.85 : 0.0) + 0.12 * std::exp (-std::abs (t) * 65.0) * std::sin (2.0 * kPi * 620.0 * t));
+                hR[(size_t) i] = (float) ((i == 384 ? 0.80 : 0.0) - 0.11 * std::exp (-std::abs (t) * 55.0) * std::cos (2.0 * kPi * 510.0 * t));
+            }
+            for (int n = 0; n < Nsig; ++n)
+                sig[(size_t) n] = (float) (0.35 * std::sin (0.071 * n) + 0.22 * std::cos (0.313 * n));
+            for (int n = 0; n < Nsig; ++n)
+            {
+                double sL = 0.0, sR = 0.0;
+                const int kMax = std::min (n + 1, L);
+                for (int k = 0; k < kMax; ++k)
+                {
+                    sL += (double) sig[(size_t) (n - k)] * hL[(size_t) k];
+                    sR += (double) sig[(size_t) (n - k)] * hR[(size_t) k];
+                }
+                refL[(size_t) n] = (float) sL;
+                refR[(size_t) n] = (float) sR;
+            }
+
+            double worstConvErr = 0.0;
+            for (int blk : { 1, 17, 64, 480, 2048 })
+            {
+                dyn::DynamicSideConvolver conv;
+                conv.prepare (fs);
+                dyn::PoseFilterTapSet p0; p0.kind = dyn::kPoseCenter; p0.hd = hL; p0.hdR = hR;
+                conv.loadPoseBank ({ p0 });
+                conv.reset();
+                std::vector<float> outL ((size_t) Nsig, 0.0f), outR ((size_t) Nsig, 0.0f);
+                for (int pos = 0; pos < Nsig; pos += blk)
+                {
+                    const int m = std::min (blk, Nsig - pos);
+                    conv.process (sig.data() + pos, outL.data() + pos, outR.data() + pos, m);
+                }
+                for (int n = 0; n < Nsig; ++n)
+                    worstConvErr = std::max ({ worstConvErr, (double) std::abs (outL[(size_t) n] - refL[(size_t) n]),
+                                                             (double) std::abs (outR[(size_t) n] - refR[(size_t) n]) });
+            }
+            std::printf ("  DynamicSideConvolver vs 4096-tap linear convolution (blocks 1..2048): max error %.2e\n", worstConvErr);
+            check (worstConvErr < 2.0e-5, "DynamicSideConvolver matches direct 4096-tap linear convolution across all block sizes");
+        }
+
+        // 2) Synthesize a physical 3D spherical-head + room reflection 7-zone recording, run analyzeAutoOpenLoop -> XTPM -> Dynamic XTC score!
+        auto synthPosePlant = [&] (double xCm, double zCm, double yawRightDeg) -> FrontResponses
+        {
+            const int N = 8192;
+            const double spkX = 200.0 * std::sin (25.9 * kPi / 180.0);
+            const double spkZ = 200.0 * std::cos (25.9 * kPi / 180.0);
+            const double dL = std::hypot (spkX + xCm, spkZ - zCm);
+            const double dR = std::hypot (spkX - xCm, spkZ - zCm);
+            const double azL = std::atan2 (spkX + xCm, spkZ - zCm) * 180.0 / kPi + yawRightDeg;
+            const double azR = std::atan2 (spkX - xCm, spkZ - zCm) * 180.0 / kPi - yawRightDeg;
+            // Base arrival sample index = 120 (2.5 ms pre-window) at (0, 0, 0) where d0 = 200 cm;
+            // include physical 3D spherical ipsilateral ear shift -(a/c)*(cos(100 deg - az) - cos(100 deg - 25.9 deg))
+            // so head rotation pivots around the 3D head center rather than translating the ear midpoint sideways!
+            const double baseT = 120.0 / fs;
+            const auto ipsiRotShiftSec = [&] (double azDeg)
+            {
+                const double aCm = 9.5, earAngRad = 100.0 * kPi / 180.0;
+                return -(aCm / 34300.0) * (std::cos (earAngRad - azDeg * kPi / 180.0) - std::cos (earAngRad - 25.9 * kPi / 180.0));
+            };
+            const double tL = baseT + (dL - 200.0) / 34300.0 + ipsiRotShiftSec (azL);
+            const double tR = baseT + (dR - 200.0) / 34300.0 + ipsiRotShiftSec (azR);
+            const double gL = 200.0 / dL, gR = 200.0 / dR;
+
+            FrontResponses fr;
+            for (int q = 0; q < 4; ++q) fr.h[(size_t) q].assign ((size_t) N, 0.0f);
+
+            auto buildPath = [&] (double tDirect, double ampScale, bool contra, double azDeg, double reflDelayMs, double reflGain)
+            {
+                std::vector<cd> H ((size_t) N, 0.0);
+                const double absAz = std::clamp (std::abs (azDeg), 2.0, 85.0);
+                for (int k = 0; k <= N / 2; ++k)
+                {
+                    const double f = (double) k * fs / (double) N;
+                    const double w = 2.0 * kPi * f;
+                    cd tf = std::polar (ampScale, -w * tDirect);
+                    if (contra && k > 0)
+                        tf *= sphereGBrownDuda (w, absAz, 2.0, 0.095, 10.0);
+                    // Fixed room reflection (desk/wall) whose arrival time moves slightly opposite to direct sound
+                    const cd refl = reflGain * std::polar (1.0, -w * (tDirect + reflDelayMs * 1.0e-3)) / (1.0 + cd (0.0, f / 3200.0));
+                    H[(size_t) k] = tf + refl;
+                }
+                H[(size_t) (N / 2)] = H[(size_t) (N / 2)].real();
+                for (int k = 1; k < N / 2; ++k) H[(size_t) (N - k)] = std::conj (H[(size_t) k]);
+                fft (H, true);
+                std::vector<float> ir ((size_t) N);
+                for (int i = 0; i < N; ++i) ir[(size_t) i] = (float) H[(size_t) i].real();
+                return ir;
+            };
+            fr.h[0] = buildPath (tL, gL, false, azL, 1.35, 0.24);   // L -> L ear (+1.35 ms desk reflection)
+            fr.h[1] = buildPath (tL, gL, true,  azL, 4.30, 0.22);   // L -> R ear (+4.30 ms wall reflection)
+            fr.h[2] = buildPath (tR, gR, true,  azR, 4.45, 0.22);   // R -> L ear
+            fr.h[3] = buildPath (tR, gR, false, azR, 1.40, 0.24);   // R -> R ear
+            return fr;
+        };
+
+        const double trueX[7]   = { 0.0,   0.0,   0.0, 0.0, 0.0, -10.0, +10.0 };
+        const double trueZ[7]   = { 0.0,   0.0,   0.0, 8.0, 0.0,   0.0,   0.0 };
+        const double trueYaw[7] = { 0.0, -12.0, +12.0, 0.0, 0.0,   0.0,   0.0 };
+
+        const auto seq7 = meas::Sequence::makeTracking7 (0.5);
+        std::vector<float> spkL, spkR;
+        meas::makeSequence (seq7, fs, spkL, spkR, nullptr, true);
+        const size_t leadPad = (size_t) (0.8 * fs);
+        std::vector<std::vector<float>> rec7 (2, std::vector<float> (spkL.size() + leadPad + 16384, 0.0f));
+        const size_t swLen = (size_t) std::lround (seq7.sweepSec * fs);
+
+        auto addConvolved = [&] (int ch, size_t startAt, const float* src, size_t srcN, const std::vector<float>& ir)
+        {
+            size_t N = 1; while (N < srcN + ir.size()) N <<= 1;
+            std::vector<cd> A (N, 0.0), B (N, 0.0);
+            for (size_t i = 0; i < srcN; ++i) A[i] = src[i];
+            for (size_t i = 0; i < ir.size(); ++i) B[i] = ir[i];
+            fft (A, false); fft (B, false);
+            for (size_t k = 0; k < N; ++k) A[k] *= B[k];
+            fft (A, true);
+            for (size_t i = 0; i < srcN + ir.size() - 1 && startAt + i < rec7[(size_t) ch].size(); ++i)
+                rec7[(size_t) ch][startAt + i] += (float) A[i].real();
+        };
+
+        for (int k = 0; k < 7; ++k)
+        {
+            const auto pl = synthPosePlant (trueX[k], trueZ[k], trueYaw[k]);
+            const size_t sL = (size_t) std::lround (seq7.startL (k) * fs);
+            const size_t sR = (size_t) std::lround (seq7.startR (k) * fs);
+            addConvolved (0, leadPad + sL, spkL.data() + sL, swLen, pl.h[0]);
+            addConvolved (1, leadPad + sL, spkL.data() + sL, swLen, pl.h[1]);
+            addConvolved (0, leadPad + sR, spkR.data() + sR, swLen, pl.h[2]);
+            addConvolved (1, leadPad + sR, spkR.data() + sR, swLen, pl.h[3]);
+        }
+
+        const auto an7 = meas::analyzeAutoOpenLoop (rec7, fs, 6.0);
+        check (an7.error.empty() && an7.protocol == meas::Protocol::tracking7 && an7.pos.size() == 7,
+               "analyzeAutoOpenLoop auto-detects 7-zone tracking recording");
+
+        if (an7.pos.size() == 7)
+        {
+            std::printf ("  Acoustic pose self-calibration: yawL=%.1f° (true -12°), yawR=%+.1f° (true +12°), leanZ=%+.1f cm (true +8), shiftL=%.1f cm (true -10), shiftR=%+.1f cm (true +10), reflections=%zu\n",
+                         an7.pos[1].estYawDeg, an7.pos[2].estYawDeg, an7.pos[3].estZCm, an7.pos[5].estXCm, an7.pos[6].estXCm, an7.reflections.size());
+            std::fflush (stdout);
+            check (std::abs (an7.pos[1].estYawDeg + 12.0f) < 3.5f
+                   && std::abs (an7.pos[2].estYawDeg - 12.0f) < 3.5f
+                   && std::abs (an7.pos[3].estZCm - 8.0f) < 2.0f
+                   && std::abs (an7.pos[5].estXCm + 10.0f) < 1.8f
+                   && std::abs (an7.pos[6].estXCm - 10.0f) < 1.8f
+                   && ! an7.reflections.empty(),
+                   "7-zone acoustic pose calibration recovers true lateral/depth cm, yaw deg, and room early reflections");
+        }
+
+        const auto f7 = (dir / "track7.xtch").u8string();
+        check (meas::writeXtch (f7, an7, 25.9), "writeXtch writes 7-zone XTCH+XTCL+XTCF+XTPM");
+
+        std::vector<char> blob;
+        {
+            std::ifstream inF (meas::pathOf (f7), std::ios::binary);
+            blob.assign ((std::istreambuf_iterator<char> (inF)), std::istreambuf_iterator<char>());
+        }
+        MeasuredSet ms7;
+        check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 5,
+               "loadMeasuredSet reads all 5 off-center XTPM pose spectra");
+
+        Params dp;
+        dp.sampleRate = fs; dp.halfAngleDeg = 25.9; dp.measured = &ms7;
+        dp.headModel = kMeasuredOriginalIndex; dp.fitIterations = kOwnEarsFitIterations;
+        dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
+        const auto res7 = design (dp);
+        check (res7.poseBank.size() == 5, "design() builds all 5 off-center 4096-tap pose FIRs alongside center filter");
+
+        // Evaluate actual 0-100 ms crosstalk cancellation at:
+        //   (A) Shifted right +6.5 cm (between center and +10 cm zone: out-of-sample interpolated position!)
+        //   (B) Head rotated right +10.0 deg (between center and +12 deg zone: out-of-sample interpolated yaw!)
+        auto evalDynamicVsStaticDb = [&] (float testXCm, float testZCm, float testYawDeg, double fLo, double fHi,
+                                          double& outStaticDb, double& outTrackedDb)
+        {
+            const auto plant = synthPosePlant (testXCm, testZCm, testYawDeg);
+            std::vector<dyn::PoseFilterTapSet> bank;
+            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+            for (const auto& pf : res7.poseBank)
+                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+
+            auto measureVirtualLeft = [&] (bool tracked)
+            {
+                const int N = 16384;
+                dyn::DynamicSideConvolver conv; conv.prepare (fs); conv.loadPoseBank (bank); conv.reset();
+                dyn::SpeakerWavefrontTracker wf; wf.prepare (fs);
+                if (tracked)
+                {
+                    conv.setTargetPose (testXCm, testZCm, testYawDeg);
+                    wf.setHeadOffset (true, testXCm, testZCm, 200.0, 25.9);
+                    // Settle smoothers on silence first (represents listener seated at moved pose)
+                    std::vector<float> z (4096, 0.0f), zL (4096, 0.0f), zR (4096, 0.0f);
+                    conv.process (z.data(), zL.data(), zR.data(), 4096);
+                    wf.processInPlace (zL.data(), zR.data(), 4096);
+                }
+                // Virtual-Left unit impulse: rawL = 1, rawR = 0 => s = 0.5, d = 0.5
+                std::vector<float> dIn ((size_t) N, 0.0f), sbL ((size_t) N, 0.0f), sbR ((size_t) N, 0.0f);
+                dIn[0] = 0.5f;
+                conv.process (dIn.data(), sbL.data(), sbR.data(), N);
+                std::vector<float> spkOutL ((size_t) N, 0.0f), spkOutR ((size_t) N, 0.0f);
+                for (int i = 0; i < N; ++i)
+                {
+                    const float s = (i == res7.latency) ? 0.5f : 0.0f;
+                    spkOutL[(size_t) i] = s + sbL[(size_t) i];
+                    spkOutR[(size_t) i] = s - sbR[(size_t) i];
+                }
+                wf.processInPlace (spkOutL.data(), spkOutR.data(), N);
+
+                // Propagate speaker signals through the true moved 3D plant -> Left Ear (wanted) & Right Ear (crosstalk leak)!
+                auto fftVec = [&] (const std::vector<float>& v)
+                {
+                    std::vector<cd> X ((size_t) N, 0.0);
+                    for (size_t i = 0; i < v.size() && i < (size_t) N; ++i) X[i] = v[i];
+                    fft (X, false);
+                    return X;
+                };
+                const auto SL = fftVec (spkOutL), SR = fftVec (spkOutR);
+                const auto PLL = fftVec (plant.h[0]), PRL = fftVec (plant.h[1]), PLR = fftVec (plant.h[2]), PRR = fftVec (plant.h[3]);
+                std::vector<double> ratios;
+                for (int k = 1; k < N / 2; ++k)
+                {
+                    const double fk = (double) k * fs / (double) N;
+                    if (fk < fLo || fk > fHi) continue;
+                    const cd earWanted = PLL[(size_t) k] * SL[(size_t) k] + PLR[(size_t) k] * SR[(size_t) k];
+                    const cd earLeak   = PRL[(size_t) k] * SL[(size_t) k] + PRR[(size_t) k] * SR[(size_t) k];
+                    ratios.push_back (db (std::abs (earLeak) / std::max (std::abs (earWanted), 1e-12)));
+                }
+                std::nth_element (ratios.begin(), ratios.begin() + (long) (ratios.size() / 2), ratios.end());
+                return ratios[ratios.size() / 2];
+            };
+            outStaticDb  = measureVirtualLeft (false);
+            outTrackedDb = measureVirtualLeft (true);
+        };
+
+        double stShiftHi = 0, trShiftHi = 0, stYawMid = 0, trYawMid = 0;
+        evalDynamicVsStaticDb (6.5f, 0.0f,  0.0f, 1600.0, 3500.0, stShiftHi, trShiftHi);
+        evalDynamicVsStaticDb (0.0f, 0.0f, 10.0f,  400.0, 2200.0, stYawMid,  trYawMid);
+        std::printf ("  Out-of-sample +6.5 cm lateral shift (1.6-3.5 kHz): static %+.1f dB -> head-tracked %+.1f dB (gain %+.1f dB)\n",
+                     stShiftHi, trShiftHi, stShiftHi - trShiftHi);
+        std::printf ("  Out-of-sample +10.0 deg head turn   (0.4-2.2 kHz): static %+.1f dB -> head-tracked %+.1f dB (gain %+.1f dB)\n",
+                     stYawMid, trYawMid, stYawMid - trYawMid);
+        check (trShiftHi < stShiftHi - 5.0, "head tracking recovers >5 dB 1.6-3.5 kHz cancellation under +6.5 cm lateral shift");
+        check (trYawMid  < stYawMid  - 3.5, "multi-pose XTPM interpolation recovers >3.5 dB 0.4-2.2 kHz cancellation under +10 deg head turn");
+
+        // 3) Verify legacy 5-position turned-head yaw extraction sign (MyEars-2 = -12 deg left turn, MyEars-3 = +12 deg right turn)
+        //    and compareSeatingToExisting right-shift direction sign (+4 cm right -> "오른쪽")!
+        {
+            auto msLegacy5 = ms7;
+            msLegacy5.cachedPoses.clear();
+            if (msLegacy5.subjects.size() > 5) msLegacy5.subjects.resize (5);
+            Params lp = dp; lp.measured = &msLegacy5;
+            const auto resLeg = design (lp);
+            bool foundLeftYaw = false, foundRightYaw = false;
+            float legYawL = 0.0f, legYawR = 0.0f;
+            for (const auto& pf : resLeg.poseBank)
+            {
+                if (pf.kind == 1u && pf.yawDeg < -5.0f) { foundLeftYaw  = true; legYawL = pf.yawDeg; }
+                if (pf.kind == 2u && pf.yawDeg > +5.0f) { foundRightYaw = true; legYawR = pf.yawDeg; }
+            }
+            std::printf ("  Legacy 5-position auto yaw extraction: left=%.1f deg (want < -5), right=%+.1f deg (want > +5)\n",
+                         legYawL, legYawR);
+            check (foundLeftYaw && foundRightYaw,
+                   "legacy 5-position XTCH extracts left-turn (MyEars-2) as negative yaw and right-turn (MyEars-3) as positive yaw");
+
+            // Seating offset direction check: new sitting shifted +4.0 cm to the RIGHT against f7
+            meas::Analysis anShiftR = an7;
+            const auto plShiftR = synthPosePlant (4.0, 0.0, 0.0);
+            for (size_t idx : { (size_t) 0, (size_t) 4 })
+            {
+                anShiftR.pos[idx].lFromL   = meas::windowIR (std::vector<double> (plShiftR.h[0].begin(), plShiftR.h[0].end()), 0, 1.0, fs, 6.0, an7.taps);
+                anShiftR.pos[idx].rFromL   = meas::windowIR (std::vector<double> (plShiftR.h[1].begin(), plShiftR.h[1].end()), 0, 1.0, fs, 6.0, an7.taps);
+                anShiftR.pos[idx].lFromR   = meas::windowIR (std::vector<double> (plShiftR.h[2].begin(), plShiftR.h[2].end()), 0, 1.0, fs, 6.0, an7.taps);
+                anShiftR.pos[idx].rFromR   = meas::windowIR (std::vector<double> (plShiftR.h[3].begin(), plShiftR.h[3].end()), 0, 1.0, fs, 6.0, an7.taps);
+                anShiftR.pos[idx].spkLagUs = meas::lagSamples (anShiftR.pos[idx].lFromL, anShiftR.pos[idx].rFromR, 0.002 * fs) / fs * 1.0e6;
+            }
+            const auto cmpLine = meas::compareSeatingToExisting (anShiftR, f7);
+            std::printf ("  Seating +4.0 cm right diagnostic: %s", cmpLine.c_str());
+            check ((cmpLine.find ("+3.") != std::string::npos || cmpLine.find ("+4.") != std::string::npos)
+                   && cmpLine.find ("오른쪽") != std::string::npos,
+                   "compareSeatingToExisting reports positive right-shift (+cm 오른쪽) when seated closer to Right speaker");
+        }
+
+        std::filesystem::remove_all (dir);
+    }
+
+    // ---- 5. transparency at amount 0 ------------------------------------------------
+    {
+        Params p0; p0.amount = 0.0; p0.measured = &ms;
+        const auto r0 = design (p0);
+        const double e0 = std::max (impulseError (r0.hs, r0.latency), impulseError (r0.hd, r0.latency));
+        std::printf ("\namount=0 transparency error: %.2e\n", e0);
+        check (e0 < 1e-5, "amount 0 transparency");
+    }
+
+    std::printf (failures ? "\nTESTS FAILED (%d)\n" : "\nALL TESTS PASSED\n", failures);
+    return failures;
+}

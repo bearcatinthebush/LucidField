@@ -1,0 +1,8 @@
+# build output and fetched dependencies (JUCE)
+build/
+.deps/
+
+# editor / OS clutter
+.vs/
+*.user
+Thumbs.db

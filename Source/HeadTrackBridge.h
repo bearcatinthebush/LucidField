@@ -1,0 +1,664 @@
+#pragma once
+
+// Lock-free cross-session shared-memory bridge for ClearXTC 120 Hz Optical Head Tracking.
+// Connects:
+//   1. ClearXtcTracker.exe (Session 1 user process capturing UVC webcam via Media Foundation at up to 120 fps)
+//   2. ClearXTC.vst3 inside audiodg.exe (Session 0 LOCAL SERVICE audio engine reading pose in ~15 ns)
+//   3. ClearXTC.vst3 inside Editor.exe / standalone host (Session 1 UI controlling camera, zero-point, and preview)
+//
+// Plain C++17 + Win32 header (zero JUCE dependency so ClearXtcTracker.exe compiles to a tiny standalone binary).
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+ #include <objbase.h>
+ #include <oleauto.h>
+ #include <shlobj.h>
+#endif
+
+namespace xtc::ht
+{
+constexpr uint32_t kMagic        = 0x43584854u;   // "CXHT"
+constexpr uint32_t kVersion      = 1u;
+constexpr int      kPreviewW     = 160;
+constexpr int      kPreviewH     = 90;
+constexpr int      kPreviewBytes = kPreviewW * kPreviewH;
+constexpr int      kMaxCameras   = 8;
+
+enum TrackerStatus : uint32_t
+{
+    kStatusOff           = 0,   // head tracking disabled
+    kStatusWaitingCamera = 1,   // enabled, waiting for physical USB webcam hot-plug
+    kStatusSearchingFace = 2,   // camera streaming, looking for listener's face
+    kStatusTracking      = 3,   // locked onto face, streaming 120 Hz pose
+    kStatusCameraError   = 4    // camera busy by another exclusive app or open error
+};
+
+struct ControlBlock
+{
+    uint64_t seq                 = 0;        // seqlock (even = valid, odd = writing)
+    int64_t  updatedMs           = 0;
+    uint32_t enabled             = 0;        // 1 = run tracker & apply dynamic XTC, 0 = off (releases webcam)
+    uint32_t previewSubscribers  = 0;        // >0 or previewUntilMs > now -> publish 160x90 luma preview
+    int64_t  previewUntilMs      = 0;        // timestamp lease from UI panel (expires automatically when panel closes)
+    uint32_t recenterToken       = 0;        // increment to lock current raw face pose as (0 cm, 0 cm, 0 deg)
+    uint32_t mirrorX             = 0;        // 1 = invert horizontal & yaw sign (for pre-mirrored cameras)
+    float    cameraDistCm        = 90.0f;    // nominal camera-to-face distance (30..280 cm)
+    float    acousticScaleFactor = 1.0f;     // auto-calibrated ratio against in-ear speed-of-sound measurement
+    char     preferredCamera[128]= {};       // "" = auto (real hardware UVC camera first), else exact/partial name
+};
+
+struct PoseBlock
+{
+    uint64_t seq                 = 0;        // seqlock (even = valid, odd = writing)
+    int64_t  heartbeatMs         = 0;        // tracker process liveness timestamp (epoch ms)
+    int64_t  frameMs             = 0;        // timestamp of most recent camera frame (epoch ms)
+    uint32_t trackerPid          = 0;
+    uint32_t status              = kStatusOff;
+    uint32_t frameWidth          = 0;
+    uint32_t frameHeight         = 0;
+    float    fps                 = 0.0f;
+    float    meanLuma            = 0.0f;     // 0..255 raw room brightness diagnostic
+    // Calibrated metric listener head pose relative to the sweet-spot zero point:
+    //   xCm:    + = listener moved right (towards Right speaker), - = moved left
+    //   zCm:    + = listener leaned forward (closer to speakers), - = leaned back
+    //   yawDeg: + = listener turned head right, - = turned head left
+    float    xCm                 = 0.0f;
+    float    zCm                 = 0.0f;
+    float    yawDeg              = 0.0f;
+    float    confidence          = 0.0f;     // 0..1 tracking confidence
+    // Raw un-zeroed normalized coordinates (used for zero-point persistence & live measurement alignment)
+    float    rawCx               = 0.5f;
+    float    rawCy               = 0.5f;
+    float    rawFaceW            = 0.18f;
+    float    rawYawDeg           = 0.0f;
+    // Normalized face bounding box in raw image coordinates [0..1] (x, y, w, h)
+    float    faceBox[4]          = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint32_t zeroCalibrated      = 0;
+    uint32_t appliedRecenterTok  = 0;
+    char     activeCamera[128]   = {};
+    uint32_t cameraCount         = 0;
+    char     cameras[kMaxCameras][96] = {};
+};
+
+struct PreviewBlock
+{
+    uint64_t seq                 = 0;        // seqlock
+    int64_t  frameMs             = 0;
+    uint16_t width               = kPreviewW;
+    uint16_t height              = kPreviewH;
+    uint32_t reserved            = 0;
+    uint8_t  luma[kPreviewBytes] = {};       // 160x90 8-bit grayscale (unmirrored raw sensor frame)
+};
+
+struct SharedLayout
+{
+    uint32_t     magic   = kMagic;
+    uint32_t     version = kVersion;
+    ControlBlock control;
+    PoseBlock    pose;
+    PreviewBlock preview;
+};
+
+constexpr size_t kSharedMapBytes = 20480;
+static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 20 KB");
+
+struct PersistedConfig
+{
+    bool        enabled             = false;
+    bool        mirrorX             = false;
+    float       cameraDistCm        = 90.0f;
+    float       acousticScaleFactor = 1.0f;
+    std::string preferredCamera;
+    bool        hasZero             = false;
+    float       zeroCx              = 0.5f;
+    float       zeroCy              = 0.5f;
+    float       zeroFaceW           = 0.18f;
+    float       zeroYawDeg          = 0.0f;
+    uint32_t    recenterToken       = 1;
+};
+
+#ifdef _WIN32
+inline std::wstring toWide (const std::string& utf8)
+{
+    if (utf8.empty()) return {};
+    const int n = MultiByteToWideChar (CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    std::wstring w ((size_t) std::max (0, n - 1), L'\0');
+    if (n > 1) MultiByteToWideChar (CP_UTF8, 0, utf8.c_str(), -1, w.data(), n);
+    return w;
+}
+
+inline std::string toUtf8 (const std::wstring& w)
+{
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte (CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s ((size_t) std::max (0, n - 1), '\0');
+    if (n > 1) WideCharToMultiByte (CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+inline int64_t nowEpochMs() noexcept
+{
+    FILETIME ft {};
+    GetSystemTimeAsFileTime (&ft);
+    ULARGE_INTEGER u {};
+    u.LowPart  = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    // Windows FILETIME (100-ns intervals since 1601-01-01) -> Unix epoch ms (1970-01-01)
+    return (int64_t) ((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+inline std::string defaultSignalFolderUtf8()
+{
+    char buf[2048] = {};
+    DWORD n = GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", buf, (DWORD) sizeof (buf));
+    if (n > 0 && n < sizeof (buf))
+        return std::string (buf, n);
+    n = GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", buf, (DWORD) sizeof (buf));
+    if (n > 0 && n < sizeof (buf))
+        return std::filesystem::u8path (std::string (buf, n)).parent_path().u8string();
+
+    PWSTR progData = nullptr;
+    if (SUCCEEDED (SHGetKnownFolderPath (FOLDERID_ProgramData, 0, nullptr, &progData)) && progData != nullptr)
+    {
+        std::wstring dir = std::wstring (progData) + L"\\ClearXTC";
+        CoTaskMemFree (progData);
+        return toUtf8 (dir);
+    }
+    return "C:\\ProgramData\\ClearXTC";
+}
+#else
+inline int64_t nowEpochMs() noexcept { return 0; }
+inline std::string defaultSignalFolderUtf8() { return "/tmp/ClearXTC"; }
+#endif
+
+inline std::string sharedMapFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "ClearXTC-headtrack-v1.bin").u8string();
+}
+
+inline std::string configFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "ClearXTC-headtrack.cfg").u8string();
+}
+
+inline std::string candidateAbFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "ClearXTC-candidate-ab.txt").u8string();
+}
+
+inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())
+{
+    PersistedConfig cfg;
+    std::ifstream in (std::filesystem::u8path (configFilePathUtf8 (folder)));
+    if (! in)
+        return cfg;
+    std::string line;
+    while (std::getline (in, line))
+    {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find ('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr (0, eq);
+        const std::string v = line.substr (eq + 1);
+        if      (k == "enabled")          cfg.enabled             = (v == "1" || v == "true");
+        else if (k == "mirror_x")         cfg.mirrorX             = (v == "1" || v == "true");
+        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+        else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "preferred_camera") cfg.preferredCamera     = v;
+        else if (k == "has_zero")         cfg.hasZero             = (v == "1" || v == "true");
+        else if (k == "zero_cx")          cfg.zeroCx              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
+        else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
+        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.03f, 0.85f);
+        else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
+        else if (k == "recenter_token")   cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
+    }
+    return cfg;
+}
+
+inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& folder = defaultSignalFolderUtf8())
+{
+    std::error_code ec;
+    const auto dir = std::filesystem::u8path (folder);
+    std::filesystem::create_directories (dir, ec);
+    const auto target = dir / "ClearXTC-headtrack.cfg";
+    const auto tmp    = dir / ("ClearXTC-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        o << "enabled=" << (cfg.enabled ? 1 : 0) << "\n"
+          << "mirror_x=" << (cfg.mirrorX ? 1 : 0) << "\n"
+          << "camera_dist_cm=" << cfg.cameraDistCm << "\n"
+          << "acoustic_scale=" << cfg.acousticScaleFactor << "\n"
+          << "preferred_camera=" << cfg.preferredCamera << "\n"
+          << "has_zero=" << (cfg.hasZero ? 1 : 0) << "\n"
+          << "zero_cx=" << cfg.zeroCx << "\n"
+          << "zero_cy=" << cfg.zeroCy << "\n"
+          << "zero_face_w=" << cfg.zeroFaceW << "\n"
+          << "zero_yaw_deg=" << cfg.zeroYawDeg << "\n"
+          << "recenter_token=" << cfg.recenterToken << "\n";
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+class HeadTrackSharedMap
+{
+public:
+    HeadTrackSharedMap() = default;
+    ~HeadTrackSharedMap() { close(); }
+
+    bool isOpen() const noexcept { return layout.load (std::memory_order_acquire) != nullptr; }
+    bool isOpenWritable() const noexcept { return isOpen() && isWritable; }
+
+    bool open (const std::string& utf8File, bool writable)
+    {
+        if (layout.load (std::memory_order_acquire) != nullptr && isWritable == writable && path == utf8File)
+            return true;
+        close();
+       #ifdef _WIN32
+        if (utf8File.empty())
+            return false;
+        if (writable)
+        {
+            std::error_code ec;
+            std::filesystem::create_directories (std::filesystem::u8path (utf8File).parent_path(), ec);
+        }
+
+        SECURITY_DESCRIPTOR sd {};
+        SECURITY_ATTRIBUTES sa {};
+        SECURITY_ATTRIBUTES* psa = nullptr;
+        if (writable && InitializeSecurityDescriptor (&sd, SECURITY_DESCRIPTOR_REVISION)
+            && SetSecurityDescriptorDacl (&sd, TRUE, nullptr, FALSE))
+        {
+            sa.nLength = sizeof (sa);
+            sa.lpSecurityDescriptor = &sd;
+            sa.bInheritHandle = FALSE;
+            psa = &sa;
+        }
+
+        const DWORD access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        const DWORD share  = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const DWORD disp   = writable ? OPEN_ALWAYS : OPEN_EXISTING;
+        const auto wpath   = toWide (utf8File);
+        HANDLE hf = CreateFileW (wpath.c_str(), access, share, psa, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE)
+            return false;
+
+        bool newlySized = false;
+        if (writable)
+        {
+            LARGE_INTEGER sz {};
+            if (! GetFileSizeEx (hf, &sz) || (size_t) sz.QuadPart < kSharedMapBytes)
+            {
+                std::string zeros (kSharedMapBytes, '\0');
+                DWORD written = 0;
+                SetFilePointer (hf, 0, nullptr, FILE_BEGIN);
+                WriteFile (hf, zeros.data(), (DWORD) zeros.size(), &written, nullptr);
+                newlySized = true;
+            }
+        }
+
+        HANDLE hm = CreateFileMappingW (hf, psa, writable ? PAGE_READWRITE : PAGE_READONLY, 0, (DWORD) kSharedMapBytes, nullptr);
+        CloseHandle (hf);
+        if (hm == nullptr)
+            return false;
+
+        void* ptr = MapViewOfFile (hm, writable ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, 0, 0, kSharedMapBytes);
+        if (ptr == nullptr)
+        {
+            CloseHandle (hm);
+            return false;
+        }
+        auto* ptrLayout = static_cast<SharedLayout*> (ptr);
+        if (writable && (newlySized || ptrLayout->magic != kMagic || ptrLayout->version != kVersion))
+        {
+            std::memset (ptrLayout, 0, sizeof (SharedLayout));
+            ptrLayout->magic   = kMagic;
+            ptrLayout->version = kVersion;
+            ptrLayout->control.cameraDistCm        = 90.0f;
+            ptrLayout->control.acousticScaleFactor = 1.0f;
+            MemoryBarrier();
+        }
+        mapHandle  = hm;
+        isWritable = writable;
+        path       = utf8File;
+        layout.store (ptrLayout, std::memory_order_release);
+        return true;
+       #else
+        (void) utf8File; (void) writable;
+        return false;
+       #endif
+    }
+
+    void close() noexcept
+    {
+       #ifdef _WIN32
+        SharedLayout* ptrLayout = layout.exchange (nullptr, std::memory_order_acq_rel);
+        if (ptrLayout != nullptr)
+        {
+            UnmapViewOfFile (ptrLayout);
+        }
+        if (mapHandle != nullptr)
+        {
+            CloseHandle ((HANDLE) mapHandle);
+            mapHandle = nullptr;
+        }
+       #endif
+        isWritable = false;
+        path.clear();
+    }
+
+    bool writeControl (const ControlBlock& src) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable) return false;
+       #ifdef _WIN32
+        lp->magic   = kMagic;
+        lp->version = kVersion;
+        volatile uint64_t* seqPtr = &lp->control.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        ControlBlock copy = src;
+        copy.seq = wseq;
+        std::memcpy (&lp->control, &copy, sizeof (ControlBlock));
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
+        return true;
+       #else
+        (void) src;
+        return false;
+       #endif
+    }
+
+    bool readControl (ControlBlock& dst) const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || lp->magic != kMagic || lp->version != kVersion) return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->control.seq;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const uint64_t s1 = *seqPtr;
+            if ((s1 & 1ull) != 0ull) continue;
+            MemoryBarrier();
+            std::memcpy (&dst, &lp->control, sizeof (ControlBlock));
+            MemoryBarrier();
+            const uint64_t s2 = *seqPtr;
+            if (s1 == s2 && s1 > 0) return true;
+        }
+       #else
+        (void) dst;
+       #endif
+        return false;
+    }
+
+    bool writePose (const PoseBlock& src) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable) return false;
+       #ifdef _WIN32
+        lp->magic   = kMagic;
+        lp->version = kVersion;
+        volatile uint64_t* seqPtr = &lp->pose.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        PoseBlock copy = src;
+        copy.seq = wseq;
+        std::memcpy (&lp->pose, &copy, sizeof (PoseBlock));
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
+        return true;
+       #else
+        (void) src;
+        return false;
+       #endif
+    }
+
+    bool readPose (PoseBlock& dst) const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || lp->magic != kMagic || lp->version != kVersion) return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->pose.seq;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const uint64_t s1 = *seqPtr;
+            if ((s1 & 1ull) != 0ull) continue;
+            MemoryBarrier();
+            std::memcpy (&dst, &lp->pose, sizeof (PoseBlock));
+            MemoryBarrier();
+            const uint64_t s2 = *seqPtr;
+            if (s1 == s2 && s1 > 0) return true;
+        }
+       #else
+        (void) dst;
+       #endif
+        return false;
+    }
+
+    bool writePreview (const uint8_t* gray, int64_t frameMs) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable || gray == nullptr) return false;
+       #ifdef _WIN32
+        volatile uint64_t* seqPtr = &lp->preview.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        lp->preview.frameMs = frameMs;
+        lp->preview.width   = kPreviewW;
+        lp->preview.height  = kPreviewH;
+        std::memcpy (lp->preview.luma, gray, kPreviewBytes);
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
+        return true;
+       #else
+        (void) gray; (void) frameMs;
+        return false;
+       #endif
+    }
+
+    bool readPreview (uint8_t* dstGray, uint64_t& lastSeq, int64_t& frameMsOut) const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || dstGray == nullptr || lp->magic != kMagic || lp->version != kVersion)
+            return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->preview.seq;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const uint64_t s1 = *seqPtr;
+            if ((s1 & 1ull) != 0ull || s1 == 0 || s1 == lastSeq)
+                return false;
+            MemoryBarrier();
+            const int64_t fm = lp->preview.frameMs;
+            std::memcpy (dstGray, lp->preview.luma, kPreviewBytes);
+            MemoryBarrier();
+            const uint64_t s2 = *seqPtr;
+            if (s1 == s2)
+            {
+                lastSeq    = s1;
+                frameMsOut = fm;
+                return true;
+            }
+        }
+       #else
+        (void) dstGray; (void) lastSeq; (void) frameMsOut;
+       #endif
+        return false;
+    }
+
+private:
+    void*                      mapHandle  = nullptr;
+    std::atomic<SharedLayout*> layout { nullptr };
+    bool                       isWritable = false;
+    std::string                path;
+};
+
+#ifdef _WIN32
+// Finds ClearXtcTracker.exe next to the loaded ClearXTC.vst3 module (or build output folders during dev/test).
+inline std::wstring findTrackerExePath()
+{
+    HMODULE hm = nullptr;
+    if (! GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR> (&findTrackerExePath), &hm))
+        return {};
+    wchar_t modPath[MAX_PATH * 4] = {};
+    const DWORD len = GetModuleFileNameW (hm, modPath, (DWORD) (sizeof (modPath) / sizeof (wchar_t)));
+    if (len == 0)
+        return {};
+    const std::filesystem::path here (modPath);
+    const auto dir = here.parent_path();
+
+    // 1. Same directory as ClearXTC.vst3 / ClearXTC.exe (deployed bundle & Release build)
+    const std::filesystem::path candidates[] = {
+        dir / L"ClearXtcTracker.exe",
+        dir.parent_path() / L"ClearXtcTracker.exe",
+        dir.parent_path().parent_path() / L"Release" / L"ClearXtcTracker.exe",
+        dir.parent_path().parent_path().parent_path() / L"Release" / L"ClearXtcTracker.exe"
+    };
+    for (const auto& c : candidates)
+    {
+        std::error_code ec;
+        if (std::filesystem::exists (c, ec))
+            return c.wstring();
+    }
+    return {};
+}
+
+inline void syncTrackerAutostartRegistry (bool enable, const std::wstring& exePath)
+{
+    // Never touch user HKCU Run registry during unit tests (when CLEARXTC_MYEARS_FILE or CLEARXTC_SIGNAL_DIR is set)
+    char envBuf[64] = {};
+    if (GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0)
+        return;
+
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW (HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                       0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS)
+        return;
+    if (enable && ! exePath.empty())
+    {
+        const std::wstring cmd = L"\"" + exePath + L"\" --background";
+        RegSetValueExW (hk, L"ClearXTC Tracker", 0, REG_SZ,
+                        reinterpret_cast<const BYTE*> (cmd.c_str()),
+                        (DWORD) ((cmd.size() + 1) * sizeof (wchar_t)));
+    }
+    else
+    {
+        RegDeleteValueW (hk, L"ClearXTC Tracker");
+    }
+    RegCloseKey (hk);
+}
+
+inline bool ensureTrackerProcessState (bool shouldRun, const HeadTrackSharedMap& shm)
+{
+    const auto exe = findTrackerExePath();
+    syncTrackerAutostartRegistry (shouldRun, exe);
+    if (! shouldRun)
+        return true;   // tracker observes control.enabled == 0 in shared memory, releases camera, and exits cleanly
+
+    PoseBlock pose {};
+    const int64_t now = nowEpochMs();
+    if (shm.readPose (pose) && pose.heartbeatMs > 0 && (now - pose.heartbeatMs) < 1800 && pose.status != kStatusOff)
+        return true;   // already alive
+
+    if (exe.empty())
+        return false;
+
+    std::wstring cmd = L"\"" + exe + L"\" --background";
+    STARTUPINFOW si {};
+    si.cb = sizeof (si);
+    PROCESS_INFORMATION pi {};
+    if (! CreateProcessW (exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                          CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle (pi.hThread);
+    CloseHandle (pi.hProcess);
+    return true;
+}
+
+// Lightweight zero-LED COM moniker friendly-name enumerator for UI camera dropdown when ClearXtcTracker is off.
+// Uses only ole32/oleaut32 (already linked by JUCE) and never opens or powers on any webcam hardware!
+inline std::vector<std::string> listSystemVideoCameraNames()
+{
+    std::vector<std::string> names;
+    struct MinimalCreateDevEnum : public IUnknown
+    {
+        virtual HRESULT STDMETHODCALLTYPE CreateClassEnumerator (REFCLSID clsidDeviceClass, IEnumMoniker** ppEnumMoniker, DWORD dwFlags) = 0;
+    };
+    static const GUID kClsidSystemDeviceEnum        = { 0x62BE5D10, 0x60EB, 0x11d0, { 0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86 } };
+    static const GUID kIidCreateDevEnum             = { 0x29840822, 0x5B84, 0x11d0, { 0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86 } };
+    static const GUID kClsidVideoInputDeviceCategory= { 0x860BB310, 0x5D01, 0x11d0, { 0xBD, 0x3B, 0x00, 0xA0, 0xC9, 0x11, 0xCE, 0x86 } };
+    static const GUID kIidPropertyBag               = { 0x55272A00, 0x42CB, 0x11CE, { 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51 } };
+
+    const HRESULT hrCo = CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+    MinimalCreateDevEnum* devEnum = nullptr;
+    if (SUCCEEDED (CoCreateInstance (kClsidSystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, kIidCreateDevEnum, reinterpret_cast<void**> (&devEnum)))
+        && devEnum != nullptr)
+    {
+        IEnumMoniker* enumMon = nullptr;
+        if (devEnum->CreateClassEnumerator (kClsidVideoInputDeviceCategory, &enumMon, 0) == S_OK && enumMon != nullptr)
+        {
+            IMoniker* mon = nullptr;
+            ULONG fetched = 0;
+            while (enumMon->Next (1, &mon, &fetched) == S_OK && mon != nullptr)
+            {
+                IPropertyBag* bag = nullptr;
+                if (SUCCEEDED (mon->BindToStorage (nullptr, nullptr, kIidPropertyBag, reinterpret_cast<void**> (&bag))) && bag != nullptr)
+                {
+                    VARIANT var;
+                    VariantInit (&var);
+                    if (SUCCEEDED (bag->Read (L"FriendlyName", &var, nullptr)) && var.vt == VT_BSTR && var.bstrVal != nullptr)
+                    {
+                        const auto nm = toUtf8 (var.bstrVal);
+                        if (! nm.empty() && std::find (names.begin(), names.end(), nm) == names.end())
+                            names.push_back (nm);
+                    }
+                    VariantClear (&var);
+                    bag->Release();
+                }
+                mon->Release();
+                if ((int) names.size() >= kMaxCameras)
+                    break;
+            }
+            enumMon->Release();
+        }
+        devEnum->Release();
+    }
+    if (SUCCEEDED (hrCo))
+        CoUninitialize();
+    return names;
+}
+#endif
+
+} // namespace xtc::ht
