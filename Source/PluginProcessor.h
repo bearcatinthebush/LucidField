@@ -150,9 +150,10 @@ private:
     const bool eqApoGuiHost;
     std::atomic<int> activeEditors { 0 };
 
-    // Real-time smoothed metering state (updated lock-free on audio thread)
+    // Real-time smoothed metering & execution timing state (updated lock-free on audio thread)
     std::atomic<float> meterMidLin2 { 0.0f }, meterSideLin2 { 0.0f }, meterDeltaLin2 { 0.0f }, meterOutPeak { 0.0f };
     std::atomic<int64_t> lastAudioBlockMs { 0 };
+    std::atomic<uint32_t> maxBlockProcUs { 0 }, blockOverruns { 0 };
     std::atomic<bool> hostBypassActive { false };
     uint32_t cachedHostPid = 0;
     uint32_t cachedInstanceId = 0;

@@ -253,7 +253,9 @@ void ClearXtcProcessor::redesign (bool loadNow)
     Curves c;
     c.f = r.freqs; c.spkD = r.spkD; c.spkDR = r.spkDR; c.match = r.sideMatch;
     c.sep = r.separation; c.sepWorst = r.sepWorst; c.ref = r.stereoRef;
-    const int limLat = (prepared && ! useExtForCurves) ? limiter.getLatency() : (int) std::round (1.5e-3 * designRate);
+    const int limLat = (prepared && ! useExtForCurves)
+                     ? (wavefrontTracker.getBaseLatency() + limiter.getLatency())
+                     : std::max (2, (int) std::round (1.5e-3 * designRate));
     c.latency     = r.latency + limLat;
     c.numPlants   = r.numPlants;
     c.numMeasured = (int) activeSet.subjects.size();
@@ -702,6 +704,8 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     t.trackYawDeg    = liveTrackYawDeg.load (std::memory_order_relaxed);
     t.trackDelayUs   = liveTrackDelayUs.load (std::memory_order_relaxed);
     t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
+    t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
+    t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
     engineTelemetryOut.publish (t);
 }
 
@@ -783,6 +787,8 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     t.trackYawDeg    = liveTrackYawDeg.load (std::memory_order_relaxed);
     t.trackDelayUs   = liveTrackDelayUs.load (std::memory_order_relaxed);
     t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
+    t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
+    t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
     return t;
 }
 
@@ -806,10 +812,13 @@ void ClearXtcProcessor::writeEngineStatus()
                              + "\nsittings=" + juce::String (mySittings.load())
                              + "\ntaps=" + juce::String (activeFilterTaps.load())
                              + "\nposes=" + juce::String (activePoseBins.load())
-                             + "\nheadtrack=" + (liveHtOn.load (std::memory_order_relaxed) ? "1" : "0");
+                             + "\nheadtrack=" + (liveHtOn.load (std::memory_order_relaxed) ? "1" : "0")
+                             + "\noverruns=" + juce::String (blockOverruns.load (std::memory_order_relaxed));
     if (state == lastEngineStatus)
         return;
-    if (writeSignalFile (getEngineStatusFile(), "host=" + exeName() + "\n" + state + "\naudio=" + (audio ? "1" : "0")
+    if (writeSignalFile (getEngineStatusFile(), "host=" + exeName() + "\n" + state
+                                                + "\nmax_block_us=" + juce::String (maxBlockProcUs.load (std::memory_order_relaxed))
+                                                + "\naudio=" + (audio ? "1" : "0")
                                                 + "\ntime=" + juce::String (juce::Time::currentTimeMillis()) + "\n"))
         lastEngineStatus = state;
 }
@@ -967,11 +976,16 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     int scale = 1;
     while (sampleRate > 48000.0 * scale * 1.5) scale *= 2;
     const int xtcDelay = xtc::Params().delay48k * scale;
+    const int totalLookahead = std::max (2, (int) std::round (1.5e-3 * sampleRate));
+    const int wfBaseDelay    = std::min (xtc::dyn::SpeakerWavefrontTracker::kSincHalfTaps, totalLookahead / 2);
+    const int limLookahead   = std::max (1, totalLookahead - wfBaseDelay);
 
-    limiter.prepare (sampleRate);
+    limiter.prepareWithSamples (sampleRate, limLookahead);
     spatialSeparator.prepare (sampleRate);
     dynamicConvolver.prepare (sampleRate);
-    wavefrontTracker.prepare (sampleRate);
+    wavefrontTracker.prepare (sampleRate, wfBaseDelay);
+    maxBlockProcUs.store (0u, std::memory_order_relaxed);
+    blockOverruns.store (0u, std::memory_order_relaxed);
     diffWeights.assign ((size_t) maxBlock, 0.0f);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
     redesign (true);
@@ -989,7 +1003,7 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     scratch.setSize (2, maxBlock);
     sideBuf.setSize (2, maxBlock);
 
-    const int latency = xtcDelay + limiter.getLatency();
+    const int latency = xtcDelay + wavefrontTracker.getBaseLatency() + limiter.getLatency();
     reportedLatencySamples = latency;
     setLatencySamples (latency);
 
@@ -997,8 +1011,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     bypassDelay.setMaximumDelayInSamples (xtcDelay + 1);
     bypassDelay.setDelay ((float) xtcDelay);
     bypassDelay.reset();
-    dryLimiter.prepare (sampleRate);
-    jassert (dryLimiter.getLatency() == limiter.getLatency());
+    dryLimiter.prepareWithSamples (sampleRate, wavefrontTracker.getBaseLatency() + limiter.getLatency());
+    jassert (dryLimiter.getLatency() == wavefrontTracker.getBaseLatency() + limiter.getLatency());
     dryBuf.setSize (2, maxBlock);
 
     outGain.reset (sampleRate, 0.05);
@@ -1036,6 +1050,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
     if (buffer.getNumChannels() < 2 || ! prepared)
         return;
+    const int64_t t0Ticks = juce::Time::getHighResolutionTicks();
     clearBadSamples (buffer);
     ++blocksProcessed;
     hostBypassActive.store (false, std::memory_order_relaxed);
@@ -1129,6 +1144,18 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                              std::memory_order_relaxed);
     }
 
+    if (n > 0)
+    {
+        const int64_t elapsedTicks = juce::Time::getHighResolutionTicks() - t0Ticks;
+        const int64_t tps = juce::jmax<int64_t> (1, juce::Time::getHighResolutionTicksPerSecond());
+        const uint32_t elapsedUs = (uint32_t) juce::jmax<int64_t> (0, (elapsedTicks * 1000000LL) / tps);
+        uint32_t prevMax = maxBlockProcUs.load (std::memory_order_relaxed);
+        while (elapsedUs > prevMax && ! maxBlockProcUs.compare_exchange_weak (prevMax, elapsedUs, std::memory_order_relaxed)) {}
+        const double srBudget = juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
+        const uint32_t budgetUs = (uint32_t) ((1000000.0 * (double) n) / srBudget);
+        if (budgetUs > 0 && elapsedUs > budgetUs)
+            blockOverruns.fetch_add (1u, std::memory_order_relaxed);
+    }
     lastAudioBlockMs.store (nowMs, std::memory_order_relaxed);
     if (engineStatusWriter)
         publishTelemetry (true, nowMs);
@@ -1190,6 +1217,7 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     }
     if (buffer.getNumChannels() < 2 || ! prepared)
         return;
+    const int64_t t0Ticks = juce::Time::getHighResolutionTicks();
     clearBadSamples (buffer);
     ++blocksProcessed;
     hostBypassActive.store (true, std::memory_order_relaxed);
@@ -1227,6 +1255,18 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     }
     meterDeltaLin2.store (0.0f, std::memory_order_relaxed);
     limiterGainDb.store (0.0f, std::memory_order_relaxed);
+    if (n > 0)
+    {
+        const int64_t elapsedTicks = juce::Time::getHighResolutionTicks() - t0Ticks;
+        const int64_t tps = juce::jmax<int64_t> (1, juce::Time::getHighResolutionTicksPerSecond());
+        const uint32_t elapsedUs = (uint32_t) juce::jmax<int64_t> (0, (elapsedTicks * 1000000LL) / tps);
+        uint32_t prevMax = maxBlockProcUs.load (std::memory_order_relaxed);
+        while (elapsedUs > prevMax && ! maxBlockProcUs.compare_exchange_weak (prevMax, elapsedUs, std::memory_order_relaxed)) {}
+        const double srBudget = juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
+        const uint32_t budgetUs = (uint32_t) ((1000000.0 * (double) n) / srBudget);
+        if (budgetUs > 0 && elapsedUs > budgetUs)
+            blockOverruns.fetch_add (1u, std::memory_order_relaxed);
+    }
     lastAudioBlockMs.store (nowMs, std::memory_order_relaxed);
     if (engineStatusWriter)
         publishTelemetry (true, nowMs);

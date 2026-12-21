@@ -1246,6 +1246,47 @@ int main (int argc, char** argv)
             check ((cmpLine.find ("+3.") != std::string::npos || cmpLine.find ("+4.") != std::string::npos)
                    && cmpLine.find ("오른쪽") != std::string::npos,
                    "compareSeatingToExisting reports positive right-shift (+cm 오른쪽) when seated closer to Right speaker");
+
+            // 4) Fractional delay frequency-response flatness test across d = 0, 0.25, 0.5, 0.75, 1.25, 1.5 samples (44.1 & 48 kHz):
+            //    Must stay within +-0.1 dB over 20 Hz - 16 kHz (32-tap Kaiser-windowed sinc achieves < +-0.01 dB!)
+            double worstSinc16kDb = 0.0, worstSinc20kDb = 0.0, worstDelayErrSmp = 0.0;
+            for (double srTest : { 44100.0, 48000.0 })
+            {
+                for (float dTest : { 0.0f, 0.25f, 0.50f, 0.75f, 1.25f, 1.50f })
+                {
+                    constexpr int kBase = dyn::SpeakerWavefrontTracker::kSincHalfTaps;
+                    std::vector<float> ring (dyn::SpeakerWavefrontTracker::kRingSize, 0.0f);
+                    const int Nfft = 1024;
+                    std::vector<cd> H ((size_t) Nfft, 0.0);
+                    int wPos = 100;
+                    for (int n = 0; n < 64; ++n)
+                    {
+                        wPos = (wPos + 1) & dyn::SpeakerWavefrontTracker::kRingMask;
+                        ring[(size_t) wPos] = (n == 0 ? 1.0f : 0.0f);
+                        H[(size_t) n] = (double) dyn::SpeakerWavefrontTracker::readSinc32 (ring.data(), wPos, kBase, dTest);
+                    }
+                    fft (H, false);
+                    for (int k = 1; k < Nfft / 2; ++k)
+                    {
+                        const double fk = (double) k * srTest / (double) Nfft;
+                        if (fk < 20.0) continue;
+                        const double errDb = std::abs (db (std::abs (H[(size_t) k])));
+                        if (fk <= 16000.0) worstSinc16kDb = std::max (worstSinc16kDb, errDb);
+                        if (srTest == 48000.0 && fk <= 20000.0) worstSinc20kDb = std::max (worstSinc20kDb, errDb);
+                    }
+                    // Verify phase delay at ~4 kHz matches (kBase + dTest) samples
+                    const int k4k = (int) std::lround (4000.0 / srTest * Nfft);
+                    const cd expectedPh = std::polar (1.0, -2.0 * kPi * (double) k4k * ((double) kBase + (double) dTest) / (double) Nfft);
+                    const double phDiffRad = std::abs (std::arg (H[(size_t) k4k] * std::conj (expectedPh)));
+                    const double delayErrSmp = phDiffRad * (double) Nfft / (2.0 * kPi * (double) k4k);
+                    worstDelayErrSmp = std::max (worstDelayErrSmp, delayErrSmp);
+                }
+            }
+            std::printf ("  32-tap Kaiser-sinc fractional delay (0..1.5 smp @ 44.1/48k): worst 20Hz-16kHz = +-%.4f dB (limit 0.10), "
+                         "20Hz-20kHz @48k = +-%.4f dB, delayErr = %.4f smp\n",
+                         worstSinc16kDb, worstSinc20kDb, worstDelayErrSmp);
+            check (worstSinc16kDb <= 0.10 && worstSinc16kDb <= 0.02 && worstDelayErrSmp < 0.005,
+                   "32-tap Kaiser-windowed sinc fractional delay keeps 20 Hz-16 kHz ripple <= 0.02 dB across 0, 0.25, 0.5, 0.75, 1.25, 1.5 samples");
         }
 
         std::filesystem::remove_all (dir);

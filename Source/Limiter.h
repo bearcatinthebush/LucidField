@@ -13,7 +13,13 @@ class LookaheadLimiter
 public:
     void prepare (double sampleRate, float ceilingDb = -0.3f, double lookaheadMs = 1.5, double releaseMs = 120.0)
     {
-        la = std::max (1, (int) std::round (lookaheadMs * 1e-3 * sampleRate));
+        const int lookaheadSamples = std::max (1, (int) std::round (lookaheadMs * 1e-3 * sampleRate));
+        prepareWithSamples (sampleRate, lookaheadSamples, ceilingDb, releaseMs);
+    }
+
+    void prepareWithSamples (double sampleRate, int lookaheadSamples, float ceilingDb = -0.3f, double releaseMs = 120.0)
+    {
+        la = std::max (1, lookaheadSamples);
         ceiling = std::pow (10.0f, ceilingDb / 20.0f);
         release = 1.0 - std::exp (-1.0 / (releaseMs * 1e-3 * sampleRate));
         delayL.assign ((size_t) la, 0.0f); delayR.assign ((size_t) la, 0.0f);

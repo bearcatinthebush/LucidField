@@ -642,8 +642,8 @@ struct Params
     //     sphere models only if no measured data), 1..8 = one sphere model,
     //     9 = measured heads at their original size only
     int    headModel    = 0;
-    // BACCH-style envelope ceiling (Choueiri, US 9,167,344): the loudspeaker "envelope"
-    // max(|H_s|,|H_d|) = max(1,|H_d|) is kept nearly flat. Peaks in it are what colour XTC
+    // Flat loudspeaker envelope ceiling (cf. Choueiri 2008/2018 J. Audio Eng. Soc.): the loudspeaker
+    // "envelope" max(|H_s|,|H_d|) = max(1,|H_d|) is kept nearly flat. Peaks in it are what colour XTC
     // (room sound, off-sweet-spot, dynamic range). The ceiling only bites below ~400 Hz in the side
     // channel. 3 dB (user choice: no bass boost on wide content; 6 dB was tried and reverted).
     double maxBoostDb   = 3.0;
@@ -668,7 +668,7 @@ struct Params
     // Chosen from the 19-head SADIE II analysis: above ~5 kHz natural head shadow already gives
     // ~-13..-15 dB and XTC made the worst heads WORSE than plain stereo.
     double fadeStartHz  = 3500.0, fadeEndHz = 6000.0;
-    // Optional robustness control points (cf. US 11,589,162): blend plants also fitted at the speaker
+    // Optional multi-angle robustness control points: blend plants also fitted at the speaker
     // angle ±spread/2, ±spread. OFF by default: in the 57-head simulation (set 27.4°, true angle off by
     // 0/±3/±6/±9°) spread 4/6/10° was never better than 0 at any error and cost 1.5-4 dB when aligned,
     // because the multi-head minimax is already the limiting robustness constraint.

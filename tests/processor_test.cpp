@@ -1431,13 +1431,42 @@ int main()
             }
         }
 
-        // 2) Verify speaker differential delay sign & accuracy at x = +10 cm right shift + pure mono xtcDeltaRmsDb == -96 dB invariance:
-        //    Expected differential propagation delay (dL - dR)/c at (D=200 cm, 25.9 deg, x=+10 cm) is ~ +255 us (Right speaker delayed relative to Left!),
-        //    and pure mono (L == R) input must NOT show false XTC cancellation energy on the meter despite wavefront delay!
+        bool fromExtSweep = false;
+        const auto telSweep = cp.getLiveTelemetry (fromExtSweep);
+
+        // 2) Verify speaker differential delay sign & accuracy at x = +10 cm right shift + pure mono xtcDeltaRmsDb == -96 dB invariance
+        //    + zero high-frequency centre timbre modulation (16 kHz vs 1 kHz pure centre L==R amplitude ratio <= +-0.03 dB on BOTH speakers!):
         cp.setSimulatedHeadPose (true, 10.0f, 0.0f, 0.0f);
         for (int k = 0; k < 480; ++k) run (*p, noise (256, true, 0.1f, k), 256);
         bool fromExt = false;
         const auto telHt = cp.getLiveTelemetry (fromExt);
+
+        auto measureTrackedMonoSineRms = [&] (double freqHz, double& rmsL, double& rmsR)
+        {
+            const int N = 4096;
+            juce::AudioBuffer<float> sBuf (2, N);
+            for (int i = 0; i < N; ++i)
+            {
+                const float v = 0.20f * (float) std::sin (2.0 * 3.14159265358979323846 * freqHz * (double) i / 48000.0);
+                sBuf.setSample (0, i, v);
+                sBuf.setSample (1, i, v);
+            }
+            const auto out = run (*p, sBuf, 256);
+            double eL = 0.0, eR = 0.0;
+            const int skip = 1024;
+            for (int i = skip; i < N; ++i)
+            {
+                eL += (double) out.getSample (0, i) * (double) out.getSample (0, i);
+                eR += (double) out.getSample (1, i) * (double) out.getSample (1, i);
+            }
+            rmsL = std::sqrt (eL / (double) (N - skip));
+            rmsR = std::sqrt (eR / (double) (N - skip));
+        };
+        double rms1kL = 0.0, rms1kR = 0.0, rms16kL = 0.0, rms16kR = 0.0;
+        measureTrackedMonoSineRms (1000.0,  rms1kL,  rms1kR);
+        measureTrackedMonoSineRms (16000.0, rms16kL, rms16kR);
+        const double hfTiltDbL = std::abs (20.0 * std::log10 (std::max (1e-12, rms16kL) / std::max (1e-12, rms1kL)));
+        const double hfTiltDbR = std::abs (20.0 * std::log10 (std::max (1e-12, rms16kR) / std::max (1e-12, rms1kR)));
         cp.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
 
         // 3) Verify calling getHeadTrackState() BEFORE setHeadTrackingCameraDistCm / setHeadTrackMirrorX never locks control shm as read-only:
@@ -1461,16 +1490,20 @@ int main()
             htTmp.deleteRecursively();
         }
 
-        std::printf ("[headtrack dsp] 1-sec 3D pose sweep maxPeak=%.3f maxStep=%.4f | +10 cm right -> trackDelay=%+.1f us (want ~ +255 us) "
-                     "monoDelta=%.1f dB (want <= -90) ctrlWriteOk=%s\n",
-                     maxSweepPeak, maxSweepStep, telHt.trackDelayUs, telHt.xtcDeltaRmsDb, shmCtrlOk ? "yes" : "NO");
+        std::printf ("[headtrack dsp] 1-sec 3D pose sweep maxPeak=%.3f maxStep=%.4f worstBlock=%u us (budget 2667 us, overruns=%u) | "
+                     "+10 cm right -> trackDelay=%+.1f us monoDelta=%.1f dB centre16kTilt=(L %.4f, R %.4f dB) ctrlWriteOk=%s\n",
+                     maxSweepPeak, maxSweepStep, telSweep.maxBlockUs, telSweep.overrunCount,
+                     telHt.trackDelayUs, telHt.xtcDeltaRmsDb, hfTiltDbL, hfTiltDbR, shmCtrlOk ? "yes" : "NO");
         check (std::isfinite (maxSweepPeak) && maxSweepPeak <= std::pow (10.0, -0.3 / 20.0) + 1e-4
                && maxSweepStep < 0.065
+               && telSweep.overrunCount == 0
+               && telSweep.maxBlockUs < 1500
                && (telHt.flags & xtc::bridge::kFlagHeadTrackLocked) != 0
                && std::abs (telHt.trackDelayUs - 254.7f) < 6.0f
                && telHt.xtcDeltaRmsDb <= -90.0f
+               && hfTiltDbL <= 0.03 && hfTiltDbR <= 0.03
                && shmCtrlOk,
-               "real-time 3D head-tracking sweep is click-free, bounded, mono-meter-clean, writable after read, and applies exact +255 us wavefront delay");
+               "real-time 3D head-tracking sweep is click-free, <1.5 ms/block zero-overrun, 16 kHz centre timbre-flat (<=0.03 dB), mono-meter-clean, and writable");
     }
 
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);

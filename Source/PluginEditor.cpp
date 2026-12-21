@@ -941,7 +941,7 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
     juce::Colour poseCol = ui::sub();
     if (! htOn)
     {
-        poseLine = K ("정면 영점 고정 중 · 아래 [트래킹 켬]으로 활성화");
+        poseLine = K ("정면 고정 · 켜면 로그인 시 자동 실행 (끄면 해제)");
     }
     else if (trackerLocked)
     {
