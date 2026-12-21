@@ -4,7 +4,7 @@ using ui::K;
 
 namespace
 {
-constexpr const char* kEngineName = "벡터 음원장 4필터";
+constexpr const char* kEngineName = "실측 방 반사 상쇄";
 
 float textWidth (const juce::Font& f, const juce::String& s)
 {
@@ -171,7 +171,7 @@ void ResponseView::paint (juce::Graphics& g)
                 : (K ("저역 ") + fmtSignedDb (bandLowDb) + K ("  ·  중역 ") + fmtSignedDb (bandMidDb) + K ("  ·  중고역 ") + fmtSignedDb (bandHighDb));
         }
         else if (tab == 1)
-            summary = K ("센터(L+R) 0.0 dB 순수 지연  ·  음원장 분리 4필터 (±6 / 저음 ±12 dB)");
+            summary = K ("센터(L+R) 0.0 dB 순수 지연  ·  사이드 한도 ±6 dB (저음 ±12 dB)");
         g.setColour (ui::sub());
         g.drawText (summary, juce::Rectangle<float> (chipLeft, 12.0f, chipRight - chipLeft, 28.0f), juce::Justification::centredRight, true);
     }
@@ -186,7 +186,7 @@ void ResponseView::paint (juce::Graphics& g)
         if (detail)
         {
             items.push_back ({ "가장 불리한 자세", ui::worstCurve() });
-            items.push_back ({ "귀 음색 편차(0 dB)", ui::matchCurve() });
+            items.push_back ({ "귀 옆/센터 비율", ui::matchCurve() });
         }
     }
     else

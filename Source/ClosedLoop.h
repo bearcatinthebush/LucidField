@@ -88,15 +88,11 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     if (! loadMeasuredSet (blob.data(), blob.size(), ms, true) || ms.empty())
         return false;
 
-    if (useStoredCache && ! raw.cachedHL.empty() && raw.cachedHL.size() == raw.cachedHR.size()
-        && raw.cachedHeL.size() == raw.cachedHL.size() && raw.cachedHeR.size() == raw.cachedHR.size()
-        && raw.cachedBinHz > 0.0)
+    if (useStoredCache && ! raw.cachedHL.empty() && raw.cachedHL.size() == raw.cachedHR.size() && raw.cachedBinHz > 0.0)
     {
         ms.cachedFineBinHz = raw.cachedBinHz;
-        ms.cachedFineHL  = raw.cachedHL;
-        ms.cachedFineHR  = raw.cachedHR;
-        ms.cachedFineHeL = raw.cachedHeL;
-        ms.cachedFineHeR = raw.cachedHeR;
+        ms.cachedFineHL = raw.cachedHL;
+        ms.cachedFineHR = raw.cachedHR;
     }
 
     Params p;
@@ -148,31 +144,19 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
     const auto cSw = linearConvolve (sw, c0.hs);
     const auto lSw = linearConvolve (sw, c0.hd);
     const auto rSw = linearConvolve (sw, hdR);
-    std::vector<double> eLSw, eRSw;
-    if (! c0.he.empty())
-    {
-        std::vector<double> swEven (sw.size() + (size_t) std::max (0, c0.evenLatency), 0.0);
-        const size_t evOff = (size_t) std::max (0, c0.evenLatency);
-        for (size_t i = 0; i < sw.size(); ++i) swEven[evOff + i] = sw[i];
-        const auto& heR = c0.heR.empty() ? c0.he : c0.heR;
-        eLSw = linearConvolve (swEven, c0.he);
-        eRSw = linearConvolve (swEven, heR);
-    }
-    const size_t mLen = std::max ({ cSw.size(), lSw.size(), rSw.size(), eLSw.size(), eRSw.size() });
+    const size_t mLen = std::max ({ cSw.size(), lSw.size(), rSw.size() });
 
     std::vector<double> vL_L (mLen, 0.0), vL_R (mLen, 0.0), vR_L (mLen, 0.0), vR_R (mLen, 0.0);
     double pk = 1.0e-12;
     for (size_t i = 0; i < mLen; ++i)
     {
-        const double cs  = i < cSw.size()  ? cSw[i]  : 0.0;
-        const double ls  = i < lSw.size()  ? lSw[i]  : 0.0;
-        const double rs  = i < rSw.size()  ? rSw[i]  : 0.0;
-        const double els = i < eLSw.size() ? eLSw[i] : 0.0;
-        const double ers = i < eRSw.size() ? eRSw[i] : 0.0;
-        vL_L[i] = 0.5 * (cs + els + ls);
-        vL_R[i] = 0.5 * (cs + ers - rs);
-        vR_L[i] = 0.5 * (cs + els - ls);
-        vR_R[i] = 0.5 * (cs + ers + rs);
+        const double cs = i < cSw.size() ? cSw[i] : 0.0;
+        const double ls = i < lSw.size() ? lSw[i] : 0.0;
+        const double rs = i < rSw.size() ? rSw[i] : 0.0;
+        vL_L[i] = 0.5 * (cs + ls);
+        vL_R[i] = 0.5 * (cs - rs);
+        vR_L[i] = 0.5 * (cs - ls);
+        vR_R[i] = 0.5 * (cs + rs);
         pk = std::max ({ pk, std::abs (vL_L[i]), std::abs (vL_R[i]), std::abs (vR_L[i]), std::abs (vR_R[i]) });
     }
     const double scale = std::pow (10.0, s.levelDb / 20.0) / pk;
@@ -296,40 +280,20 @@ inline bool isClosedLoopRecording (const std::vector<std::vector<float>>& rec, d
 
 inline void evaluateBandSeparations (const std::array<std::vector<cd>, 4>& P100,
                                      const std::vector<cd>& HL, const std::vector<cd>& HR,
-                                     double binHz, double& lowDb, double& midDb, double& highDb,
-                                     const std::vector<cd>* HeL = nullptr, const std::vector<cd>* HeR = nullptr)
+                                     double binHz, double& lowDb, double& midDb, double& highDb)
 {
     const size_t H = P100[0].size();
-    const bool hasEven = (HeL != nullptr && HeR != nullptr && HeL->size() == H && HeR->size() == H);
     std::vector<double> sepMean (H, 0.0);
     for (size_t ear = 0; ear < 2; ++ear)
     {
         std::vector<double> leak (H), want (H);
         for (size_t k = 0; k < H; ++k)
         {
-            if (hasEven)
-            {
-                const cd wLL = 0.5 * (1.0 + (*HeL)[k] + HL[k]), wLR = 0.5 * (1.0 + (*HeL)[k] - HL[k]);
-                const cd wRL = 0.5 * (1.0 + (*HeR)[k] - HR[k]), wRR = 0.5 * (1.0 + (*HeR)[k] + HR[k]);
-                if (ear == 0)
-                {
-                    want[k] = std::norm (P100[0][k] * wLL + P100[2][k] * wRL);
-                    leak[k] = std::norm (P100[0][k] * wLR + P100[2][k] * wRR);
-                }
-                else
-                {
-                    want[k] = std::norm (P100[1][k] * wLR + P100[3][k] * wRR);
-                    leak[k] = std::norm (P100[1][k] * wLL + P100[3][k] * wRL);
-                }
-            }
-            else
-            {
-                cd u, v, g;
-                earRow (P100, ear, k, u, v, g);
-                const cd s = u * HL[k] + v * HR[k];
-                leak[k] = std::norm (g - s);
-                want[k] = std::norm (g + s);
-            }
+            cd u, v, g;
+            earRow (P100, ear, k, u, v, g);
+            const cd s = u * HL[k] + v * HR[k];
+            leak[k] = std::norm (g - s);
+            want[k] = std::norm (g + s);
         }
         octaveMean (leak, 1.0 / 6.0);
         octaveMean (want, 1.0 / 6.0);
@@ -576,19 +540,11 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
 
     // 2) Exact algebraic closed-loop operating-point plant recovery: H_op = T * C0^-1 over 16384*scale linear grid
     const auto& hdR0 = c0.hdR.empty() ? c0.hd : c0.hdR;
-    std::vector<cd> Hs ((size_t) nInv, 0.0), Hd ((size_t) nInv, 0.0), HdR ((size_t) nInv, 0.0), HeL0 ((size_t) nInv, 0.0), HeR0 ((size_t) nInv, 0.0);
+    std::vector<cd> Hs ((size_t) nInv, 0.0), Hd ((size_t) nInv, 0.0), HdR ((size_t) nInv, 0.0);
     for (size_t i = 0; i < c0.hs.size() && i < (size_t) nInv; ++i) Hs[i] = c0.hs[i];
     for (size_t i = 0; i < c0.hd.size() && i < (size_t) nInv; ++i) Hd[i] = c0.hd[i];
     for (size_t i = 0; i < hdR0.size()  && i < (size_t) nInv; ++i) HdR[i] = hdR0[i];
-    if (! c0.he.empty())
-    {
-        const auto& heR0 = c0.heR.empty() ? c0.he : c0.heR;
-        const size_t evOff = (size_t) std::max (0, c0.evenLatency);
-        for (size_t i = 0; i < c0.he.size() && (evOff + i) < (size_t) nInv; ++i) HeL0[evOff + i] = c0.he[i];
-        for (size_t i = 0; i < heR0.size()  && (evOff + i) < (size_t) nInv; ++i) HeR0[evOff + i] = heR0[i];
-    }
     fft (Hs, false); fft (Hd, false); fft (HdR, false);
-    if (! c0.he.empty()) { fft (HeL0, false); fft (HeR0, false); }
 
     const int targetTaps = (int) baseRaw.taps > 0 ? (int) baseRaw.taps : 512 * scale;
     const int targetLongTaps = (int) baseRaw.longTaps > 0 ? (int) baseRaw.longTaps : 8192 * scale;
@@ -620,19 +576,19 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
         for (int b = 0; b <= nInv / 2; ++b)
         {
             const cd hsConj = std::conj (Hs[(size_t) b]);
-            const cd wLL = 0.5 * (Hs[(size_t) b] + HeL0[(size_t) b] + Hd[(size_t) b])  * hsConj;
-            const cd wLR = 0.5 * (Hs[(size_t) b] + HeL0[(size_t) b] - Hd[(size_t) b])  * hsConj;
-            const cd wRL = 0.5 * (Hs[(size_t) b] + HeR0[(size_t) b] - HdR[(size_t) b]) * hsConj;
-            const cd wRR = 0.5 * (Hs[(size_t) b] + HeR0[(size_t) b] + HdR[(size_t) b]) * hsConj;
-            const cd detW = wLL * wRR - wLR * wRL;
-            const cd invDet = std::conj (detW) / (std::norm (detW) + 2.5e-6);
+            const cd hLt = Hd[(size_t) b] * hsConj;
+            const cd hRt = HdR[(size_t) b] * hsConj;
+            const cd den = hLt + hRt;
+            const cd invDen = std::conj (den) / (std::norm (den) + 1.0e-5);
 
             for (size_t ear = 0; ear < 2; ++ear)
             {
-                const cd yvL = Y[ear][(size_t) b]     * hsConj;
+                const cd yvL = Y[ear][(size_t) b] * hsConj;
                 const cd yvR = Y[ear + 2][(size_t) b] * hsConj;
-                Hop[ear][(size_t) b]     = ( yvL * wRR - yvR * wRL) * invDet;   // Left speaker -> ear
-                Hop[ear + 2][(size_t) b] = (-yvL * wLR + yvR * wLL) * invDet;   // Right speaker -> ear
+                const cd g = yvL + yvR;
+                const cd sd = yvL - yvR;
+                Hop[ear][(size_t) b]     = (hRt * g + sd) * invDen;   // Left speaker -> ear
+                Hop[ear + 2][(size_t) b] = (hLt * g - sd) * invDen;   // Right speaker -> ear
             }
         }
         // Sub-sample signed waveform alignment of recovered H_op[0] onto reference `refL0` (sample `pre`) across all 4 paths:
@@ -706,8 +662,6 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
     refinedOut.cachedBinHz = 0.0;
     refinedOut.cachedHL.clear();
     refinedOut.cachedHR.clear();
-    refinedOut.cachedHeL.clear();
-    refinedOut.cachedHeR.clear();
     if ((uint32_t) std::lround (fs) == baseRaw.fs)
     {
         float azL = 25.9f, azR = -25.9f;
@@ -799,28 +753,24 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
         return rep;
     }
 
-    auto firSpec = [&] (const std::vector<float>& h, int delaySamples)
+    auto firSpec = [&] (const std::vector<float>& h)
     {
         std::vector<cd> X ((size_t) nInv, 0.0);
         for (size_t i = 0; i < h.size(); ++i)
-            X[(size_t) (((long) i - delaySamples + nInv) % nInv)] = h[i];
+            X[(size_t) (((long) i - c1.latency + nInv) % nInv)] = h[i];
         fft (X, false);
         X.resize ((size_t) H);
         return X;
     };
-    const auto HL1 = firSpec (c1.hd, c1.latency);
-    const auto HR1 = firSpec (c1.hdR.empty() ? c1.hd : c1.hdR, c1.latency);
-    const int dEv1 = std::max (8 * scale, c1.latency - std::max (0, c1.evenLatency));
-    const auto HeL1 = ! c1.he.empty() ? firSpec (c1.he, dEv1) : std::vector<cd> {};
-    const auto HeR1 = ! c1.he.empty() ? firSpec (c1.heR.empty() ? c1.he : c1.heR, dEv1) : std::vector<cd> {};
+    const auto HL1 = firSpec (c1.hd);
+    const auto HR1 = firSpec (c1.hdR.empty() ? c1.hd : c1.hdR);
     const auto opSpec100 = windowedFrontSpectra (opLongFront, fs, nInv, kLongGraphMs);
 
     double pL = 0, pM = 0, pH = 0;
     for (const auto& sp : opSpec100)
     {
         double l1 = 0, m1 = 0, h1 = 0;
-        evaluateBandSeparations (sp, HL1, HR1, binHz, l1, m1, h1,
-                                 HeL1.empty() ? nullptr : &HeL1, HeR1.empty() ? nullptr : &HeR1);
+        evaluateBandSeparations (sp, HL1, HR1, binHz, l1, m1, h1);
         pL += l1; pM += m1; pH += h1;
     }
     const double invCnt = 1.0 / (double) std::max<size_t> (1, opSpec100.size());

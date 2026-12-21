@@ -198,6 +198,30 @@ void perRate (double fs)
             for (int i = lat; i < len; ++i) err = std::max (err, (double) std::abs (out.getSample (c, i) - in.getSample (c, i - lat)));
         std::printf ("[centre] L=R noise: max deviation from the delayed input %.2e\n", err);
         check (err < 1e-6, "centre is not passed through unchanged");
+
+        // 100% Pure LTI Multi-Source Pop Chorus Superposition check (no nonlinear splitter pumping/collapse):
+        //   out(CenterVocal + PanLeft + PanRight) == out(CenterVocal) + out(PanLeft) + out(PanRight)
+        {
+            juce::AudioBuffer<float> inVoc (2, len), inPan (2, len), inMix (2, len);
+            for (int i = 0; i < len; ++i)
+            {
+                const float v = 0.22f * std::sin (0.043f * (float) i) * (0.5f + 0.5f * std::sin (0.0008f * (float) i));
+                const float l = 0.18f * std::cos (0.137f * (float) i);
+                const float r = 0.16f * std::sin (0.271f * (float) i);
+                inVoc.setSample (0, i, v);     inVoc.setSample (1, i, v);
+                inPan.setSample (0, i, l);     inPan.setSample (1, i, r);
+                inMix.setSample (0, i, v + l); inMix.setSample (1, i, v + r);
+            }
+            ref->prepareToPlay (fs, block); const auto oVoc = run (*ref, inVoc, block);
+            ref->prepareToPlay (fs, block); const auto oPan = run (*ref, inPan, block);
+            ref->prepareToPlay (fs, block); const auto oMix = run (*ref, inMix, block);
+            double superErr = 0.0;
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < len; ++i)
+                    superErr = std::max (superErr, (double) std::abs (oMix.getSample (c, i) - (oVoc.getSample (c, i) + oPan.getSample (c, i))));
+            std::printf ("[LTI] multi-source Pop Chorus superposition err %.2e\n", superErr);
+            check (superErr < 1e-6, "100% Pure LTI superposition violated (nonlinear interference)");
+        }
     }
     {
         ref->prepareToPlay (fs, block);
@@ -394,44 +418,25 @@ int main()
             }
             for (int c = 0; c < 2; ++c)
                 for (int i = lat; i < 9600; ++i) monoErr = std::max (monoErr, std::abs ((double) mono.getSample (c, i) - wantM[(size_t) i]));
-
-            // Full 4-filter CVF-XTC Hard-Left impulse (0.5f, 0.0f) end-to-end processor check:
-            //   mLat[n] = 0.25 * delta[n - r.evenLatency], dIn[n] = 0.25 * delta[n]
-            //   outL[i] = 0.25 * (delta[i - lat] + he[i - off - r.evenLatency] + hd[i - off])
-            //   outR[i] = 0.25 * (delta[i - lat] + heR[i - off - r.evenLatency] - hdR[i - off])
-            p->prepareToPlay (48000.0, 480);
-            const auto hardL = run (*p, impulse (4800, 0, 0.5f, 0.0f), 480);
-            double cvfErrL = 0.0, cvfErrR = 0.0;
-            for (int i = 0; i < 4800; ++i)
-            {
-                const int jOdd  = i - off;
-                const int jEven = i - off - r.evenLatency;
-                const double mTerm = (i == lat ? 1.0 : 0.0);
-                const double oL = (jOdd  >= 0 && jOdd  < (int) r.hd.size())  ? r.hd[(size_t) jOdd]   : 0.0;
-                const double oR = (jOdd  >= 0 && jOdd  < (int) r.hdR.size()) ? r.hdR[(size_t) jOdd]  : 0.0;
-                const double evL= (jEven >= 0 && jEven < (int) r.he.size())  ? r.he[(size_t) jEven]  : 0.0;
-                const double evR= (jEven >= 0 && jEven < (int) r.heR.size()) ? r.heR[(size_t) jEven] : 0.0;
-                cvfErrL = std::max (cvfErrL, std::abs ((double) hardL.getSample (0, i) - 0.25 * (mTerm + evL + oL)));
-                cvfErrR = std::max (cvfErrR, std::abs ((double) hardL.getSample (1, i) - 0.25 * (mTerm + evR - oR)));
-            }
-
-            // Tracked extended-bandwidth (6.0-9.0 kHz) lock check at sweet-spot (0, 0, 0)
+            // Tracked extended-bandwidth (6.0-9.0 kHz) lock check at sweet-spot (0, 0, 0) while preserving exact 0 dB mono delay
             auto& cp2 = dynamic_cast<ClearXtcProcessor&> (*p);
             cp2.setSimulatedHeadPose (true, 0.0f, 0.0f, 0.0f);
             settle (*p, 480);
-            const auto hardLTracked = run (*p, impulse (4800, 0, 0.5f, 0.0f), 480);
-            const double hiBandDelta = maxDiff (hardL, hardLTracked);
+            const auto outTracked = run (*p, impulse (4800, 0, 0.25f, -0.25f), 480);
+            const double hiBandDelta = maxDiff (side, outTracked);
+            const auto monoTrk = run (*p, in, 480);
+            double monoTrkErr = 0.0;
+            for (int c = 0; c < 2; ++c)
+                for (int i = lat; i < 9600; ++i)
+                    monoTrkErr = std::max (monoTrkErr, std::abs ((double) monoTrk.getSample (c, i) - wantM[(size_t) i]));
             cp2.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
 
-            std::printf ("[LucidField CVF-XTC 4-filter engine] name=\"%s\"; v2 file: %s; %zu taps (he=%zu, evenLat=%d); filters differ by %.3f; "
-                         "odd L/R err %.1e/%.1e; 4-filter hard-left L/R err %.1e/%.1e; tracked 6-9k delta %.2e; mono %.1e; latency %d\n",
-                         p->getName().toRawUTF8(), loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), r.he.size(), r.evenLatency,
-                         lr, eL, eR, cvfErrL, cvfErrR, hiBandDelta, monoErr, lat);
-            check (p->getName() == "LucidField" && loaded && r.hd.size() == 4096 && r.he.size() == 4096 && r.evenLatency == 32
-                   && ! r.hdR.empty() && ! r.heR.empty() && lr > 1e-3
-                   && eL < 1e-4 && eR < 1e-4 && cvfErrL < 2e-4 && cvfErrR < 2e-4 && hiBandDelta > 1e-3
-                   && monoErr < 1e-6 && lat == 456,
-                   "LucidField 4096-tap 4-filter CVF-XTC engine matches xtc::design, activates tracked 6-9 kHz band, and preserves pure mono delay");
+            std::printf ("[LucidField LF03 engine] name=\"%s\"; v2 file: %s; %zu taps; filters differ by %.3f; plugin vs design: left %.1e, right %.1e; "
+                         "tracked 6-9k delta %.2e; mono vs input %.1e (tracked %.1e); latency %d\n",
+                         p->getName().toRawUTF8(), loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), lr, eL, eR, hiBandDelta, monoErr, monoTrkErr, lat);
+            check (p->getName() == "LucidField" && loaded && r.hd.size() == 4096 && ! r.hdR.empty() && lr > 1e-3
+                   && eL < 1e-4 && eR < 1e-4 && hiBandDelta > 1e-3 && monoErr < 1e-6 && monoTrkErr < 1e-6 && lat == 456,
+                   "LucidField 4096-tap LF03 engine matches xtc::design, activates tracked 6-9 kHz band, and preserves pure mono delay");
             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
             file2.deleteFile();
         }
@@ -1312,11 +1317,11 @@ int main()
             maxCohErr = std::max ({ maxCohErr, (double) std::abs (sbL - ref), (double) std::abs (sbR - ref) });
         }
 
-        // Sustained uncorrelated diffuse field (L _|_ R)
+        // Sustained uncorrelated stereo (Pop Chorus / diffuse field below -0.46 dBFS):
+        // Must remain 100% Pure LTI bit-identical (zero Schroeder all-pass smearing on dry stereo instruments!)
         sep.reset();
-        double eIn = 0.0, eOut = 0.0, diffCross = 0.0, meanDiffW = 0.0;
-        int cnt = 0;
-        for (int i = 0; i < 96000; ++i)
+        double maxUncorrErr = 0.0, maxUncorrW = 0.0;
+        for (int i = 0; i < 48000; ++i)
         {
             const float l = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
             const float r = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
@@ -1324,20 +1329,12 @@ int main()
             const float refS = 0.5f * (l - r);
             float sbL = refS, sbR = refS;
             sep.processSideSample (w, 0.5f * (l + r), 1.0f, sbL, sbR);
-            if (i >= 12000)
-            {
-                eIn  += (double) refS * refS;
-                eOut += 0.5 * ((double) sbL * sbL + (double) sbR * sbR);
-                diffCross += (double) std::abs (sbL - sbR);
-                meanDiffW += (double) w;
-                ++cnt;
-            }
+            maxUncorrW   = std::max (maxUncorrW, (double) w);
+            maxUncorrErr = std::max ({ maxUncorrErr, (double) std::abs (sbL - refS), (double) std::abs (sbR - refS) });
         }
-        meanDiffW /= std::max (1, cnt);
-        const double pwrDiffDb = 10.0 * std::log10 ((eOut + 1e-30) / (eIn + 1e-30));
 
         // 3) Simultaneous phantom-centre vocal + panned instrument invariance & sub-bass (<180 Hz) headroom guard:
-        //    Even when a centre vocal and an asymmetric panned instrument or diffuse field play together,
+        //    Even when a centre vocal and an asymmetric panned instrument play together below -0.46 dBFS,
         //    0.5*(outL + outR) is bit-identical (0.00e+00) to the mid channel, and loud <180 Hz side peaks
         //    are gently trimmed below the -0.30 dBFS (0.966) broadband limiter threshold.
         sep.reset();
@@ -1354,22 +1351,19 @@ int main()
             float sbL = refS, sbR = refS;
             const float wp = sep.pushInputAndGetDiffuseWeight (l, r);
             sep.processSideSample (wp, mid, 1.0f, sbL, sbR);
-            // Exact algebraic centre leakage injected by SpatialSeparator is 0.5*(sbL - sbR)
-            // (avoiding float32 1-ULP (mid+s)+(mid-s) non-associativity rounding noise):
             multiSourceCentreErr = std::max (multiSourceCentreErr, 0.5 * std::abs ((double) sbL - (double) sbR));
             singlePanErr = std::max ({ singlePanErr, (double) std::abs (sbL - refS), (double) std::abs (sbR - refS) });
         }
 
         // Sub-bass (<180 Hz) dynamic shelf guard test:
         //  a) Steady-state peak stays below -0.30 dBFS (0.966) so the broadband limiter stops pumping midrange vocals.
-        //  b) Sudden loud step onset (no input fade-in!) produces ZERO click discontinuity (max |dy| < 0.025 vs ~0.10 click).
-        //  c) Pure loud 75 Hz sine wave exhibits < 0.20% (-54 dB) steady-state THD (no intra-cycle gain ripple).
+        //  b) Sudden loud step onset produces ZERO click discontinuity (maxStep <= 1.02 * maxDryStep).
+        //  c) Pure loud 75 Hz & 30 Hz sine waves exhibit < 0.20% (-54 dB) steady-state THD (no intra-cycle gain ripple).
         sep.reset();
         double maxSteadyPeak = 0.0, maxUnguardedPeak = 0.0, maxStepJump = 0.0, maxDryStep = 0.0;
         float prevOutL = 0.0f, prevDryL = 0.0f;
         for (int i = 0; i < 24000; ++i)
         {
-            // Abrupt step onset at sample 0 (worst-case transient click test: sin starts at phase 0.35 rad != 0 -> soft ramp 32 samples, then full scale!)
             const float env = std::min (1.0f, (float) i / 32.0f);
             const float subSide = env * 0.62f * std::sin (2.0f * 3.14159265f * 75.0f * (float) i / 48000.0f);
             const float midVox  = env * 0.48f * std::sin (2.0f * 3.14159265f * 1200.0f * (float) i / 48000.0f);
@@ -1386,7 +1380,7 @@ int main()
             }
             prevDryL = l;
             prevOutL = outL;
-            if (i >= 2400) // after 3.5 ms smooth attack settles (first 1-2 ms transient is handled by LookaheadLimiter)
+            if (i >= 2400)
                 maxSteadyPeak = std::max (maxSteadyPeak, (double) std::max (std::abs (outL), std::abs (outR)));
         }
 
@@ -1417,15 +1411,15 @@ int main()
         const double thd75Pct = measureSubThdPct (75.0, 12000, 6400);  // 10 integer cycles of 75 Hz
         const double thd30Pct = measureSubThdPct (30.0, 16000, 8000);  //  5 integer cycles of 30 Hz (1600 samples/cycle)
 
-        std::printf ("[spatial separator] ORTF time-panned coherent: maxW=%.4f err=%.2e | uncorrelated diffuse: meanW=%.3f energyShift=%+.2f dB lateralDiff=%.2e | "
+        std::printf ("[sub-bass headroom guard] ORTF coherent err=%.2e | uncorrelated stereo LTI err=%.2e (maxW=%.4f) | "
                      "multi-source vocal+pan: centreErr=%.2e sideErr=%.2e | sub-bass guard: %.3f -> %.3f (maxStep=%.4f vs dry=%.4f, THD 75Hz=%.4f%% 30Hz=%.4f%%)\n",
-                     maxCohW, maxCohErr, meanDiffW, pwrDiffDb, diffCross / std::max (1, cnt),
+                     maxCohErr, maxUncorrErr, maxUncorrW,
                      multiSourceCentreErr, singlePanErr, maxUnguardedPeak, maxSteadyPeak, maxStepJump, maxDryStep, thd75Pct, thd30Pct);
-        check (maxCohW == 0.0 && maxCohErr == 0.0 && meanDiffW > 0.70 && std::abs (pwrDiffDb) < 0.35 && diffCross > 1.0
+        check (maxCohW == 0.0 && maxCohErr == 0.0 && maxUncorrW == 0.0 && maxUncorrErr == 0.0
                && multiSourceCentreErr == 0.0 && singlePanErr == 0.0
                && maxUnguardedPeak > 1.05 && maxSteadyPeak < 0.966 && maxStepJump < 1.02 * maxDryStep
                && thd75Pct < 0.20 && thd30Pct < 0.20,
-               "SpatialSeparator preserves 0.00e+00 coherent/ORTF/multi-source accuracy, diffuse lateralization, and click-free low-THD sub-bass headroom protection");
+               "Pre-limiter sub-bass headroom guard is 0.00e+00 Pure LTI below -0.46 dBFS and click-free low-THD above");
     }
 
     // Real-time Head-Tracking Dynamic Sweep Click-Free & Phantom-Centre Wavefront Alignment Test

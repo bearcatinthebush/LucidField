@@ -239,8 +239,6 @@ void ClearXtcProcessor::redesign (bool loadNow)
             center.kind = xtc::dyn::kPoseCenter;
             center.hd   = r.hd;
             center.hdR  = r.hdR.empty() ? r.hd : r.hdR;
-            center.he   = r.he;
-            center.heR  = r.heR.empty() ? r.he : r.heR;
             bank.push_back (std::move (center));
         }
         for (const auto& pf : r.poseBank)
@@ -253,8 +251,6 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.yawDeg = pf.yawDeg;
             item.hd     = pf.hd;
             item.hdR    = pf.hdR.empty() ? pf.hd : pf.hdR;
-            item.he     = pf.he;
-            item.heR    = pf.heR.empty() ? pf.he : pf.heR;
             bank.push_back (std::move (item));
         }
         dynamicConvolver.loadPoseBank (bank);
@@ -1011,17 +1007,14 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     spatialSeparator.prepare (sampleRate);
-    vectorDecomposer.prepare (sampleRate);
     dynamicConvolver.prepare (sampleRate);
     wavefrontTracker.prepare (sampleRate, wfBaseDelay);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     diffWeights.assign ((size_t) maxBlock, 0.0f);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
-    latMidIn.assign ((size_t) maxBlock, 0.0f);
     redesign (true);
     dynamicConvolver.reset();
-    vectorDecomposer.reset();
 
     centreDelay.prepare (mono);
     centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
@@ -1202,16 +1195,14 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
     for (int pos = 0; pos < n; pos += maxBlock)
     {
         const int m = juce::jmin (maxBlock, n - pos);
-        float* dIn    = sideMonoIn.data();
-        float* mLatIn = latMidIn.data();
-        float* sbL    = sideBuf.getWritePointer (0);
-        float* sbR    = sideBuf.getWritePointer (1);
+        float* dIn = sideMonoIn.data();
+        float* sbL = sideBuf.getWritePointer (0);
+        float* sbR = sideBuf.getWritePointer (1);
         for (int i = 0; i < m; ++i)
         {
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
             diffWeights[(size_t) i] = sepActive ? spatialSeparator.pushInputAndGetDiffuseWeight (rawL, rawR) : 0.0f;
-            mLatIn[i]               = vectorDecomposer.processSample (rawL, rawR);
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
@@ -1220,7 +1211,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
             dIn[i]     = d;
         }
-        dynamicConvolver.process (dIn, mLatIn, sbL, sbR, m);
+        dynamicConvolver.process (dIn, sbL, sbR, m);
         for (int i = 0; i < m; ++i)
         {
             const float g    = outGain.getNextValue();
