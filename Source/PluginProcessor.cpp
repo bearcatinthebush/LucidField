@@ -9,13 +9,14 @@ const char* kParamIds[] = { "output" };
 constexpr double kWideEnvelopeDb = 6.0;
 constexpr double kBassEnvelopeDb = 12.0;
 
-constexpr const char* kMyEarsFileName        = "ClearXTC-my-ears.xtch";
-constexpr const char* kMeasuringFileName     = "ClearXTC-measuring.flag";
-constexpr const char* kCompareFileName       = "ClearXTC-compare-off.flag";
-constexpr const char* kCandidateAbFileName   = "ClearXTC-candidate-ab.txt";
-constexpr const char* kEngineStatusFileName  = "ClearXTC-engine.txt";
-constexpr const char* kLiveTelemetryFileName = "ClearXTC-live-v4.bin";
-constexpr const char* kHeadTrackMapFileName  = "ClearXTC-headtrack-v1.bin";
+constexpr const char* kMyEarsFileName        = "LucidField-my-ears.xtch";
+constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
+constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
+constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
+constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
+constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
+constexpr const char* kLiveTelemetryFileName = "LucidField-live-v4.bin";
+constexpr const char* kHeadTrackMapFileName  = "LucidField-headtrack-v1.bin";
 
 juce::String exeName()
 {
@@ -156,10 +157,11 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.measured       = setOverride != nullptr ? setOverride : &myEars;
     p.headModel      = xtc::kMeasuredOriginalIndex;
     p.fitIterations  = xtc::kOwnEarsFitIterations;
-    p.maxBoostDb     = kWideEnvelopeDb;
-    p.minGainDb      = -kWideEnvelopeDb;
-    p.bassEnvelopeDb = kBassEnvelopeDb;
-    p.finePerEar     = true;
+    p.maxBoostDb          = kWideEnvelopeDb;
+    p.minGainDb           = -kWideEnvelopeDb;
+    p.bassEnvelopeDb      = kBassEnvelopeDb;
+    p.finePerEar          = true;
+    p.enableTrackedHiBand = true;
     return p;
 }
 
@@ -219,7 +221,11 @@ void ClearXtcProcessor::redesign (bool loadNow)
     juce::ignoreUnused (scale);
     jassert (r.hdR.empty() || r.hdR.size() == r.hd.size());
 
-    const int numPoseBins = active ? (1 + (int) r.poseBank.size()) : 1;
+    int spatialPoses = 0;
+    for (const auto& pf : r.poseBank)
+        if (pf.kind >= 1u && pf.kind <= 5u)
+            ++spatialPoses;
+    const int numPoseBins = active ? (1 + spatialPoses) : 1;
     activeFilterTaps = active ? (int) r.hd.size() : 0;
     activePoseBins   = numPoseBins;
     tailSeconds      = (double) r.hd.size() / designRate;
@@ -227,12 +233,14 @@ void ClearXtcProcessor::redesign (bool loadNow)
     if (hasAudioRate && std::abs (designRate - liveRate) < 1.0)
     {
         std::vector<xtc::dyn::PoseFilterTapSet> bank;
-        bank.reserve ((size_t) numPoseBins);
+        bank.reserve (1 + r.poseBank.size());
         {
             xtc::dyn::PoseFilterTapSet center;
             center.kind = xtc::dyn::kPoseCenter;
             center.hd   = r.hd;
             center.hdR  = r.hdR.empty() ? r.hd : r.hdR;
+            center.he   = r.he;
+            center.heR  = r.heR.empty() ? r.he : r.heR;
             bank.push_back (std::move (center));
         }
         for (const auto& pf : r.poseBank)
@@ -245,6 +253,8 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.yawDeg = pf.yawDeg;
             item.hd     = pf.hd;
             item.hdR    = pf.hdR.empty() ? pf.hd : pf.hdR;
+            item.he     = pf.he;
+            item.heR    = pf.heR.empty() ? pf.he : pf.heR;
             bank.push_back (std::move (item));
         }
         dynamicConvolver.loadPoseBank (bank);
@@ -282,26 +292,44 @@ ClearXtcProcessor::Curves ClearXtcProcessor::getCurves() const
 
 juce::File ClearXtcProcessor::getMyEarsFile()
 {
-    const auto env = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_MYEARS_FILE", {});
-    if (env.isNotEmpty())
-        return juce::File (env);
+    for (const char* key : { "LUCIDFIELD_MYEARS_FILE", "CLEARXTC_MYEARS_FILE" })
+    {
+        const auto env = juce::SystemStats::getEnvironmentVariable (key, {});
+        if (env.isNotEmpty())
+            return juce::File (env);
+    }
    #if JUCE_WINDOWS
     const auto cfg = juce::WindowsRegistry::getValue (R"(HKEY_LOCAL_MACHINE\SOFTWARE\EqualizerAPO\ConfigPath)");
     if (cfg.isNotEmpty())
-        return juce::File (cfg).getChildFile (kMyEarsFileName);
+    {
+        const juce::File dir (cfg);
+        const auto primary = dir.getChildFile (kMyEarsFileName);
+        if (primary.existsAsFile())
+            return primary;
+        const auto legacy = dir.getChildFile (kLegacyMyEarsFileName);
+        if (legacy.existsAsFile())
+            return legacy;
+        return primary;
+    }
    #endif
     return {};
 }
 
 juce::File ClearXtcProcessor::getSignalFolder()
 {
-    const auto dir = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SIGNAL_DIR", {});
-    if (dir.isNotEmpty())
-        return juce::File (dir);
-    const auto ears = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_MYEARS_FILE", {});
-    if (ears.isNotEmpty())
-        return juce::File (ears).getParentDirectory();
-    return juce::File::getSpecialLocation (juce::File::commonApplicationDataDirectory).getChildFile ("ClearXTC");
+    for (const char* key : { "LUCIDFIELD_SIGNAL_DIR", "CLEARXTC_SIGNAL_DIR" })
+    {
+        const auto dir = juce::SystemStats::getEnvironmentVariable (key, {});
+        if (dir.isNotEmpty())
+            return juce::File (dir);
+    }
+    for (const char* key : { "LUCIDFIELD_MYEARS_FILE", "CLEARXTC_MYEARS_FILE" })
+    {
+        const auto ears = juce::SystemStats::getEnvironmentVariable (key, {});
+        if (ears.isNotEmpty())
+            return juce::File (ears).getParentDirectory();
+    }
+    return juce::File::getSpecialLocation (juce::File::commonApplicationDataDirectory).getChildFile ("LucidField");
 }
 
 bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::String& text)
@@ -592,7 +620,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         liveHtOn.store (true, std::memory_order_relaxed);
         liveHtLocked.store (true, std::memory_order_relaxed);
         liveTrackFps.store (120.0f, std::memory_order_relaxed);
-        dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg);
+        dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg, ! cmpBypass);
         wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
         liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
         liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
@@ -656,7 +684,8 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         }
     }
 
-    dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg);
+    const bool hiBandLock = (! cmpBypass) && (freshLock || (lastValidPoseMs > 0 && (nowMs - lastValidPoseMs) <= 1800));
+    dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg, hiBandLock);
     wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
     liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
     liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
@@ -982,14 +1011,17 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     spatialSeparator.prepare (sampleRate);
+    vectorDecomposer.prepare (sampleRate);
     dynamicConvolver.prepare (sampleRate);
     wavefrontTracker.prepare (sampleRate, wfBaseDelay);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     diffWeights.assign ((size_t) maxBlock, 0.0f);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
+    latMidIn.assign ((size_t) maxBlock, 0.0f);
     redesign (true);
     dynamicConvolver.reset();
+    vectorDecomposer.reset();
 
     centreDelay.prepare (mono);
     centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
@@ -1170,14 +1202,16 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
     for (int pos = 0; pos < n; pos += maxBlock)
     {
         const int m = juce::jmin (maxBlock, n - pos);
-        float* dIn = sideMonoIn.data();
-        float* sbL = sideBuf.getWritePointer (0);
-        float* sbR = sideBuf.getWritePointer (1);
+        float* dIn    = sideMonoIn.data();
+        float* mLatIn = latMidIn.data();
+        float* sbL    = sideBuf.getWritePointer (0);
+        float* sbR    = sideBuf.getWritePointer (1);
         for (int i = 0; i < m; ++i)
         {
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
             diffWeights[(size_t) i] = sepActive ? spatialSeparator.pushInputAndGetDiffuseWeight (rawL, rawR) : 0.0f;
+            mLatIn[i]               = vectorDecomposer.processSample (rawL, rawR);
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
@@ -1186,7 +1220,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
             dIn[i]     = d;
         }
-        dynamicConvolver.process (dIn, sbL, sbR, m);
+        dynamicConvolver.process (dIn, mLatIn, sbL, sbR, m);
         for (int i = 0; i < m; ++i)
         {
             const float g    = outGain.getNextValue();

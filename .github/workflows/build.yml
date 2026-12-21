@@ -11,7 +11,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Head-tracker self-test
-        run: build/Release/ClearXtcTracker.exe --selftest
+        run: build/Release/LucidFieldTracker.exe --selftest
       - name: Design test
         run: build/Release/xtc_design_test.exe
       - name: Measurement self-test
@@ -22,5 +22,5 @@ jobs:
         run: build/processor_test_artefacts/Release/processor_test.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: ClearXTC-VST3-win64
+          name: LucidField-VST3-win64
           path: build/ClearXTC_artefacts/Release/VST3

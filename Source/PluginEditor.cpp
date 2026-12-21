@@ -4,7 +4,7 @@ using ui::K;
 
 namespace
 {
-constexpr const char* kEngineName = "실측 방 반사 상쇄";
+constexpr const char* kEngineName = "벡터 음원장 4필터";
 
 float textWidth (const juce::Font& f, const juce::String& s)
 {
@@ -171,7 +171,7 @@ void ResponseView::paint (juce::Graphics& g)
                 : (K ("저역 ") + fmtSignedDb (bandLowDb) + K ("  ·  중역 ") + fmtSignedDb (bandMidDb) + K ("  ·  중고역 ") + fmtSignedDb (bandHighDb));
         }
         else if (tab == 1)
-            summary = K ("센터(L+R) 0.0 dB 순수 지연  ·  사이드 한도 ±6 dB (저음 ±12 dB)");
+            summary = K ("센터(L+R) 0.0 dB 순수 지연  ·  음원장 분리 4필터 (±6 / 저음 ±12 dB)");
         g.setColour (ui::sub());
         g.drawText (summary, juce::Rectangle<float> (chipLeft, 12.0f, chipRight - chipLeft, 28.0f), juce::Justification::centredRight, true);
     }
@@ -186,7 +186,7 @@ void ResponseView::paint (juce::Graphics& g)
         if (detail)
         {
             items.push_back ({ "가장 불리한 자세", ui::worstCurve() });
-            items.push_back ({ "귀 옆/센터 비율", ui::matchCurve() });
+            items.push_back ({ "귀 음색 편차(0 dB)", ui::matchCurve() });
         }
     }
     else
@@ -729,7 +729,7 @@ void EngineMonitorCard::drawMonitorTab (juce::Graphics& g, juce::Rectangle<float
     }
     else if (engOff)
     {
-        line2 = K ("Equalizer APO에서 ClearXTC 전원이 꺼져 있거나 오디오가 멈춰 있습니다");
+        line2 = K ("Equalizer APO에서 LucidField 전원이 꺼져 있거나 오디오가 멈춰 있습니다");
         c2 = ui::warn();
     }
     else if (meas)
@@ -1096,15 +1096,26 @@ void NumberField::show (float v)
 //==============================================================================
 juce::File ClearXtcEditor::getThemeFile()
 {
-    return ClearXtcProcessor::getSignalFolder().getChildFile ("ClearXTC-theme.txt");
+    return ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-theme.txt");
 }
 
 bool ClearXtcEditor::loadSavedDarkTheme()
 {
     const auto f = getThemeFile();
-    if (! f.existsAsFile())
-        return false;
-    return f.loadFileAsString().trim().equalsIgnoreCase ("dark");
+    if (f.existsAsFile())
+        return f.loadFileAsString().trim().equalsIgnoreCase ("dark");
+    const auto legacyLocal = ClearXtcProcessor::getSignalFolder().getChildFile ("ClearXTC-theme.txt");
+    if (legacyLocal.existsAsFile())
+        return legacyLocal.loadFileAsString().trim().equalsIgnoreCase ("dark");
+    if (juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SIGNAL_DIR", {}).isEmpty()
+        && juce::SystemStats::getEnvironmentVariable ("LUCIDFIELD_SIGNAL_DIR", {}).isEmpty())
+    {
+        const auto legacyGlobal = juce::File::getSpecialLocation (juce::File::commonApplicationDataDirectory)
+                                      .getChildFile ("ClearXTC").getChildFile ("ClearXTC-theme.txt");
+        if (legacyGlobal.existsAsFile())
+            return legacyGlobal.loadFileAsString().trim().equalsIgnoreCase ("dark");
+    }
+    return false;
 }
 
 void ClearXtcEditor::setDarkTheme (bool dark, bool persist)
@@ -1264,7 +1275,8 @@ juce::String ClearXtcEditor::targetOutputDevice() const
         const auto t = l.trim();
         if (t.startsWithIgnoreCase ("Device:"))
             device = t.fromFirstOccurrenceOf (":", false, false).upToFirstOccurrenceOf (";", false, false).trim();
-        else if (t.startsWithIgnoreCase ("VSTPlugin:") && t.containsIgnoreCase ("ClearXTC"))
+        else if (t.startsWithIgnoreCase ("VSTPlugin:")
+                 && (t.containsIgnoreCase ("LucidField") || t.containsIgnoreCase ("ClearXTC")))
             return device.equalsIgnoreCase ("all") ? juce::String() : device;
     }
     return {};
@@ -1676,7 +1688,7 @@ void ClearXtcEditor::paint (juce::Graphics& g)
     auto top = topArea.toFloat();
     g.setColour (ui::text());
     g.setFont (ui::font (20.5f, true));
-    g.drawText ("ClearXTC", top.removeFromLeft (96.0f), juce::Justification::centredLeft);
+    g.drawText ("LucidField", top.removeFromLeft (112.0f), juce::Justification::centredLeft);
 
     const auto sf = ui::font (12.4f, true);
     const float pw = textWidth (sf, status) + 30.0f;

@@ -8,6 +8,7 @@
 #include "HeadTrackBridge.h"
 #include "DynamicConvolver.h"
 #include "SpatialSeparator.h"
+#include "VectorFieldDecomposer.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -26,7 +27,7 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
 
-    const juce::String getName() const override { return "ClearXTC"; }
+    const juce::String getName() const override { return "LucidField"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -124,6 +125,7 @@ private:
     juce::AudioBuffer<float> sideBuf;
     juce::AudioBuffer<float> dryBuf;
     std::vector<float> sideMonoIn;
+    std::vector<float> latMidIn;
 
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;
@@ -186,6 +188,7 @@ private:
     juce::SmoothedValue<float> outGain;
     LookaheadLimiter limiter;
     xtc::SpatialSeparator spatialSeparator;
+    xtc::VectorFieldDecomposer vectorDecomposer;
     std::vector<float> diffWeights;
     std::atomic<float> limiterGainDb { 0.0f };
 

@@ -21,16 +21,17 @@
 
 namespace xtc::dyn
 {
-constexpr int kMaxPoseBins = 6;
+constexpr int kMaxPoseBins = 7;
 
 enum PoseKind : uint32_t
 {
-    kPoseCenter     = 0,
-    kPoseYawLeft    = 1,
-    kPoseYawRight   = 2,
-    kPoseLeanFwd    = 3,
-    kPoseShiftLeft  = 4,
-    kPoseShiftRight = 5
+    kPoseCenter        = 0,
+    kPoseYawLeft       = 1,
+    kPoseYawRight      = 2,
+    kPoseLeanFwd       = 3,
+    kPoseShiftLeft     = 4,
+    kPoseShiftRight    = 5,
+    kPoseCenterTracked = 6
 };
 
 struct PoseFilterTapSet
@@ -41,6 +42,8 @@ struct PoseFilterTapSet
     float              yawDeg = 0.0f;
     std::vector<float> hd;
     std::vector<float> hdR;
+    std::vector<float> he;
+    std::vector<float> heR;
 };
 
 //------------------------------------------------------------------------------
@@ -165,10 +168,10 @@ public:
 };
 
 //------------------------------------------------------------------------------
-// Computes smooth convex weights w[0..numPoses-1] (w_m >= 0, sum w_m == 1) from (xCm, zCm, yawDeg)
+// Computes smooth convex weights w[0..numPoses-1] (w_m >= 0, sum w_m == 1) from (xCm, zCm, yawDeg, trackedLock)
 inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
                                 float xCm, float zCm, float yawDeg,
-                                float* outWeights) noexcept
+                                float* outWeights, bool trackedLock = false) noexcept
 {
     for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
     if (numPoses <= 1 || poses == nullptr)
@@ -177,10 +180,16 @@ inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
         return;
     }
 
+    int trackedCenterIdx = -1;
     float offSum = 0.0f;
     for (int m = 1; m < numPoses; ++m)
     {
         const auto& p = poses[m];
+        if (p.kind == kPoseCenterTracked)
+        {
+            trackedCenterIdx = m;
+            continue;
+        }
         float a = 0.0f;
         switch (p.kind)
         {
@@ -210,15 +219,28 @@ inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
         outWeights[m] = a;
         offSum += a;
     }
+    float centerWeight = 0.0f;
     if (offSum > 1.0f)
     {
         const float inv = 1.0f / offSum;
-        for (int m = 1; m < numPoses; ++m) outWeights[m] *= inv;
-        outWeights[0] = 0.0f;
+        for (int m = 1; m < numPoses; ++m)
+            if (m != trackedCenterIdx)
+                outWeights[m] *= inv;
+        centerWeight = 0.0f;
     }
     else
     {
-        outWeights[0] = 1.0f - offSum;
+        centerWeight = 1.0f - offSum;
+    }
+
+    if (trackedLock && trackedCenterIdx > 0)
+    {
+        outWeights[trackedCenterIdx] = centerWeight;
+        outWeights[0]                = 0.0f;
+    }
+    else
+    {
+        outWeights[0] = centerWeight;
     }
 }
 
@@ -243,32 +265,42 @@ public:
 
     struct FilterBank
     {
-        int numPoses = 0;
-        int numP2    = 0;
-        int tapCount = 0;
+        int  numPoses = 0;
+        int  numP2    = 0;
+        int  tapCount = 0;
+        bool hasEven  = false;
         std::array<PoseFilterTapSet, kMaxPoseBins> meta;
-        // Reversed 64-tap head for contiguous dot-product: headRev[m][k] = h[63 - k]
-        float headRevL[kMaxPoseBins][kB0] = {};
-        float headRevR[kMaxPoseBins][kB0] = {};
+        // Reversed 64-tap heads for contiguous dot-product:
+        //   Odd  (Hd): outL += Hd_L * d,    outR += Hd_R * d
+        //   Even (He): outL += He_L * mLat, outR -= He_R * mLat (pre-negated in headRevER/he1R/he2R so L=s+outL, R=s-outR!)
+        float headRevL[kMaxPoseBins][kB0]  = {};
+        float headRevR[kMaxPoseBins][kB0]  = {};
+        float headRevEL[kMaxPoseBins][kB0] = {};
+        float headRevER[kMaxPoseBins][kB0] = {};
         // Stage 1 spectra: [pose][part 0..6][bin 0..64]
-        std::vector<cf> h1L, h1R;   // size kMaxPoseBins * kP1 * kK1
+        std::vector<cf> h1L, h1R, he1L, he1R;     // size kMaxPoseBins * kP1 * kK1
         // Stage 2 spectra: [pose][part 0..kMaxP2-1][bin 0..512]
-        std::vector<cf> h2L, h2R;   // size kMaxPoseBins * kMaxP2 * kK2
+        std::vector<cf> h2L, h2R, he2L, he2R;     // size kMaxPoseBins * kMaxP2 * kK2
 
         void allocateOnce()
         {
-            h1L.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
-            h1R.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
-            h2L.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
-            h2R.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            h1L.assign  (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            h1R.assign  (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            he1L.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            he1R.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
+            h2L.assign  (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            h2R.assign  (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            he2L.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            he2R.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
         }
     };
 
     struct Stage2Scratch
     {
         float prevBlk2[kB2] = {}, curBlk2[kB2] = {};
+        float prevBlk2E[kB2] = {}, curBlk2E[kB2] = {};
         float outStage2L[kB2] = {}, outStage2R[kB2] = {};
-        float in1024[kN2] = {}, td2[kN2] = {};
+        float in1024[kN2] = {}, in1024E[kN2] = {}, td2[kN2] = {};
         float oldL[kB2] = {}, oldR[kB2] = {}, newL[kB2] = {}, newR[kB2] = {};
         cf    accL[kK2] = {}, accR[kK2] = {};
     };
@@ -276,7 +308,9 @@ public:
     DynamicSideConvolver()
         : banks (3),
           x1Ring (kRing1),
+          e1Ring (kRing1),
           x2Ring (kRing2),
+          e2Ring (kRing2),
           s2 (std::make_unique<Stage2Scratch>())
     {
         for (auto& b : banks) b.allocateOnce();
@@ -293,19 +327,26 @@ public:
     void reset() noexcept
     {
         std::memset (xHist0, 0, sizeof (xHist0));
+        std::memset (eHist0, 0, sizeof (eHist0));
         pos0 = 0;
-        std::memset (prevBlk1, 0, sizeof (prevBlk1));
-        std::memset (curBlk1, 0, sizeof (curBlk1));
+        std::memset (prevBlk1,  0, sizeof (prevBlk1));
+        std::memset (curBlk1,   0, sizeof (curBlk1));
+        std::memset (prevBlk1E, 0, sizeof (prevBlk1E));
+        std::memset (curBlk1E,  0, sizeof (curBlk1E));
         std::memset (outStage1L, 0, sizeof (outStage1L));
         std::memset (outStage1R, 0, sizeof (outStage1R));
         for (auto& r : x1Ring) r.fill (cf (0.0f, 0.0f));
+        for (auto& r : e1Ring) r.fill (cf (0.0f, 0.0f));
         pos1 = 0; w1 = 0;
 
-        std::memset (s2->prevBlk2, 0, sizeof (s2->prevBlk2));
-        std::memset (s2->curBlk2, 0, sizeof (s2->curBlk2));
+        std::memset (s2->prevBlk2,  0, sizeof (s2->prevBlk2));
+        std::memset (s2->curBlk2,   0, sizeof (s2->curBlk2));
+        std::memset (s2->prevBlk2E, 0, sizeof (s2->prevBlk2E));
+        std::memset (s2->curBlk2E,  0, sizeof (s2->curBlk2E));
         std::memset (s2->outStage2L, 0, sizeof (s2->outStage2L));
         std::memset (s2->outStage2R, 0, sizeof (s2->outStage2R));
         for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
+        for (auto& r : e2Ring) r.fill (cf (0.0f, 0.0f));
         pos2 = 0; w2 = 0;
 
         curWeights.fill (0.0f);     curWeights[0] = 1.0f;
@@ -313,9 +354,12 @@ public:
         prevS2Weights = curWeights;
         targetWeights = curWeights;
         bankChanged.store (false, std::memory_order_release);
-        refreshDirectHead (banks[(size_t) activeBank.load (std::memory_order_acquire)], curWeights, curHeadRevL, curHeadRevR);
-        prevHeadRevL = curHeadRevL;
-        prevHeadRevR = curHeadRevR;
+        const auto& ab = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        refreshDirectHead (ab, curWeights, curHeadRevL, curHeadRevR, curHeadRevEL, curHeadRevER);
+        prevHeadRevL  = curHeadRevL;
+        prevHeadRevR  = curHeadRevR;
+        prevHeadRevEL = curHeadRevEL;
+        prevHeadRevER = curHeadRevER;
     }
 
     // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
@@ -331,18 +375,32 @@ public:
         const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
         b.numPoses = M;
         int maxLen = 0;
+        bool anyEven = false;
         for (int m = 0; m < M; ++m)
-            maxLen = std::max ({ maxLen, (int) poses[(size_t) m].hd.size(), (int) poses[(size_t) m].hdR.size() });
+        {
+            maxLen = std::max ({ maxLen,
+                                 (int) poses[(size_t) m].hd.size(),  (int) poses[(size_t) m].hdR.size(),
+                                 (int) poses[(size_t) m].he.size(),  (int) poses[(size_t) m].heR.size() });
+            if (! poses[(size_t) m].he.empty() || ! poses[(size_t) m].heR.empty())
+                anyEven = true;
+        }
         b.tapCount = maxLen;
+        b.hasEven  = anyEven;
         const int remAfter512 = std::max (0, maxLen - 512);
         b.numP2 = std::min (kMaxP2, (remAfter512 + kB2 - 1) / kB2);
 
-        std::fill (b.h1L.begin(), b.h1L.end(), cf (0.0f, 0.0f));
-        std::fill (b.h1R.begin(), b.h1R.end(), cf (0.0f, 0.0f));
-        std::fill (b.h2L.begin(), b.h2L.end(), cf (0.0f, 0.0f));
-        std::fill (b.h2R.begin(), b.h2R.end(), cf (0.0f, 0.0f));
-        std::memset (b.headRevL, 0, sizeof (b.headRevL));
-        std::memset (b.headRevR, 0, sizeof (b.headRevR));
+        std::fill (b.h1L.begin(),  b.h1L.end(),  cf (0.0f, 0.0f));
+        std::fill (b.h1R.begin(),  b.h1R.end(),  cf (0.0f, 0.0f));
+        std::fill (b.he1L.begin(), b.he1L.end(), cf (0.0f, 0.0f));
+        std::fill (b.he1R.begin(), b.he1R.end(), cf (0.0f, 0.0f));
+        std::fill (b.h2L.begin(),  b.h2L.end(),  cf (0.0f, 0.0f));
+        std::fill (b.h2R.begin(),  b.h2R.end(),  cf (0.0f, 0.0f));
+        std::fill (b.he2L.begin(), b.he2L.end(), cf (0.0f, 0.0f));
+        std::fill (b.he2R.begin(), b.he2R.end(), cf (0.0f, 0.0f));
+        std::memset (b.headRevL,  0, sizeof (b.headRevL));
+        std::memset (b.headRevR,  0, sizeof (b.headRevR));
+        std::memset (b.headRevEL, 0, sizeof (b.headRevEL));
+        std::memset (b.headRevER, 0, sizeof (b.headRevER));
 
         float pad1[kN1] = {};
         float pad2[kN2] = {};
@@ -353,15 +411,22 @@ public:
             b.meta[(size_t) m].zCm    = poses[(size_t) m].zCm;
             b.meta[(size_t) m].yawDeg = poses[(size_t) m].yawDeg;
 
-            const auto& srcL = poses[(size_t) m].hd;
-            const auto& srcR = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
-            auto atL = [&] (int idx) { return idx < (int) srcL.size() ? srcL[(size_t) idx] : 0.0f; };
-            auto atR = [&] (int idx) { return idx < (int) srcR.size() ? srcR[(size_t) idx] : 0.0f; };
+            const auto& srcL  = poses[(size_t) m].hd;
+            const auto& srcR  = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
+            const auto& srcEL = poses[(size_t) m].he;
+            const auto& srcER = poses[(size_t) m].heR.empty() ? srcEL : poses[(size_t) m].heR;
+            auto atL  = [&] (int idx) { return idx < (int) srcL.size()  ?  srcL[(size_t) idx]  : 0.0f; };
+            auto atR  = [&] (int idx) { return idx < (int) srcR.size()  ?  srcR[(size_t) idx]  : 0.0f; };
+            auto atEL = [&] (int idx) { return idx < (int) srcEL.size() ?  srcEL[(size_t) idx] : 0.0f; };
+            // Pre-negated so R = s - outR = s - (Hd_R * d - He_R * mLat) = s - Hd_R * d + He_R * mLat!
+            auto atER = [&] (int idx) { return idx < (int) srcER.size() ? -srcER[(size_t) idx] : 0.0f; };
 
             for (int k = 0; k < kB0; ++k)
             {
-                b.headRevL[m][k] = atL (kB0 - 1 - k);
-                b.headRevR[m][k] = atR (kB0 - 1 - k);
+                b.headRevL[m][k]  = atL  (kB0 - 1 - k);
+                b.headRevR[m][k]  = atR  (kB0 - 1 - k);
+                b.headRevEL[m][k] = atEL (kB0 - 1 - k);
+                b.headRevER[m][k] = atER (kB0 - 1 - k);
             }
 
             for (int p = 0; p < kP1; ++p)
@@ -374,6 +439,17 @@ public:
                 std::memset (pad1, 0, sizeof (pad1));
                 for (int k = 0; k < kB1; ++k) pad1[k] = atR (base + k);
                 FastRealFft<kN1>::rfft (pad1, &b.h1R[(size_t) ((m * kP1 + p) * kK1)]);
+
+                if (b.hasEven)
+                {
+                    std::memset (pad1, 0, sizeof (pad1));
+                    for (int k = 0; k < kB1; ++k) pad1[k] = atEL (base + k);
+                    FastRealFft<kN1>::rfft (pad1, &b.he1L[(size_t) ((m * kP1 + p) * kK1)]);
+
+                    std::memset (pad1, 0, sizeof (pad1));
+                    for (int k = 0; k < kB1; ++k) pad1[k] = atER (base + k);
+                    FastRealFft<kN1>::rfft (pad1, &b.he1R[(size_t) ((m * kP1 + p) * kK1)]);
+                }
             }
 
             for (int q = 0; q < b.numP2; ++q)
@@ -386,6 +462,17 @@ public:
                 std::memset (pad2, 0, sizeof (pad2));
                 for (int k = 0; k < kB2; ++k) pad2[k] = atR (base + k);
                 FastRealFft<kN2>::rfft (pad2, &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)]);
+
+                if (b.hasEven)
+                {
+                    std::memset (pad2, 0, sizeof (pad2));
+                    for (int k = 0; k < kB2; ++k) pad2[k] = atEL (base + k);
+                    FastRealFft<kN2>::rfft (pad2, &b.he2L[(size_t) ((m * kMaxP2 + q) * kK2)]);
+
+                    std::memset (pad2, 0, sizeof (pad2));
+                    for (int k = 0; k < kB2; ++k) pad2[k] = atER (base + k);
+                    FastRealFft<kN2>::rfft (pad2, &b.he2R[(size_t) ((m * kMaxP2 + q) * kK2)]);
+                }
             }
         }
 
@@ -398,17 +485,22 @@ public:
         return banks[(size_t) activeBank.load (std::memory_order_acquire)].numPoses;
     }
 
-    void setTargetPose (float xCm, float zCm, float yawDeg) noexcept
+    void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedLock = false) noexcept
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
-        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w);
+        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w, trackedLock);
         for (int m = 0; m < kMaxPoseBins; ++m)
             targetWeights[(size_t) m] = w[m];
     }
 
-    // Processes `n` mono side input samples `inSide[0..n-1]` -> stereo side outputs `outL[0..n-1], outR[0..n-1]`
     void process (const float* inSide, float* outL, float* outR, int n) noexcept
+    {
+        process (inSide, nullptr, outL, outR, n);
+    }
+
+    // Processes `n` side samples `inSide` + optional lateral-mid samples `inLatMid` -> stereo outputs `outL, outR`
+    void process (const float* inSide, const float* inLatMid, float* outL, float* outR, int n) noexcept
     {
         const int bIdx = activeBank.load (std::memory_order_acquire);
         audioReadingBank.store (bIdx, std::memory_order_release);
@@ -422,41 +514,61 @@ public:
 
         if (bankChanged.exchange (false, std::memory_order_acq_rel))
         {
-            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
-            prevHeadRevL = curHeadRevL;
-            prevHeadRevR = curHeadRevR;
+            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR, curHeadRevEL, curHeadRevER);
+            prevHeadRevL  = curHeadRevL;
+            prevHeadRevR  = curHeadRevR;
+            prevHeadRevEL = curHeadRevEL;
+            prevHeadRevER = curHeadRevER;
         }
+
+        const bool useEven = b.hasEven && (inLatMid != nullptr);
 
         for (int i = 0; i < n; ++i)
         {
             // Trigger Stage 1 (every 64 samples, right before sample pos1==0 of the new 64-sample sub-block)
             if (pos1 == kB1)
             {
-                stepStage1 (b);
+                stepStage1 (b, useEven);
                 pos1 = 0;
             }
             // Trigger Stage 2 (every 512 samples, right before sample pos2==0 of the new 512-sample block)
             if (pos2 == kB2)
             {
-                stepStage2 (b);
+                stepStage2 (b, useEven);
                 pos2 = 0;
             }
 
-            const float x = inSide[i];
+            const float x  = inSide[i];
+            const float xe = useEven ? inLatMid[i] : 0.0f;
 
-            // Double-mirrored 64-sample ring for branch-free contiguous SIMD dot product
-            xHist0[pos0]        = x;
-            xHist0[pos0 + kB0]  = x;
+            // Double-mirrored 64-sample rings for branch-free contiguous SIMD dot product
+            xHist0[pos0]       = x;
+            xHist0[pos0 + kB0] = x;
+            eHist0[pos0]       = xe;
+            eHist0[pos0 + kB0] = xe;
             const float* xp = &xHist0[pos0 + 1];   // xp[0] = x[n-63] .. xp[63] = x[n]
+            const float* ep = &eHist0[pos0 + 1];
             pos0 = (pos0 + 1) & (kB0 - 1);
 
             float dirL = 0.0f, dirR = 0.0f;
             if (! headCrossfading)
             {
-                for (int k = 0; k < kB0; ++k)
+                if (! useEven)
                 {
-                    dirL += xp[k] * curHeadRevL[(size_t) k];
-                    dirR += xp[k] * curHeadRevR[(size_t) k];
+                    for (int k = 0; k < kB0; ++k)
+                    {
+                        dirL += xp[k] * curHeadRevL[(size_t) k];
+                        dirR += xp[k] * curHeadRevR[(size_t) k];
+                    }
+                }
+                else
+                {
+                    for (int k = 0; k < kB0; ++k)
+                    {
+                        const float xk = xp[k], ek = ep[k];
+                        dirL += xk * curHeadRevL[(size_t) k] + ek * curHeadRevEL[(size_t) k];
+                        dirR += xk * curHeadRevR[(size_t) k] + ek * curHeadRevER[(size_t) k];
+                    }
                 }
             }
             else
@@ -466,18 +578,20 @@ public:
                 float nL = 0.0f, nR = 0.0f, pL = 0.0f, pR = 0.0f;
                 for (int k = 0; k < kB0; ++k)
                 {
-                    const float xk = xp[k];
-                    pL += xk * prevHeadRevL[(size_t) k];
-                    pR += xk * prevHeadRevR[(size_t) k];
-                    nL += xk * curHeadRevL[(size_t) k];
-                    nR += xk * curHeadRevR[(size_t) k];
+                    const float xk = xp[k], ek = ep[k];
+                    pL += xk * prevHeadRevL[(size_t) k] + ek * prevHeadRevEL[(size_t) k];
+                    pR += xk * prevHeadRevR[(size_t) k] + ek * prevHeadRevER[(size_t) k];
+                    nL += xk * curHeadRevL[(size_t) k]  + ek * curHeadRevEL[(size_t) k];
+                    nR += xk * curHeadRevR[(size_t) k]  + ek * curHeadRevER[(size_t) k];
                 }
                 dirL = om * pL + mix * nL;
                 dirR = om * pR + mix * nR;
             }
 
-            curBlk1[pos1] = x;
-            s2->curBlk2[pos2] = x;
+            curBlk1[pos1]     = x;
+            curBlk1E[pos1]    = xe;
+            s2->curBlk2[pos2]  = x;
+            s2->curBlk2E[pos2] = xe;
 
             outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
             outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
@@ -498,36 +612,57 @@ private:
     }
 
     static void refreshDirectHead (const FilterBank& b, const WeightArr& w,
-                                   std::array<float, kB0>& dstL, std::array<float, kB0>& dstR) noexcept
+                                   std::array<float, kB0>& dstL,  std::array<float, kB0>& dstR,
+                                   std::array<float, kB0>& dstEL, std::array<float, kB0>& dstER) noexcept
     {
         dstL.fill (0.0f);
         dstR.fill (0.0f);
+        dstEL.fill (0.0f);
+        dstER.fill (0.0f);
         for (int m = 0; m < b.numPoses; ++m)
         {
             const float wm = w[(size_t) m];
             if (wm <= 1.0e-7f) continue;
             for (int k = 0; k < kB0; ++k)
             {
-                dstL[(size_t) k] += wm * b.headRevL[m][k];
-                dstR[(size_t) k] += wm * b.headRevR[m][k];
+                dstL[(size_t) k]  += wm * b.headRevL[m][k];
+                dstR[(size_t) k]  += wm * b.headRevR[m][k];
+                dstEL[(size_t) k] += wm * b.headRevEL[m][k];
+                dstER[(size_t) k] += wm * b.headRevER[m][k];
             }
         }
     }
 
-    void evalStage1 (const FilterBank& b, const WeightArr& w, float* dst64L, float* dst64R) noexcept
+    void evalStage1 (const FilterBank& b, const WeightArr& w, bool useEven, float* dst64L, float* dst64R) noexcept
     {
         cf accL[kK1] = {}, accR[kK1] = {};
         for (int p = 0; p < kP1; ++p)
         {
-            const auto& X = x1Ring[(size_t) ((w1 - p) & (kRing1 - 1))];
+            const size_t slot = (size_t) ((w1 - p) & (kRing1 - 1));
+            const auto& X  = x1Ring[slot];
+            const auto& XE = e1Ring[slot];
             if (b.numPoses == 1 || w[0] > 0.99999f)
             {
-                const cf* hL = &b.h1L[(size_t) (p * kK1)];
-                const cf* hR = &b.h1R[(size_t) (p * kK1)];
-                for (int k = 0; k < kK1; ++k)
+                const size_t off = (size_t) (p * kK1);
+                const cf* hL = &b.h1L[off];
+                const cf* hR = &b.h1R[off];
+                if (! useEven)
                 {
-                    accL[k] += X[(size_t) k] * hL[k];
-                    accR[k] += X[(size_t) k] * hR[k];
+                    for (int k = 0; k < kK1; ++k)
+                    {
+                        accL[k] += X[(size_t) k] * hL[k];
+                        accR[k] += X[(size_t) k] * hR[k];
+                    }
+                }
+                else
+                {
+                    const cf* heL = &b.he1L[off];
+                    const cf* heR = &b.he1R[off];
+                    for (int k = 0; k < kK1; ++k)
+                    {
+                        accL[k] += X[(size_t) k] * hL[k] + XE[(size_t) k] * heL[k];
+                        accR[k] += X[(size_t) k] * hR[k] + XE[(size_t) k] * heR[k];
+                    }
                 }
             }
             else
@@ -536,13 +671,29 @@ private:
                 {
                     const float wm = w[(size_t) m];
                     if (wm <= 1.0e-7f) continue;
-                    const cf* hL = &b.h1L[(size_t) ((m * kP1 + p) * kK1)];
-                    const cf* hR = &b.h1R[(size_t) ((m * kP1 + p) * kK1)];
-                    for (int k = 0; k < kK1; ++k)
+                    const size_t off = (size_t) ((m * kP1 + p) * kK1);
+                    const cf* hL = &b.h1L[off];
+                    const cf* hR = &b.h1R[off];
+                    if (! useEven)
                     {
-                        const cf xw = X[(size_t) k] * wm;
-                        accL[k] += xw * hL[k];
-                        accR[k] += xw * hR[k];
+                        for (int k = 0; k < kK1; ++k)
+                        {
+                            const cf xw = X[(size_t) k] * wm;
+                            accL[k] += xw * hL[k];
+                            accR[k] += xw * hR[k];
+                        }
+                    }
+                    else
+                    {
+                        const cf* heL = &b.he1L[off];
+                        const cf* heR = &b.he1R[off];
+                        for (int k = 0; k < kK1; ++k)
+                        {
+                            const cf xw  = X[(size_t) k]  * wm;
+                            const cf xew = XE[(size_t) k] * wm;
+                            accL[k] += xw * hL[k] + xew * heL[k];
+                            accR[k] += xw * hR[k] + xew * heR[k];
+                        }
                     }
                 }
             }
@@ -554,7 +705,7 @@ private:
         std::memcpy (dst64R, td + kB1, kB1 * sizeof (float));
     }
 
-    void stepStage1 (const FilterBank& b) noexcept
+    void stepStage1 (const FilterBank& b, bool useEven) noexcept
     {
         // Advance pose weights smoothly every 64 samples (1.33 ms @ 48k)
         prevS1Weights = curWeights;
@@ -578,12 +729,14 @@ private:
         headCrossfading = (b.numPoses > 1 && weightL1Diff (curWeights, prevS1Weights, b.numPoses) > 1.0e-5f);
         if (headCrossfading)
         {
-            prevHeadRevL = curHeadRevL;
-            prevHeadRevR = curHeadRevR;
-            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+            prevHeadRevL  = curHeadRevL;
+            prevHeadRevR  = curHeadRevR;
+            prevHeadRevEL = curHeadRevEL;
+            prevHeadRevER = curHeadRevER;
+            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR, curHeadRevEL, curHeadRevER);
         }
 
-        // Overlap-save 128-pt FFT on [prevBlk1, curBlk1]
+        // Overlap-save 128-pt FFT on [prevBlk1, curBlk1] (and [prevBlk1E, curBlk1E] when 4-filter CVF active)
         float in128[kN1];
         std::memcpy (in128,       prevBlk1, kB1 * sizeof (float));
         std::memcpy (in128 + kB1, curBlk1,  kB1 * sizeof (float));
@@ -592,15 +745,23 @@ private:
         w1 = (w1 + 1) & (kRing1 - 1);
         FastRealFft<kN1>::rfft (in128, x1Ring[(size_t) w1].data());
 
+        if (useEven)
+        {
+            std::memcpy (in128,       prevBlk1E, kB1 * sizeof (float));
+            std::memcpy (in128 + kB1, curBlk1E,  kB1 * sizeof (float));
+            FastRealFft<kN1>::rfft (in128, e1Ring[(size_t) w1].data());
+        }
+        std::memcpy (prevBlk1E, curBlk1E, kB1 * sizeof (float));
+
         if (! headCrossfading)
         {
-            evalStage1 (b, curWeights, outStage1L, outStage1R);
+            evalStage1 (b, curWeights, useEven, outStage1L, outStage1R);
         }
         else
         {
             float oldL[kB1], oldR[kB1], newL[kB1], newR[kB1];
-            evalStage1 (b, prevS1Weights, oldL, oldR);
-            evalStage1 (b, curWeights,    newL, newR);
+            evalStage1 (b, prevS1Weights, useEven, oldL, oldR);
+            evalStage1 (b, curWeights,    useEven, newL, newR);
             for (int r = 0; r < kB1; ++r)
             {
                 const float mix = ((float) r + 0.5f) * (1.0f / (float) kB1);
@@ -610,7 +771,7 @@ private:
         }
     }
 
-    void evalStage2 (const FilterBank& b, const WeightArr& w, float* dst512L, float* dst512R) noexcept
+    void evalStage2 (const FilterBank& b, const WeightArr& w, bool useEven, float* dst512L, float* dst512R) noexcept
     {
         if (b.numP2 <= 0)
         {
@@ -623,15 +784,31 @@ private:
         for (int k = 0; k < kK2; ++k) { accL[k] = cf (0.0f, 0.0f); accR[k] = cf (0.0f, 0.0f); }
         for (int q = 0; q < b.numP2; ++q)
         {
-            const auto& X = x2Ring[(size_t) ((w2 - q) & (kRing2 - 1))];
+            const size_t slot = (size_t) ((w2 - q) & (kRing2 - 1));
+            const auto& X  = x2Ring[slot];
+            const auto& XE = e2Ring[slot];
             if (b.numPoses == 1 || w[0] > 0.99999f)
             {
-                const cf* hL = &b.h2L[(size_t) (q * kK2)];
-                const cf* hR = &b.h2R[(size_t) (q * kK2)];
-                for (int k = 0; k < kK2; ++k)
+                const size_t off = (size_t) (q * kK2);
+                const cf* hL = &b.h2L[off];
+                const cf* hR = &b.h2R[off];
+                if (! useEven)
                 {
-                    accL[k] += X[(size_t) k] * hL[k];
-                    accR[k] += X[(size_t) k] * hR[k];
+                    for (int k = 0; k < kK2; ++k)
+                    {
+                        accL[k] += X[(size_t) k] * hL[k];
+                        accR[k] += X[(size_t) k] * hR[k];
+                    }
+                }
+                else
+                {
+                    const cf* heL = &b.he2L[off];
+                    const cf* heR = &b.he2R[off];
+                    for (int k = 0; k < kK2; ++k)
+                    {
+                        accL[k] += X[(size_t) k] * hL[k] + XE[(size_t) k] * heL[k];
+                        accR[k] += X[(size_t) k] * hR[k] + XE[(size_t) k] * heR[k];
+                    }
                 }
             }
             else
@@ -640,13 +817,29 @@ private:
                 {
                     const float wm = w[(size_t) m];
                     if (wm <= 1.0e-7f) continue;
-                    const cf* hL = &b.h2L[(size_t) ((m * kMaxP2 + q) * kK2)];
-                    const cf* hR = &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)];
-                    for (int k = 0; k < kK2; ++k)
+                    const size_t off = (size_t) ((m * kMaxP2 + q) * kK2);
+                    const cf* hL = &b.h2L[off];
+                    const cf* hR = &b.h2R[off];
+                    if (! useEven)
                     {
-                        const cf xw = X[(size_t) k] * wm;
-                        accL[k] += xw * hL[k];
-                        accR[k] += xw * hR[k];
+                        for (int k = 0; k < kK2; ++k)
+                        {
+                            const cf xw = X[(size_t) k] * wm;
+                            accL[k] += xw * hL[k];
+                            accR[k] += xw * hR[k];
+                        }
+                    }
+                    else
+                    {
+                        const cf* heL = &b.he2L[off];
+                        const cf* heR = &b.he2R[off];
+                        for (int k = 0; k < kK2; ++k)
+                        {
+                            const cf xw  = X[(size_t) k]  * wm;
+                            const cf xew = XE[(size_t) k] * wm;
+                            accL[k] += xw * hL[k] + xew * heL[k];
+                            accR[k] += xw * hR[k] + xew * heR[k];
+                        }
                     }
                 }
             }
@@ -657,7 +850,7 @@ private:
         std::memcpy (dst512R, s2->td2 + kB2, kB2 * sizeof (float));
     }
 
-    void stepStage2 (const FilterBank& b) noexcept
+    void stepStage2 (const FilterBank& b, bool useEven) noexcept
     {
         std::memcpy (s2->in1024,       s2->prevBlk2, kB2 * sizeof (float));
         std::memcpy (s2->in1024 + kB2, s2->curBlk2,  kB2 * sizeof (float));
@@ -666,15 +859,23 @@ private:
         w2 = (w2 + 1) & (kRing2 - 1);
         FastRealFft<kN2>::rfft (s2->in1024, x2Ring[(size_t) w2].data());
 
+        if (useEven)
+        {
+            std::memcpy (s2->in1024E,       s2->prevBlk2E, kB2 * sizeof (float));
+            std::memcpy (s2->in1024E + kB2, s2->curBlk2E,  kB2 * sizeof (float));
+            FastRealFft<kN2>::rfft (s2->in1024E, e2Ring[(size_t) w2].data());
+        }
+        std::memcpy (s2->prevBlk2E, s2->curBlk2E, kB2 * sizeof (float));
+
         const bool xfade = (b.numPoses > 1 && weightL1Diff (curWeights, prevS2Weights, b.numPoses) > 1.0e-5f);
         if (! xfade)
         {
-            evalStage2 (b, curWeights, s2->outStage2L, s2->outStage2R);
+            evalStage2 (b, curWeights, useEven, s2->outStage2L, s2->outStage2R);
         }
         else
         {
-            evalStage2 (b, prevS2Weights, s2->oldL, s2->oldR);
-            evalStage2 (b, curWeights,    s2->newL, s2->newR);
+            evalStage2 (b, prevS2Weights, useEven, s2->oldL, s2->oldR);
+            evalStage2 (b, curWeights,    useEven, s2->newL, s2->newR);
             for (int r = 0; r < kB2; ++r)
             {
                 const float mix = ((float) r + 0.5f) * (1.0f / (float) kB2);
@@ -696,16 +897,21 @@ private:
 
     WeightArr curWeights {}, prevS1Weights {}, prevS2Weights {}, targetWeights {};
     std::array<float, kB0> curHeadRevL {}, curHeadRevR {}, prevHeadRevL {}, prevHeadRevR {};
+    std::array<float, kB0> curHeadRevEL {}, curHeadRevER {}, prevHeadRevEL {}, prevHeadRevER {};
 
     float xHist0[2 * kB0] = {};
+    float eHist0[2 * kB0] = {};
     int   pos0 = 0;
 
     float prevBlk1[kB1] = {}, curBlk1[kB1] = {};
+    float prevBlk1E[kB1] = {}, curBlk1E[kB1] = {};
     float outStage1L[kB1] = {}, outStage1R[kB1] = {};
     std::vector<std::array<cf, kK1>> x1Ring;
+    std::vector<std::array<cf, kK1>> e1Ring;
     int   pos1 = 0, w1 = 0;
 
     std::vector<std::array<cf, kK2>> x2Ring;
+    std::vector<std::array<cf, kK2>> e2Ring;
     std::unique_ptr<Stage2Scratch>   s2;
     int   pos2 = 0, w2 = 0;
 };

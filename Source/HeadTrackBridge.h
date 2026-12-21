@@ -169,46 +169,68 @@ inline int64_t nowEpochMs() noexcept
 inline std::string defaultSignalFolderUtf8()
 {
     char buf[2048] = {};
-    DWORD n = GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", buf, (DWORD) sizeof (buf));
-    if (n > 0 && n < sizeof (buf))
-        return std::string (buf, n);
-    n = GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", buf, (DWORD) sizeof (buf));
-    if (n > 0 && n < sizeof (buf))
-        return std::filesystem::u8path (std::string (buf, n)).parent_path().u8string();
+    for (const char* envKey : { "LUCIDFIELD_SIGNAL_DIR", "CLEARXTC_SIGNAL_DIR" })
+    {
+        DWORD n = GetEnvironmentVariableA (envKey, buf, (DWORD) sizeof (buf));
+        if (n > 0 && n < sizeof (buf))
+            return std::string (buf, n);
+    }
+    for (const char* envKey : { "LUCIDFIELD_MYEARS_FILE", "CLEARXTC_MYEARS_FILE" })
+    {
+        DWORD n = GetEnvironmentVariableA (envKey, buf, (DWORD) sizeof (buf));
+        if (n > 0 && n < sizeof (buf))
+            return std::filesystem::u8path (std::string (buf, n)).parent_path().u8string();
+    }
 
     PWSTR progData = nullptr;
     if (SUCCEEDED (SHGetKnownFolderPath (FOLDERID_ProgramData, 0, nullptr, &progData)) && progData != nullptr)
     {
-        std::wstring dir = std::wstring (progData) + L"\\ClearXTC";
+        std::wstring dir = std::wstring (progData) + L"\\LucidField";
         CoTaskMemFree (progData);
         return toUtf8 (dir);
     }
-    return "C:\\ProgramData\\ClearXTC";
+    return "C:\\ProgramData\\LucidField";
 }
 #else
 inline int64_t nowEpochMs() noexcept { return 0; }
-inline std::string defaultSignalFolderUtf8() { return "/tmp/ClearXTC"; }
+inline std::string defaultSignalFolderUtf8() { return "/tmp/LucidField"; }
 #endif
 
 inline std::string sharedMapFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
-    return (std::filesystem::u8path (folder) / "ClearXTC-headtrack-v1.bin").u8string();
+    return (std::filesystem::u8path (folder) / "LucidField-headtrack-v1.bin").u8string();
 }
 
 inline std::string configFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
-    return (std::filesystem::u8path (folder) / "ClearXTC-headtrack.cfg").u8string();
+    return (std::filesystem::u8path (folder) / "LucidField-headtrack.cfg").u8string();
 }
 
 inline std::string candidateAbFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
-    return (std::filesystem::u8path (folder) / "ClearXTC-candidate-ab.txt").u8string();
+    return (std::filesystem::u8path (folder) / "LucidField-candidate-ab.txt").u8string();
 }
 
 inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())
 {
     PersistedConfig cfg;
     std::ifstream in (std::filesystem::u8path (configFilePathUtf8 (folder)));
+    if (! in)
+    {
+        // Seamless one-time fallback from legacy ClearXTC config if upgrading in place
+        in.open (std::filesystem::u8path (folder) / "ClearXTC-headtrack.cfg");
+       #ifdef _WIN32
+        if (! in)
+        {
+            char envBuf[32] = {};
+            if (GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) == 0
+                && GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) == 0)
+            {
+                in.open (std::filesystem::u8path ("C:\\ProgramData\\ClearXTC\\ClearXTC-headtrack.cfg"));
+            }
+        }
+       #endif
+    }
     if (! in)
         return cfg;
     std::string line;
@@ -239,8 +261,8 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
     std::error_code ec;
     const auto dir = std::filesystem::u8path (folder);
     std::filesystem::create_directories (dir, ec);
-    const auto target = dir / "ClearXTC-headtrack.cfg";
-    const auto tmp    = dir / ("ClearXTC-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    const auto target = dir / "LucidField-headtrack.cfg";
+    const auto tmp    = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
     {
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
         if (! o) return false;
@@ -538,12 +560,14 @@ inline std::wstring findTrackerExePath()
     const std::filesystem::path here (modPath);
     const auto dir = here.parent_path();
 
-    // 1. Same directory as ClearXTC.vst3 / ClearXTC.exe (deployed bundle & Release build)
+    // 1. Same directory as LucidField.vst3 / LucidField.exe (deployed bundle & Release build)
     const std::filesystem::path candidates[] = {
+        dir / L"LucidFieldTracker.exe",
+        dir.parent_path() / L"LucidFieldTracker.exe",
+        dir.parent_path().parent_path() / L"Release" / L"LucidFieldTracker.exe",
+        dir.parent_path().parent_path().parent_path() / L"Release" / L"LucidFieldTracker.exe",
         dir / L"ClearXtcTracker.exe",
-        dir.parent_path() / L"ClearXtcTracker.exe",
-        dir.parent_path().parent_path() / L"Release" / L"ClearXtcTracker.exe",
-        dir.parent_path().parent_path().parent_path() / L"Release" / L"ClearXtcTracker.exe"
+        dir.parent_path().parent_path() / L"Release" / L"ClearXtcTracker.exe"
     };
     for (const auto& c : candidates)
     {
@@ -556,26 +580,29 @@ inline std::wstring findTrackerExePath()
 
 inline void syncTrackerAutostartRegistry (bool enable, const std::wstring& exePath)
 {
-    // Never touch user HKCU Run registry during unit tests (when CLEARXTC_MYEARS_FILE or CLEARXTC_SIGNAL_DIR is set)
+    // Never touch user HKCU Run registry during unit tests
     char envBuf[64] = {};
     if (GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
-        || GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0)
+        || GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("LUCIDFIELD_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("LUCIDFIELD_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0)
         return;
 
     HKEY hk = nullptr;
     if (RegOpenKeyExW (HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                        0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS)
         return;
+    RegDeleteValueW (hk, L"ClearXTC Tracker");
     if (enable && ! exePath.empty())
     {
         const std::wstring cmd = L"\"" + exePath + L"\" --background";
-        RegSetValueExW (hk, L"ClearXTC Tracker", 0, REG_SZ,
+        RegSetValueExW (hk, L"LucidField Tracker", 0, REG_SZ,
                         reinterpret_cast<const BYTE*> (cmd.c_str()),
                         (DWORD) ((cmd.size() + 1) * sizeof (wchar_t)));
     }
     else
     {
-        RegDeleteValueW (hk, L"ClearXTC Tracker");
+        RegDeleteValueW (hk, L"LucidField Tracker");
     }
     RegCloseKey (hk);
 }

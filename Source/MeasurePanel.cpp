@@ -25,7 +25,8 @@ juce::String xtcDevice()
         const auto t = l.trim();
         if (t.startsWithIgnoreCase ("Device:"))
             device = t.fromFirstOccurrenceOf (":", false, false).upToFirstOccurrenceOf (";", false, false).trim();
-        else if (t.startsWithIgnoreCase ("VSTPlugin:") && t.containsIgnoreCase ("ClearXTC"))
+        else if (t.startsWithIgnoreCase ("VSTPlugin:")
+                 && (t.containsIgnoreCase ("LucidField") || t.containsIgnoreCase ("ClearXTC")))
             return device.equalsIgnoreCase ("all") ? juce::String() : device;
     }
     return {};
@@ -33,9 +34,18 @@ juce::String xtcDevice()
 
 juce::File recordsRoot()
 {
+    if (env ("LUCIDFIELD_RECORDS_DIR").isNotEmpty())
+        return juce::File (env ("LUCIDFIELD_RECORDS_DIR"));
     if (env ("CLEARXTC_RECORDS_DIR").isNotEmpty())
         return juce::File (env ("CLEARXTC_RECORDS_DIR"));
-    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (K ("ClearXTC 측정 기록"));
+    const auto docs = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    const auto lfDir = docs.getChildFile (K ("LucidField 측정 기록"));
+    if (lfDir.isDirectory())
+        return lfDir;
+    const auto legacyDir = docs.getChildFile (K ("ClearXTC 측정 기록"));
+    if (legacyDir.isDirectory())
+        return legacyDir;
+    return lfDir;
 }
 
 juce::File newestRecorderWav()

@@ -746,18 +746,22 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     uint32_t validCount = 0;
     for (const auto& cp : poses)
-        if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 8)
+        if (! cp.hL.empty() && cp.hL.size() == cp.hR.size()
+            && cp.heL.size() == cp.hL.size() && cp.heR.size() == cp.hR.size()
+            && cp.binHz > 0.0 && validCount < 8)
             ++validCount;
     if (validCount == 0) return;
 
     o.write ("XTPM", 4);
-    u32 (1);
+    u32 (2);
     u32 (kFineCacheTag);
     u32 (validCount);
     uint32_t written = 0;
     for (const auto& cp : poses)
     {
-        if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || written >= validCount)
+        if (cp.hL.empty() || cp.hL.size() != cp.hR.size()
+            || cp.heL.size() != cp.hL.size() || cp.heR.size() != cp.hR.size()
+            || cp.binHz <= 0.0 || written >= validCount)
             continue;
         u32 (cp.kind);
         f32 (cp.xCm);
@@ -766,7 +770,7 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
         const double binHz = cp.binHz;
         o.write ((const char*) &binHz, 8);
         u32 ((uint32_t) cp.hL.size());
-        for (const auto* src : { &cp.hL, &cp.hR })
+        for (const auto* src : { &cp.hL, &cp.hR, &cp.heL, &cp.heR })
             for (const auto& c : *src)
             {
                 f32 ((float) c.real());
@@ -796,15 +800,17 @@ inline void appendLongAndCache (std::ostream& o, uint32_t longTaps,
             o.write ((const char*) fr.h[q].data(), (std::streamsize) longTaps * 4);
 
     const auto fit = precomputeDefaultFine (front6, longFront, fs);
-    if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
+    if (! fit.hL.empty() && fit.hL.size() == fit.hR.size()
+        && fit.heL.size() == fit.hL.size() && fit.heR.size() == fit.hR.size()
+        && fit.binHz > 0.0)
     {
         o.write ("XTCF", 4);
-        u32 (1);
+        u32 (2);
         u32 (kFineCacheTag);
         const double binHz = fit.binHz;
         o.write ((const char*) &binHz, 8);
         u32 ((uint32_t) fit.hL.size());
-        for (const auto* src : { &fit.hL, &fit.hR })
+        for (const auto* src : { &fit.hL, &fit.hR, &fit.heL, &fit.heR })
             for (const auto& c : *src)
             {
                 f32 ((float) c.real());
@@ -889,8 +895,10 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             f6.push_back ({ { pr.lFromR, pr.rFromR, pr.lFromL, pr.rFromL } });
             lf.push_back ({ { pr.longIR[2], pr.longIR[3], pr.longIR[0], pr.longIR[1] } });
         }
-        auto fit = precomputeDefaultFine (f6, lf, a.fs);
-        if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
+        auto fit = precomputeOffCenterFine (f6, lf, a.fs);
+        if (! fit.hL.empty() && fit.hL.size() == fit.hR.size()
+            && fit.heL.size() == fit.hL.size() && fit.heR.size() == fit.hR.size()
+            && fit.binHz > 0.0)
         {
             CachedPoseSpectrum cp;
             cp.kind   = zm.kind;
@@ -900,6 +908,8 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             cp.binHz  = fit.binHz;
             cp.hL     = std::move (fit.hL);
             cp.hR     = std::move (fit.hR);
+            cp.heL    = std::move (fit.heL);
+            cp.heR    = std::move (fit.heR);
             out.push_back (std::move (cp));
         }
     }
@@ -961,7 +971,7 @@ struct RawFile
     std::vector<RawSubject> subjects;
     std::vector<FrontResponses> longFront;
     double cachedBinHz = 0.0;
-    std::vector<cd> cachedHL, cachedHR;
+    std::vector<cd> cachedHL, cachedHR, cachedHeL, cachedHeR;
     std::vector<CachedPoseSpectrum> cachedPoses;
 };
 
@@ -1027,44 +1037,68 @@ inline bool readXtch (const std::string& path, RawFile& out)
                 double binHz = 0.0;
                 if (rd (magic, 4) && std::memcmp (magic, "XTCF", 4) == 0
                     && rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-                    && fver == 1 && ftag == kFineCacheTag && binHz > 0.0 && nBins > 0 && nBins <= 65536)
+                    && binHz > 0.0 && nBins > 0 && nBins <= 65536)
                 {
-                    std::vector<float> buf ((size_t) nBins * 4);
-                    if (rd (buf.data(), buf.size() * 4))
+                    bool xtcpReady = false;
+                    if (fver == 2 && ftag == kFineCacheTag)
                     {
-                        out.cachedBinHz = binHz;
-                        out.cachedHL.resize (nBins);
-                        out.cachedHR.resize (nBins);
-                        for (uint32_t k = 0; k < nBins; ++k)
+                        std::vector<float> buf ((size_t) nBins * 8);
+                        if (rd (buf.data(), buf.size() * 4))
                         {
-                            out.cachedHL[k] = { buf[2 * k], buf[2 * k + 1] };
-                            out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
-                        }
-                        uint32_t pver = 0, ptag = 0, nPoses = 0;
-                        if (rd (magic, 4) && std::memcmp (magic, "XTPM", 4) == 0
-                            && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && pver == 1 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
-                        {
-                            for (uint32_t m = 0; m < nPoses; ++m)
+                            out.cachedBinHz = binHz;
+                            out.cachedHL.resize (nBins);
+                            out.cachedHR.resize (nBins);
+                            out.cachedHeL.resize (nBins);
+                            out.cachedHeR.resize (nBins);
+                            for (uint32_t k = 0; k < nBins; ++k)
                             {
-                                CachedPoseSpectrum cp;
-                                uint32_t pBins = 0;
-                                if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
-                                    || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
-                                    || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
-                                    break;
-                                std::vector<float> pbuf ((size_t) pBins * 4);
-                                if (! rd (pbuf.data(), pbuf.size() * 4))
-                                    break;
-                                cp.hL.resize (pBins);
-                                cp.hR.resize (pBins);
-                                for (uint32_t k = 0; k < pBins; ++k)
-                                {
-                                    cp.hL[k] = { pbuf[2 * k], pbuf[2 * k + 1] };
-                                    cp.hR[k] = { pbuf[2 * (pBins + k)], pbuf[2 * (pBins + k) + 1] };
-                                }
-                                out.cachedPoses.push_back (std::move (cp));
+                                out.cachedHL[k]  = { buf[2 * k],             buf[2 * k + 1] };
+                                out.cachedHR[k]  = { buf[2 * (nBins + k)],   buf[2 * (nBins + k) + 1] };
+                                out.cachedHeL[k] = { buf[2 * (2 * nBins + k)], buf[2 * (2 * nBins + k) + 1] };
+                                out.cachedHeR[k] = { buf[2 * (3 * nBins + k)], buf[2 * (3 * nBins + k) + 1] };
                             }
+                            xtcpReady = true;
+                        }
+                    }
+                    else if (fver == 1)
+                    {
+                        std::vector<float> skipBuf ((size_t) nBins * 4);
+                        xtcpReady = rd (skipBuf.data(), skipBuf.size() * 4);
+                    }
+                    else if (fver == 2)
+                    {
+                        std::vector<float> skipBuf ((size_t) nBins * 8);
+                        xtcpReady = rd (skipBuf.data(), skipBuf.size() * 4);
+                    }
+
+                    uint32_t pver = 0, ptag = 0, nPoses = 0;
+                    if (xtcpReady && rd (magic, 4) && std::memcmp (magic, "XTPM", 4) == 0
+                        && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
+                        && pver == 2 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+                    {
+                        for (uint32_t m = 0; m < nPoses; ++m)
+                        {
+                            CachedPoseSpectrum cp;
+                            uint32_t pBins = 0;
+                            if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
+                                || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
+                                || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
+                                break;
+                            std::vector<float> pbuf ((size_t) pBins * 8);
+                            if (! rd (pbuf.data(), pbuf.size() * 4))
+                                break;
+                            cp.hL.resize (pBins);
+                            cp.hR.resize (pBins);
+                            cp.heL.resize (pBins);
+                            cp.heR.resize (pBins);
+                            for (uint32_t k = 0; k < pBins; ++k)
+                            {
+                                cp.hL[k]  = { pbuf[2 * k],               pbuf[2 * k + 1] };
+                                cp.hR[k]  = { pbuf[2 * (pBins + k)],     pbuf[2 * (pBins + k) + 1] };
+                                cp.heL[k] = { pbuf[2 * (2 * pBins + k)], pbuf[2 * (2 * pBins + k) + 1] };
+                                cp.heR[k] = { pbuf[2 * (3 * pBins + k)], pbuf[2 * (3 * pBins + k) + 1] };
+                            }
+                            out.cachedPoses.push_back (std::move (cp));
                         }
                     }
                 }

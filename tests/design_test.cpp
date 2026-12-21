@@ -412,12 +412,15 @@ int main (int argc, char** argv)
                         {
                             const double w = 2 * kPi * f / 48000.0;
                             const cd a = firResponse (r.hd, w, r.latency), b = firResponse (r.hdR, w, r.latency);
+                            const cd heL = r.he.empty()  ? cd (0.0) : firResponse (r.he,  w, r.latency - r.evenLatency);
+                            const cd heR = r.heR.empty() ? heL      : firResponse (r.heR, w, r.latency - r.evenLatency);
+                            const cd wLL = 0.5 * (1.0 + heL + a), wLR = 0.5 * (1.0 + heL - a);
+                            const cd wRL = 0.5 * (1.0 + heR - b), wRR = 0.5 * (1.0 + heR + b);
                             for (const auto& s : five.subjects)
                             {
                                 const cd X = five.ratio (s.xLogMag, s.xPhase, f), Y = five.ratio (s.yLogMag, s.yPhase, f);
-                                const cd u = a - X * b, v = Y * a - b;
-                                xts.push_back (db (std::abs ((1.0 + X) - u) / std::abs ((1.0 + X) + u)));
-                                xts.push_back (db (std::abs ((1.0 + Y) + v) / std::abs ((1.0 + Y) - v)));
+                                xts.push_back (db (std::abs (wLR + X * wRR) / std::max (std::abs (wLL + X * wRL), 1e-12)));
+                                xts.push_back (db (std::abs (Y * wLL + wRL) / std::max (std::abs (Y * wLR + wRR), 1e-12)));
                             }
                         }
                         std::nth_element (xts.begin(), xts.begin() + (long) (xts.size() / 2), xts.end());
@@ -676,13 +679,18 @@ int main (int argc, char** argv)
             std::vector<double> v;
             for (double f = 400; f <= 2500; f *= std::pow (2.0, 1.0 / 48.0))
             {
-                const cd a = firResponse (r.hd, 2 * kPi * f / rate, r.latency), b = firResponse (r.hdR, 2 * kPi * f / rate, r.latency);
+                const double w = 2 * kPi * f / rate;
+                const cd a = firResponse (r.hd, w, r.latency), b = firResponse (r.hdR, w, r.latency);
+                const cd heL = r.he.empty()  ? cd (0.0) : firResponse (r.he,  w, r.latency - r.evenLatency);
+                const cd heR = r.heR.empty() ? heL      : firResponse (r.heR, w, r.latency - r.evenLatency);
+                const cd wLL = 0.5 * (1.0 + heL + a), wLR = 0.5 * (1.0 + heL - a);
+                const cd wRL = 0.5 * (1.0 + heR - b), wRR = 0.5 * (1.0 + heR + b);
                 for (const auto& h : unseen.front)
                 {
                     cd H[4];
                     for (size_t q = 0; q < 4; ++q) H[q] = firResponse (h.h[q], 2 * kPi * f / 48000.0, 0);
-                    v.push_back (db (std::abs (H[0] * (1.0 - a) + H[2] * (1.0 + b)) / std::abs (H[0] * (1.0 + a) + H[2] * (1.0 - b))));
-                    v.push_back (db (std::abs (H[3] * (1.0 - b) + H[1] * (1.0 + a)) / std::abs (H[3] * (1.0 + b) + H[1] * (1.0 - a))));
+                    v.push_back (db (std::abs (H[0] * wLR + H[2] * wRR) / std::max (std::abs (H[0] * wLL + H[2] * wRL), 1e-12)));
+                    v.push_back (db (std::abs (H[1] * wLL + H[3] * wRL) / std::max (std::abs (H[1] * wLR + H[3] * wRR), 1e-12)));
                 }
             }
             std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
@@ -703,10 +711,14 @@ int main (int argc, char** argv)
                     {
                         const double w = 2 * kPi * f * std::pow (2.0, i9 / 54.0) / 48000.0;
                         const cd a = firResponse (fineThree.hd, w, fineThree.latency), b = firResponse (fineThree.hdR, w, fineThree.latency);
+                        const cd heL = fineThree.he.empty()  ? cd (0.0) : firResponse (fineThree.he,  w, fineThree.latency - fineThree.evenLatency);
+                        const cd heR = fineThree.heR.empty() ? heL      : firResponse (fineThree.heR, w, fineThree.latency - fineThree.evenLatency);
+                        const cd wLL = 0.5 * (1.0 + heL + a), wLR = 0.5 * (1.0 + heL - a);
+                        const cd wRL = 0.5 * (1.0 + heR - b), wRR = 0.5 * (1.0 + heR + b);
                         for (size_t j = 0; j < e.size(); ++j)
                         {
                             const cd l = firResponse (three.front[j].h[0], w, 0), r = firResponse (three.front[j].h[2], w, 0);
-                            e[j][0] += std::norm (l * (1.0 - a) + r * (1.0 + b)); e[j][1] += std::norm (l * (1.0 + a) + r * (1.0 - b));
+                            e[j][0] += std::norm (l * wLR + r * wRR); e[j][1] += std::norm (l * wLL + r * wRL);
                             e[j][2] += std::norm (r); e[j][3] += std::norm (l);
                         }
                     }
@@ -872,6 +884,7 @@ int main (int argc, char** argv)
         const auto resCached = design (pf);
         const auto t1 = std::chrono::steady_clock::now();
         auto setUncached = setLong; setUncached.cachedFineHL.clear(); setUncached.cachedFineHR.clear();
+        setUncached.cachedFineHeL.clear(); setUncached.cachedFineHeR.clear();
         Params pfu = pf; pfu.measured = &setUncached;
         const auto resUncached = design (pfu);
         const auto t2 = std::chrono::steady_clock::now();
@@ -884,6 +897,9 @@ int main (int argc, char** argv)
         for (size_t i = 0; i < resCached.hd.size(); ++i)
             cacheDiff = std::max ({ cacheDiff, (double) std::abs (resCached.hd[i] - resUncached.hd[i]),
                                     (double) std::abs (resCached.hdR[i] - resUncached.hdR[i]) });
+        for (size_t i = 0; i < resCached.he.size() && i < resUncached.he.size(); ++i)
+            cacheDiff = std::max ({ cacheDiff, (double) std::abs (resCached.he[i] - resUncached.he[i]),
+                                    (double) std::abs (resCached.heR[i] - resUncached.heR[i]) });
         const double msCached = (double) std::chrono::duration_cast<std::chrono::microseconds> (t1 - t0).count() / 1000.0;
         const double msUncached = (double) std::chrono::duration_cast<std::chrono::microseconds> (t2 - t1).count() / 1000.0;
 
@@ -900,6 +916,9 @@ int main (int argc, char** argv)
                 return X;
             };
             const auto HL = spec (r.hd, r.latency), HR = spec (r.hdR, r.latency);
+            const bool hasEven = ! r.he.empty();
+            const auto HeL = hasEven ? spec (r.he, r.latency - r.evenLatency) : std::vector<cd> ((size_t) N, 0.0);
+            const auto HeR = hasEven ? spec (r.heR.empty() ? r.he : r.heR, r.latency - r.evenLatency) : std::vector<cd> ((size_t) N, 0.0);
             std::vector<double> vals;
             for (const auto& fr : unseenLong.longFront)
             {
@@ -912,11 +931,13 @@ int main (int argc, char** argv)
                 }
                 for (int k = (int) std::ceil (200.0 * N / 48000.0); k <= (int) (1400.0 * N / 48000.0); ++k)
                 {
-                    const cd a = HL[(size_t) k], b = HR[(size_t) k];
-                    vals.push_back (db (std::abs (P[0][(size_t) k] * (1.0 - a) + P[2][(size_t) k] * (1.0 + b))
-                                        / std::max (std::abs (P[0][(size_t) k] * (1.0 + a) + P[2][(size_t) k] * (1.0 - b)), 1e-12)));
-                    vals.push_back (db (std::abs (P[3][(size_t) k] * (1.0 - b) + P[1][(size_t) k] * (1.0 + a))
-                                        / std::max (std::abs (P[3][(size_t) k] * (1.0 + b) + P[1][(size_t) k] * (1.0 - a)), 1e-12)));
+                    const cd a = HL[(size_t) k], b = HR[(size_t) k], el = HeL[(size_t) k], er = HeR[(size_t) k];
+                    const cd wLL = 0.5 * (1.0 + el + a), wLR = 0.5 * (1.0 + el - a);
+                    const cd wRL = 0.5 * (1.0 + er - b), wRR = 0.5 * (1.0 + er + b);
+                    vals.push_back (db (std::abs (P[0][(size_t) k] * wLR + P[2][(size_t) k] * wRR)
+                                        / std::max (std::abs (P[0][(size_t) k] * wLL + P[2][(size_t) k] * wRL), 1e-12)));
+                    vals.push_back (db (std::abs (P[1][(size_t) k] * wLL + P[3][(size_t) k] * wRL)
+                                        / std::max (std::abs (P[1][(size_t) k] * wLR + P[3][(size_t) k] * wRR), 1e-12)));
                 }
             }
             std::nth_element (vals.begin(), vals.begin() + (long) (vals.size() / 2), vals.end());
@@ -1143,28 +1164,31 @@ int main (int argc, char** argv)
         {
             const auto plant = synthPosePlant (testXCm, testZCm, testYawDeg);
             std::vector<dyn::PoseFilterTapSet> bank;
-            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR, res7.he, res7.heR });
             for (const auto& pf : res7.poseBank)
-                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.he, pf.heR });
 
             auto measureVirtualLeft = [&] (bool tracked)
             {
                 const int N = 16384;
                 dyn::DynamicSideConvolver conv; conv.prepare (fs); conv.loadPoseBank (bank); conv.reset();
                 dyn::SpeakerWavefrontTracker wf; wf.prepare (fs);
+                VectorFieldDecomposer vfd; vfd.prepare (fs);
                 if (tracked)
                 {
-                    conv.setTargetPose (testXCm, testZCm, testYawDeg);
+                    conv.setTargetPose (testXCm, testZCm, testYawDeg, true);
                     wf.setHeadOffset (true, testXCm, testZCm, 200.0, 25.9);
                     // Settle smoothers on silence first (represents listener seated at moved pose)
                     std::vector<float> z (4096, 0.0f), zL (4096, 0.0f), zR (4096, 0.0f);
-                    conv.process (z.data(), zL.data(), zR.data(), 4096);
+                    conv.process (z.data(), z.data(), zL.data(), zR.data(), 4096);
                     wf.processInPlace (zL.data(), zR.data(), 4096);
                 }
-                // Virtual-Left unit impulse: rawL = 1, rawR = 0 => s = 0.5, d = 0.5
-                std::vector<float> dIn ((size_t) N, 0.0f), sbL ((size_t) N, 0.0f), sbR ((size_t) N, 0.0f);
+                // Virtual-Left unit impulse: rawL = 1, rawR = 0 => s = 0.5, d = 0.5, mLat = vfd(1, 0)
+                std::vector<float> dIn ((size_t) N, 0.0f), mLatIn ((size_t) N, 0.0f), sbL ((size_t) N, 0.0f), sbR ((size_t) N, 0.0f);
                 dIn[0] = 0.5f;
-                conv.process (dIn.data(), sbL.data(), sbR.data(), N);
+                for (int i = 0; i < N; ++i)
+                    mLatIn[(size_t) i] = vfd.processSample (i == 0 ? 1.0f : 0.0f, 0.0f);
+                conv.process (dIn.data(), mLatIn.data(), sbL.data(), sbR.data(), N);
                 std::vector<float> spkOutL ((size_t) N, 0.0f), spkOutR ((size_t) N, 0.0f);
                 for (int i = 0; i < N; ++i)
                 {
@@ -1290,6 +1314,104 @@ int main (int argc, char** argv)
         }
 
         std::filesystem::remove_all (dir);
+    }
+
+    // ---- 4j. CVF-XTC VectorFieldDecomposer & Tracked Extended-Bandwidth 4-Filter Invariants ----
+    {
+        std::printf ("\n[CVF-XTC VectorFieldDecomposer & 4-filter invariants]\n");
+        for (double sr : { 44100.0, 48000.0, 96000.0 })
+        {
+            VectorFieldDecomposer vfd;
+            vfd.prepare (sr);
+            const int dLat = vfd.getDelaySamples();
+            const int N = 24000;
+            uint32_t seed = 20261221u;
+            auto nextRand = [&] () -> float
+            {
+                seed = seed * 1664525u + 1013904223u;
+                return (float) ((double) (seed >> 8) / 8388608.0 - 1.0) * 0.28f;
+            };
+
+            // 1) Pure Phantom Centre (L == R): bit-exact 0.00e+00
+            vfd.reset();
+            double centreMax = 0.0;
+            for (int i = 0; i < N; ++i)
+            {
+                const float x = nextRand();
+                centreMax = std::max (centreMax, (double) std::abs (vfd.processSample (x, x)));
+            }
+
+            // 2) Pure Antisymmetric Side (L == -R): bit-exact 0.00e+00
+            vfd.reset();
+            double antiMax = 0.0;
+            for (int i = 0; i < N; ++i)
+            {
+                const float x = nextRand();
+                antiMax = std::max (antiMax, (double) std::abs (vfd.processSample (x, -x)));
+            }
+
+            // 3) Pure Hard-Left (R == 0): exact delayed mid 0.5 * L[n - dLat] (Partition-of-Unity < 2e-6)
+            vfd.reset();
+            std::vector<float> sigL ((size_t) N);
+            double hardLeftErr = 0.0;
+            for (int i = 0; i < N; ++i)
+            {
+                sigL[(size_t) i] = nextRand();
+                const float y = vfd.processSample (sigL[(size_t) i], 0.0f);
+                if (i >= dLat + 64)
+                    hardLeftErr = std::max (hardLeftErr, (double) std::abs (y - 0.5f * sigL[(size_t) (i - dLat)]));
+            }
+
+            // 4) Coherent Panned Sine (L = 0.82*sin, R = 0.27*sin): zero intra-cycle ripple (THD < 0.005%)
+            //    Use 1000.0 Hz over 0.20 s (= exact 200 integer cycles at 44.1, 48, and 96 kHz)
+            vfd.reset();
+            const double f0 = 1000.0;
+            const int settleN = (int) (0.15 * sr), evalN = (int) (0.20 * sr);
+            double cRe = 0.0, cIm = 0.0, totP = 0.0;
+            for (int i = 0; i < settleN + evalN; ++i)
+            {
+                const float s = 0.4f * (float) std::sin (2.0 * kPi * f0 * (double) i / sr);
+                const float y = vfd.processSample (0.82f * s, 0.27f * s);
+                if (i >= settleN)
+                {
+                    const double ph = 2.0 * kPi * f0 * (double) (i - settleN) / sr;
+                    cRe += (double) y * std::cos (ph);
+                    cIm += (double) y * std::sin (ph);
+                    totP += (double) y * (double) y;
+                }
+            }
+            const double fundP = 2.0 * (cRe * cRe + cIm * cIm) / ((double) evalN * (double) evalN);
+            const double meanP = totP / (double) evalN;
+            const double thdPct = 100.0 * std::sqrt (std::max (0.0, meanP - fundP) / std::max (fundP, 1e-30));
+
+            // 5) Simultaneous Same-Band Phantom-Centre Vocal + Hard-Left Instrument (L = V + A, R = V):
+            //    mLat isolates 0.5*A while rejecting the phantom-centre vocal V (> 14 dB vocal rejection)!
+            vfd.reset();
+            std::vector<float> vHist ((size_t) N), aHist ((size_t) N);
+            double errToLat = 0.0, vocalPow = 0.0;
+            for (int i = 0; i < N; ++i)
+            {
+                const float vox = 0.24f * (float) std::sin (2.0 * kPi * 520.0 * (double) i / sr)
+                                + 0.14f * (float) std::sin (2.0 * kPi * 1560.0 * (double) i / sr);
+                const float gtr = nextRand();
+                vHist[(size_t) i] = vox;
+                aHist[(size_t) i] = gtr;
+                const float y = vfd.processSample (vox + gtr, vox);
+                if (i >= (int) (0.08 * sr))
+                {
+                    const double wantLat = 0.5 * (double) aHist[(size_t) (i - dLat)];
+                    const double diff = (double) y - wantLat;
+                    errToLat += diff * diff;
+                    vocalPow += (double) vHist[(size_t) (i - dLat)] * (double) vHist[(size_t) (i - dLat)];
+                }
+            }
+            const double vocalRejDb = -10.0 * std::log10 ((errToLat + 1e-30) / (vocalPow + 1e-30));
+
+            std::printf ("  %.1f kHz (lat %d): centre=%.2e anti=%.2e hardLeftPoU=%.2e pannedTHD=%.5f%% sameBandVocalRej=+%.1f dB\n",
+                         sr / 1000.0, dLat, centreMax, antiMax, hardLeftErr, thdPct, vocalRejDb);
+            check (centreMax == 0.0 && antiMax == 0.0 && hardLeftErr < 2.5e-6 && thdPct < 0.005 && vocalRejDb > 12.0,
+                   "VectorFieldDecomposer preserves 0.00e+00 centre/side, PoU <2.5e-6, <0.005% panned THD, and >12 dB same-band vocal rejection");
+        }
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

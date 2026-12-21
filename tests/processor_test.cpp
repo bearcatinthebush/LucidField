@@ -394,11 +394,44 @@ int main()
             }
             for (int c = 0; c < 2; ++c)
                 for (int i = lat; i < 9600; ++i) monoErr = std::max (monoErr, std::abs ((double) mono.getSample (c, i) - wantM[(size_t) i]));
-            std::printf ("[my ears 2x2 engine] v2 file: %s; %zu taps; filters differ by %.3f; plugin vs design: left %.1e, right %.1e; "
-                         "mono vs input %.1e; latency %d\n",
-                         loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), lr, eL, eR, monoErr, lat);
-            check (loaded && r.hd.size() == 4096 && ! r.hdR.empty() && lr > 1e-3 && eL < 1e-4 && eR < 1e-4 && monoErr < 1e-6 && lat == 456,
-                   "single 4096-tap 2x2 room-reflection engine matches xtc::design and preserves pure mono delay");
+
+            // Full 4-filter CVF-XTC Hard-Left impulse (0.5f, 0.0f) end-to-end processor check:
+            //   mLat[n] = 0.25 * delta[n - r.evenLatency], dIn[n] = 0.25 * delta[n]
+            //   outL[i] = 0.25 * (delta[i - lat] + he[i - off - r.evenLatency] + hd[i - off])
+            //   outR[i] = 0.25 * (delta[i - lat] + heR[i - off - r.evenLatency] - hdR[i - off])
+            p->prepareToPlay (48000.0, 480);
+            const auto hardL = run (*p, impulse (4800, 0, 0.5f, 0.0f), 480);
+            double cvfErrL = 0.0, cvfErrR = 0.0;
+            for (int i = 0; i < 4800; ++i)
+            {
+                const int jOdd  = i - off;
+                const int jEven = i - off - r.evenLatency;
+                const double mTerm = (i == lat ? 1.0 : 0.0);
+                const double oL = (jOdd  >= 0 && jOdd  < (int) r.hd.size())  ? r.hd[(size_t) jOdd]   : 0.0;
+                const double oR = (jOdd  >= 0 && jOdd  < (int) r.hdR.size()) ? r.hdR[(size_t) jOdd]  : 0.0;
+                const double evL= (jEven >= 0 && jEven < (int) r.he.size())  ? r.he[(size_t) jEven]  : 0.0;
+                const double evR= (jEven >= 0 && jEven < (int) r.heR.size()) ? r.heR[(size_t) jEven] : 0.0;
+                cvfErrL = std::max (cvfErrL, std::abs ((double) hardL.getSample (0, i) - 0.25 * (mTerm + evL + oL)));
+                cvfErrR = std::max (cvfErrR, std::abs ((double) hardL.getSample (1, i) - 0.25 * (mTerm + evR - oR)));
+            }
+
+            // Tracked extended-bandwidth (6.0-9.0 kHz) lock check at sweet-spot (0, 0, 0)
+            auto& cp2 = dynamic_cast<ClearXtcProcessor&> (*p);
+            cp2.setSimulatedHeadPose (true, 0.0f, 0.0f, 0.0f);
+            settle (*p, 480);
+            const auto hardLTracked = run (*p, impulse (4800, 0, 0.5f, 0.0f), 480);
+            const double hiBandDelta = maxDiff (hardL, hardLTracked);
+            cp2.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+
+            std::printf ("[LucidField CVF-XTC 4-filter engine] name=\"%s\"; v2 file: %s; %zu taps (he=%zu, evenLat=%d); filters differ by %.3f; "
+                         "odd L/R err %.1e/%.1e; 4-filter hard-left L/R err %.1e/%.1e; tracked 6-9k delta %.2e; mono %.1e; latency %d\n",
+                         p->getName().toRawUTF8(), loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), r.he.size(), r.evenLatency,
+                         lr, eL, eR, cvfErrL, cvfErrR, hiBandDelta, monoErr, lat);
+            check (p->getName() == "LucidField" && loaded && r.hd.size() == 4096 && r.he.size() == 4096 && r.evenLatency == 32
+                   && ! r.hdR.empty() && ! r.heR.empty() && lr > 1e-3
+                   && eL < 1e-4 && eR < 1e-4 && cvfErrL < 2e-4 && cvfErrR < 2e-4 && hiBandDelta > 1e-3
+                   && monoErr < 1e-6 && lat == 456,
+                   "LucidField 4096-tap 4-filter CVF-XTC engine matches xtc::design, activates tracked 6-9 kHz band, and preserves pure mono delay");
             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
             file2.deleteFile();
         }

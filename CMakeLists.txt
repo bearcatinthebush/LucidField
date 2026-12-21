@@ -14,11 +14,11 @@ FetchContent_Declare(JUCE
 FetchContent_MakeAvailable(JUCE)
 
 juce_add_plugin(ClearXTC
-    COMPANY_NAME "ClearXTC"
+    COMPANY_NAME "LucidField"
     PLUGIN_MANUFACTURER_CODE Clxt
     PLUGIN_CODE Cxtc
     FORMATS VST3 Standalone
-    PRODUCT_NAME "ClearXTC"
+    PRODUCT_NAME "LucidField"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
@@ -97,6 +97,7 @@ target_link_libraries(xtc_measure PRIVATE ole32 shell32 sapi advapi32)
 # Native 120 Hz optical head-tracking companion daemon (Media Foundation + Windows.Media.FaceAnalysis,
 # zero external DLLs; runs windowless in Session 1 and streams lock-free pose to audiodg.exe via shared memory).
 add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp)
+set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker")
 target_include_directories(ClearXtcTracker PRIVATE Source)
 target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 windowsapp)
 
@@ -105,6 +106,6 @@ if(TARGET ClearXTC_VST3)
     add_custom_command(TARGET ClearXTC_VST3 POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "$<TARGET_FILE:ClearXtcTracker>"
-            "$<TARGET_FILE_DIR:ClearXTC_VST3>/ClearXtcTracker.exe"
-        COMMENT "Bundling ClearXtcTracker.exe alongside ClearXTC.vst3")
+            "$<TARGET_FILE_DIR:ClearXTC_VST3>/LucidFieldTracker.exe"
+        COMMENT "Bundling LucidFieldTracker.exe alongside LucidField.vst3")
 endif()

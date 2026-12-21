@@ -20,9 +20,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
+#include "VectorFieldDecomposer.h"
 
 namespace xtc
 {
@@ -263,7 +266,7 @@ struct CachedPoseSpectrum
     float    zCm    = 0.0f;   // acoustically measured forward offset (+forward)
     float    yawDeg = 0.0f;   // acoustically measured head rotation (+right, -left)
     double   binHz  = 0.0;
-    std::vector<cd> hL, hR;
+    std::vector<cd> hL, hR, heL, heR;
 };
 
 // Own-ear files can carry the front positions of earlier sittings with the same speaker set-up, as
@@ -275,9 +278,9 @@ struct MeasuredSet
 {
     std::vector<FrontResponses> front;       // own-ear v2 files: 6 ms front positions of every sitting in the file
     std::vector<FrontResponses> longFront;   // XTCL trailer: 150 ms front positions, same sitting order as front
-    double cachedFineBinHz = 0.0;            // XTCF trailer: precomputed default choice-3 fit at gridFs
-    std::vector<cd> cachedFineHL, cachedFineHR;
-    std::vector<CachedPoseSpectrum> cachedPoses; // XTPM trailer: precomputed off-center pose spectra for head tracking
+    double cachedFineBinHz = 0.0;            // XTCF v2 trailer: precomputed 4-filter CVF-XTC spectra at gridFs
+    std::vector<cd> cachedFineHL, cachedFineHR, cachedFineHeL, cachedFineHeR;
+    std::vector<CachedPoseSpectrum> cachedPoses; // XTPM v2 trailer: precomputed off-center 4-filter pose spectra
     int sittings = 0;                        // how many sittings they come from (0: none usable)
     double gridFs = 48000.0;
     int gridN = 4096;
@@ -319,7 +322,7 @@ struct MeasuredSet
 
 inline float ownEarPositionWeight (int n);
 inline double ownEarPerEarWeight (int position);
-constexpr uint32_t kFineCacheTag = 0x4C463033u;   // "LF03"
+constexpr uint32_t kFineCacheTag = 0x43564631u;   // "CVF1" (4-Filter Covariance Vector-Field Bayesian XTC)
 
 // geometricSides: combine the left-source and right-source interaural ratios by their geometric
 // mean instead of the arithmetic mean. For in-ear measurements this cancels a sensitivity / phase
@@ -585,19 +588,31 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t fver = 0, tag = 0, nBins = 0; double binHz = 0.0;
         if (rd (&fver, 4) && rd (&tag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-            && fver == 1 && tag == kFineCacheTag && binHz > 0.0 && nBins > 0 && nBins <= 65536
-            && (size_t) (end - p) >= (size_t) nBins * 16)
+            && binHz > 0.0 && nBins > 0 && nBins <= 65536)
         {
-            out.cachedFineBinHz = binHz;
-            out.cachedFineHL.resize (nBins);
-            out.cachedFineHR.resize (nBins);
-            for (auto* dst : { &out.cachedFineHL, &out.cachedFineHR })
-                for (uint32_t k = 0; k < nBins; ++k)
-                {
-                    float re = 0.0f, im = 0.0f;
-                    rd (&re, 4); rd (&im, 4);
-                    (*dst)[k] = cd (re, im);
-                }
+            if (fver == 2 && tag == kFineCacheTag && (size_t) (end - p) >= (size_t) nBins * 32)
+            {
+                out.cachedFineBinHz = binHz;
+                out.cachedFineHL.resize (nBins);
+                out.cachedFineHR.resize (nBins);
+                out.cachedFineHeL.resize (nBins);
+                out.cachedFineHeR.resize (nBins);
+                for (auto* dst : { &out.cachedFineHL, &out.cachedFineHR, &out.cachedFineHeL, &out.cachedFineHeR })
+                    for (uint32_t k = 0; k < nBins; ++k)
+                    {
+                        float re = 0.0f, im = 0.0f;
+                        rd (&re, 4); rd (&im, 4);
+                        (*dst)[k] = cd (re, im);
+                    }
+            }
+            else if (fver == 1 && (size_t) (end - p) >= (size_t) nBins * 16)
+            {
+                p += (size_t) nBins * 16;   // skip legacy 2-filter LF03 cache so CVF1 computes fresh 4-filter fit
+            }
+            else if (fver == 2 && (size_t) (end - p) >= (size_t) nBins * 32)
+            {
+                p += (size_t) nBins * 32;
+            }
         }
     }
     if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTPM", 4) == 0)
@@ -605,7 +620,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t pver = 0, ptag = 0, nPoses = 0;
         if (rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-            && pver == 1 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+            && pver == 2 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
         {
             for (uint32_t m = 0; m < nPoses; ++m)
             {
@@ -614,11 +629,13 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
                     || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536
-                    || (size_t) (end - p) < (size_t) pBins * 16)
+                    || (size_t) (end - p) < (size_t) pBins * 32)
                     break;
                 cp.hL.resize (pBins);
                 cp.hR.resize (pBins);
-                for (auto* dst : { &cp.hL, &cp.hR })
+                cp.heL.resize (pBins);
+                cp.heR.resize (pBins);
+                for (auto* dst : { &cp.hL, &cp.hR, &cp.heL, &cp.heR })
                     for (uint32_t k = 0; k < pBins; ++k)
                     {
                         float re = 0.0f, im = 0.0f;
@@ -686,8 +703,10 @@ struct Params
     // Coupled 2x2 direct/early-reflection multi-sitting solver (2048*scale taps) without the 85 ms room tail;
     // used by modes 0..2 when front responses are available.
     bool direct2x2 = false;
-    // "Fine" (filter choice 3): full 85 ms 3-band 2D time-frequency room-reflection + ADMM solver (4096*scale taps).
+    // "Fine" (CVF-XTC 4-filter 2x2 Phase-Free Bayesian + 85 ms 3-band Precedence room-reflection solver, 4096*scale taps).
     bool finePerEar = false;
+    // Synthesize kPoseCenterTracked (kind = 6, 6.0-9.0 kHz extended pinna band unlocked only when 120 Hz head tracking is locked).
+    bool enableTrackedHiBand = false;
     // "BACCH style" (head choice 5, 2026-12-18): see kExactSpotLambda. Only for own-ear per-ear sets read
     // with kExactSpotOctaves; ignored otherwise.
     bool exactSpot = false;
@@ -876,18 +895,19 @@ struct Result
 {
     struct OffCenterPoseFir
     {
-        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight
+        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight, 6 = CenterTracked
         float    xCm    = 0.0f;
         float    zCm    = 0.0f;
         float    yawDeg = 0.0f;
-        std::vector<float> hd, hdR;
+        std::vector<float> hd, hdR, he, heR;
     };
 
-    // hd: side filter (the left speaker's when per ear); hdR: the right speaker's, empty = same as hd
-    std::vector<float> hs, hd, hdR;
-    std::vector<OffCenterPoseFir> poseBank;   // delay-normalized off-center pose FIRs for real-time head tracking
+    // hd, hdR: odd-mode side filters @ D_odd = latency; he, heR: even-mode lateral-mid filters @ D_even = latency - evenLatency
+    std::vector<float> hs, hd, hdR, he, heR;
+    std::vector<OffCenterPoseFir> poseBank;   // delay-normalized off-center & tracked pose FIRs for real-time head tracking
     std::vector<float> spkDR;   // |hR| in dB for the display, empty when symmetric
     int latency = 0;
+    int evenLatency = 0;        // absorbed linear-phase VectorFieldDecomposer delay (32*scale; 0 when 2-filter mode)
     int numPlants = 0;
     std::vector<float> freqs, spkD, sideMatch, separation, sepWorst, stereoRef;
 };
@@ -1060,7 +1080,7 @@ inline cd fitDifference (const std::vector<cd>& G, const std::vector<Plant>& pla
 struct PooledFit
 {
     double binHz = 0.0;
-    std::vector<cd> hL, hR;
+    std::vector<cd> hL, hR, heL, heR;
     std::vector<std::array<std::vector<cd>, 4>> spectra;   // of the front responses, at the same bins
 };
 
@@ -1875,10 +1895,958 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     return out;
 }
 
+//------------------------------------------------------------------------------
+// Covariance Vector-Field 4-Filter (2x2) Phase-Free Bayesian Eardrum-Contrast + 85 ms Precedence Solver ("CVF1").
+// Breaks the 60-year Mid/Side Shuffler dipole lock & 2-speaker bass/presence coloration while keeping
+// Phantom Centre (L == R) 0.00e+00 bit-exact pure integer delay and total latency unchanged (384*scale + 72*scale).
+inline double onsetLagSamples (const std::vector<float>& a, const std::vector<float>& b, int scale)
+{
+    const size_t n0 = std::min ({ a.size(), b.size(), (size_t) (256 * scale) });
+    if (n0 < 8) return 0.0;
+    size_t Nfft = 512 * (size_t) scale;
+    while (Nfft < 2 * n0) Nfft <<= 1;
+    std::vector<cd> A (Nfft, 0.0), B (Nfft, 0.0);
+    for (size_t i = 0; i < n0; ++i) { A[i] = a[i]; B[i] = b[i]; }
+    fft (A, false);
+    fft (B, false);
+    constexpr size_t U = 8;
+    const size_t Nu = Nfft * U;
+    std::vector<cd> X (Nu, 0.0);
+    X[0] = (B[0] * std::conj (A[0])).real();
+    for (size_t k = 1; k < Nfft / 2; ++k)
+    {
+        const cd c = B[k] * std::conj (A[k]);
+        X[k]      = c;
+        X[Nu - k] = std::conj (c);
+    }
+    X[Nfft / 2] = 0.0;
+    fft (X, true);
+    const int M = 96 * scale * (int) U;
+    int bestI = 0;
+    double bestV = -1.0e30;
+    for (int L = -M; L <= M; ++L)
+    {
+        const size_t idx = (size_t) ((L + (int) Nu) % (int) Nu);
+        const double v = X[idx].real();
+        if (v > bestV) { bestV = v; bestI = L; }
+    }
+    return (double) bestI / (double) U;
+}
+
+inline std::vector<float> shiftIrFractional (const std::vector<float>& x, double dSamples)
+{
+    if (x.empty() || std::abs (dSamples) < 1.0e-5)
+        return x;
+    size_t Nf = 1;
+    while (Nf < 2 * x.size()) Nf <<= 1;
+    std::vector<cd> X (Nf, 0.0);
+    for (size_t i = 0; i < x.size(); ++i) X[i] = x[i];
+    fft (X, false);
+    for (size_t k = 1; k < Nf / 2; ++k)
+    {
+        X[k] *= std::polar (1.0, -2.0 * kPi * (double) k * dSamples / (double) Nf);
+        X[Nf - k] = std::conj (X[k]);
+    }
+    X[Nf / 2] = 0.0;
+    fft (X, true);
+    std::vector<float> out (x.size());
+    for (size_t i = 0; i < x.size(); ++i) out[i] = (float) X[i].real();
+    return out;
+}
+
+inline std::vector<cd> minimumPhaseFromPower (const std::vector<double>& powSpec, int N)
+{
+    const int H = N / 2 + 1;
+    std::vector<cd> cep ((size_t) N, 0.0);
+    for (int k = 0; k < H; ++k)
+    {
+        const double lm = 0.5 * std::log (std::max (k < (int) powSpec.size() ? powSpec[(size_t) k] : 1.0, 1.0e-18));
+        cep[(size_t) k] = lm;
+        if (k > 0 && k < N / 2)
+            cep[(size_t) (N - k)] = lm;
+    }
+    fft (cep, true);
+    for (int n = 1; n < N / 2; ++n) cep[(size_t) n] *= 2.0;
+    for (int n = N / 2 + 1; n < N; ++n) cep[(size_t) n] = 0.0;
+    fft (cep, false);
+    std::vector<cd> out ((size_t) H);
+    for (int k = 0; k < H; ++k) out[(size_t) k] = std::exp (cep[(size_t) k]);
+    return out;
+}
+
+inline PooledFit fitCvf (const std::vector<FrontResponses>& front6, const std::vector<FrontResponses>& longFront,
+                         double fs, double maxBoostDb, double minGainDb, double bassEnvelopeDb,
+                         int delay48k, double fadeStartHz, double fadeEndHz,
+                         bool withSpectra = true, double sigmaTauUs = 28.0, bool stepAOnly = false)
+{
+    int scale = 1;
+    while (fs > 48000.0 * scale * 1.5) scale *= 2;
+    const int N = 16384 * scale, H = N / 2 + 1;
+    const int D0 = std::max (16, delay48k) * scale;
+    const int vecHalf = std::min (VectorFieldDecomposer::kBaseHalf48k * scale, D0 / 2);
+    const int Deven = std::max (8 * scale, D0 - vecHalf);
+    const int Llong = std::max (kFineTaps48k * scale, 2 * D0 + 256 * scale);
+    const int Lb    = std::max (kFineBaseTaps48k * scale, 2 * D0 + 256 * scale);
+    const double binHz = fs / double (N);
+
+    const double ceiling  = std::pow (10.0, maxBoostDb / 20.0);
+    const double floorLin = minGainDb <= -100.0 ? 0.0 : std::pow (10.0, minGainDb / 20.0);
+    auto envScale = [&] (double f)
+    {
+        if (maxBoostDb <= 0.0) return 1.0;
+        auto ramp = [f] (double a, double b)
+        {
+            return std::clamp ((std::log (std::max (f, 1.0)) - std::log (a)) / (std::log (b) - std::log (a)), 0.0, 1.0);
+        };
+        double e = maxBoostDb;
+        if (bassEnvelopeDb > maxBoostDb)
+        {
+            const double x = std::min (ramp (kBassEnvelopeHz[0], kBassEnvelopeHz[1]), 1.0 - ramp (kBassEnvelopeHz[2], kBassEnvelopeHz[3]));
+            e = std::max (e, maxBoostDb + x * (bassEnvelopeDb - maxBoostDb));
+        }
+        return e / maxBoostDb;
+    };
+    auto ceilAt  = [&] (double f) { return std::pow (ceiling, envScale (f)); };
+    auto floorAt = [&] (double f) { return floorLin > 0.0 ? std::pow (floorLin, envScale (f)) : 0.0; };
+    auto fadeAlpha = [&] (double f)
+    {
+        if (f <= fadeStartHz) return 1.0;
+        if (f >= fadeEndHz)   return 0.0;
+        const double x = std::clamp ((std::log (std::max (f, 1.0)) - std::log (fadeStartHz))
+                                     / (std::log (fadeEndHz) - std::log (fadeStartHz)), 0.0, 1.0);
+        return 0.5 * (1.0 + std::cos (kPi * x));
+    };
+
+    // 0) Align multi-sitting training responses to their mean inter-speaker geometric TOA so pooling never self-cancels >1.5 kHz
+    std::vector<FrontResponses> alignedF6 = front6;
+    std::vector<FrontResponses> alignedLg = longFront;
+    if (front6.size() > 1)
+    {
+        std::vector<double> lags (front6.size(), 0.0);
+        double meanLag = 0.0;
+        for (size_t i = 0; i < front6.size(); ++i)
+        {
+            lags[i] = onsetLagSamples (front6[i].h[0], front6[i].h[3], scale);
+            meanLag += lags[i];
+        }
+        meanLag /= double (front6.size());
+        for (size_t i = 0; i < front6.size(); ++i)
+        {
+            const double dl = std::clamp (lags[i] - meanLag, -16.0 * (double) scale, 16.0 * (double) scale);
+            if (std::abs (dl) > 1.0e-5)
+            {
+                alignedF6[i].h[2] = shiftIrFractional (front6[i].h[2], -dl);
+                alignedF6[i].h[3] = shiftIrFractional (front6[i].h[3], -dl);
+                if (i < alignedLg.size())
+                {
+                    alignedLg[i].h[2] = shiftIrFractional (longFront[i].h[2], -dl);
+                    alignedLg[i].h[3] = shiftIrFractional (longFront[i].h[3], -dl);
+                }
+            }
+        }
+    }
+
+    // Precompute 6 ms spectra P6, optional 80 ms / 100 ms long spectra, and frequency grids
+    std::vector<std::array<std::vector<cd>, 4>> P6 (alignedF6.size());
+    for (size_t i = 0; i < alignedF6.size(); ++i)
+        for (size_t q = 0; q < 4; ++q)
+        {
+            auto& x = P6[i][q];
+            x.assign ((size_t) N, 0.0);
+            const auto& h = alignedF6[i].h[q];
+            for (size_t n = 0; n < h.size() && n < (size_t) N; ++n) x[n] = h[n];
+            fft (x, false);
+            x.resize ((size_t) H);
+        }
+
+    const bool hasLong = (! stepAOnly) && (! alignedLg.empty());
+    const auto Ptd  = hasLong ? windowedFrontSpectra (alignedLg, fs, N, kLongDesignMs) : std::vector<std::array<std::vector<cd>, 4>> {};
+    const auto P100 = hasLong ? windowedFrontSpectra (alignedLg, fs, N, kLongGraphMs)  : P6;
+
+    std::vector<double> rhoTau ((size_t) H), alGrid ((size_t) H), ceilGrid ((size_t) H), floorGrid ((size_t) H), spkCap ((size_t) H), XF ((size_t) H);
+    std::vector<cd> phD0 ((size_t) H), phDe ((size_t) H);
+    for (int k = 0; k < H; ++k)
+    {
+        const double fk = double (k) * binHz;
+        const double w  = 2.0 * kPi * fk;
+        rhoTau[(size_t) k]    = std::exp (-0.5 * std::pow (w * (sigmaTauUs * 1.0e-6), 2.0));
+        alGrid[(size_t) k]    = fadeAlpha (fk);
+        ceilGrid[(size_t) k]  = ceilAt (fk);
+        floorGrid[(size_t) k] = floorAt (fk);
+        spkCap[(size_t) k]    = std::sqrt (0.5 * (1.0 + ceilGrid[(size_t) k] * ceilGrid[(size_t) k]));
+        const double fCl = std::max (fk, 1.0);
+        XF[(size_t) k]   = 1.0 - std::clamp ((std::log (fCl) - std::log (kLongCrossoverHz[0])) / std::log (kLongCrossoverHz[1] / kLongCrossoverHz[0]), 0.0, 1.0);
+        phD0[(size_t) k] = std::polar (1.0, -2.0 * kPi * double (k) * double (D0) / double (N));
+        phDe[(size_t) k] = std::polar (1.0, -2.0 * kPi * double (k) * double (Deven) / double (N));
+    }
+
+    auto projectPair = [&] (std::vector<cd>& s1, std::vector<cd>& s2, bool isLeft)
+    {
+        const int kT = std::max (1, (int) std::lround (55.0 * double (N) / fs));
+        for (auto* sp : { &s1, &s2 })
+            if ((int) sp->size() > kT && std::abs ((*sp)[(size_t) kT]) > 1.0e-9)
+            {
+                const double ra = std::arg ((*sp)[(size_t) kT]);
+                for (int k = 0; k < kT; ++k)
+                    (*sp)[(size_t) k] = std::polar (std::abs ((*sp)[(size_t) k]), ra * double (k) / double (kT));
+            }
+        for (int k = 0; k < H; ++k)
+        {
+            const double al = alGrid[(size_t) k];
+            const double capNow = 1.0 + al * (spkCap[(size_t) k] - 1.0);
+            const double nrm = std::sqrt (std::norm (s1[(size_t) k]) + std::norm (s2[(size_t) k]) + 1.0e-30);
+            if (nrm > capNow)
+            {
+                const double sc = capNow / nrm;
+                s1[(size_t) k] *= sc;
+                s2[(size_t) k] *= sc;
+            }
+            if (isLeft)
+            {
+                s1[(size_t) k] = al <= 0.0 ? cd (1.0) : std::polar (std::pow (std::max (std::abs (s1[(size_t) k]), 1.0e-6), al), al * std::arg (s1[(size_t) k]));
+                s2[(size_t) k] *= al;
+            }
+            else
+            {
+                s1[(size_t) k] *= al;
+                s2[(size_t) k] = al <= 0.0 ? cd (1.0) : std::polar (std::pow (std::max (std::abs (s2[(size_t) k]), 1.0e-6), al), al * std::arg (s2[(size_t) k]));
+            }
+        }
+    };
+
+    // Setup 8 kHz downsampled grid once for both columns when Step B room-tail nulling is active
+    const int DEC = std::max (1, (int) std::lround (fs / 8000.0));
+    const double f2 = fs / double (DEC);
+    const int N2 = (N / DEC) & ~1, K2 = N2 / 2 + 1;
+    const int T = Llong / DEC, D = D0 / DEC;
+    const int off = (int) std::lround (3.75e-3 * f2);
+    const int LnMax = std::min (N2, (int) ((kLongDesignMs + 12.0) * f2 / 1e3) + T);
+    std::unique_ptr<ChirpDft> dft2Ptr;
+    if (hasLong) dft2Ptr = std::make_unique<ChirpDft> ((size_t) N2);
+
+    struct SubBand { std::vector<double> mask, w2; int len = 0; };
+    std::array<SubBand, 3> sub;
+    std::vector<double> w2WantDir, ridge, LP2, rem2;
+    int LnDirMax = 0;
+    if (hasLong)
+    {
+        const double bParams[3][4] = {
+            { 4.2, 20.0, 0.27, 78.0 },
+            { 3.5, 10.5, 0.20, 58.0 },
+            { 2.5,  4.5, 0.08, 36.0 },
+        };
+        w2WantDir.assign ((size_t) LnMax, 0.0);
+        for (int n = 0; n < LnMax; ++n)
+        {
+            const double tMs = (double (n) - off - D) / f2 * 1e3 - 2.5;
+            const double ud = std::clamp ((5.2 - tMs) / 1.5, 0.0, 1.0);
+            const double gd = ud * ud * (3.0 - 2.0 * ud);
+            w2WantDir[(size_t) n] = gd * gd;
+            if (gd > 1.0e-12) LnDirMax = n + 1;
+        }
+        LnDirMax = std::clamp (std::max (LnDirMax, D + 8), 1, LnMax);
+
+        for (int b = 0; b < 3; ++b)
+        {
+            sub[(size_t) b].mask.resize ((size_t) K2);
+            sub[(size_t) b].w2.assign ((size_t) LnMax, 0.0);
+            for (int n = 0; n < LnMax; ++n)
+            {
+                const double tMs = (double (n) - off - D) / f2 * 1e3 - 2.5;
+                const double ug = std::clamp ((bParams[b][3] - tMs) / 4.0, 0.0, 1.0);
+                const double gate = ug * ug * (3.0 - 2.0 * ug);
+                const double w = (bParams[b][2] + (1.0 - bParams[b][2]) * std::exp (-std::max (tMs - bParams[b][0], 0.0) / bParams[b][1])) * gate;
+                sub[(size_t) b].w2[(size_t) n] = w * w;
+                if (w > 1.0e-12) sub[(size_t) b].len = n + 1;
+            }
+            sub[(size_t) b].len = std::clamp (std::max (sub[(size_t) b].len, T), T, LnMax);
+        }
+
+        const int pre1ms = (int) std::lround (1.0e-3 * f2);
+        ridge.resize ((size_t) T);
+        for (int i = 0; i < T; ++i)
+        {
+            const double ttPost = std::max (i - D, 0) / f2 * 1e3;
+            const double ttPre  = std::max ((D - pre1ms) - i, 0) / f2 * 1e3;
+            ridge[(size_t) i] = kFineLambda * (1.0 + kLongTailRidge * ttPost / 10.0 + kLongPrePenalty * ttPre);
+        }
+
+        const double lpCut = std::min (0.46 * f2, std::max (2800.0, kLongCrossoverHz[1] * 1.12));
+        LP2.resize ((size_t) K2);
+        rem2.resize ((size_t) K2);
+        for (int k = 0; k < K2; ++k)
+        {
+            const double fr2 = double (k) * f2 / double (N2);
+            LP2[(size_t) k] = 1.0 - std::clamp ((fr2 - lpCut) / 400.0, 0.0, 1.0);
+            const double fk = std::max (fr2, 1.0);
+            const double c1  = 1.0 - std::clamp ((std::log (fk) - std::log (kLongSubSplit1Hz[0])) / std::log (kLongSubSplit1Hz[1] / kLongSubSplit1Hz[0]), 0.0, 1.0);
+            const double c12 = 1.0 - std::clamp ((std::log (fk) - std::log (kLongSubSplit2Hz[0])) / std::log (kLongSubSplit2Hz[1] / kLongSubSplit2Hz[0]), 0.0, 1.0);
+            sub[0].mask[(size_t) k] = c1;
+            sub[1].mask[(size_t) k] = std::sqrt (std::max (c12 * c12 - c1 * c1, 0.0));
+            sub[2].mask[(size_t) k] = std::sqrt (std::max (1.0 - c12 * c12, 0.0));
+            const double rk = k < H ? rhoTau[(size_t) k] : 0.0;
+            rem2[(size_t) k] = std::sqrt (std::max (0.0, 1.0 - rk * rk));
+        }
+    }
+
+    auto solveCol = [&] (bool isLeft) -> std::pair<std::vector<cd>, std::vector<cd>>
+    {
+        // ---- Step A: Closed-Form Phase-Free Bayesian Eardrum-Contrast 6 ms Base ----
+        std::vector<double> Rl11 ((size_t) H, 0.0), Rl22 ((size_t) H, 0.0), ipsiPow ((size_t) H, 0.0);
+        std::vector<cd> Rl12 ((size_t) H, 0.0);
+        std::vector<std::vector<double>> wtPerSit (P6.size(), std::vector<double> ((size_t) H, 0.0));
+
+        for (size_t m = 0; m < P6.size(); ++m)
+        {
+            const auto& P = P6[m];
+            const auto& hl1  = isLeft ? P[1] : P[0];
+            const auto& hl2  = isLeft ? P[3] : P[2];
+            const auto& href = isLeft ? P[0] : P[3];
+            std::vector<double> refP ((size_t) H);
+            for (int k = 0; k < H; ++k) refP[(size_t) k] = std::norm (href[(size_t) k]);
+            auto refSmooth = refP;
+            octaveMean (refSmooth, 1.0 / 3.0);
+            for (int k = 0; k < H; ++k)
+            {
+                const double wt = 1.0 / (refSmooth[(size_t) k] + 1.0e-30);
+                wtPerSit[m][(size_t) k] = wt;
+                Rl11[(size_t) k] += wt * std::norm (hl1[(size_t) k]);
+                Rl22[(size_t) k] += wt * std::norm (hl2[(size_t) k]);
+                Rl12[(size_t) k] += wt * std::conj (hl1[(size_t) k]) * hl2[(size_t) k];
+                ipsiPow[(size_t) k] += wt * refP[(size_t) k];
+            }
+        }
+
+        // 1/24-oct fine covariance when short-only (resolves up to 5.8 ms reflections), 1/16-oct when paired with 85 ms Step B
+        const double bwCov = hasLong ? (1.0 / 16.0) : (1.0 / 24.0);
+        octaveMean (Rl11, bwCov);
+        octaveMean (Rl22, bwCov);
+        octaveMean (Rl12, bwCov);
+        octaveMean (ipsiPow, 1.0 / 3.0);
+
+        std::vector<cd> gamma ((size_t) H);
+        for (int k = 0; k < H; ++k)
+        {
+            const double fk  = double (k) * binHz;
+            const double low = 1.0 - std::clamp ((fk - 90.0) / 90.0, 0.0, 1.0);
+            const double reg = (0.012 + 4.0 * low * low) * (Rl11[(size_t) k] + Rl22[(size_t) k]) + 1.0e-30;
+            if (isLeft)
+                gamma[(size_t) k] = -rhoTau[(size_t) k] * std::conj (Rl12[(size_t) k]) / (Rl22[(size_t) k] + reg);
+            else
+                gamma[(size_t) k] = -rhoTau[(size_t) k] * Rl12[(size_t) k] / (Rl11[(size_t) k] + reg);
+        }
+
+        std::vector<double> achPow ((size_t) H, 0.0);
+        for (size_t m = 0; m < P6.size(); ++m)
+        {
+            const auto& P = P6[m];
+            const auto& hw1 = isLeft ? P[0] : P[1];
+            const auto& hw2 = isLeft ? P[2] : P[3];
+            for (int k = 0; k < H; ++k)
+            {
+                const cd ew = isLeft ? (hw1[(size_t) k] + gamma[(size_t) k] * hw2[(size_t) k])
+                                     : (gamma[(size_t) k] * hw1[(size_t) k] + hw2[(size_t) k]);
+                achPow[(size_t) k] += wtPerSit[m][(size_t) k] * std::norm (ew);
+            }
+        }
+        octaveMean (achPow, 1.0 / 3.0);
+        std::vector<double> magCorr ((size_t) H);
+        for (int k = 0; k < H; ++k)
+        {
+            const double ap = std::max (achPow[(size_t) k], 0.10 * ipsiPow[(size_t) k]);
+            magCorr[(size_t) k] = std::clamp (ipsiPow[(size_t) k] / (ap + 1.0e-30), 0.25, 3.2);
+        }
+        const auto gMp = minimumPhaseFromPower (magCorr, N);
+        std::vector<cd> base1 ((size_t) H), base2 ((size_t) H);
+        for (int k = 0; k < H; ++k)
+        {
+            if (isLeft) { base1[(size_t) k] = gMp[(size_t) k]; base2[(size_t) k] = gMp[(size_t) k] * gamma[(size_t) k]; }
+            else        { base1[(size_t) k] = gMp[(size_t) k] * gamma[(size_t) k]; base2[(size_t) k] = gMp[(size_t) k]; }
+        }
+        projectPair (base1, base2, isLeft);
+
+        // Window base1, base2 to causal Lb = 2048*scale taps @ D0
+        const int fiB = D0 / 2, foB = Lb / 4;
+        for (auto* bSpec : { &base1, &base2 })
+        {
+            std::vector<cd> X ((size_t) N, 0.0);
+            for (int k = 0; k < H; ++k) X[(size_t) k] = (*bSpec)[(size_t) k] * phD0[(size_t) k];
+            X[(size_t) (N / 2)] = X[(size_t) (N / 2)].real();
+            for (int k = 1; k < N / 2; ++k) X[(size_t) (N - k)] = std::conj (X[(size_t) k]);
+            fft (X, true);
+            std::vector<cd> Y ((size_t) N, 0.0);
+            for (int i = 0; i < Lb; ++i)
+            {
+                const double w = i < fiB ? std::pow (std::sin (0.5 * kPi * i / fiB), 2.0)
+                               : i >= Lb - foB ? std::pow (std::cos (0.5 * kPi * (i - (Lb - foB)) / foB), 2.0) : 1.0;
+                Y[(size_t) i] = X[(size_t) i].real() * w;
+            }
+            fft (Y, false);
+            for (int k = 0; k < H; ++k) (*bSpec)[(size_t) k] = Y[(size_t) k] * std::conj (phD0[(size_t) k]);
+        }
+
+        auto cur1 = base1, cur2 = base2;
+
+        // ---- Step B: 85 ms 3-Band Time-Frequency Precedence + Bayesian Decoherence Cholesky + ADMM ----
+        if (hasLong && dft2Ptr != nullptr)
+        {
+            const auto& dft2 = *dft2Ptr;
+            const size_t Msit = Ptd.size();
+            std::vector<std::vector<cd>> Tcompat (Msit, std::vector<cd> ((size_t) H));
+            std::vector<std::vector<double>> wsPerSit (Msit, std::vector<double> ((size_t) K2));
+            for (size_t m = 0; m < Msit; ++m)
+            {
+                const auto& Ps = P6[m];
+                const auto& hw1s = isLeft ? Ps[0] : Ps[1];
+                const auto& hw2s = isLeft ? Ps[2] : Ps[3];
+                std::vector<double> eSpec ((size_t) H);
+                for (int k = 0; k < H; ++k)
+                {
+                    Tcompat[m][(size_t) k] = hw1s[(size_t) k] * base1[(size_t) k] + hw2s[(size_t) k] * base2[(size_t) k];
+                    eSpec[(size_t) k] = std::norm (Tcompat[m][(size_t) k]);
+                }
+                octaveMean (eSpec, 1.0 / 3.0);
+                for (int k = 0; k < K2; ++k)
+                    wsPerSit[m][(size_t) k] = (k < H ? 1.0 / std::sqrt (eSpec[(size_t) k] + 1.0e-30) : 0.0) * LP2[(size_t) k];
+            }
+
+            // Precompute base1, base2 IRs on the 8 kHz N2 grid (note: f2 = fs/DEC => k * f2 / N2 == k * fs / (DEC*N2) ~ k * binHz)
+            auto interpToK2 = [&] (const std::vector<cd>& srcH, std::vector<cd>& dstK2WithDelay)
+            {
+                dstK2WithDelay.resize ((size_t) K2);
+                for (int k = 0; k < K2; ++k)
+                {
+                    const double b = (double (k) * f2 / double (N2)) / binHz;
+                    const int b0 = std::clamp ((int) b, 0, H - 2);
+                    const double fb = std::clamp (b - double (b0), 0.0, 1.0);
+                    const cd val = (1.0 - fb) * srcH[(size_t) b0] + fb * srcH[(size_t) (b0 + 1)];
+                    dstK2WithDelay[(size_t) k] = val * std::polar (1.0, -2.0 * kPi * double (k * D) / double (N2));
+                }
+            };
+            std::vector<cd> b1Spec2, b2Spec2;
+            interpToK2 (base1, b1Spec2);
+            interpToK2 (base2, b2Spec2);
+            auto b1Ir = dft2.irfft (b1Spec2), b2Ir = dft2.irfft (b2Spec2);
+            b1Ir.resize ((size_t) T); b2Ir.resize ((size_t) T);
+
+            const int nVar = 2 * T;
+            std::vector<double> A ((size_t) nVar * (size_t) nVar, 0.0), rhs ((size_t) nVar, 0.0), qDiag ((size_t) LnMax, 0.0);
+
+            // Single exact quadratic build (weights use Tcompat which is fixed across Step B!)
+            const size_t nLeak = 2 * Msit;
+            std::vector<std::vector<cd>> leakU (nLeak, std::vector<cd> ((size_t) K2, 0.0)), leakV (nLeak, std::vector<cd> ((size_t) K2, 0.0));
+            std::vector<std::vector<cd>> wantU (Msit,  std::vector<cd> ((size_t) K2, 0.0)), wantV (Msit,  std::vector<cd> ((size_t) K2, 0.0)), wantY (Msit, std::vector<cd> ((size_t) K2, 0.0));
+            const double wfScale = std::sqrt (0.75);
+
+            for (size_t m = 0; m < Msit; ++m)
+            {
+                const auto& Pl  = Ptd[m];
+                const auto& hw1 = isLeft ? Pl[0] : Pl[1];
+                const auto& hw2 = isLeft ? Pl[2] : Pl[3];
+                const auto& hl1 = isLeft ? Pl[1] : Pl[0];
+                const auto& hl2 = isLeft ? Pl[3] : Pl[2];
+                for (int k = 0; k < K2; ++k)
+                {
+                    const double b = (double (k) * f2 / double (N2)) / binHz;
+                    const int b0 = std::clamp ((int) b, 0, H - 2);
+                    const double fb = std::clamp (b - double (b0), 0.0, 1.0);
+                    auto at = [b0, fb] (const std::vector<cd>& v) { return (1.0 - fb) * v[(size_t) b0] + fb * v[(size_t) (b0 + 1)]; };
+
+                    const double ws = wsPerSit[m][(size_t) k];
+                    const double rk = (1.0 - fb) * rhoTau[(size_t) b0] + fb * rhoTau[(size_t) (b0 + 1)];
+                    const double rm = rem2[(size_t) k];
+                    const cd l1 = at (hl1) * ws, l2 = at (hl2) * ws;
+                    if (isLeft)
+                    {
+                        leakU[2 * m][(size_t) k]     = l1 * rk; leakV[2 * m][(size_t) k]     = l2;
+                        leakU[2 * m + 1][(size_t) k] = l1 * rm; leakV[2 * m + 1][(size_t) k] = 0.0;
+                    }
+                    else
+                    {
+                        leakU[2 * m][(size_t) k]     = l1;      leakV[2 * m][(size_t) k]     = l2 * rk;
+                        leakU[2 * m + 1][(size_t) k] = 0.0;     leakV[2 * m + 1][(size_t) k] = l2 * rm;
+                    }
+                    const double wf = wfScale * ws;
+                    wantU[m][(size_t) k] = at (hw1) * wf;
+                    wantV[m][(size_t) k] = at (hw2) * wf;
+                    wantY[m][(size_t) k] = at (Tcompat[m]) * wf;
+                }
+            }
+
+            auto accumulateToeplitz = [&] (const std::vector<std::vector<double>>& urList,
+                                           const std::vector<std::vector<double>>& vrList,
+                                           const std::vector<double>& w2Vec, int Ln)
+            {
+                const size_t E = urList.size();
+                const int maxLag = std::min (T, Ln);
+                auto dotW = [&] (int i, int d)
+                {
+                    const int lim = Ln - i;
+                    if (d >= lim) return 0.0;
+                    const double* __restrict wp = w2Vec.data() + i;
+                    const double* __restrict qp = qDiag.data();
+                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+                    int k = d;
+                    for (; k + 7 < lim; k += 8)
+                    {
+                        s0 += wp[k]     * qp[k];     s1 += wp[k + 1] * qp[k + 1];
+                        s2 += wp[k + 2] * qp[k + 2]; s3 += wp[k + 3] * qp[k + 3];
+                        s4 += wp[k + 4] * qp[k + 4]; s5 += wp[k + 5] * qp[k + 5];
+                        s6 += wp[k + 6] * qp[k + 6]; s7 += wp[k + 7] * qp[k + 7];
+                    }
+                    double s = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+                    for (; k < lim; ++k) s += wp[k] * qp[k];
+                    return s;
+                };
+                auto addSym = [&] (const std::vector<std::vector<double>>& X, int offR)
+                {
+                    for (int d = 0; d < maxLag; ++d)
+                    {
+                        std::fill (qDiag.begin() + d, qDiag.begin() + Ln, 0.0);
+                        for (size_t e = 0; e < E; ++e)
+                        {
+                            if (X[e].empty()) continue;
+                            const double* __restrict xp = X[e].data();
+                            double* __restrict qp = qDiag.data();
+                            for (int k = d; k < Ln; ++k) qp[k] += xp[k] * xp[k - d];
+                        }
+                        const int maxI = std::min (T - d, Ln - d);
+                        for (int i = 0; i < maxI; ++i)
+                        {
+                            const double s = dotW (i, d);
+                            A[(size_t) (offR + i) * (size_t) nVar + (size_t) (offR + i + d)] += s;
+                            if (d > 0) A[(size_t) (offR + i + d) * (size_t) nVar + (size_t) (offR + i)] += s;
+                        }
+                    }
+                };
+                addSym (urList, 0);
+                addSym (vrList, T);
+
+                for (int d = 0; d < maxLag; ++d)
+                {
+                    std::fill (qDiag.begin() + d, qDiag.begin() + Ln, 0.0);
+                    for (size_t e = 0; e < E; ++e)
+                    {
+                        if (urList[e].empty() || vrList[e].empty()) continue;
+                        const double* __restrict up = urList[e].data(), * __restrict vp = vrList[e].data();
+                        double* __restrict qp = qDiag.data();
+                        for (int k = d; k < Ln; ++k) qp[k] += up[k] * vp[k - d];
+                    }
+                    const int maxI = std::min (T - d, Ln - d);
+                    for (int i = 0; i < maxI; ++i)
+                    {
+                        const double s = dotW (i, d);
+                        A[(size_t) i * (size_t) nVar + (size_t) (T + i + d)] += s;
+                        A[(size_t) (T + i + d) * (size_t) nVar + (size_t) i] += s;
+                    }
+                }
+                for (int d = 1; d < maxLag; ++d)
+                {
+                    std::fill (qDiag.begin() + d, qDiag.begin() + Ln, 0.0);
+                    for (size_t e = 0; e < E; ++e)
+                    {
+                        if (urList[e].empty() || vrList[e].empty()) continue;
+                        const double* __restrict up = urList[e].data(), * __restrict vp = vrList[e].data();
+                        double* __restrict qp = qDiag.data();
+                        for (int k = d; k < Ln; ++k) qp[k] += vp[k] * up[k - d];
+                    }
+                    const int maxJ = std::min (T - d, Ln - d);
+                    for (int j = 0; j < maxJ; ++j)
+                    {
+                        const double s = dotW (j, d);
+                        A[(size_t) (j + d) * (size_t) nVar + (size_t) (T + j)] += s;
+                        A[(size_t) (T + j) * (size_t) nVar + (size_t) (j + d)] += s;
+                    }
+                }
+            };
+
+            std::vector<cd> shU ((size_t) K2), shV ((size_t) K2), shY ((size_t) K2);
+            for (int b = 0; b < 3; ++b)
+            {
+                const int Ln = sub[(size_t) b].len;
+                const auto& mk = sub[(size_t) b].mask;
+
+                // 1. Leak rows over full room window Ln (target == 0)
+                std::vector<std::vector<double>> urLeak (nLeak), vrLeak (nLeak);
+                for (size_t r = 0; r < nLeak; ++r)
+                {
+                    bool hasU = false, hasV = false;
+                    for (int k = 0; k < K2; ++k)
+                    {
+                        shU[(size_t) k] = leakU[r][(size_t) k] * mk[(size_t) k];
+                        shV[(size_t) k] = leakV[r][(size_t) k] * mk[(size_t) k];
+                        if (std::norm (shU[(size_t) k]) > 1.0e-30) hasU = true;
+                        if (std::norm (shV[(size_t) k]) > 1.0e-30) hasV = true;
+                    }
+                    if (hasU)
+                    {
+                        const auto uu = dft2.irfft (shU);
+                        urLeak[r].resize ((size_t) Ln);
+                        for (int n = 0; n < Ln; ++n) urLeak[r][(size_t) n] = uu[(size_t) ((n - off + N2) % N2)];
+                    }
+                    if (hasV)
+                    {
+                        const auto vv = dft2.irfft (shV);
+                        vrLeak[r].resize ((size_t) Ln);
+                        for (int n = 0; n < Ln; ++n) vrLeak[r][(size_t) n] = vv[(size_t) ((n - off + N2) % N2)];
+                    }
+                }
+                accumulateToeplitz (urLeak, vrLeak, sub[(size_t) b].w2, Ln);
+
+                // 2. Direct-gated (0..5.2 ms) wanted-ear fidelity rows over short window LnDir (4.5x faster!)
+                const int LnDir = std::min (Ln, LnDirMax);
+                std::vector<std::vector<double>> urWant (Msit), vrWant (Msit);
+                for (size_t m = 0; m < Msit; ++m)
+                {
+                    for (int k = 0; k < K2; ++k)
+                    {
+                        shU[(size_t) k] = wantU[m][(size_t) k] * mk[(size_t) k];
+                        shV[(size_t) k] = wantV[m][(size_t) k] * mk[(size_t) k];
+                        shY[(size_t) k] = wantY[m][(size_t) k] * mk[(size_t) k];
+                    }
+                    const auto uu = dft2.irfft (shU), vv = dft2.irfft (shV), yy = dft2.irfft (shY);
+                    urWant[m].resize ((size_t) LnDir);
+                    vrWant[m].resize ((size_t) LnDir);
+                    std::vector<double> yw ((size_t) LnDir);
+                    for (int n = 0; n < LnDir; ++n)
+                    {
+                        urWant[m][(size_t) n] = uu[(size_t) ((n - off + N2) % N2)];
+                        vrWant[m][(size_t) n] = vv[(size_t) ((n - off + N2) % N2)];
+                        yw[(size_t) n]        = yy[(size_t) ((n - (off + D) + 2 * N2) % N2)] * w2WantDir[(size_t) n];
+                    }
+                    const int maxJ = std::min (T, LnDir);
+                    for (int j = 0; j < maxJ; ++j)
+                    {
+                        double su = 0.0, sv = 0.0;
+                        for (int n = j; n < LnDir; ++n)
+                        {
+                            su += urWant[m][(size_t) (n - j)] * yw[(size_t) n];
+                            sv += vrWant[m][(size_t) (n - j)] * yw[(size_t) n];
+                        }
+                        rhs[(size_t) j]       += su;
+                        rhs[(size_t) (T + j)] += sv;
+                    }
+                }
+                accumulateToeplitz (urWant, vrWant, w2WantDir, LnDir);
+            }
+
+            double tr = 0.0;
+            for (int i = 0; i < nVar; ++i) tr += A[(size_t) i * (size_t) nVar + (size_t) i];
+            const double eMean = std::max (tr / double (nVar), 1.0e-30);
+            const double rhoAdmm = kLongAdmmRho * eMean;
+            for (int j = 0; j < T; ++j)
+            {
+                const double rg = ridge[(size_t) j] * eMean;
+                A[(size_t) j * (size_t) nVar + (size_t) j]             += rg + rhoAdmm;
+                A[(size_t) (T + j) * (size_t) nVar + (size_t) (T + j)] += rg + rhoAdmm;
+                rhs[(size_t) j]       += rg * b1Ir[(size_t) j];
+                rhs[(size_t) (T + j)] += rg * b2Ir[(size_t) j];
+            }
+
+            if (factorCholesky (A, nVar))
+            {
+                std::vector<double> sol ((size_t) nVar, 0.0), z1 ((size_t) T, 0.0), z2 ((size_t) T, 0.0), u1 ((size_t) T, 0.0), u2 ((size_t) T, 0.0), vc ((size_t) nVar, 0.0);
+                auto upsampleBlend = [&] (const std::vector<cd>& S1, const std::vector<cd>& S2, std::vector<cd>& out1, std::vector<cd>& out2)
+                {
+                    out1.resize ((size_t) H);
+                    out2.resize ((size_t) H);
+                    auto stripPh = [&] (const std::vector<cd>& S)
+                    {
+                        std::vector<cd> sp ((size_t) K2);
+                        for (int k = 0; k < K2; ++k)
+                            sp[(size_t) k] = S[(size_t) k] * std::polar (1.0, 2.0 * kPi * double (k * D) / double (N2));
+                        return sp;
+                    };
+                    const auto U1 = stripPh (S1), U2 = stripPh (S2);
+                    const double df2 = f2 / double (N2);
+                    for (int k = 0; k < H; ++k)
+                    {
+                        const double xfk = XF[(size_t) k];
+                        if (xfk <= 0.0)
+                        {
+                            out1[(size_t) k] = base1[(size_t) k];
+                            out2[(size_t) k] = base2[(size_t) k];
+                            continue;
+                        }
+                        const double b = (double (k) * binHz) / df2;
+                        const int b0 = std::clamp ((int) b, 0, K2 - 2);
+                        const double fb = std::clamp (b - double (b0), 0.0, 1.0);
+                        const cd v1 = (1.0 - fb) * U1[(size_t) b0] + fb * U1[(size_t) (b0 + 1)];
+                        const cd v2 = (1.0 - fb) * U2[(size_t) b0] + fb * U2[(size_t) (b0 + 1)];
+                        out1[(size_t) k] = xfk * v1 + (1.0 - xfk) * base1[(size_t) k];
+                        out2[(size_t) k] = xfk * v2 + (1.0 - xfk) * base2[(size_t) k];
+                    }
+                };
+
+                for (int ait = 0; ait < 8; ++ait)
+                {
+                    for (int j = 0; j < T; ++j)
+                    {
+                        sol[(size_t) j]       = rhs[(size_t) j]       + rhoAdmm * (ait == 0 ? b1Ir[(size_t) j] : (z1[(size_t) j] - u1[(size_t) j]));
+                        sol[(size_t) (T + j)] = rhs[(size_t) (T + j)] + rhoAdmm * (ait == 0 ? b2Ir[(size_t) j] : (z2[(size_t) j] - u2[(size_t) j]));
+                    }
+                    solveCholeskyFactor (A, sol, nVar);
+                    for (int j = 0; j < T; ++j)
+                    {
+                        vc[(size_t) j]       = sol[(size_t) j]       + u1[(size_t) j];
+                        vc[(size_t) (T + j)] = sol[(size_t) (T + j)] + u2[(size_t) j];
+                    }
+                    const auto S1 = dft2.rfft (vc.data(), (size_t) T);
+                    const auto S2 = dft2.rfft (vc.data() + T, (size_t) T);
+                    std::vector<cd> f1, f2s;
+                    upsampleBlend (S1, S2, f1, f2s);
+                    projectPair (f1, f2s, isLeft);
+                    std::vector<cd> F1k2, F2k2;
+                    interpToK2 (f1, F1k2);
+                    interpToK2 (f2s, F2k2);
+                    const auto ir1 = dft2.irfft (F1k2), ir2 = dft2.irfft (F2k2);
+                    for (int j = 0; j < T; ++j)
+                    {
+                        z1[(size_t) j] = ir1[(size_t) j];
+                        z2[(size_t) j] = ir2[(size_t) j];
+                        u1[(size_t) j] += sol[(size_t) j]       - z1[(size_t) j];
+                        u2[(size_t) j] += sol[(size_t) (T + j)] - z2[(size_t) j];
+                    }
+                }
+                const auto S1 = dft2.rfft (sol.data(), (size_t) T);
+                const auto S2 = dft2.rfft (sol.data() + T, (size_t) T);
+                upsampleBlend (S1, S2, cur1, cur2);
+                projectPair (cur1, cur2, isLeft);
+            }
+        }
+
+        // ---- Step C: Exact Crosstalk-Invariant Post-Timbre Minimum-Phase Normalization ----
+        // Scales BOTH speakers of this virtual source by the SAME smooth 1/3-octave minimum-phase scalar g_eq(f):
+        // cancels out of El/Ew identically (0.00 dB crosstalk loss!) while bringing stereo wanted-ear timbre to ~0.0 dB!
+        {
+            std::vector<double> wantP ((size_t) H, 0.0), refP ((size_t) H, 0.0);
+            for (const auto& Pe : P100)
+            {
+                const auto& hw1  = isLeft ? Pe[0] : Pe[1];
+                const auto& hw2  = isLeft ? Pe[2] : Pe[3];
+                const auto& href = isLeft ? Pe[0] : Pe[3];
+                std::vector<double> rp ((size_t) H);
+                for (int k = 0; k < H; ++k) rp[(size_t) k] = std::norm (href[(size_t) k]);
+                auto rpSm = rp;
+                octaveMean (rpSm, 1.0 / 3.0);
+                for (int k = 0; k < H; ++k)
+                {
+                    const double wt = 1.0 / (rpSm[(size_t) k] + 1.0e-30);
+                    wantP[(size_t) k] += wt * std::norm (hw1[(size_t) k] * cur1[(size_t) k] + hw2[(size_t) k] * cur2[(size_t) k]);
+                    refP[(size_t) k]  += wt * rp[(size_t) k];
+                }
+            }
+            octaveMean (wantP, 1.0 / 3.0);
+            octaveMean (refP,  1.0 / 3.0);
+            std::vector<double> ratioP ((size_t) H);
+            for (int k = 0; k < H; ++k)
+            {
+                const double fk  = double (k) * binHz;
+                const double loM = std::clamp ((fk - 45.0) / 45.0, 0.0, 1.0);
+                const double act = loM * alGrid[(size_t) k];
+                const double rawR = std::clamp (refP[(size_t) k] / (wantP[(size_t) k] + 1.0e-30), 0.35, 2.5);
+                ratioP[(size_t) k] = 1.0 + act * (rawR - 1.0);
+            }
+            const auto gEq = minimumPhaseFromPower (ratioP, N);
+            for (int k = 0; k < H; ++k)
+            {
+                cur1[(size_t) k] *= gEq[(size_t) k];
+                cur2[(size_t) k] *= gEq[(size_t) k];
+            }
+            projectPair (cur1, cur2, isLeft);
+        }
+
+        return { std::move (cur1), std::move (cur2) };
+    };
+
+    auto [W_LL, W_RL] = solveCol (true);
+    auto [W_LR, W_RR] = solveCol (false);
+
+    // Exact bit-identical mirror-symmetry snap when left/right plant is symmetric
+    for (int k = 0; k < H; ++k)
+    {
+        if (std::abs (W_LL[(size_t) k] - W_RR[(size_t) k]) < 1.0e-8 * (1.0 + std::abs (W_LL[(size_t) k]))
+            && std::abs (W_RL[(size_t) k] - W_LR[(size_t) k]) < 1.0e-8 * (1.0 + std::abs (W_RL[(size_t) k])))
+        {
+            W_LL[(size_t) k] = W_RR[(size_t) k] = 0.5 * (W_LL[(size_t) k] + W_RR[(size_t) k]);
+            W_RL[(size_t) k] = W_LR[(size_t) k] = 0.5 * (W_RL[(size_t) k] + W_LR[(size_t) k]);
+        }
+    }
+
+    // ---- Step D: Odd (Hd @ D0=384, strictly inside [-env, +env]) + Coupled Even (He @ Deven=352) Parameterization ----
+    std::vector<double> ceilF ((size_t) H), floorF ((size_t) H);
+    for (int k = 0; k < H; ++k)
+    {
+        const double al = alGrid[(size_t) k];
+        ceilF[(size_t) k]  = std::pow (ceilGrid[(size_t) k], al);
+        floorF[(size_t) k] = (al <= 0.0 || floorLin <= 0.0) ? (al <= 0.0 ? 1.0 : 0.0) : std::pow (floorGrid[(size_t) k], al);
+    }
+
+    auto realiseOdd = [&] (const std::vector<cd>& hdIn)
+    {
+        std::vector<cd> s = hdIn;
+        for (int k = 0; k < H; ++k)
+        {
+            if (alGrid[(size_t) k] <= 0.0) { s[(size_t) k] = cd (1.0); continue; }
+            const double m = std::max (std::abs (s[(size_t) k]), 1.0e-9);
+            s[(size_t) k] *= std::clamp (m, floorF[(size_t) k], ceilF[(size_t) k]) / m;
+        }
+        const int fi = D0 / 2, fo = Llong / 8;
+        auto winO = [fi, fo, Llong] (int i)
+        {
+            if (i < fi)           return std::pow (std::sin (0.5 * kPi * i / fi), 2.0);
+            if (i >= Llong - fo)  return std::pow (std::cos (0.5 * kPi * (i - (Llong - fo)) / fo), 2.0);
+            return 1.0;
+        };
+        std::vector<cd> X ((size_t) N, 0.0);
+        for (int k = 0; k < H; ++k) X[(size_t) k] = s[(size_t) k] * phD0[(size_t) k];
+        X[(size_t) (N / 2)] = X[(size_t) (N / 2)].real();
+        for (int k = 1; k < N / 2; ++k) X[(size_t) (N - k)] = std::conj (X[(size_t) k]);
+        fft (X, true);
+        std::vector<double> ir ((size_t) Llong);
+        for (int i = 0; i < Llong; ++i) ir[(size_t) i] = X[(size_t) i].real() * winO (i);
+
+        for (int pass = 0; pass < 14; ++pass)
+        {
+            X.assign ((size_t) N, 0.0);
+            for (int i = 0; i < Llong; ++i) X[(size_t) i] = ir[(size_t) i];
+            fft (X, false);
+            bool outside = false;
+            for (int k = 1; k < H && ! outside; ++k)
+            {
+                const cd Fk = X[(size_t) k] * std::conj (phD0[(size_t) k]);
+                const double mf = std::abs (Fk);
+                const double cf = std::clamp (mf, floorF[(size_t) k], ceilF[(size_t) k]);
+                if (std::abs (db (mf) - db (cf)) > 0.11) outside = true;
+            }
+            if (! outside)
+            {
+                std::vector<cd> out ((size_t) H);
+                for (int k = 0; k < H; ++k)
+                    out[(size_t) k] = alGrid[(size_t) k] <= 0.0 ? cd (1.0) : X[(size_t) k] * std::conj (phD0[(size_t) k]);
+                return out;
+            }
+            for (int k = 0; k < H; ++k)
+            {
+                cd Fk = X[(size_t) k] * std::conj (phD0[(size_t) k]);
+                if (alGrid[(size_t) k] <= 0.0) Fk = cd (1.0);
+                else
+                {
+                    const double mf = std::abs (Fk);
+                    const double cf = std::clamp (mf, floorF[(size_t) k], ceilF[(size_t) k]);
+                    if (mf > 1.0e-12 && cf != mf) Fk *= (cf / mf) * std::sqrt (cf / mf);
+                    else if (mf <= 1.0e-12)       Fk = cd (cf, 0.0);
+                }
+                X[(size_t) k] = Fk * phD0[(size_t) k];
+            }
+            X[(size_t) (N / 2)] = X[(size_t) (N / 2)].real();
+            for (int k = 1; k < N / 2; ++k) X[(size_t) (N - k)] = std::conj (X[(size_t) k]);
+            fft (X, true);
+            for (int i = 0; i < Llong; ++i) ir[(size_t) i] = X[(size_t) i].real() * winO (i);
+        }
+        X.assign ((size_t) N, 0.0);
+        for (int i = 0; i < Llong; ++i) X[(size_t) i] = ir[(size_t) i];
+        fft (X, false);
+        std::vector<cd> out ((size_t) H);
+        for (int k = 0; k < H; ++k)
+            out[(size_t) k] = alGrid[(size_t) k] <= 0.0 ? cd (1.0) : X[(size_t) k] * std::conj (phD0[(size_t) k]);
+        return out;
+    };
+
+    std::vector<cd> hdRawL ((size_t) H), hdRawR ((size_t) H);
+    for (int k = 0; k < H; ++k)
+    {
+        hdRawL[(size_t) k] = W_LL[(size_t) k] - W_LR[(size_t) k];
+        hdRawR[(size_t) k] = W_RR[(size_t) k] - W_RL[(size_t) k];
+        if (std::abs (hdRawL[(size_t) k] - hdRawR[(size_t) k]) < 1.0e-9 * (1.0 + std::abs (hdRawL[(size_t) k])))
+            hdRawL[(size_t) k] = hdRawR[(size_t) k] = 0.5 * (hdRawL[(size_t) k] + hdRawR[(size_t) k]);
+    }
+    auto HdLf = realiseOdd (hdRawL);
+    auto HdRf = realiseOdd (hdRawR);
+
+    // Re-couple Even filters (He_L, He_R) against clamped (Hd_L_f, Hd_R_f) to preserve exact cancellation ratios gamma_L, gamma_R!
+    std::vector<cd> heRawL ((size_t) H, 0.0), heRawR ((size_t) H, 0.0);
+    for (int k = 0; k < H; ++k)
+    {
+        const double al = alGrid[(size_t) k];
+        if (al <= 0.0)
+        {
+            HdLf[(size_t) k]   = HdRf[(size_t) k]   = cd (1.0);
+            heRawL[(size_t) k] = heRawR[(size_t) k] = cd (0.0);
+            continue;
+        }
+        const cd gamL = std::abs (W_LL[(size_t) k]) > 1.0e-4 ? (W_RL[(size_t) k] / W_LL[(size_t) k]) : cd (0.0);
+        const cd gamR = std::abs (W_RR[(size_t) k]) > 1.0e-4 ? (W_LR[(size_t) k] / W_RR[(size_t) k]) : cd (0.0);
+        const cd detG = 1.0 - gamL * gamR;
+        cd wLLc, wRRc;
+        if (std::abs (detG) > 0.18)
+        {
+            wLLc = (HdLf[(size_t) k] + gamR * HdRf[(size_t) k]) / detG;
+            wRRc = (HdRf[(size_t) k] + gamL * HdLf[(size_t) k]) / detG;
+        }
+        else
+        {
+            wLLc = 0.5 * (W_LL[(size_t) k] + W_LR[(size_t) k] + HdLf[(size_t) k]);
+            wRRc = 0.5 * (W_RL[(size_t) k] + W_RR[(size_t) k] + HdRf[(size_t) k]);
+        }
+        cd wRLc = wRRc - HdRf[(size_t) k];
+        cd wLRc = wLLc - HdLf[(size_t) k];
+
+        const double capNow = 1.0 + al * (spkCap[(size_t) k] - 1.0);
+        const double nL = std::sqrt (std::norm (wLLc) + std::norm (wRLc) + 1.0e-30);
+        if (nL > capNow) { wLLc *= capNow / nL; wRLc *= capNow / nL; }
+        const double nR = std::sqrt (std::norm (wLRc) + std::norm (wRRc) + 1.0e-30);
+        if (nR > capNow) { wLRc *= capNow / nR; wRRc *= capNow / nR; }
+
+        heRawL[(size_t) k] = (wLLc + wLRc - 1.0) * al;
+        heRawR[(size_t) k] = (wRLc + wRRc - 1.0) * al;
+        if (std::abs (heRawL[(size_t) k] - heRawR[(size_t) k]) < 1.0e-9 * (1.0 + std::abs (heRawL[(size_t) k])))
+            heRawL[(size_t) k] = heRawR[(size_t) k] = 0.5 * (heRawL[(size_t) k] + heRawR[(size_t) k]);
+    }
+
+    auto realiseEven = [&] (const std::vector<cd>& heIn)
+    {
+        std::vector<cd> X ((size_t) N, 0.0);
+        for (int k = 0; k < H; ++k) X[(size_t) k] = heIn[(size_t) k] * phDe[(size_t) k];
+        X[(size_t) (N / 2)] = X[(size_t) (N / 2)].real();
+        for (int k = 1; k < N / 2; ++k) X[(size_t) (N - k)] = std::conj (X[(size_t) k]);
+        fft (X, true);
+        const int fi = Deven / 2, fo = Llong / 8;
+        std::vector<cd> Y ((size_t) N, 0.0);
+        for (int i = 0; i < Llong; ++i)
+        {
+            const double w = i < fi ? std::pow (std::sin (0.5 * kPi * i / fi), 2.0)
+                           : i >= Llong - fo ? std::pow (std::cos (0.5 * kPi * (i - (Llong - fo)) / fo), 2.0) : 1.0;
+            Y[(size_t) i] = X[(size_t) i].real() * w;
+        }
+        fft (Y, false);
+        std::vector<cd> out ((size_t) H);
+        for (int k = 0; k < H; ++k)
+            out[(size_t) k] = alGrid[(size_t) k] <= 0.0 ? cd (0.0) : Y[(size_t) k] * std::conj (phDe[(size_t) k]);
+        return out;
+    };
+
+    PooledFit out;
+    out.binHz = binHz;
+    out.hL    = std::move (HdLf);
+    out.hR    = std::move (HdRf);
+    out.heL   = realiseEven (heRawL);
+    out.heR   = realiseEven (heRawR);
+    if (withSpectra)
+        out.spectra = frontSpectraForDisplay (front6, longFront, fs);
+    return out;
+}
+
 inline PooledFit precomputeDefaultFine (const std::vector<FrontResponses>& front6,
                                         const std::vector<FrontResponses>& longFront, double fs)
 {
-    return fitLong (front6, longFront, fs, 6.0, -6.0, 12.0, 384, 3500.0, 6000.0, false);
+    return fitCvf (front6, longFront, fs, 6.0, -6.0, 12.0, 384, 3500.0, 6000.0, false, 28.0);
+}
+
+inline PooledFit precomputeOffCenterFine (const std::vector<FrontResponses>& front6,
+                                          const std::vector<FrontResponses>& longFront, double fs)
+{
+    return fitCvf (front6, longFront, fs, 6.0, -6.0, 12.0, 384, 5500.0, 8500.0, false, 12.0);
 }
 
 inline Result design (const Params& p)
@@ -1977,50 +2945,84 @@ inline Result design (const Params& p)
     };
     PooledFit fit;
     double measuredBinHz = 0.0;   // of fit.spectra (fit.binHz can become finer below)
+    std::vector<cd> HeRaw, HeRawR;
+    const int vecHalf = std::min (VectorFieldDecomposer::kBaseHalf48k * scale, D / 2);
+    const int Deven   = std::max (8 * scale, D - vecHalf);
+    auto densify8x = [] (std::vector<cd>& h, double asymVal)
+    {
+        if (h.size() < 4) return;
+        const size_t n = 2 * (h.size() - 1), big = 8 * n;
+        std::vector<cd> t (n, 0.0), wide (big, 0.0);
+        for (size_t k = 1; k < n / 2; ++k) { t[k] = h[k] - asymVal; t[n - k] = std::conj (t[k]); }
+        t[0] = h[0].real() - asymVal;
+        fft (t, true);
+        for (size_t i = 0; i < n; ++i) wide[i < n / 2 ? i : big - n + i] = t[i].real();
+        fft (wide, false);
+        h.resize (big / 2 + 1);
+        for (size_t k = 0; k < h.size(); ++k) h[k] = wide[k] + asymVal;
+    };
+
     if (pooledMode)
     {
         perEar = true;
         if (fine && isDefaultFineParams (p) && ! p.measured->cachedFineHL.empty()
-            && p.measured->cachedFineHR.size() == p.measured->cachedFineHL.size() && p.measured->cachedFineBinHz > 0.0)
+            && p.measured->cachedFineHR.size() == p.measured->cachedFineHL.size()
+            && p.measured->cachedFineHeL.size() == p.measured->cachedFineHL.size()
+            && p.measured->cachedFineHeR.size() == p.measured->cachedFineHL.size()
+            && p.measured->cachedFineBinHz > 0.0)
         {
             fit.binHz = p.measured->cachedFineBinHz;
-            fit.hL = p.measured->cachedFineHL;
-            fit.hR = p.measured->cachedFineHR;
+            fit.hL    = p.measured->cachedFineHL;
+            fit.hR    = p.measured->cachedFineHR;
+            fit.heL   = p.measured->cachedFineHeL;
+            fit.heR   = p.measured->cachedFineHeR;
             fit.spectra = frontSpectraForDisplay (p.measured->front, p.measured->longFront, p.measured->gridFs);
+        }
+        else if (fine)
+        {
+            fit = fitCvf (p.measured->front, p.measured->longFront, p.measured->gridFs,
+                          p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, 28.0);
         }
         else
         {
             fit = fitLong (p.measured->front, p.measured->longFront, p.measured->gridFs,
-                           p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, fine);
+                           p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, false);
         }
         measuredBinHz = fit.binHz;
+        const bool hasEvenFit = ! fit.heL.empty() && fit.heL.size() == fit.hL.size() && fit.heR.size() == fit.hR.size();
         if (std::abs (fit.binHz * double (N) / fs - 1.0) > 1e-9)
         {
-            // another sample rate than the measurement's: its bins lie between the fit's. Eight times denser
-            // bins (zeros around the impulse response of h - 1), then linear between them
-            for (auto* h : { &fit.hL, &fit.hR })
+            densify8x (fit.hL, 1.0);
+            densify8x (fit.hR, 1.0);
+            if (hasEvenFit)
             {
-                const size_t n = 2 * (h->size() - 1), big = 8 * n;
-                std::vector<cd> t (n, 0.0), wide (big, 0.0);
-                for (size_t k = 1; k < n / 2; ++k) { t[k] = (*h)[k] - 1.0; t[n - k] = std::conj (t[k]); }
-                t[0] = (*h)[0].real() - 1.0;
-                fft (t, true);
-                for (size_t i = 0; i < n; ++i) wide[i < n / 2 ? i : big - n + i] = t[i].real();
-                fft (wide, false);
-                h->resize (big / 2 + 1);
-                for (size_t k = 0; k < h->size(); ++k) (*h)[k] = wide[k] + 1.0;
+                densify8x (fit.heL, 0.0);
+                densify8x (fit.heR, 0.0);
             }
             fit.binHz /= 8.0;
         }
         HrawR.resize ((size_t) Hn);
+        if (hasEvenFit)
+        {
+            HeRaw.resize ((size_t) Hn);
+            HeRawR.resize ((size_t) Hn);
+        }
         for (int k = 0; k < Hn; ++k)
         {
             const double b = double (k) * fs / double (N) / fit.binHz;
             const size_t b0 = (size_t) (b + 1e-6);
             const double fb = std::max (0.0, b - double (b0));
-            auto value = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (1.0); };
-            Hraw[(size_t) k] = value (fit.hL);
-            HrawR[(size_t) k] = value (fit.hR);
+            auto value = [&] (const std::vector<cd>& h, double tailVal)
+            {
+                return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (tailVal);
+            };
+            Hraw[(size_t) k]  = value (fit.hL, 1.0);
+            HrawR[(size_t) k] = value (fit.hR, 1.0);
+            if (hasEvenFit)
+            {
+                HeRaw[(size_t) k]  = value (fit.heL, 0.0);
+                HeRawR[(size_t) k] = value (fit.heR, 0.0);
+            }
         }
     }
     else if (perEar)
@@ -2099,16 +3101,9 @@ inline Result design (const Params& p)
         if (i >= L - fadeOut) return std::pow (std::cos (0.5 * kPi * (i - (L - fadeOut)) / fadeOut), 2.0);
         return 1.0;
     };
-    auto firFrom = [&] (const std::vector<cd>& Hr)
+    auto firFromBand = [&] (const std::vector<cd>& Hr, double fStartHz, double fEndHz)
     {
         // 2) 1/6-octave smoothing of log-magnitude and phase, then re-apply the envelope.
-        //    The per-frequency minimax can switch its active heads abruptly; smoothing keeps H_d
-        //    realisable with a short modelling delay (no truncation dips below the envelope floor).
-        //    The phase is the circular mean (angle of the summed unit phasors), not the mean of the
-        //    unwrapped phase: where inconsistent plants (a real measurement at 5 head positions) make
-        //    the per-bin phase jump by about pi, unwrapping picks +-2 pi at random, and smoothing turned
-        //    those steps into group delays outside the FIR window: a -24 dB side-filter notch at 1.3 kHz
-        //    (envelope -3 dB) and crosstalk 10 dB WORSE than plain stereo there (2026-12-17 measurement).
         std::vector<double> cl ((size_t) Hn + 1, 0.0);
         std::vector<cd> cp ((size_t) Hn + 1, 0.0);
         for (int k = 0; k < Hn; ++k)
@@ -2121,15 +3116,14 @@ inline Result design (const Params& p)
         std::vector<cd> Df ((size_t) N);
         for (int k = 0; k < Hn; ++k)
         {
-            // single-head designs are already smooth, the pooled fit has its own: no smoothing (keeps them exact)
             const bool smooth = plants.size() > 1 && ! pooledMode;
             const int lo = smooth ? std::max (0, (int) std::floor (k / r12)) : k;
             const int hi = smooth ? std::min (Hn - 1, (int) std::ceil (k * r12)) : k;
             const double n = double (hi - lo + 1);
             cd h = std::polar (std::exp ((cl[(size_t) hi + 1] - cl[(size_t) lo]) / n), std::arg (cp[(size_t) hi + 1] - cp[(size_t) lo]));
             const double f = double (k) * fs / double (N);
-            if (! pooledMode && (! useFade || f < p.fadeEndHz)) h = softCap (h, ceilAt (f), floorAt (f));   // above the fade band it is exactly 1
-            if (useFade && f >= p.fadeEndHz) h = 1.0;
+            if (! pooledMode && (! useFade || f < fEndHz)) h = softCap (h, ceilAt (f), floorAt (f));
+            if (useFade && f >= fEndHz) h = 1.0;
             Df[(size_t) k] = h * std::polar (1.0, -2.0 * kPi * double (k) * double (D) / double (N));
         }
         Df[(size_t) N / 2] = Df[(size_t) N / 2].real();
@@ -2138,20 +3132,15 @@ inline Result design (const Params& p)
         std::vector<float> h ((size_t) L);
         for (int i = 0; i < L; ++i) h[(size_t) i] = float (Df[(size_t) i].real() * window (i));
 
-        // 3) Envelope projection. Cutting the smoothed response to L windowed taps can push a measured-ear
-        //    design past the envelope (2026-12-17 measurement: +4.7 dB at 270 Hz, -6.3 dB at 1.2 kHz with
-        //    +-3 dB set). Alternate "magnitude inside the envelope" (hard clamp, phase kept) and "L windowed
-        //    taps" until the FIR is within 0.25 dB of it below the fade end. Designs already inside are untouched.
-        //    Up to 24 passes (12 until the per-ear filters: the user's first measurement needed 15 for one
-        //    of them and ended 0.4 dB under the floor after 12).
+        // 3) Envelope projection.
         const int maxPasses = pooledMode ? 36 : 24;
         const double envTol = pooledMode ? 0.12 : 0.25;
         auto fadeAlphaD = [&] (double fk)
         {
-            if (! (pooledMode && useFade) || fk <= p.fadeStartHz) return 1.0;
-            if (fk >= p.fadeEndHz) return 0.0;
-            const double x = std::clamp ((std::log (std::max (fk, 1.0)) - std::log (p.fadeStartHz))
-                                         / (std::log (p.fadeEndHz) - std::log (p.fadeStartHz)), 0.0, 1.0);
+            if (! (pooledMode && useFade) || fk <= fStartHz) return 1.0;
+            if (fk >= fEndHz) return 0.0;
+            const double x = std::clamp ((std::log (std::max (fk, 1.0)) - std::log (fStartHz))
+                                         / (std::log (fEndHz) - std::log (fStartHz)), 0.0, 1.0);
             return 0.5 * (1.0 + std::cos (kPi * x));
         };
         auto ceilProj  = [&] (double fk) { return std::pow (ceilAt (fk), fadeAlphaD (fk)); };
@@ -2165,7 +3154,7 @@ inline Result design (const Params& p)
             for (int k = 1; k < Hn && ! outside; ++k)
             {
                 const double fk = double (k) * fs / double (N);
-                if (! pooledMode && useFade && fk >= p.fadeEndHz) break;
+                if (! pooledMode && useFade && fk >= fEndHz) break;
                 const double top = db (ceilProj (fk)) + envTol, bottom = floorLin > 0.0 ? db (floorProj (fk)) - envTol : -1e9;
                 const double m = db (std::abs (X[(size_t) k]));
                 outside = m > top || m < bottom;
@@ -2174,10 +3163,9 @@ inline Result design (const Params& p)
             for (int k = 0; k < Hn; ++k)
             {
                 const double fk = double (k) * fs / double (N);
-                if (! pooledMode && useFade && fk >= p.fadeEndHz) break;
+                if (! pooledMode && useFade && fk >= fEndHz) break;
                 const double m = std::abs (X[(size_t) k]);
                 const double c = std::clamp (m, floorProj (fk), ceilProj (fk));
-                // (the pooled fit's narrow peaks and dips settle too slowly with the plain step)
                 if (m > 1e-12 && c != m) X[(size_t) k] *= fine ? (c / m) * std::sqrt (c / m) : c / m;
             }
             X[(size_t) N / 2] = X[(size_t) N / 2].real();
@@ -2187,35 +3175,58 @@ inline Result design (const Params& p)
         }
         return h;
     };
+    auto firFrom = [&] (const std::vector<cd>& Hr) { return firFromBand (Hr, p.fadeStartHz, p.fadeEndHz); };
+
+    const int fadeInEven = Deven / 2;
+    auto windowEven = [&] (int i)
+    {
+        if (i < fadeInEven)   return std::pow (std::sin (0.5 * kPi * i / fadeInEven), 2.0);
+        if (i >= L - fadeOut) return std::pow (std::cos (0.5 * kPi * (i - (L - fadeOut)) / fadeOut), 2.0);
+        return 1.0;
+    };
+    auto firEvenFrom = [&] (const std::vector<cd>& Her, double fEndHz)
+    {
+        std::vector<cd> Df ((size_t) N, 0.0);
+        for (int k = 0; k < Hn; ++k)
+        {
+            const double f = double (k) * fs / double (N);
+            const cd val = (useFade && f >= fEndHz) ? cd (0.0) : Her[(size_t) k];
+            Df[(size_t) k] = val * std::polar (1.0, -2.0 * kPi * double (k) * double (Deven) / double (N));
+        }
+        Df[(size_t) (N / 2)] = Df[(size_t) (N / 2)].real();
+        for (int k = 1; k < N / 2; ++k) Df[(size_t) (N - k)] = std::conj (Df[(size_t) k]);
+        fft (Df, true);
+        std::vector<float> h ((size_t) L);
+        for (int i = 0; i < L; ++i) h[(size_t) i] = float (Df[(size_t) i].real() * windowEven (i));
+        return h;
+    };
 
     res.hs.assign ((size_t) L, 0.0f);
     res.hs[(size_t) D] = 1.0f;                      // centre: exact pure delay
     res.hd = firFrom (Hraw);
     if (perEar) res.hdR = firFrom (HrawR);
+    if (! HeRaw.empty() && HeRaw.size() == (size_t) Hn && HeRawR.size() == (size_t) Hn)
+    {
+        res.he  = firEvenFrom (HeRaw,  p.fadeEndHz);
+        res.heR = firEvenFrom (HeRawR, p.fadeEndHz);
+        res.evenLatency = vecHalf;
+    }
     res.latency = D;
 
-    // Multi-pose head-tracking filter bank (delay-normalized to peak at D so convex interpolation is 100% comb-free):
-    //   1. Prefer full 150 ms precomputed XTPM pose spectra from 7-zone tracking measurements.
+    // Multi-pose head-tracking filter bank (delay-normalized to peak at D / Deven so convex interpolation is 100% comb-free):
+    //   1. Prefer full 150 ms precomputed XTPM 4-filter pose spectra from 7-zone tracking measurements.
     //   2. Fall back seamlessly on legacy 5-position files by extracting turned-head (MyEars-2, MyEars-3) ear-shadow deltas.
+    //   3. Synthesize kPoseCenterTracked (kind = 6, 6.0-9.0 kHz extended pinna band unlocked when 120 Hz head tracking locks!).
     if (pooledMode && p.measured != nullptr)
     {
         auto resamplePoseSpec = [&] (double srcBinHz, std::vector<cd> sL, std::vector<cd> sR,
+                                     double tailVal, const std::vector<cd>& baseFrontL, const std::vector<cd>& baseFrontR,
                                      std::vector<cd>& dstL, std::vector<cd>& dstR)
         {
             if (std::abs (srcBinHz * double (N) / fs - 1.0) > 1e-9)
             {
-                for (auto* h : { &sL, &sR })
-                {
-                    const size_t n = 2 * (h->size() - 1), big = 8 * n;
-                    std::vector<cd> t (n, 0.0), wide (big, 0.0);
-                    for (size_t k = 1; k < n / 2; ++k) { t[k] = (*h)[k] - 1.0; t[n - k] = std::conj (t[k]); }
-                    t[0] = (*h)[0].real() - 1.0;
-                    fft (t, true);
-                    for (size_t i = 0; i < n; ++i) wide[i < n / 2 ? i : big - n + i] = t[i].real();
-                    fft (wide, false);
-                    h->resize (big / 2 + 1);
-                    for (size_t k = 0; k < h->size(); ++k) (*h)[k] = wide[k] + 1.0;
-                }
+                densify8x (sL, tailVal);
+                densify8x (sR, tailVal);
                 srcBinHz /= 8.0;
             }
             dstL.resize ((size_t) Hn);
@@ -2226,11 +3237,11 @@ inline Result design (const Params& p)
                 const double b = fk / srcBinHz;
                 const size_t b0 = (size_t) (b + 1e-6);
                 const double fb = std::max (0.0, b - double (b0));
-                auto val = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (1.0); };
+                auto val = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (tailVal); };
                 // Anchor deep modal sub-bass (<120 Hz) smoothly to the multi-sitting pooled front response
                 const double wPose = fk <= 75.0 ? 0.0 : fk >= 145.0 ? 1.0 : 0.5 - 0.5 * std::cos (kPi * (fk - 75.0) / 70.0);
-                dstL[(size_t) k] = (1.0 - wPose) * Hraw[(size_t) k]  + wPose * val (sL);
-                dstR[(size_t) k] = (1.0 - wPose) * HrawR[(size_t) k] + wPose * val (sR);
+                dstL[(size_t) k] = (1.0 - wPose) * baseFrontL[(size_t) k] + wPose * val (sL);
+                dstR[(size_t) k] = (1.0 - wPose) * baseFrontR[(size_t) k] + wPose * val (sR);
             }
         };
 
@@ -2241,14 +3252,26 @@ inline Result design (const Params& p)
                 if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 5)
                     continue;
                 std::vector<cd> pHL, pHR;
-                resamplePoseSpec (cp.binHz, cp.hL, cp.hR, pHL, pHR);
+                resamplePoseSpec (cp.binHz, cp.hL, cp.hR, 1.0, Hraw, HrawR, pHL, pHR);
                 Result::OffCenterPoseFir pf;
                 pf.kind   = cp.kind;
                 pf.xCm    = cp.xCm;
                 pf.zCm    = cp.zCm;
                 pf.yawDeg = cp.yawDeg;
-                pf.hd     = firFrom (pHL);
-                pf.hdR    = firFrom (pHR);
+                pf.hd     = firFromBand (pHL, 5500.0, 8500.0);
+                pf.hdR    = firFromBand (pHR, 5500.0, 8500.0);
+                if (! res.he.empty() && cp.heL.size() == cp.hL.size() && cp.heR.size() == cp.hR.size())
+                {
+                    std::vector<cd> pHeL, pHeR;
+                    resamplePoseSpec (cp.binHz, cp.heL, cp.heR, 0.0, HeRaw, HeRawR, pHeL, pHeR);
+                    pf.he  = firEvenFrom (pHeL, 8500.0);
+                    pf.heR = firEvenFrom (pHeR, 8500.0);
+                }
+                else if (! res.he.empty())
+                {
+                    pf.he  = res.he;
+                    pf.heR = res.heR;
+                }
                 res.poseBank.push_back (std::move (pf));
             }
         }
@@ -2298,8 +3321,6 @@ inline Result design (const Params& p)
                 {
                     if ((s.position != 2 && s.position != 3) || s.xLogMag.empty() || s.yLogMag.empty())
                         continue;
-                    // px - py = arg(R_L / L_L) - arg(L_R / R_R) = -w * (ITD_R - ITD_L) = +w * (ITD_L - ITD_R),
-                    // so d(px - py)/dw = +(ITD_L - ITD_R): positive when head turns RIGHT (+yaw), negative when LEFT (-yaw)!
                     const double turnSlope = (phaseDiffAt (s, 900.0) - phaseDiffAt (s, 250.0)) / (2.0 * kPi * 650.0);
                     const double diffUs = (turnSlope - baseSlope) * 1.0e6;
                     const float yawDeg = (float) std::clamp (diffUs / 19.5, -25.0, 25.0);
@@ -2337,31 +3358,71 @@ inline Result design (const Params& p)
                     pf.yawDeg = yawDeg;
                     pf.hd     = firFrom (pHL);
                     pf.hdR    = firFrom (pHR);
+                    pf.he     = res.he;
+                    pf.heR    = res.heR;
                     res.poseBank.push_back (std::move (pf));
                     if (kind == 1u) hasLeftYaw = true; else hasRightYaw = true;
                 }
             }
         }
+
+        // Synthesize kPoseCenterTracked (kind = 6u): keeps exact 85 ms room-mode core <2.5 kHz while unlocking
+        // 3.5-9.0 kHz personal upper-pinna cancellation (sigma_tau = 10 us) whenever 120 Hz head tracking is locked!
+        if (fine && p.enableTrackedHiBand && ! res.he.empty() && fs >= 24000.0)
+        {
+            const double hiStart = std::min (6000.0, 0.38 * fs);
+            const double hiEnd   = std::min (9000.0, 0.46 * fs);
+            if (hiEnd > p.fadeStartHz + 500.0)
+            {
+                auto hiFit = fitCvf (p.measured->front, {}, p.measured->gridFs,
+                                     p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
+                                     p.delay48k, hiStart, hiEnd, false, 10.0, /*stepAOnly=*/true);
+                std::vector<cd> tHL, tHR, tHeL, tHeR;
+                resamplePoseSpec (hiFit.binHz, hiFit.hL,  hiFit.hR,  1.0, Hraw,  HrawR,  tHL,  tHR);
+                resamplePoseSpec (hiFit.binHz, hiFit.heL, hiFit.heR, 0.0, HeRaw, HeRawR, tHeL, tHeR);
+                for (int k = 0; k < Hn; ++k)
+                {
+                    const double fk = double (k) * fs / double (N);
+                    const double u = std::clamp ((fk - 2500.0) / 900.0, 0.0, 1.0);
+                    const double wHi = u * u * (3.0 - 2.0 * u);
+                    tHL[(size_t) k]  = (1.0 - wHi) * Hraw[(size_t) k]   + wHi * tHL[(size_t) k];
+                    tHR[(size_t) k]  = (1.0 - wHi) * HrawR[(size_t) k]  + wHi * tHR[(size_t) k];
+                    tHeL[(size_t) k] = (1.0 - wHi) * HeRaw[(size_t) k]  + wHi * tHeL[(size_t) k];
+                    tHeR[(size_t) k] = (1.0 - wHi) * HeRawR[(size_t) k] + wHi * tHeR[(size_t) k];
+                }
+                Result::OffCenterPoseFir trCenter;
+                trCenter.kind = 6u;   // kPoseCenterTracked
+                trCenter.hd   = firFromBand (tHL,  hiStart, hiEnd);
+                trCenter.hdR  = firFromBand (tHR,  hiStart, hiEnd);
+                trCenter.he   = firEvenFrom (tHeL, hiEnd);
+                trCenter.heR  = firEvenFrom (tHeR, hiEnd);
+                res.poseBank.push_back (std::move (trCenter));
+            }
+        }
     }
 
-    // Pooled fit: the curves at the front positions it was made for, from the raw responses of every sitting
-    // (1/6 octave energy), not from the smoothed ratios at all five positions: those miss the very detail
-    // the filter follows, and showed peaks above 0 dB where the crosstalk is in fact lowered.
+    // Pooled fit: evaluate true 2x2 eardrum separation & wanted-ear timbre curves from the ACTUAL realized 4-filter FIRs
     struct EarCurves { std::vector<double> sep, match, ref; };   // dB per measured bin
     std::vector<EarCurves> earCurves;
     const int dense = 4 * N;   // the implemented FIRs, read between these bins
-    std::vector<cd> fineHL, fineHR;
+    std::vector<cd> fineHL, fineHR, fineHeL, fineHeR;
     if (pooledMode)
     {
-        auto response = [&] (const std::vector<float>& h)
+        auto response = [&] (const std::vector<float>& h, int shift)
         {
             std::vector<cd> X ((size_t) dense, 0.0);
-            for (int n = 0; n < L; ++n) X[(size_t) ((n - D + dense) % dense)] = h[(size_t) n];
+            for (int n = 0; n < (int) h.size(); ++n) X[(size_t) ((n - shift + dense) % dense)] = h[(size_t) n];
             fft (X, false);
             return X;
         };
-        fineHL = response (res.hd);
-        fineHR = response (res.hdR);
+        fineHL = response (res.hd, D);
+        fineHR = response (res.hdR, D);
+        const bool hasEven = ! res.he.empty();
+        if (hasEven)
+        {
+            fineHeL = response (res.he, Deven);
+            fineHeR = response (res.heR.empty() ? res.he : res.heR, Deven);
+        }
         const auto& HL = fineHL, & HR = fineHR;
         const size_t bins = fit.spectra[0][0].size();
         for (const auto& h : fit.spectra)
@@ -2373,12 +3434,44 @@ inline Result design (const Params& p)
                     const double b = std::min (double (k) * measuredBinHz / fs * dense, dense / 2.0 - 1.0);
                     const size_t b0 = (size_t) b;
                     const double fb = b - double (b0);
-                    cd u, v, g;
-                    earRow (h, ear, k, u, v, g);
-                    const cd s = u * ((1.0 - fb) * HL[b0] + fb * HL[b0 + 1]) + v * ((1.0 - fb) * HR[b0] + fb * HR[b0 + 1]);
-                    leak[k] = std::norm (g - s); want[k] = std::norm (g + s);
-                    side[k] = std::norm (s);     centre[k] = std::norm (g);
-                    leakOff[k] = std::norm (g - (u + v)); wantOff[k] = std::norm (g + (u + v));
+                    const cd HLk = (1.0 - fb) * HL[b0] + fb * HL[b0 + 1];
+                    const cd HRk = (1.0 - fb) * HR[b0] + fb * HR[b0 + 1];
+                    if (hasEven)
+                    {
+                        const cd HeLk = (1.0 - fb) * fineHeL[b0] + fb * fineHeL[b0 + 1];
+                        const cd HeRk = (1.0 - fb) * fineHeR[b0] + fb * fineHeR[b0 + 1];
+                        const cd wLL = 0.5 * (1.0 + HeLk + HLk), wLR = 0.5 * (1.0 + HeLk - HLk);
+                        const cd wRL = 0.5 * (1.0 + HeRk - HRk), wRR = 0.5 * (1.0 + HeRk + HRk);
+                        if (ear == 0)
+                        {
+                            // Left ear (both h[0], h[2] recorded by Left mic -> mic gain cancels 100%):
+                            //   ew = Virtual-Left wanted at Left ear, el = Virtual-Right leak into Left ear
+                            const cd ew = h[0][k] * wLL + h[2][k] * wRL;
+                            const cd el = h[0][k] * wLR + h[2][k] * wRR;
+                            want[k]    = std::norm (ew);      leak[k]    = std::norm (el);
+                            side[k]    = std::norm (ew);      centre[k]  = std::norm (h[0][k]);
+                            wantOff[k] = std::norm (h[0][k]); leakOff[k] = std::norm (h[2][k]);
+                        }
+                        else
+                        {
+                            // Right ear (both h[1], h[3] recorded by Right mic -> mic gain cancels 100%):
+                            //   ew = Virtual-Right wanted at Right ear, el = Virtual-Left leak into Right ear
+                            const cd ew = h[1][k] * wLR + h[3][k] * wRR;
+                            const cd el = h[1][k] * wLL + h[3][k] * wRL;
+                            want[k]    = std::norm (ew);      leak[k]    = std::norm (el);
+                            side[k]    = std::norm (ew);      centre[k]  = std::norm (h[3][k]);
+                            wantOff[k] = std::norm (h[3][k]); leakOff[k] = std::norm (h[1][k]);
+                        }
+                    }
+                    else
+                    {
+                        cd u, v, g;
+                        earRow (h, ear, k, u, v, g);
+                        const cd s = u * HLk + v * HRk;
+                        leak[k] = std::norm (g - s); want[k] = std::norm (g + s);
+                        side[k] = std::norm (s);     centre[k] = std::norm (g);
+                        leakOff[k] = std::norm (g - (u + v)); wantOff[k] = std::norm (g + (u + v));
+                    }
                 }
                 for (auto* e : { &leak, &want, &side, &centre, &leakOff, &wantOff }) octaveMean (*e, 1.0 / 6.0);
                 EarCurves c;

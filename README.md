@@ -1,4 +1,20 @@
-# ClearXTC — 음색 변화 없는 크로스토크 캔슬레이션 VST3 (v3)
+# LucidField (구 ClearXTC) — 공분산 벡터 음원장 분리형 4필터 XTC VST3 (`CVF-XTC`)
+
+## 2026-12-21 전면 개편: `LucidField` & `CVF-XTC` 아키텍처
+기존 `ClearXTC`에서 **`LucidField`** 로 이름을 바꾸고(기존 `ClearXTC-my-ears.xtch`, 테마·헤드트래킹 설정, 측정 기록 폴더는 재측정 없이 자동 승계), 60년간 이어진 선형 Mid/Side 2필터 셔플러($S_L = M + H_L \Delta,\; S_R = M - H_R \Delta$)의 구조적 한계(`1.4–2.5 kHz` 반파장 쌍극자 잠김 및 패닝 음원의 두 스피커 합산 `+3 dB` 저음 부스트·중고역 빗살 노치)를 깨는 새로운 **`CVF-XTC` (공분산 벡터 음원장 분리형 4필터 무빗살 베이지안 엔진 + 120 Hz 트래킹 연동 대역 확장)** 방식을 독자 설계해 적용했습니다.
+
+1. **추가 지연 0 ms 6대역 선형 위상 벡터 음원장 분리기 (`Source/VectorFieldDecomposer.h`)**:
+   - 6대역 카이저($\beta = 6.5$) 선형 위상 단위 분할(Partition-of-Unity) 필터뱅크(48 kHz 기준 65탭, 지연 `32샘플 = 0.67 ms`를 기존 `384샘플 = 8.0 ms` XTC 인과 지연 안에 흡수해 **총 지연 9.50 ms 그대로 유지**)로 각 대역의 단구간 공분산 행렬에서 **팬텀 센터 성분 $M_{\text{center}}$** 와 **편측 패닝 음원의 잔여 합 성분 $M_{\text{lat}}$** 를 분리합니다.
+   - 순수 센터($L = R$)와 순수 반대칭($L = -R$)에서는 $M_{\text{lat}} \equiv 0$ (`0.00e+00` 비트 단위 투명), 순수 좌/우 음원에서는 $M_{\text{lat}} = M[n - 32]$ 선형 시불변(LTI) 항등식이 성립하며, 패닝 단일 음원에서는 파형 포락선이 분자·분모에서 약분되어 고조파 왜곡이 없습니다(`[잰 것]` THD `< 0.005%`). 같은 대역에서 센터 보컬과 패닝 악기가 동시에 울려도 센터 보컬은 순수 지연으로 보호하면서 패닝 악기에만 4필터 역행렬을 구동합니다.
+2. **4필터(`2×2`) 기함수(`Hd @ 384`) + 결합 우함수(`He @ 352`) 합성 및 무위상 베이지안 고막 대비 해법 (`Source/XtcDesign.h`, `CVF1`)**:
+   - 스피커 출력을 $S_L = z^{-384} M + H_{e,L} * M_{\text{lat}} + H_{d,L} * \Delta$, $S_R = z^{-384} M + H_{e,R} * M_{\text{lat}} - H_{d,R} * \Delta$ 로 합성해, **센터(L+R)는 비트 단위 순수 지연(0.00 dB)** 을 지키면서 $W_{LL} + W_{LR} = 1$ 구속을 해제합니다.
+   - 회차 간 위치 흔들림 위상 불확실성($\rho_\tau(\omega) = e^{-\frac{1}{2}\omega^2\sigma_\tau^2}$)을 반영한 고막 누설 공분산 최소화와 **직접음 게이트(`0–5.2 ms`) + 85 ms 3대역 방 반사 소거 + 크로스토크 불변 최소위상 음색 정규화**로, 처음 보는 실측 귀 홀드아웃(`[잰 것]`, 2026-12-21 4-fold LOO `0–100 ms` 전체 방 응답)에서 기존 `LF03` 대비 전 대역 상쇄 깊이가 **`125–400 Hz −15.5 → −18.2 dB`**, **`400–1k −16.4 → −19.4 dB`**, **`1.0–1.6k −11.3 → −12.3 dB`**, **`1.6–2.5k −7.4 → −8.7 dB`**, **`2.5–3.5k (0–6 ms) −8.1 → −9.3 dB`** 로 깊어지고, 패닝 음원의 귀 도달 음색 편차(기존 저역 `+2.9 dB` 부스트 / 중고역 `−1.3 dB` 딥)가 **`±0.25 dB` 이내**로 평탄해졌습니다.
+3. **120 Hz 광학 헤드트래킹 연동 고역 확장 (`kPoseCenterTracked`, `6.0–9.0 kHz`)**:
+   - 트래킹이 꺼져 있을 때는 안전한 정적 베이지안 사전분포($\sigma_\tau = 28\;\mu\text{s}$, `3.5–6.0 kHz` 페이드)로 동작하고, `LucidFieldTracker.exe`가 얼굴을 추적해 두 스피커 파면 도달 시간을 실시간 고정하면($\sigma_\tau = 10\;\mu\text{s}$) `DynamicSideConvolver`가 24 ms 크로스페이드로 **`6.0–9.0 kHz` 확장 핀나 상쇄 필터**로 매끄럽게 전환해 중고역(`2.5–8.0 kHz`) 공간 분리도를 추가로 확장합니다.
+
+---
+
+## 이전 개발 기록 (ClearXTC v1~v4)
 
 **2026-12-18부터 필터는 모두 내 귀 측정값으로만 만듭니다.** 머리 모델(블렌드, SADIE 원래 크기, 대형 머리 모델)과 BACCH 방식 선택지는 제거했습니다. 내 귀 측정 파일이 없으면 XTC가 꺼지고 소리는 지연만 됩니다(아래 "메뉴 정리"). 머리 모델에 대한 설명은 기록으로 남겨 둡니다.
 
@@ -457,7 +473,7 @@ HRTF 데이터 다시 만들기(테스트·도구용, 플러그인에는 안 들
 - **라이트 / 다크 스튜디오 인터페이스 및 실시간 스윗스팟 레이더** (`Source/PluginEditor.cpp`, `Source/Look.h`, 2026-12-21): 상단 `[라이트 | 다크]` 테마 전환(자동 저장)과 우측 `[신호 모니터 | 헤드트래킹]` 탭, 상부 시점 실시간 스윗스팟 레이더·카메라 미리보기·영점 맞춤 화면을 제공합니다.
 
 ## 출처 / 라이선스
-- **ClearXTC 소스코드**: 개인 연구·학습용으로 작성된 오픈소스 프로젝트이며 **GNU Affero General Public License v3.0 (AGPL-3.0-or-later)** ([LICENSE](LICENSE))로 배포됩니다(특허 법률 검토는 별도로 수행하지 않았습니다). 빌드에 사용되는 JUCE 8 프레임워크(AGPLv3 오픈소스 라이선스) 및 Steinberg VST3 SDK(GPLv3) 조건을 따릅니다.
+- **LucidField (구 ClearXTC) 소스코드**: 개인 연구·학습용으로 작성된 오픈소스 프로젝트이며 **GNU Affero General Public License v3.0 (AGPL-3.0-or-later)** ([LICENSE](LICENSE))로 배포됩니다(특허 법률 검토는 별도로 수행하지 않았습니다). 빌드에 사용되는 JUCE 8 프레임워크(AGPLv3 오픈소스 라이선스) 및 Steinberg VST3 SDK(GPLv3) 조건을 따릅니다.
 - **SADIE II Database**, University of York — **Apache License 2.0** ([data/SADIE_II_LICENSE.txt](data/SADIE_II_LICENSE.txt)). 2026-12-18부터 테스트와 도구에만 씁니다.
   "All measurements are Copyright University of York." 원본 데이터셋 인용 필요: https://www.york.ac.uk/sadie-project/database.html
 - 구형 모델 반지름: Algazi, Avendano & Duda (2001). 머리 그림자: Brown & Duda (1998).
