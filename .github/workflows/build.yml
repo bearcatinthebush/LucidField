@@ -7,13 +7,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Head-tracker self-test
-        run: build/Release/LucidFieldTracker.exe --selftest
+        run: |
+          $p = Start-Process -FilePath build/Release/LucidFieldTracker.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
       - name: Design test
-        run: build/Release/xtc_design_test.exe
+        run: build/Release/xtc_design_test.exe data/sadie_hrir.xtch
       - name: Measurement self-test
         run: build/Release/xtc_measure.exe selftest data/sadie_hrir.xtch --save-recording build/fake_recording.wav
       - name: Processor test
