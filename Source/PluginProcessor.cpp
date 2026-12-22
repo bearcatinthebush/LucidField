@@ -14,6 +14,7 @@ constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
+constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
 constexpr const char* kLiveTelemetryFileName = "LucidField-live-v4.bin";
 constexpr const char* kHeadTrackMapFileName  = "LucidField-headtrack-v1.bin";
@@ -161,7 +162,9 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.minGainDb           = -kWideEnvelopeDb;
     p.bassEnvelopeDb      = kBassEnvelopeDb;
     p.finePerEar          = true;
-    p.enableTrackedHiBand = true;
+    p.enableTrackedHiBand = false;   // the 6-9 kHz extension lowered the side sound by 1-1.6 dB at 5-8 kHz without separating better (2026-12-23)
+    p.sideToneMatch       = xtc::kSideToneMatch;
+    p.sideNaturalHz       = xtc::kSideNaturalHz;
     return p;
 }
 
@@ -232,13 +235,27 @@ void ClearXtcProcessor::redesign (bool loadNow)
 
     if (hasAudioRate && std::abs (designRate - liveRate) < 1.0)
     {
+        // The low-only alignment (SpeakerWavefrontTracker) looks ahead by borrowedLookahead samples. The side filters start
+        // that much earlier and the centre waits that much less, so the latency stays. Their first 128 taps hold -71 dB of
+        // the energy; without them the separation changes by less than 0.03 dB (computed on the user's ears).
+        auto early = [this] (std::vector<float> h)
+        {
+            const size_t cut = (size_t) borrowedLookahead, fade = cut / 8;
+            if (cut == 0 || h.size() <= cut + fade)
+                return h;
+            for (size_t i = 0; i < fade; ++i)
+                h[cut + i] *= 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * ((float) i + 0.5f) / (float) fade);
+            h.erase (h.begin(), h.begin() + (std::ptrdiff_t) cut);
+            h.resize (h.size() + cut, 0.0f);
+            return h;
+        };
         std::vector<xtc::dyn::PoseFilterTapSet> bank;
         bank.reserve (1 + r.poseBank.size());
         {
             xtc::dyn::PoseFilterTapSet center;
             center.kind = xtc::dyn::kPoseCenter;
-            center.hd   = r.hd;
-            center.hdR  = r.hdR.empty() ? r.hd : r.hdR;
+            center.hd   = early (r.hd);
+            center.hdR  = early (r.hdR.empty() ? r.hd : r.hdR);
             bank.push_back (std::move (center));
         }
         for (const auto& pf : r.poseBank)
@@ -249,8 +266,8 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.xCm    = pf.xCm;
             item.zCm    = pf.zCm;
             item.yawDeg = pf.yawDeg;
-            item.hd     = pf.hd;
-            item.hdR    = pf.hdR.empty() ? pf.hd : pf.hdR;
+            item.hd     = early (pf.hd);
+            item.hdR    = early (pf.hdR.empty() ? pf.hd : pf.hdR);
             bank.push_back (std::move (item));
         }
         dynamicConvolver.loadPoseBank (bank);
@@ -260,7 +277,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     c.f = r.freqs; c.spkD = r.spkD; c.spkDR = r.spkDR; c.match = r.sideMatch;
     c.sep = r.separation; c.sepWorst = r.sepWorst; c.ref = r.stereoRef;
     const int limLat = (prepared && ! useExtForCurves)
-                     ? (wavefrontTracker.getBaseLatency() + limiter.getLatency())
+                     ? (wavefrontTracker.getBaseLatency() - borrowedLookahead + limiter.getLatency())
                      : std::max (2, (int) std::round (1.5e-3 * designRate));
     c.latency     = r.latency + limLat;
     c.numPlants   = r.numPlants;
@@ -349,14 +366,23 @@ bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, 
 {
     if (candidateXtch == juce::File() || ! candidateXtch.existsAsFile())
         return false;
+    // The audio engine (audiodg) runs as LOCAL SERVICE and cannot open files in the user's Documents: give it a
+    // copy in the signal folder. The name follows the file's time and size, so a new result is a new name; the
+    // panel calls this every few seconds to renew the time, and then the copy is already there.
+    const auto copy = getSignalFolder().getChildFile (kCandidateEarsPrefix
+        + juce::String::toHexString (candidateXtch.getLastModificationTime().toMilliseconds() * 31 + candidateXtch.getSize()) + ".xtch");
+    if (! copy.existsAsFile() && ! (copy.getParentDirectory().createDirectory() && candidateXtch.copyFileTo (copy)))
+        return false;
     const int64_t until = juce::Time::currentTimeMillis() + juce::jmax<int64_t> (1500, durationMs);
-    return writeSignalFile (getCandidateAbFile(), juce::String (until) + "\n" + candidateXtch.getFullPathName());
+    return writeSignalFile (getCandidateAbFile(), juce::String (until) + "\n" + copy.getFullPathName());
 }
 
 void ClearXtcProcessor::clearCandidateAbPreview()
 {
     writeSignalFile (getCandidateAbFile(), "0\n");
     getCandidateAbFile().deleteFile();
+    for (const auto& f : getSignalFolder().findChildFiles (juce::File::findFiles, false, juce::String (kCandidateEarsPrefix) + "*.xtch"))
+        f.deleteFile();
 }
 
 //==============================================================================
@@ -462,7 +488,7 @@ void ClearXtcProcessor::setHeadTrackingEnabled (bool enable)
    #endif
 }
 
-void ClearXtcProcessor::triggerHeadTrackRecenter()
+void ClearXtcProcessor::triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat)
 {
     const juce::ScopedLock sl (htCtrlLock);
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
@@ -475,8 +501,104 @@ void ClearXtcProcessor::triggerHeadTrackRecenter()
     ctrl.updatedMs = xtc::ht::nowEpochMs();
     ++ctrl.recenterToken;
     pcfg.recenterToken = ctrl.recenterToken;
+    const auto seat = xtc::ht::loadSeatZero (sigFolder);
+    if (thisIsTheMeasuredSeat || ! seat.valid || seat.earsId != earsFileId())
+        seatPendingToken = ctrl.recenterToken;
     xtc::ht::savePersistedConfig (pcfg, sigFolder);
     headTrackCtrlShm.writeControl (ctrl);
+    seatCheckedMs = 0;
+}
+
+//==============================================================================
+// Webcam zero <-> measured seat
+std::string ClearXtcProcessor::earsFileId()
+{
+    const auto f = getMyEarsFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        return {};
+    const int64_t stamp = f.getLastModificationTime().toMilliseconds() * 31 + f.getSize();
+    if (stamp != seatEarsStamp || seatEarsId.empty())
+    {
+        juce::MemoryBlock mb;
+        if (! f.loadFileAsData (mb))
+            return {};
+        uint64_t h = 1469598103934665603ull;          // FNV-1a
+        for (const char c : mb)
+            h = (h ^ (uint8_t) c) * 1099511628211ull;
+        seatEarsId    = juce::String::toHexString ((juce::int64) h).toStdString();
+        seatEarsStamp = stamp;
+    }
+    return seatEarsId;
+}
+
+void ClearXtcProcessor::rememberSeatZero (const xtc::ht::PersistedConfig& zero, const std::string& folder)
+{
+    xtc::ht::SeatZero s;
+    s.earsId  = earsFileId();
+    s.camera  = zero.preferredCamera;
+    s.cx      = zero.zeroCx;
+    s.cy      = zero.zeroCy;
+    s.faceW   = zero.zeroFaceW;
+    s.savedMs = xtc::ht::nowEpochMs();
+    if (s.earsId.empty() || ! xtc::ht::saveSeatZero (s, folder))
+        return;
+    std::vector<float> tpl (48 * 36);                 // the face picture that goes with it (turn = 0 there)
+    if (xtc::ht::loadRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::refTemplateFilePathUtf8 (folder)))
+        xtc::ht::saveRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::seatTemplateFilePathUtf8 (folder));
+}
+
+ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const int64_t now = xtc::ht::nowEpochMs();
+    if (seatCheckedMs != 0 && now - seatCheckedMs < 400)
+        return seatState;
+    seatCheckedMs = now;
+    const auto folder = getSignalFolder().getFullPathName().toStdString();
+    const auto cfg = xtc::ht::loadPersistedConfig (folder);
+    if (seatPendingToken != 0)
+    {
+        // The tracker saves the new zero first and then publishes the token it has applied
+        xtc::ht::PoseBlock pose {};
+        if (headTrackCtrlShm.readPose (pose) && pose.appliedRecenterTok == seatPendingToken)
+        {
+            rememberSeatZero (xtc::ht::loadPersistedConfig (folder), folder);
+            seatPendingToken = 0;
+        }
+    }
+    const auto seat = xtc::ht::loadSeatZero (folder);
+    seatState = SeatZeroState {};
+    seatState.hasZero = cfg.hasZero; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
+    if (seat.valid && cfg.hasZero && seatPendingToken == 0 && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera)
+    {
+        seatState.known = true;
+        xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.cameraDistCm, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
+        // What a wrong zero costs since the top is left alone (one side at 280-1000 Hz, the user's own ears): 4 cm sideways 3.4 dB
+        // right after measuring and 0.8 dB on another day, 8 cm forward 4.7 and 1.2 dB. The centre keeps its tone (0.3 dB).
+        seatState.off = std::abs (seatState.xCm) > 4.0f || std::abs (seatState.zCm) > 8.0f;
+    }
+    return seatState;
+}
+
+bool ClearXtcProcessor::restoreSeatZero()
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto folder = getSignalFolder().getFullPathName().toStdString();
+    const auto seat = xtc::ht::loadSeatZero (folder);
+    if (! seat.valid || seat.earsId != earsFileId())
+        return false;
+    // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
+    std::vector<float> tpl (48 * 36);
+    if (xtc::ht::loadRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::seatTemplateFilePathUtf8 (folder))
+        || xtc::ht::loadRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::refTemplateFilePathUtf8 (folder)))
+        xtc::ht::saveRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::pendingRefTemplateFilePathUtf8 (folder));
+    const auto cfg = xtc::ht::loadPersistedConfig (folder);
+    seatPendingToken = 0;
+    restoringSeat = true;
+    applyUnifiedHeadTrackCalibration (cfg.enabled, cfg.mirrorX, cfg.acousticScaleFactor, true, seat.cx, seat.cy, seat.faceW, cfg.zeroYawDeg);
+    restoringSeat = false;
+    seatCheckedMs = 0;
+    return true;
 }
 
 void ClearXtcProcessor::setHeadTrackMirrorX (bool mirror)
@@ -578,6 +700,12 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
             xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), livePath);
     }
     xtc::ht::savePersistedConfig (pcfg, sigFolder);
+    if (hasZero && ! restoringSeat)
+    {
+        rememberSeatZero (pcfg, sigFolder);           // a zero from the measurement itself, or found by ear for it
+        seatPendingToken = 0;
+        seatCheckedMs = 0;
+    }
     htConfigEnabled.store (enableTracking, std::memory_order_relaxed);
 
     xtc::ht::ControlBlock ctrl {};
@@ -649,7 +777,10 @@ xtc::aim::Probe ClearXtcProcessor::makeAimProbe()
     if (ears.empty() || ! ears.perEar)
         return {};
     const double fs = 48000.0;
-    const auto r = xtc::design (readParams (fs, &ears));
+    auto prm = readParams (fs, &ears);
+    prm.sideToneMatch = 0.0;       // the probe (1.5-4 kHz) listens for what the plain XTC filter fails to cancel
+    prm.sideNaturalHz = 0.0;
+    const auto r = xtc::design (prm);
     const auto* hL = &r.hd;
     const auto* hR = r.hdR.empty() ? &r.hd : &r.hdR;
     for (const auto& pose : r.poseBank)
@@ -1125,7 +1256,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     limiter.prepareWithSamples (sampleRate, limLookahead);
     spatialSeparator.prepare (sampleRate);
     dynamicConvolver.prepare (sampleRate);
-    wavefrontTracker.prepare (sampleRate, wfBaseDelay);
+    borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
+    wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     diffWeights.assign ((size_t) maxBlock, 0.0f);
@@ -1135,17 +1267,18 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     centreDelay.prepare (mono);
     centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
-    centreDelay.setDelay ((float) xtcDelay);
+    centreDelay.setDelay ((float) (xtcDelay - borrowedLookahead));
     centreDelay.reset();
 
     sideRefDelay.prepare (mono);
     sideRefDelay.setMaximumDelayInSamples (xtcDelay + 1);
-    sideRefDelay.setDelay ((float) xtcDelay);
+    sideRefDelay.setDelay ((float) (xtcDelay - borrowedLookahead));
     sideRefDelay.reset();
     scratch.setSize (2, maxBlock);
     sideBuf.setSize (2, maxBlock);
 
-    const int latency = xtcDelay + wavefrontTracker.getBaseLatency() + limiter.getLatency();
+    const int latency = xtcDelay + wfBaseDelay + limiter.getLatency();
+    jassert (latency == xtcDelay - borrowedLookahead + wavefrontTracker.getBaseLatency() + limiter.getLatency());
     reportedLatencySamples = latency;
     setLatencySamples (latency);
 
@@ -1153,8 +1286,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     bypassDelay.setMaximumDelayInSamples (xtcDelay + 1);
     bypassDelay.setDelay ((float) xtcDelay);
     bypassDelay.reset();
-    dryLimiter.prepareWithSamples (sampleRate, wavefrontTracker.getBaseLatency() + limiter.getLatency());
-    jassert (dryLimiter.getLatency() == wavefrontTracker.getBaseLatency() + limiter.getLatency());
+    dryLimiter.prepareWithSamples (sampleRate, wfBaseDelay + limiter.getLatency());
+    jassert (dryLimiter.getLatency() == wfBaseDelay + limiter.getLatency());
     dryBuf.setSize (2, maxBlock);
 
     outGain.reset (sampleRate, 0.05);

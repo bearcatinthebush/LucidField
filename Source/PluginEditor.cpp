@@ -363,13 +363,14 @@ EngineMonitorCard::EngineMonitorCard (ClearXtcProcessor& processor)
     mirrorButton.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
     addChildComponent (mirrorButton);
 
-    recenterBigButton.setButtonText (K ("지금 자세로 영점"));
-    recenterBigButton.onClick = [this] { proc.triggerHeadTrackRecenter(); };
+    // While the zero lies away from the measured seat the two buttons offer the two ways out (updateSeatButtons)
+    recenterBigButton.onClick = [this] { if (seat.off && zeroCountdown() == 0) proc.restoreSeatZero(); else startZeroCountdown(); };
     addChildComponent (recenterBigButton);
 
-    aimButton.setButtonText (K ("귀로 영점 맞추기"));
     aimButton.onClick = [this]
     {
+        if (seat.off || (zeroIsSeat && zeroCountdown() > 0)) { startZeroCountdown (true); return; }
+        zeroAtMs = 0.0;
         const auto device = beforeAim ? beforeAim() : juce::String();
         aimPanel.setVisible (true);
         updateChildVisibility();
@@ -397,8 +398,7 @@ void EngineMonitorCard::applyTheme()
         ui::tinted (mirrorButton, ui::accentSoft(), ui::accent());
     else
         ui::plain (mirrorButton);
-    ui::plain (recenterBigButton);
-    ui::primary (aimButton);
+    updateSeatButtons();
     aimPanel.applyTheme();
 
     cameraCombo.setColour (juce::ComboBox::backgroundColourId, ui::isDark() ? ui::cardTint() : ui::card());
@@ -433,6 +433,31 @@ void EngineMonitorCard::stopAim()
     aimPanel.stop();
     aimPanel.setVisible (false);
     updateChildVisibility();
+}
+
+void EngineMonitorCard::updateSeatButtons()
+{
+    recenterBigButton.setButtonText (seat.off ? K ("잰 자리로 되돌리기") : K ("지금 자세로 영점"));
+    aimButton.setButtonText         (seat.off ? K ("여기가 잰 자리")     : K ("귀로 영점 맞추기"));
+    const int left = zeroCountdown();
+    if (left > 0)
+        (zeroIsSeat ? aimButton : recenterBigButton).setButtonText (K ("정면을 봐 주세요 ") + juce::String (left));
+    if (left > 0 ? ! zeroIsSeat : seat.off) { ui::primary (recenterBigButton); ui::plain (aimButton); }
+    else                                    { ui::plain (recenterBigButton);   ui::primary (aimButton); }
+}
+
+int EngineMonitorCard::zeroCountdown() const noexcept
+{
+    return zeroAtMs <= 0.0 ? 0 : juce::jmax (1, (int) std::ceil ((zeroAtMs - juce::Time::getMillisecondCounterHiRes()) / 1000.0));
+}
+
+void EngineMonitorCard::startZeroCountdown (bool thisIsTheMeasuredSeat)
+{
+    zeroAtMs   = zeroAtMs > 0.0 ? 0.0 : juce::Time::getMillisecondCounterHiRes() + 3000.0;
+    zeroIsSeat = thisIsTheMeasuredSeat;
+    zeroShown  = zeroCountdown();
+    updateSeatButtons();
+    repaint();
 }
 
 void EngineMonitorCard::updateChildVisibility()
@@ -567,6 +592,30 @@ void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool exte
 
     const bool htOn = (ctrl.enabled != 0) || ((t.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
     recenterBigButton.setEnabled (htOn);
+    if (! htOn)
+        zeroAtMs = 0.0;
+    if (zeroAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() >= zeroAtMs)
+    {
+        zeroAtMs = 0.0;
+        proc.triggerHeadTrackRecenter (zeroIsSeat);
+    }
+
+    auto seatNow = proc.getSeatZeroState();
+    seatNow.off = seatNow.off && htOn;
+    const bool seatChanged = seatNow.off != seat.off;
+    seat = seatNow;
+    const float targetUp = trackerFresh && seat.hasZero
+                             ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW,
+                                                         ctrl.cameraDistCm, ctrl.acousticScaleFactor)
+                             : 0.0f;
+    smoothUpCm += 0.45f * (targetUp - smoothUpCm);
+    if (trackerFresh)
+        lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
+    if (seatChanged || zeroCountdown() != zeroShown)
+    {
+        zeroShown = zeroCountdown();
+        updateSeatButtons();
+    }
 
     if (tab == 1 && showCameraFeed && ctrl.enabled != 0)
     {
@@ -817,6 +866,16 @@ void EngineMonitorCard::drawMonitorTab (juce::Graphics& g, juce::Rectangle<float
                       juce::Justification::topLeft, 2, 0.92f);
 }
 
+// "영점이 오른쪽 5 · 앞 6 cm 벗어남": where the zero lies, seen from the measured seat
+static juce::String seatOffText (const ClearXtcProcessor::SeatZeroState& s)
+{
+    const int x = (int) std::lround (std::abs (s.xCm)), z = (int) std::lround (std::abs (s.zCm));
+    juce::StringArray parts;
+    if (x > 0) parts.add ((s.xCm > 0.0f ? K ("오른쪽 ") : K ("왼쪽 ")) + juce::String (x));
+    if (z > 0) parts.add ((s.zCm > 0.0f ? K ("앞 ") : K ("뒤 ")) + juce::String (z));
+    return K ("영점이 ") + parts.joinIntoString (K (" · ")) + K (" cm 벗어남");
+}
+
 void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<float>)
 {
     const auto st = stageArea.toFloat();
@@ -911,7 +970,10 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
         const juce::String radarTitle = tel.poseBins > 1
             ? (K ("스윗스팟 레이더 · ") + juce::String ((int) tel.poseBins) + K ("구역 다점 보간"))
             : K ("스윗스팟 레이더 · 연속 파면 추적");
-        g.drawText (radarTitle, juce::Rectangle<float> (st.getX() + 12.0f, st.getY() + 8.0f, st.getWidth() - 102.0f, 20.0f),
+        if (seat.off && htOn)
+            g.setColour (ui::warn());
+        g.drawText (seat.off && htOn ? seatOffText (seat) : radarTitle,
+                    juce::Rectangle<float> (st.getX() + 12.0f, st.getY() + 8.0f, st.getWidth() - 102.0f, 20.0f),
                     juce::Justification::centredLeft, true);
 
         const auto radar = st.withTrimmedTop (32.0f).withTrimmedBottom (24.0f).reduced (14.0f, 2.0f);
@@ -953,6 +1015,15 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
             g.fillEllipse (cx - 3.0f, cy - rad * 0.28f - 3.0f, 6.0f, 6.0f);
         }
 
+        // The measured seat, when the zero (centre of the radar) lies away from it
+        if (seat.off && htOn)
+        {
+            const float sx = cx - juce::jlimit (-1.15f, 1.15f, seat.xCm / 24.0f) * rad;
+            const float sy = cy + juce::jlimit (-0.95f, 0.95f, seat.zCm / 22.0f) * (rad * 0.68f);
+            g.setColour (ui::warn());
+            g.drawEllipse (sx - 8.0f, sy - 8.0f, 16.0f, 16.0f, 2.0f);
+        }
+
         // Live tracked listener head position & nose heading vector
         const float normX = juce::jlimit (-1.15f, 1.15f, smoothXCm / 24.0f);
         const float normZ = juce::jlimit (-0.95f, 0.95f, smoothZCm / 22.0f);
@@ -978,17 +1049,25 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
     {
         poseLine = K ("정면 고정 · 켜면 로그인 시 자동 실행 (끄면 해제)");
     }
+    else if (zeroCountdown() > 0)
+    {
+        poseLine = K ("음악을 듣는 자세로 정면을 봐 주세요 · ") + juce::String (zeroCountdown()) + K ("초 뒤에 영점을 잡습니다");
+        poseCol = ui::accent();
+    }
     else if (trackerLocked)
     {
-        poseLine = K ("가로 ") + fmtSignedVal (smoothXCm, 1, " cm")
-                 + K (" · 앞뒤 ") + fmtSignedVal (smoothZCm, 1, " cm")
+        poseLine = K ("가로 ") + fmtSignedVal (smoothXCm, 1, "")
+                 + K (" · 앞뒤 ") + fmtSignedVal (smoothZCm, 1, "")
+                 + (seat.hasZero ? K (" · 위아래 ") + fmtSignedVal (smoothUpCm, 1, " cm") : juce::String (" cm"))
                  + K (" · 회전 ") + fmtSignedVal (smoothYawDeg, 0, "°")
                  + K (" · 보정 ") + fmtSignedVal (tel.trackDelayUs, 0, " μs");
         poseCol = ui::teal();
     }
     else if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
     {
-        poseLine = K ("카메라 연결됨 · 정면에 얼굴이 보이도록 앉아 주세요");
+        poseLine = lastFaceCut < 0 ? K ("얼굴이 화면 위로 벗어났어요 · 웹캠을 조금 위로 향하게 해 주세요")
+                 : lastFaceCut > 0 ? K ("얼굴이 화면 아래로 벗어났어요 · 웹캠을 조금 아래로 향하게 해 주세요")
+                                   : K ("카메라 연결됨 · 정면에 얼굴이 보이도록 앉아 주세요");
         poseCol = ui::warn();
     }
     else if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
@@ -1272,7 +1351,12 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
         repaint();
     };
     trackZeroButton.setButtonText (K ("영점"));
-    trackZeroButton.onClick = [this] { proc.triggerHeadTrackRecenter(); };
+    trackZeroButton.onClick = [this]
+    {
+        if (monitorCard.isZeroOffSeat() && monitorCard.zeroCountdown() == 0) proc.restoreSeatZero();
+        else monitorCard.startZeroCountdown();
+        updateHeadTrackButtons();
+    };
     addAndMakeVisible (trackToggleButton);
     addAndMakeVisible (trackZeroButton);
     monitorCard.beforeAim = [this]
@@ -1519,7 +1603,15 @@ void ClearXtcEditor::updateHeadTrackButtons()
         ui::plain (trackToggleButton);
     }
     trackZeroButton.setEnabled (htEnabledUi);
-    ui::plain (trackZeroButton);
+    // Pressed away from the measured seat, the same button puts the zero back
+    const int left = monitorCard.zeroCountdown();
+    trackZeroButton.setButtonText (left > 0 ? K ("정면 ") + juce::String (left) : monitorCard.isZeroOffSeat() ? K ("되돌림") : K ("영점"));
+    if (left > 0)
+        ui::primary (trackZeroButton);
+    else if (monitorCard.isZeroOffSeat())
+        ui::tinted (trackZeroButton, ui::warnSoft(), ui::warn());
+    else
+        ui::plain (trackZeroButton);
 }
 
 void ClearXtcEditor::timerCallback()
@@ -1614,7 +1706,13 @@ void ClearXtcEditor::timerCallback()
         updateHeadTrackButtons();
     }
 
+    const bool zeroWasOff = monitorCard.isZeroOffSeat();
     monitorCard.update (tel, fromExternalEngine, compareOffState, htCtrl, htPose);
+    if (monitorCard.isZeroOffSeat() != zeroWasOff || monitorCard.zeroCountdown() != zeroShown)
+    {
+        zeroShown = monitorCard.zeroCountdown();
+        updateHeadTrackButtons();
+    }
 
     const int positions = proc.getMyEarsPositions();
     const int sittings  = proc.getMyEarsSittings();

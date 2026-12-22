@@ -166,6 +166,21 @@ public:
 };
 
 //------------------------------------------------------------------------------
+// How much of the tracked head rotation the filters follow (deg): nothing up to 2, then at most 3.
+// Computed on the user's own ear recordings (280-1000 Hz, sound on one side only, 60 ms): following a real 10-13 deg turn
+// all the way is worth +2.0 dB on the same night and +0.4 dB on another day, but taking a head that faces front for one
+// turned by 9-16 deg costs 6-8 dB and 2-3.4 dB. With 3 deg more than half of the gain stays (the part of a turned filter
+// that belongs to the angle comes in with the first third of the mix, the rest is the room at that one spot), and a
+// wrong reading costs a quarter. The camera did read 6 deg or more for 75 % of 20 minutes of sitting at the screen.
+inline constexpr float kYawDeadDeg = 2.0f;
+inline constexpr float kYawUsedDeg = 3.0f;
+inline float usableYawDeg (float yawDeg) noexcept
+{
+    const float a = std::clamp (std::abs (yawDeg) - kYawDeadDeg, 0.0f, kYawUsedDeg);
+    return yawDeg < 0.0f ? -a : a;
+}
+
+//------------------------------------------------------------------------------
 // Computes smooth affine weights w[0..numPoses-1] (sum w_m == 1) from (xCm, zCm, yawDeg).
 // For single-axis or light multi-axis poses (offSum <= 1): exact convex interpolation (w_m >= 0).
 // For compound multi-axis poses (offSum > 1, e.g. lateral shift + head yaw + lean): first-order affine
@@ -510,7 +525,7 @@ public:
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
-        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, yawDeg, w, trackedHiBand, b.cornerGamma);
+        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
         for (int m = 0; m < kMaxPoseBins; ++m)
             targetWeights[(size_t) m] = w[m];
     }
@@ -897,10 +912,34 @@ public:
         (void) sincTable();
     }
 
-    void prepare (double sampleRate, int baseLookaheadSamples = kSincHalfTaps) noexcept
+    // Natural top (2026-12-23): align the loudspeakers only below about 1.1 kHz.
+    // Delaying the whole near loudspeaker also delays the centre sound. Sitting beside the zero, the two arrivals then
+    // cancel at the same 1.3-2 kHz in both ears, while with XTC off the dips fall on different frequencies in each ear:
+    // voices and guitars in the middle lost 1.3-3.2 dB at 0.9-2.2 kHz the moment XTC was switched on (up to 5 dB in one
+    // third of an octave; the user's own ears, 5-15 cm to the side). Hearing places a sound by its time difference below
+    // about 1.5 kHz and the filters cancel only below 1.25 kHz, so above that nothing is delayed: every loudspeaker
+    // plays exactly what it plays with XTC off, wherever the head is and whatever the camera thinks. The delay is taken
+    // back by phase alone (mixing a delayed and an undelayed copy would cut a hole at the crossover), which needs
+    // lowAlignLookahead() samples of look-ahead on top of the sinc's.
+    static constexpr double kLowAlignHz      = 1100.0;   // half of the delay is gone here ...
+    static constexpr double kLowAlignSigmaHz = 180.0;    // ... along a bell-shaped slope this wide: 55-70 dB clean from 1.7 kHz
+    static constexpr double kLowAlignMaxUs   = 625.0;    // 24 cm to the side; farther out it stays there
+    static constexpr int    kLowAlignSteps   = 30;
+
+    static int lowAlignLookahead (double sampleRate) noexcept
+    {
+        int scale = 1;
+        while (sampleRate > 48000.0 * scale * 1.5) scale *= 2;
+        return 128 * scale;
+    }
+
+    void prepare (double sampleRate, int baseLookaheadSamples = kSincHalfTaps, bool alignLowOnly = false)
     {
         sr = std::max (8000.0, sampleRate);
-        baseDelaySamples = std::clamp (baseLookaheadSamples, 0, 64);
+        lowOnly = alignLowOnly;
+        baseDelaySamples = std::clamp (baseLookaheadSamples, 0, lowOnly ? 4096 : 64);
+        if (lowOnly)
+            buildLowAlign();
         // 22 ms smooth per-sample delay glide + Doppler-free slew cap
         alpha = 1.0f - std::exp (-1.0f / (0.022f * (float) sr));
         maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
@@ -914,6 +953,9 @@ public:
     {
         std::fill (ringL.begin(), ringL.end(), 0.0f);
         std::fill (ringR.begin(), ringR.end(), 0.0f);
+        std::fill (lowL.begin(), lowL.end(), 0.0f);
+        std::fill (lowR.begin(), lowR.end(), 0.0f);
+        lowPos     = 0;
         writePos   = 0;
         curDiffSmp = 0.0f;
         tgtDiffSmp = 0.0f;
@@ -943,6 +985,13 @@ public:
         // Positive diffSec => Left speaker is farther (listener moved RIGHT) => delay closer Right speaker!
         const double diffSec = (dL - dR) / cCmPerS;
         tgtDiffSmp = std::clamp ((float) (diffSec * sr), -maxDelaySamples, maxDelaySamples);
+        if (lowOnly)
+        {
+            const float most = (float) (kLowAlignMaxUs * 1.0e-6 * sr);
+            tgtDiffSmp = std::clamp (tgtDiffSmp, -most, most);
+            tgtGainL = tgtGainR = 1.0f;   // 0.4 dB at 10 cm: not worth a tilt between lows and highs
+            return;
+        }
 
         const double dMean = 0.5 * (dL + dR);
         float gL = std::clamp ((float) (dL / std::max (20.0, dMean)), 0.84f, 1.19f);
@@ -1010,6 +1059,11 @@ public:
 
     void processInPlace (float* L, float* R, int n) noexcept
     {
+        if (lowOnly)
+        {
+            processLowOnly (L, R, n);
+            return;
+        }
         float* rL = ringL.data();
         float* rR = ringR.data();
         const int bDel = baseDelaySamples;
@@ -1050,7 +1104,98 @@ public:
     }
 
 private:
+    // lowTable[i]: what turns "delay by base" into "delay by base, and the lows by i steps more" (time reversed)
+    void buildLowAlign()
+    {
+        constexpr double pi = 3.14159265358979323846;
+        const int scale = lowAlignLookahead (sr) / 128, nfft = 8192 * scale, base = baseDelaySamples;
+        lowTaps = 2 * base;
+        lowStepSmp = kLowAlignMaxUs * 1.0e-6 * sr / (double) kLowAlignSteps;
+        std::vector<double> g ((size_t) (kLowAlignSteps + 1) * (size_t) lowTaps, 0.0);
+        const int top = (int) ((kLowAlignHz + 6.0 * kLowAlignSigmaHz) / sr * nfft);
+        for (int k = 1; k <= top; ++k)
+        {
+            const double f = (double) k * sr / (double) nfft, w = 2.0 * pi * (double) k / (double) nfft;
+            const double released = 0.5 * (1.0 + std::erf ((f - kLowAlignHz) / (kLowAlignSigmaHz * std::sqrt (2.0))));
+            const double turnRe = std::cos (w), turnIm = std::sin (w);
+            for (int i = 1; i <= kLowAlignSteps; ++i)
+            {
+                const double ph = -w * lowStepSmp * (double) i * (1.0 - released);
+                double re = (std::cos (ph) - 1.0) * 2.0 / nfft, im = std::sin (ph) * 2.0 / nfft;
+                const double sRe = std::cos (-w * base), sIm = std::sin (-w * base), r0 = re * sRe - im * sIm;
+                im = re * sIm + im * sRe;
+                re = r0;
+                double* row = g.data() + (size_t) i * (size_t) lowTaps;
+                for (int m = 0; m < lowTaps; ++m)
+                {
+                    row[lowTaps - 1 - m] += re;
+                    const double r1 = re * turnRe - im * turnIm;
+                    im = re * turnIm + im * turnRe;
+                    re = r1;
+                }
+            }
+        }
+        const int fade = 32 * scale;
+        lowTable.assign (g.size(), 0.0f);
+        for (int i = 1; i <= kLowAlignSteps; ++i)
+            for (int m = 0; m < lowTaps; ++m)
+            {
+                const int edge = std::min (m, lowTaps - 1 - m);
+                const double win = edge < fade ? 0.5 - 0.5 * std::cos (pi * ((double) edge + 0.5) / (double) fade) : 1.0;
+                const size_t at = (size_t) i * (size_t) lowTaps + (size_t) m;
+                lowTable[at] = (float) (g[at] * win);
+            }
+        lowL.assign ((size_t) (2 * lowTaps), 0.0f);
+        lowR.assign ((size_t) (2 * lowTaps), 0.0f);
+        lowPos = 0;
+    }
+
+    void processLowOnly (float* L, float* R, int n) noexcept
+    {
+        const float toSteps = (float) (1.0 / lowStepSmp);
+        for (int i = 0; i < n; ++i)
+        {
+            lowPos = lowPos + 1 >= lowTaps ? 0 : lowPos + 1;   // every sample is kept twice, so the last lowTaps are always in one piece
+            lowL[(size_t) lowPos] = lowL[(size_t) (lowPos + lowTaps)] = L[i];
+            lowR[(size_t) lowPos] = lowR[(size_t) (lowPos + lowTaps)] = R[i];
+
+            if (tgtDiffSmp == 0.0f && std::abs (curDiffSmp) <= 1.0e-6f)
+                curDiffSmp = 0.0f;
+            else
+                curDiffSmp += std::clamp (alpha * (tgtDiffSmp - curDiffSmp), -maxDeltaPerSample, maxDeltaPerSample);
+
+            const float* oldL = lowL.data() + lowPos + 1;      // oldest of the last lowTaps samples
+            const float* oldR = lowR.data() + lowPos + 1;
+            L[i] = oldL[lowTaps - 1 - baseDelaySamples];
+            R[i] = oldR[lowTaps - 1 - baseDelaySamples];
+            if (curDiffSmp == 0.0f)
+                continue;
+
+            const bool right = curDiffSmp > 0.0f;              // the right loudspeaker is the near one
+            const float* x = right ? oldR : oldL;
+            const float at = std::min (std::abs (curDiffSmp) * toSteps, (float) kLowAlignSteps);
+            const int   lo = std::min ((int) at, kLowAlignSteps - 1);
+            const float fr = at - (float) lo;
+            const float* g0 = lowTable.data() + (size_t) lo * (size_t) lowTaps;
+            const float* g1 = g0 + lowTaps;
+            float a[8] = {}, b[8] = {};
+            for (int m = 0; m + 8 <= lowTaps; m += 8)
+                for (int q = 0; q < 8; ++q)
+                {
+                    a[q] += g0[m + q] * x[m + q];
+                    b[q] += g1[m + q] * x[m + q];
+                }
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int q = 0; q < 8; ++q) { s0 += a[q]; s1 += b[q]; }
+            (right ? R[i] : L[i]) += s0 + fr * (s1 - s0);
+        }
+    }
+
     double sr = 48000.0;
+    bool   lowOnly = false;
+    int    lowTaps = 0, lowPos = 0;
+    double lowStepSmp = 1.0;
+    std::vector<float> lowTable, lowL, lowR;
     int    baseDelaySamples  = kSincHalfTaps;
     float  alpha = 0.001f;
     float  maxDeltaPerSample = 0.0014f;

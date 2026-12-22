@@ -169,6 +169,26 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -35.0f, 35.0f);
 }
 
+// Height of the head against the zero, + = higher (cm). Only shown in the panel: no filter depends on it, but the part
+// of the separation that comes from the room wears off with height as it does sideways, so it belongs to "the same seat".
+inline float computeHeightCm (float rawCy, float rawFaceW, float zeroCy, float zeroFaceW, float cameraDistCm,
+                              float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
+{
+    const float zCur = std::clamp (std::clamp (cameraDistCm, 30.0f, 280.0f)
+                                     * (std::max (0.04f, zeroFaceW) / std::max (0.03f, rawFaceW)), 25.0f, 320.0f);
+    return std::clamp ((zeroCy - rawCy) * kDefaultTanHalfHfov2 * frameAspect * zCur * std::clamp (acousticScale, 0.35f, 2.8f),
+                       -40.0f, 40.0f);
+}
+
+// Which edge of the camera picture touches the face box (x, y, w, h in 0..1): -1 = the upper, +1 = the lower, 0 = neither.
+// A face cut off there is lost as soon as the listener comes closer; the cure is to tilt the camera, not to sit differently.
+inline int faceCutAt (const float (&box)[4]) noexcept
+{
+    if (box[2] < 0.02f || box[3] < 0.02f)
+        return 0;
+    return box[1] < 0.015f ? -1 : (box[1] + box[3] > 0.985f ? 1 : 0);
+}
+
 #ifdef _WIN32
 inline std::wstring toWide (const std::string& utf8)
 {
@@ -743,6 +763,87 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
     std::filesystem::rename (tmp, target, ec);
     return ! ec;
    #endif
+}
+
+//==============================================================================
+// Webcam pose of the seat where the ears were measured. The zero means only "the head is at the measured seat", so
+// pressing it anywhere else leaves the front filter in use with no arrival correction: 5-8 cm to the side is enough to
+// lose the separation above 1 kHz. This file remembers the seat, so the panel can say so and put the zero back.
+struct SeatZero
+{
+    bool        valid   = false;
+    std::string earsId;                 // ear file it belongs to
+    std::string camera;                 // camera it was seen with
+    float       cx      = 0.5f;
+    float       cy      = 0.5f;
+    float       faceW   = 0.18f;
+    int64_t     savedMs = 0;
+};
+
+inline std::string seatZeroFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-seat-zero.txt").u8string();
+}
+
+inline std::string seatTemplateFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
+{
+    return (std::filesystem::u8path (folder) / "LucidField-seat-reftpl.bin").u8string();
+}
+
+inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defaultSignalFolderUtf8())
+{
+    std::error_code ec;
+    const auto target = std::filesystem::u8path (seatZeroFilePathUtf8 (folder));
+    std::filesystem::create_directories (target.parent_path(), ec);
+    const auto tmp = std::filesystem::u8path (seatZeroFilePathUtf8 (folder) + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        o << "ears=" << seat.earsId << "\ncamera=" << seat.camera << "\ncx=" << seat.cx << "\ncy=" << seat.cy
+          << "\nface_w=" << seat.faceW << "\nsaved_ms=" << seat.savedMs << "\n";
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    return ! ec;
+   #endif
+}
+
+inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf8())
+{
+    SeatZero s;
+    std::ifstream in (std::filesystem::u8path (seatZeroFilePathUtf8 (folder)));
+    std::string line;
+    bool haveCx = false, haveW = false;
+    while (in && std::getline (in, line))
+    {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find ('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr (0, eq), v = line.substr (eq + 1);
+        if      (k == "ears")     s.earsId  = v;
+        else if (k == "camera")   s.camera  = v;
+        else if (k == "cx")     { s.cx      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f); haveCx = true; }
+        else if (k == "cy")       s.cy      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
+        else if (k == "face_w") { s.faceW   = std::clamp ((float) std::atof (v.c_str()), 0.03f, 0.85f); haveW = true; }
+        else if (k == "saved_ms") s.savedMs = (int64_t) std::strtoll (v.c_str(), nullptr, 10);
+    }
+    s.valid = haveCx && haveW && ! s.earsId.empty();
+    return s;
+}
+
+// Where the present zero lies, seen from the measured seat: + = right, + = forward (cm)
+inline void zeroOffsetFromSeat (const SeatZero& seat, const PersistedConfig& zero, bool mirrorX, float cameraDistCm,
+                                float acousticScale, float& outXCm, float& outZCm) noexcept
+{
+    PersistedConfig ref;
+    ref.hasZero = true;
+    ref.zeroCx = seat.cx; ref.zeroCy = seat.cy; ref.zeroFaceW = seat.faceW;
+    float yaw = 0.0f;
+    computeMetricPose (zero.zeroCx, zero.zeroFaceW, 0.0f, ref, mirrorX, cameraDistCm, acousticScale, outXCm, outZCm, yaw);
 }
 
 class HeadTrackSharedMap

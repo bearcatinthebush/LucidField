@@ -486,6 +486,9 @@ struct OpticalPoseVision
     bool  trackingLocked = false;
     int   framesSinceDetect = 0;
     int   missedDetects = 0;
+    bool  silLocked = false;   // outer head edges found in the last frame
+    float silWidthAvg = 0.0f;  // slow average of the distance between them
+    float boxToHead   = 0.0f;  // learned offset of the detector box from the head edges (in face widths)
     float cxPx     = kWorkW * 0.5f;   // 3D head/ear silhouette center
     float featCxPx = kWorkW * 0.5f;   // interior eyes/nose feature centroid
     float cyPx     = kWorkH * 0.5f;
@@ -586,6 +589,7 @@ struct OpticalPoseVision
         {
             std::memcpy (refTpl, tmp, sizeof (refTpl));
             hasRefTpl = true;
+            featCxPx  = cxPx;   // this picture IS yaw 0, so the parallax cue restarts from 0 as well
         }
     }
 
@@ -703,6 +707,12 @@ struct OpticalPoseVision
             }
             tplValid = (sC > 0.35f);
         }
+
+        // featCxPx only ever integrates optical flow, so on its own it creeps to its +-32 deg rail and used to add up to
+        // 0.28 * 32 = 8.96 deg of false yaw. Leak it towards where the template match (against the zero picture, which
+        // cannot creep) puts the features: fast turns still come from the flow, the resting value from the template.
+        if (tplValid)
+            featCxPx += 0.10f * (cxPx - 0.42f * std::sin (yawFromTpl * (float) (kPi / 180.0)) * bwPx - featCxPx);
 
         // Bilateral self-symmetry + feature-to-silhouette parallax cue:
         const float duParallax = (featCxPx - cxPx) / std::max (16.0f, bwPx);
@@ -922,6 +932,15 @@ struct OpticalPoseVision
         float silCx = cxPx + medDx, silW = bwPx;
         bool silOk = false;
         refineSilhouetteCenter (cur, cxPx + 0.5f * medDx, silCx, silW, silOk);
+        // One edge jumping to something in the background moves the centre by half its jump (4 px = 12 deg of false yaw) and
+        // always shows as a sudden change of width, which a real head cannot do. Skip those frames, relearn slowly.
+        if (silOk)
+        {
+            const bool widthOk = silWidthAvg <= 0.0f || std::abs (silW - silWidthAvg) < 0.07f * bwPx;
+            silWidthAvg = silWidthAvg <= 0.0f ? silW : silWidthAvg + (widthOk ? 0.10f : 0.002f) * (silW - silWidthAvg);
+            silOk = widthOk;
+        }
+        silLocked = silOk;
         if (silOk)
         {
             cxPx = std::clamp (silCx, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
@@ -966,7 +985,12 @@ struct OpticalPoseVision
             const float dist = std::hypot (detCx - cxPx, detCy - cyPx);
             const float alphaPos = dist > 0.35f * bwPx ? 0.65f : 0.14f;
             const float oldCx = cxPx;
-            cxPx     += alphaPos * (detCx - cxPx);
+            // While the head edges are found they are the absolute reference: learn where the pixel-rounded box sits next to
+            // them, and use the box (corrected by that) only while the edges are lost.
+            if (silLocked && dist <= 0.35f * bwPx)
+                boxToHead += 0.05f * ((cxPx - detCx) / std::max (16.0f, bwPx) - boxToHead);
+            else
+                cxPx += alphaPos * (detCx + boxToHead * bwPx - cxPx);
             featCxPx = std::clamp (featCxPx + (cxPx - oldCx), cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
             cyPx     += alphaPos * (detCy - cyPx);
             bwPx     += 0.12f * (bw - bwPx);
@@ -1179,7 +1203,10 @@ int runTrackerDaemon()
     const std::string refTplPath     = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
     const std::string pendingTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
     if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath))
+    {
         vision.hasRefTpl = true;
+        pcfg.zeroYawDeg  = 0.0f;   // the zero picture defines yaw 0; older builds stored their drifted +-9 deg here
+    }
     OneEuroFilter filtX { 1.0f, 0.20f, 1.5f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 1.1f, 0.22f, 1.5f };
 
     std::vector<CameraInfo> camList;
@@ -1400,6 +1427,7 @@ int runTrackerDaemon()
             {
                 std::memcpy (vision.refTpl, promoted, sizeof (promoted));
                 vision.hasRefTpl = true;
+                pcfg.zeroYawDeg  = 0.0f;   // same: this picture is yaw 0
                 xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
             }
             else if (vision.hasRefTpl)

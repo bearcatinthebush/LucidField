@@ -105,6 +105,8 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     p.minGainDb      = -6.0;
     p.bassEnvelopeDb = 12.0;
     p.finePerEar     = true;
+    p.sideToneMatch  = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
+    p.sideNaturalHz  = kSideNaturalHz;
     outRes = design (p);
     if (outSet != nullptr)
         *outSet = std::move (ms);

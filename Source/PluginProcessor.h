@@ -70,7 +70,16 @@ public:
     // 120 Hz Optical Head-Tracking control & telemetry (cross-session via C:\ProgramData\ClearXTC)
     bool isHeadTrackingEnabled() const;
     void setHeadTrackingEnabled (bool enable);
-    void triggerHeadTrackRecenter();
+    // thisIsTheMeasuredSeat: the pose taken as zero is also remembered as the seat where the ears were measured.
+    // The first zero after a new ear file is always remembered (the panel asks for it right after the measurement).
+    void triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat = false);
+    struct SeatZeroState
+    {
+        bool known = false, off = false; float xCm = 0.0f, zCm = 0.0f;
+        bool hasZero = false; float zeroCy = 0.5f, zeroFaceW = 0.18f;      // the present zero, for the height readout
+    };
+    SeatZeroState getSeatZeroState();                 // present zero against the measured seat; the panel polls this
+    bool restoreSeatZero();                           // puts the zero back to the measured seat, wherever the head is now
     void setHeadTrackMirrorX (bool mirror);
     void setHeadTrackCameraDistCm (float distCm);
     void setHeadTrackAcousticScale (float scale);
@@ -174,6 +183,13 @@ private:
     xtc::ht::HeadTrackSharedMap headTrackAudioShm;
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
     bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
+    std::string earsFileId();                         // content id of the active ear file (cached by its time and size)
+    void rememberSeatZero (const xtc::ht::PersistedConfig& zero, const std::string& folder);
+    std::string seatEarsId;
+    int64_t seatEarsStamp = 0, seatCheckedMs = 0;
+    uint32_t seatPendingToken = 0;                    // recenter token whose zero becomes the measured seat
+    bool restoringSeat = false;
+    SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
@@ -186,6 +202,7 @@ private:
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
+    int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 1 << 16 };

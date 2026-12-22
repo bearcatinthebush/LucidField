@@ -694,10 +694,38 @@ struct Params
     // When true on fine own-ear mode, synthesize an extra kPoseCenterTracked (kind=6, 6-9 kHz extended band)
     // activated ONLY while 120 Hz optical head tracking is locked; keeps 0.000 dB centre pure delay & static LF03 bit-identical.
     bool enableTrackedHiBand = false;
+    // "Fine" mode: share (0..1) of the side sound's (L-R) lost level above about 1 kHz that is given back, so
+    // that at the two ears it is as loud as with XTC off (see kSideToneMatch). Magnitude only: the phase of the
+    // side filters, the centre and everything below 800 Hz stay as they are.
+    double sideToneMatch = 0.0;
+    // "Fine" mode: above this frequency the side sound passes as with XTC off (see kSideNaturalHz). 0 = nowhere.
+    double sideNaturalHz = 0.0;
     const MeasuredSet* measured = nullptr;
 };
 
 constexpr int kMeasuredOriginalIndex = 9;
+
+// Side tone (2026-12-23, the user: distorted electric guitars sound blunt with XTC on). XTC makes the side
+// sound equal to the centre at the ears, and the centre dips at 1-2 kHz, where the two loudspeakers cancel:
+// guitars panned hard left and right lost 1.3-2.5 dB at 0.9-2.2 kHz. Above 1 kHz panning is carried by the
+// phase, so the magnitude can go back to what it is with XTC off. 0.75 of the way: all of it overshot by
+// 1.9 dB on other days (five sittings, computed), 0.75 by 1.2 dB, and one-sided sounds keep more separation.
+constexpr double kSideToneMatch = 0.75;
+constexpr double kSideToneHz[4] = { 800.0, 1200.0, 8000.0, 11000.0 };   // in between the first two, out between the last two
+constexpr double kSideToneMaxDb = 6.0;
+
+// Natural top (2026-12-23, same complaint). Above about 1.25 kHz the long side filters cancel only right after
+// measuring and in exactly that seat. On other days, 6 cm away or with a wrong zero they separated no better than
+// XTC off, and what they added late filled the gaps between the pulses of a palm-muted distorted guitar: one
+// guitar on one side lost 10-26 % of its pulsing at 0.8-5 kHz, two guitars about half that (computed on the
+// user's ears; natural top: 0-4 %), and the 1-2 kHz dip came on top. So above it the side sound is left alone (crossover 1.0-1.56 kHz; the tone match evens out the crossover).
+constexpr double kSideNaturalHz = 1250.0;
+
+inline double octaveRamp (double f, double lo, double hi)        // smooth 0 -> 1 from lo to hi, in octaves
+{
+    const double x = std::clamp (std::log (std::max (f, 1.0) / lo) / std::log (hi / lo), 0.0, 1.0);
+    return x * x * (3.0 - 2.0 * x);
+}
 
 // "My ears" (an in-ear measurement at several head positions): weighted least squares over the
 // positions, not minimax. Minimax let the deliberately moved positions (head turned 5 degrees) set
@@ -2198,6 +2226,110 @@ inline Result design (const Params& p)
     if (perEar) res.hdR = firFrom (HrawR);
     res.latency = D;
 
+    // Natural top (see kSideNaturalHz)
+    const bool naturalTop = fine && p.sideNaturalHz > 0.0;
+    auto crossToNatural = [&] (std::vector<cd>& H)
+    {
+        for (int k = 0; k < Hn && k < (int) H.size(); ++k)
+        {
+            const double w = octaveRamp (double (k) * fs / double (N), p.sideNaturalHz / 1.25, p.sideNaturalHz * 1.25);
+            H[(size_t) k] = (1.0 - w) * H[(size_t) k] + w;
+        }
+    };
+    if (naturalTop)
+    {
+        crossToNatural (Hraw);
+        res.hd = firFrom (Hraw);
+        if (perEar) { crossToNatural (HrawR); res.hdR = firFrom (HrawR); }
+    }
+
+    // Side tone (see kSideToneMatch): a gain on the side filters HL, HR (of which hL, hR are the FIRs) that brings the
+    // side sound at the two ears toward its XTC-off level. energy (XL, XR, on, off, binHz): the side sound's energy
+    // per bin with the filters and without, summed over the ears of the measured position(s) the filters are for.
+    auto matchSideTone = [&] (std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR, auto&& energy)
+    {
+        auto spectrumOf = [&] (const std::vector<float>& h)
+        {
+            std::vector<cd> X ((size_t) N, 0.0);
+            for (int i = 0; i < L; ++i) X[(size_t) ((i - D + N) % N)] = h[(size_t) i];
+            fft (X, false);
+            X.resize ((size_t) Hn);
+            return X;
+        };
+        std::vector<double> on, off;
+        double binHz = 0.0;
+        energy (spectrumOf (hL), spectrumOf (hR), on, off, binHz);
+        octaveMean (on, 1.0 / 3.0);
+        octaveMean (off, 1.0 / 3.0);
+        for (int k = 1; k < Hn; ++k)
+        {
+            const double f = double (k) * fs / double (N);
+            const double w = octaveRamp (f, kSideToneHz[0], kSideToneHz[1]) * (1.0 - octaveRamp (f, kSideToneHz[2], kSideToneHz[3]));
+            const size_t m = (size_t) std::lround (f / binHz);
+            if (w <= 0.0 || m >= on.size()) continue;
+            const double lostDb = 10.0 * std::log10 ((off[m] + 1e-30) / (on[m] + 1e-30));
+            const double g = std::pow (10.0, w * std::clamp (p.sideToneMatch * lostDb, 0.0, kSideToneMaxDb) / 20.0);
+            HL[(size_t) k] *= g;
+            HR[(size_t) k] *= g;
+        }
+        hL = firFrom (HL);
+        hR = firFrom (HR);
+    };
+    const bool sideTone = fine && p.sideToneMatch > 0.0;
+    if (sideTone && ! fit.spectra.empty())
+        matchSideTone (Hraw, HrawR, res.hd, res.hdR, [&] (const std::vector<cd>& XL, const std::vector<cd>& XR,
+                                                         std::vector<double>& on, std::vector<double>& off, double& binHz)
+        {
+            const size_t bins = fit.spectra[0][0].size();
+            binHz = measuredBinHz;
+            on.assign (bins, 0.0);
+            off.assign (bins, 0.0);
+            for (const auto& h : fit.spectra)
+                for (size_t ear = 0; ear < 2; ++ear)
+                    for (size_t k = 0; k < bins; ++k)
+                    {
+                        const double b = std::min (double (k) * measuredBinHz / fs * N, N / 2.0 - 1.0);
+                        const size_t b0 = (size_t) b;
+                        const double fb = b - double (b0);
+                        cd u, v, g;
+                        earRow (h, ear, k, u, v, g);
+                        on[k]  += std::norm (u * ((1.0 - fb) * XL[b0] + fb * XL[b0 + 1]) + v * ((1.0 - fb) * XR[b0] + fb * XR[b0 + 1]));
+                        off[k] += std::norm (u + v);
+                    }
+        });
+    // the same for a head-tracking pose filter, from the 6 ms responses of its own zone in the ear file
+    auto matchPoseTone = [&] (uint32_t kind, double xCm, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
+    {
+        static constexpr int zone[5] = { 2, 3, 4, 6, 7 };        // MyEars-<n> of kinds 1..5
+        const MeasuredSubject* s = nullptr;
+        for (const auto& q : p.measured->subjects)
+            if (kind >= 1u && kind <= 5u && q.position == zone[kind - 1u] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
+        if (s == nullptr) return;
+        double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
+        if (kind >= 4u)
+        {
+            const double a = p.halfAngleDeg * kPi / 180.0, sx = 200.0 * std::sin (a), sz = 200.0 * std::cos (a);
+            const double dL = std::hypot (sx + xCm, sz), dR = std::hypot (sx - xCm, sz);
+            lag  = (dL - dR) / 34300.0;
+            gain = std::clamp (dR / dL, 0.75, 1.33);
+        }
+        matchSideTone (HL, HR, hL, hR, [&] (const std::vector<cd>& XL, const std::vector<cd>& XR,
+                                            std::vector<double>& on, std::vector<double>& off, double& binHz)
+        {
+            binHz = fs / double (N);
+            on.assign ((size_t) Hn, 0.0);
+            off.assign ((size_t) Hn, 0.0);
+            for (int k = 0; k < Hn; ++k)
+            {
+                const double f = double (k) * binHz;
+                const cd r = std::polar (gain, -2.0 * kPi * f * lag);
+                const cd x = p.measured->ratio (s->xLogMag, s->xPhase, f) * r, y = p.measured->ratio (s->yLogMag, s->yPhase, f) / r;
+                on[(size_t) k]  = std::norm (XL[(size_t) k] - x * XR[(size_t) k]) + std::norm (y * XL[(size_t) k] - XR[(size_t) k]);
+                off[(size_t) k] = std::norm (1.0 - x) + std::norm (y - 1.0);
+            }
+        });
+    };
+
     // Multi-pose head-tracking filter bank (delay-normalized to peak at D so convex interpolation is 100% comb-free):
     //   1. Prefer full 150 ms precomputed XTPM pose spectra from 7-zone tracking measurements.
     //   2. Fall back seamlessly on legacy 5-position files by extracting turned-head (MyEars-2, MyEars-3) ear-shadow deltas.
@@ -2246,6 +2378,7 @@ inline Result design (const Params& p)
                     continue;
                 std::vector<cd> pHL, pHR;
                 resamplePoseSpec (cp.binHz, cp.hL, cp.hR, pHL, pHR);
+                if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
                 Result::OffCenterPoseFir pf;
                 pf.kind   = cp.kind;
                 pf.xCm    = cp.xCm;
@@ -2253,6 +2386,7 @@ inline Result design (const Params& p)
                 pf.yawDeg = cp.yawDeg;
                 pf.hd     = firFrom (pHL);
                 pf.hdR    = firFrom (pHR);
+                if (sideTone) matchPoseTone (cp.kind, cp.xCm, pHL, pHR, pf.hd, pf.hdR);
                 res.poseBank.push_back (std::move (pf));
             }
         }
@@ -2336,6 +2470,7 @@ inline Result design (const Params& p)
                         pHL[(size_t) k] = applyDelta (Hraw[(size_t) k],  tL, fL);
                         pHR[(size_t) k] = applyDelta (HrawR[(size_t) k], tR, fR);
                     }
+                    if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
                     Result::OffCenterPoseFir pf;
                     pf.kind   = kind;
                     pf.yawDeg = yawDeg;

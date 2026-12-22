@@ -52,6 +52,11 @@ public:
     bool isShowingCameraPreview() const noexcept { return tab == 1 && showCameraFeed; }
     void setShowCameraPreview (bool showCam);
     void stopAim();                                  // ends [귀로 영점 맞추기] if it is running
+    bool isZeroOffSeat() const noexcept { return seat.off; }   // the webcam zero was pressed away from the measured seat
+    // [영점] takes the pose 3 s after the click. At the click itself the listener looks at this window and reaches for the
+    // mouse: on 2026-12-23 that put the zero 4 cm beside the listening pose, with the head turned by more than 26 deg.
+    void startZeroCountdown (bool thisIsTheMeasuredSeat = false);   // clicked again while it runs: cancelled
+    int  zeroCountdown() const noexcept;                            // whole seconds left, 0 = not running
     EarAimPanel& getAimPanel() noexcept { return aimPanel; }
     std::function<juce::String()> beforeAim;         // makes room for the probe sound, returns the output device
     void applyTheme();
@@ -61,6 +66,7 @@ public:
 private:
     void syncCameraList (const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose);
     void updateChildVisibility();
+    void updateSeatButtons();
     void drawMonitorTab (juce::Graphics& g, juce::Rectangle<float> r);
     void drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<float> r);
 
@@ -82,10 +88,15 @@ private:
     xtc::bridge::EngineTelemetry tel {};
     xtc::ht::ControlBlock ctrl {};
     xtc::ht::PoseBlock pose {};
+    ClearXtcProcessor::SeatZeroState seat;    // webcam zero against the seat where the ears were measured
+    double zeroAtMs = 0.0;                    // when the zero will be taken (getMillisecondCounterHiRes), 0 = no countdown
+    bool zeroIsSeat = false;
+    int  zeroShown = 0;                       // the number on the button
     bool fromEngine = false;
     bool compareOffUi = false;
     float smoothMid = -96.0f, smoothSide = -96.0f, smoothDelta = -96.0f, smoothGr = 0.0f;
-    float smoothXCm = 0.0f, smoothZCm = 0.0f, smoothYawDeg = 0.0f;
+    float smoothXCm = 0.0f, smoothZCm = 0.0f, smoothYawDeg = 0.0f, smoothUpCm = 0.0f;
+    int   lastFaceCut = 0;                  // where the picture cut the face when it was last seen (xtc::ht::faceCutAt)
 
     uint64_t previewSeq = 0;
     uint8_t  previewLuma[xtc::ht::kPreviewBytes] = {};
@@ -175,6 +186,7 @@ private:
     bool engineFollowed = false;
     bool htEnabledUi = false;
     bool htLockedUi = false;
+    int  zeroShown = 0;                              // countdown shown on [영점]
     juce::int64 compareFlagWritten = 0, lastStatusRead = 0, compareSwitchedAt = 0;
 
     MeasurePanel measurePanel;

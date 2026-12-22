@@ -929,6 +929,75 @@ int main (int argc, char** argv)
         check (cacheDiff < 1e-4 && msCached < 150.0 && msCached * 4.0 < msUncached, "XTCF cache reproduces fitLong accurately and fast");
         check (xtLg < xtSh - 2.5 && xtLg < xtRob - 4.0, "long XTCL fit cancels late low-mid reflections on an unseen sitting");
 
+        // Side tone (kSideToneMatch): the side sound at the ears comes back toward its XTC-off level above 1 kHz,
+        // the envelope holds, and below 700 Hz nothing changes
+        {
+            Params pt = pf; pt.sideToneMatch = kSideToneMatch;
+            const auto resTone = design (pt);
+            const int N = 16384;
+            auto spec = [&] (const std::vector<float>& h)
+            {
+                std::vector<cd> X ((size_t) N, 0.0);
+                for (size_t i = 0; i < h.size(); ++i) X[(size_t) (((int) i - resTone.latency + N) % N)] = h[i];
+                fft (X, false);
+                return X;
+            };
+            const auto P = frontSpectraForDisplay (setLong.front, setLong.longFront, 48000.0);
+            auto energy = [&] (const Result* r)      // of the side sound at both ears, 1/3 octave; nullptr: XTC off
+            {
+                const auto L = r ? spec (r->hd) : std::vector<cd> ((size_t) N, 1.0), R = r ? spec (r->hdR) : L;
+                std::vector<double> e (P[0][0].size(), 0.0);
+                for (const auto& h : P)
+                    for (size_t ear = 0; ear < 2; ++ear)
+                        for (size_t k = 0; k < e.size(); ++k)
+                        {
+                            cd u, v, g;
+                            earRow (h, ear, k, u, v, g);
+                            e[k] += std::norm (u * L[k] + v * R[k]);
+                        }
+                octaveMean (e, 1.0 / 3.0);
+                return e;
+            };
+            const auto off = energy (nullptr), before = energy (&resCached), after = energy (&resTone);
+            double kept = 0.0, above = -100.0, lost = 0.0;       // share of a >= 2 dB loss that is left; most above off where below before
+            for (const double f : { 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0 })
+            {
+                const size_t k = (size_t) std::lround (f * N / 48000.0);
+                const double b = 10.0 * std::log10 (off[k] / before[k]), a = 10.0 * std::log10 (off[k] / after[k]);
+                lost = std::max (lost, b);
+                if (b > 2.0) kept = std::max (kept, a / b);
+                if (b > 0.0) above = std::max (above, -a);
+            }
+            const auto l0 = spec (resCached.hd), r0 = spec (resCached.hdR), l1 = spec (resTone.hd), r1 = spec (resTone.hdR);
+            double lowDiff = 0.0, over = -100.0;
+            for (int k = 7; k < N / 2; ++k)
+            {
+                const double f = 48000.0 * k / N;
+                if (f < 700.0) lowDiff = std::max ({ lowDiff, std::abs (l1[(size_t) k] - l0[(size_t) k]), std::abs (r1[(size_t) k] - r0[(size_t) k]) });
+                if (f > 700.0 && f < 3400.0) over = std::max ({ over, db (std::abs (l1[(size_t) k])) - 6.0, db (std::abs (r1[(size_t) k])) - 6.0 });
+            }
+            std::printf ("[side tone] most lost %.1f dB; at most %.0f%% of a loss left; above off by %.2f dB; change below 700 Hz %.1e; over the envelope %.2f dB\n",
+                         lost, 100.0 * kept, above, lowDiff, over);
+            check (lost > 2.0 && kept < 0.75 && above < 0.5 && lowDiff < 0.03 && over < 0.25, "side tone match brings side sounds back toward their XTC-off level above 1 kHz only");
+
+            // Natural top (see kSideNaturalHz): above the crossover the side filters are the centre's pure delay, below it nothing changes
+            pt.sideNaturalHz = 1250.0;
+            const auto resTop = design (pt);
+            const auto lt = spec (resTop.hd), rt = spec (resTop.hdR);
+            double top = 0.0, low = 0.0, overTop = -100.0;
+            for (int k = 7; k < N / 2; ++k)
+            {
+                const double f = 48000.0 * k / N;
+                if (f > 1650.0) top = std::max ({ top, std::abs (lt[(size_t) k] - 1.0), std::abs (rt[(size_t) k] - 1.0) });
+                if (f < 700.0) low = std::max ({ low, std::abs (lt[(size_t) k] - l0[(size_t) k]), std::abs (rt[(size_t) k] - r0[(size_t) k]) });
+                if (f > 700.0) overTop = std::max ({ overTop, db (std::abs (lt[(size_t) k])) - 6.0, db (std::abs (rt[(size_t) k])) - 6.0 });
+            }
+            double centre = 0.0;
+            for (size_t i = 0; i < resTop.hs.size(); ++i) centre = std::max (centre, (double) std::abs (resTop.hs[i] - ((int) i == resTop.latency ? 1.0f : 0.0f)));
+            std::printf ("[natural top] above 1.65 kHz off the pure delay by %.1e; change below 700 Hz %.1e; over the envelope %.2f dB; centre %.0e\n", top, low, overTop, centre);
+            check (top < 0.03 && low < 0.03 && overTop < 0.25 && centre == 0.0 && resTop.latency == resCached.latency, "natural top: side sound untouched above the crossover, filters unchanged below it");
+        }
+
         // Verify 3.5-6 kHz polar log-cosine fade and >= 6 kHz bypass have zero complex-cancellation notches or Gibbs overshoot
         {
             const int N = 16384;
@@ -1209,7 +1278,8 @@ int main (int argc, char** argv)
         std::printf ("  Out-of-sample +10.0 deg head turn   (0.4-2.2 kHz): static %+.1f dB -> head-tracked %+.1f dB (gain %+.1f dB)\n",
                      stYawMid, trYawMid, stYawMid - trYawMid);
         check (trShiftHi < stShiftHi - 5.0, "head tracking recovers >5 dB 1.6-3.5 kHz cancellation under +6.5 cm lateral shift");
-        check (trYawMid  < stYawMid  - 3.5, "multi-pose XTPM interpolation recovers >3.5 dB 0.4-2.2 kHz cancellation under +10 deg head turn");
+        // Only 3 of the 10 deg are followed on purpose (usableYawDeg): all of them gave 3.5 dB and more here, but cost 6-8 dB when the camera was wrong
+        check (trYawMid  < stYawMid  - 2.0, "multi-pose XTPM interpolation recovers >2 dB 0.4-2.2 kHz cancellation under +10 deg head turn, using 3 deg of it");
 
         // 3) Verify legacy 5-position turned-head yaw extraction sign (MyEars-2 = -12 deg left turn, MyEars-3 = +12 deg right turn)
         //    and compareSeatingToExisting right-shift direction sign (+4 cm right -> "오른쪽")!
@@ -1288,6 +1358,50 @@ int main (int argc, char** argv)
                          worstSinc16kDb, worstSinc20kDb, worstDelayErrSmp);
             check (worstSinc16kDb <= 0.10 && worstSinc16kDb <= 0.02 && worstDelayErrSmp < 0.005,
                    "32-tap Kaiser-windowed sinc fractional delay keeps 20 Hz-16 kHz ripple <= 0.02 dB across 0, 0.25, 0.5, 0.75, 1.25, 1.5 samples");
+
+            // 4b) Natural top: the near loudspeaker is delayed only below about 1.1 kHz, by phase alone. Above, both play as with
+            //     XTC off; the far one and a head at the zero are plain delays.
+            {
+                double ripple = 0.0, topDb = -200.0, lowUs = 0.0, plain = 0.0;
+                for (double srTest : { 44100.0, 48000.0, 96000.0 })
+                    for (float xTest : { 0.0f, 3.0f, -5.0f, 10.0f })
+                    {
+                        dyn::SpeakerWavefrontTracker wf;
+                        const int base = dyn::SpeakerWavefrontTracker::kSincHalfTaps + dyn::SpeakerWavefrontTracker::lowAlignLookahead (srTest);
+                        wf.prepare (srTest, base, true);
+                        wf.setHeadOffset (true, xTest, 0.0f);
+                        std::vector<float> a ((size_t) srTest, 0.0f), b = a;
+                        wf.processInPlace (a.data(), b.data(), (int) a.size());
+                        const int Nfft = srTest > 50000.0 ? 16384 : 8192;
+                        std::vector<float> l ((size_t) Nfft, 0.0f), r = l;
+                        l[0] = r[0] = 1.0f;
+                        wf.processInPlace (l.data(), r.data(), Nfft);
+                        const double wantUs = std::abs ((double) wf.getAppliedDelayDiffUs());
+                        const auto& nearOne = xTest > 0.0f ? r : l;
+                        const auto& farOne  = xTest > 0.0f ? l : r;
+                        std::vector<cd> H ((size_t) Nfft, 0.0);
+                        for (int i = 0; i < Nfft; ++i)
+                        {
+                            const double ideal = i == base ? 1.0 : 0.0;
+                            plain = std::max (plain, std::abs ((double) farOne[(size_t) i] - ideal));
+                            if (xTest == 0.0f) plain = std::max (plain, std::abs ((double) nearOne[(size_t) i] - ideal));
+                            H[(size_t) i] = nearOne[(size_t) i];
+                        }
+                        fft (H, false);
+                        for (int k = 1; k < Nfft / 2; ++k)
+                        {
+                            const double fk = (double) k * srTest / (double) Nfft;
+                            const cd rel = H[(size_t) k] * std::polar (1.0, 2.0 * kPi * (double) k * (double) base / (double) Nfft);
+                            if (fk >= 60.0 && fk <= 20000.0)  ripple = std::max (ripple, std::abs (db (std::abs (rel))));
+                            if (fk >= 1700.0 && fk <= 20000.0) topDb = std::max (topDb, db (std::abs (rel - 1.0)));
+                            if (fk >= 100.0 && fk <= 600.0)   lowUs = std::max (lowUs, std::abs (-std::arg (rel) / (2.0 * kPi * fk) * 1.0e6 - wantUs));
+                        }
+                    }
+                std::printf ("  Low-only alignment (0/3/5/10 cm, 44.1-96k): level ripple %.3f dB, above 1.7 kHz differs from XTC off by %.0f dB, "
+                             "delay below 600 Hz off by %.1f us, plain delays off by %.1e\n", ripple, topDb, lowUs, plain);
+                check (ripple < 0.1 && topDb < -45.0 && lowUs < 3.0 && plain == 0.0,
+                       "low-only alignment: flat, exact delay below 600 Hz, nothing above 1.7 kHz");
+            }
 
             // 5) Unified Pose-Locked Auto-Trigger State Machine (including mirror-inverted camera sign tolerance & timeout fallback)
             {
@@ -1470,6 +1584,28 @@ int main (int argc, char** argv)
                        && lvBypRep.summaryText.find ("판정: 기준치 완료") != std::string::npos
                        && lvPoorRep.ok && lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos,
                        "Live Active-XTC verification resists REC clicks, detects swapped mics, and reports honest XTC-on/bypass/poor verdicts");
+            }
+
+            // 7b) A wrongly read head rotation may move the filters only a little: 2 deg are ignored, 3 deg are used at most
+            {
+                std::vector<dyn::PoseFilterTapSet> bank;
+                bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+                for (const auto& pf : res7.poseBank)
+                    bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+                float w22[dyn::kMaxPoseBins] = {}, w1[dyn::kMaxPoseBins] = {};
+                dyn::computePoseWeights (bank.data(), (int) bank.size(), 0.0f, 0.0f, dyn::usableYawDeg (22.0f), w22, false, nullptr);
+                dyn::computePoseWeights (bank.data(), (int) bank.size(), 0.0f, 0.0f, dyn::usableYawDeg (-1.9f), w1, false, nullptr);
+                float turned = 0.0f, limit = 1.0f;
+                for (size_t m = 1; m < bank.size(); ++m)
+                {
+                    turned = std::max (turned, w22[m]);
+                    if (bank[m].kind == dyn::kPoseYawRight) limit = 3.0f / bank[m].yawDeg;
+                }
+                std::printf ("[yaw] 22 deg read by the camera -> weight of the turned filter %.2f (3 deg allow %.2f), 1.9 deg -> front %.2f\n",
+                             turned, limit, w1[0]);
+                check (std::abs (dyn::usableYawDeg (4.0f) - 2.0f) < 1.0e-6f && std::abs (dyn::usableYawDeg (-35.0f) + 3.0f) < 1.0e-6f
+                       && turned > 0.0f && std::abs (turned - limit) < 1.0e-3f && std::abs (w1[0] - 1.0f) < 1.0e-6f,
+                       "a head rotation is followed by at most 3 deg, and not at all below 2 deg");
             }
 
             // 8) 8th-review #1: Compound multi-axis pose (+8 cm right + -10 deg yaw left) first-order affine delta synthesis

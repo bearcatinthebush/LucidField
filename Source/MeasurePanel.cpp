@@ -1189,6 +1189,12 @@ void MeasurePanel::useMeasurement()
         doneText << K (" · 트래킹 교정·활성화 완료");
         pendingCal = xtc::meas::UnifiedOpticalCalibration {};
     }
+    else if (proc.isHeadTrackingEnabled())
+    {
+        // Measured without the webcam: the next zero tells it where this seat is
+        addLog (K ("웹캠에게 이 자리를 알려 주세요: 잰 자세 그대로 앉아 [영점]을 한 번 누르면 됩니다."));
+        doneText << K (" · 그대로 앉아 [영점] 한 번");
+    }
 
     doneTone = ui::Tone::good;
     updateButtons();

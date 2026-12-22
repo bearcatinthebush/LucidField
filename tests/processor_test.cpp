@@ -14,6 +14,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>   // SetEnvironmentVariableA (points the plugin at a test "my ears" file)
+#include <timeapi.h>
+#pragma comment (lib, "winmm.lib")
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "PluginEditor.h"
@@ -408,8 +410,214 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
     check (on && flagGone && std::abs (got[0] - 1.6f) < 0.5f && std::abs (got[1] + 2.0f) < 0.5f, "ear-aim: buttons lead to the right zero on the right side");
 }
 
+// The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.
+// A stand-in tracker does what the real one does with the two tokens (new zero -> file -> token published).
+static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
+{
+    std::atomic<bool> quit { false };
+    std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
+    std::atomic<bool> faceAtTop { false }, faceLost { false };
+    std::thread tracker ([&]
+    {
+        xtc::ht::HeadTrackSharedMap shm;
+        shm.open (xtc::ht::sharedMapFilePathUtf8 (folder), true);
+        xtc::ht::ControlBlock c {};
+        shm.readControl (c);
+        uint32_t recenter = c.recenterToken, custom = c.customZeroToken;
+        while (! quit)
+        {
+            if (shm.readControl (c))
+            {
+                auto cfg = xtc::ht::loadPersistedConfig (folder);
+                if (c.customZeroToken != custom)
+                {
+                    custom = c.customZeroToken;
+                    cfg.hasZero = true; cfg.zeroCx = c.zeroCx; cfg.zeroCy = c.zeroCy; cfg.zeroFaceW = c.zeroFaceW;
+                    xtc::ht::savePersistedConfig (cfg, folder);
+                }
+                if (c.recenterToken != recenter)
+                {
+                    recenter = c.recenterToken;
+                    cfg.hasZero = true; cfg.zeroCx = headCx; cfg.zeroCy = headCy; cfg.zeroFaceW = headW;
+                    xtc::ht::savePersistedConfig (cfg, folder);
+                }
+            }
+            xtc::ht::PoseBlock p {};
+            p.heartbeatMs = p.frameMs = xtc::ht::nowEpochMs();
+            p.status = xtc::ht::kStatusTracking;
+            p.rawCx = headCx; p.rawCy = headCy; p.rawFaceW = headW;
+            p.faceBox[0] = headCx - 0.5f * headW; p.faceBox[1] = faceAtTop ? 0.0f : 0.25f; p.faceBox[2] = headW; p.faceBox[3] = 0.3f;
+            if (faceLost) { p.status = xtc::ht::kStatusSearchingFace; p.rawCx = p.rawCy = 0.5f; p.faceBox[2] = p.faceBox[3] = 0.0f; }
+            p.appliedRecenterTok = recenter;
+            shm.writePose (p);
+            juce::Thread::sleep (8);
+        }
+    });
+    juce::File (juce::String::fromUTF8 (xtc::ht::seatZeroFilePathUtf8 (folder).c_str())).deleteFile();
+    proc.setHeadTrackCameraDistCm (80.0f);
+    auto settle = [&] { juce::Thread::sleep (450); proc.getSeatZeroState(); juce::Thread::sleep (450); return proc.getSeatZeroState(); };
+    auto headTo = [&] (float xCm, float zCm)     // the pose a real head would show, seen from cx 0.5 / width 0.14
+    {
+        headW = 0.14f * 80.0f / (80.0f - zCm);
+        headCx = 0.5f - xCm / (xtc::ht::kDefaultTanHalfHfov2 * (80.0f - zCm));
+    };
+    auto line = [] (const char* what, const ClearXtcProcessor::SeatZeroState& s)
+    { std::printf ("  %s: known=%d off=%d %+.1f / %+.1f cm\n", what, s.known, s.off, s.xCm, s.zCm); };
+    std::printf ("[seat zero]\n");
+
+    const auto none = proc.getSeatZeroState();
+    headTo (0.0f, 0.0f); proc.triggerHeadTrackRecenter();
+    const auto first = settle();  line ("first zero after the measurement", first);
+    headTo (1.0f, 2.0f); proc.triggerHeadTrackRecenter();
+    const auto nearby = settle();   line ("zero pressed 1 / 2 cm away", nearby);
+    headTo (5.4f, 6.2f); proc.triggerHeadTrackRecenter();
+    const auto faraway = settle();    line ("zero pressed 5.4 / 6.2 cm away", faraway);
+    // The panel says so and offers the way back on the button people press by habit
+    bool did = false, wired = false, countdownOk = false;
+    xtc::ht::PersistedConfig restored;
+    {
+        headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (80.0f - 6.2f));     // sits up by 3 cm: shown, nothing else
+        proc.setHeadTrackingEnabled (true);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
+        if (auto* ce = dynamic_cast<ClearXtcEditor*> (ed.get()))
+        {
+            ce->getMonitorCard().setTab (1);
+            ce->refreshUiNow();
+            const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
+            if (shots.isNotEmpty())
+            {
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_zero_off_seat.png"));
+                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+            }
+            auto* restore = findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기"));
+            wired = restore != nullptr && findButton (*ed, juce::String::fromUTF8 ("여기가 잰 자리")) != nullptr
+                 && findButton (*ed, juce::String::fromUTF8 ("되돌림")) != nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 영점 맞추기")) == nullptr;
+            if (restore != nullptr) { restore->onClick(); did = true; }
+            settle();
+            restored = xtc::ht::loadPersistedConfig (folder);
+            ce->refreshUiNow();
+            wired = wired && findButton (*ed, juce::String::fromUTF8 ("지금 자세로 영점")) != nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 영점 맞추기")) != nullptr
+                 && findButton (*ed, juce::String::fromUTF8 ("되돌림")) == nullptr;
+
+            // [영점]: the pose 3 s after the click counts, not the one at the click (looking at this window, reaching for the
+            // mouse). A second click cancels.
+            auto zeroCx = [&] { return xtc::ht::loadPersistedConfig (folder).zeroCx; };
+            auto runFor = [&] (int ms, juce::String& seen)
+            {
+                for (const auto end = juce::Time::getMillisecondCounterHiRes() + ms; juce::Time::getMillisecondCounterHiRes() < end;)
+                {
+                    ce->refreshUiNow();
+                    for (int n = 3; n >= 1; --n)
+                        if (findButton (*ed, juce::String::fromUTF8 ("정면 ") + juce::String (n)) != nullptr
+                            && findButton (*ed, juce::String::fromUTF8 ("정면을 봐 주세요 ") + juce::String (n)) != nullptr && ! seen.containsChar ((juce::juce_wchar) ('0' + n)))
+                        {
+                            seen << n;
+                            if (n == 2 && shots.isNotEmpty())
+                            {
+                                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                                juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_zero_countdown.png"));
+                                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+                            }
+                        }
+                    juce::Thread::sleep (30);
+                }
+            };
+            juce::String counted, cancelled;
+            const float before = zeroCx();
+            headTo (3.0f, 0.0f);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            runFor (1500, counted);
+            const bool waited = zeroCx() == before;
+            headTo (-1.0f, 0.0f);                                                 // back in the listening pose
+            runFor (2000, counted);
+            const float taken = zeroCx(), meant = headCx;
+            headTo (2.0f, 0.0f);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            runFor (700, cancelled);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("정면 3"))) z->onClick();
+            runFor (3300, cancelled);
+            countdownOk = counted == "321" && waited && std::abs (taken - meant) < 1.0e-4f && zeroCx() == taken
+                       && findButton (*ed, juce::String::fromUTF8 ("영점")) != nullptr;
+            std::printf ("  countdown: shown %s, waited=%s, zero at %.4f (listening pose %.4f), cancelled click left it at %.4f\n",
+                         counted.toRawUTF8(), waited ? "yes" : "NO", taken, meant, zeroCx());
+            headTo (0.0f, 0.0f);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            runFor (3300, cancelled);
+
+            // The face touches the upper edge of the picture and is lost as the listener leans in: the panel says what to do
+            faceAtTop = true;
+            juce::Thread::sleep (60);
+            ce->refreshUiNow();
+            faceLost = true;
+            juce::Thread::sleep (800);
+            ce->refreshUiNow();
+            if (shots.isNotEmpty())
+            {
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_face_cut_off.png"));
+                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+            }
+            faceLost = faceAtTop = false;
+            juce::Thread::sleep (60);
+        }
+        ed.reset();
+        proc.setHeadTrackingEnabled (false);
+    }
+    const auto back = settle();   line ("put back", back);
+    headTo (-5.0f, 0.0f); proc.triggerHeadTrackRecenter();
+    const auto left = settle();
+    proc.triggerHeadTrackRecenter (true);
+    const auto here = settle();   line ("this is the measured seat", here);
+
+    // Another ear file: the remembered seat does not belong to it, and the next zero does
+    const auto ears = ClearXtcProcessor::getMyEarsFile();
+    const auto other = ears.getSiblingFile ("other-ears.xtch");
+    ears.copyFileTo (other);
+    { juce::FileOutputStream o (other); if (o.openedOk()) { o.setPosition (o.getPosition()); o.writeByte (0); } }
+    char was[2048] = {};
+    GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", was, sizeof (was));
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", other.getFullPathName().toRawUTF8());
+    const auto otherEars = settle();
+    headTo (3.0f, 1.0f); proc.triggerHeadTrackRecenter();
+    const auto otherZero = settle(); line ("other ears, their first zero", otherZero);
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", was);
+    other.deleteFile();
+    quit = true;
+    tracker.join();
+
+    check (! none.known && first.known && ! first.off && ! nearby.off, "seat zero: the first zero after a measurement is the seat, small moves are fine");
+    check (faraway.known && faraway.off && std::abs (faraway.xCm - 5.4f) < 0.2f && std::abs (faraway.zCm - 6.2f) < 0.2f, "seat zero: a zero pressed elsewhere is noticed with its distance");
+    check (did && back.known && ! back.off && std::abs (restored.zeroCx - 0.5f) < 0.001f && std::abs (restored.zeroFaceW - 0.14f) < 0.001f, "seat zero: put back while the head is elsewhere");
+    check (wired, "seat zero: the panel's buttons change with it and change back");
+    check (countdownOk, "seat zero: [zero] counts down from 3, takes the pose of that moment, and a second click cancels it");
+    {
+        const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };
+        const float a = xtc::ht::computeHeightCm (up (3.0f, 80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                       // up, same distance
+        const float b = xtc::ht::computeHeightCm (up (-4.0f, 70.0f), 0.14f * 80.0f / 70.0f, 0.4f, 0.14f, 80.0f, 1.0f);      // down, 10 cm closer
+        std::printf ("  height readout: %+.2f (of +3), %+.2f (of -4) cm\n", a, b);
+        check (std::abs (a - 3.0f) < 0.05f && std::abs (b + 4.0f) < 0.05f, "seat zero: height is read in cm, up is +");
+        const float whole[4] = { 0.4f, 0.2f, 0.15f, 0.3f }, atTop[4] = { 0.4f, 0.0f, 0.15f, 0.3f }, atBottom[4] = { 0.4f, 0.7f, 0.15f, 0.3f }, noFace[4] = {};
+        check (xtc::ht::faceCutAt (whole) == 0 && xtc::ht::faceCutAt (atTop) == -1 && xtc::ht::faceCutAt (atBottom) == 1 && xtc::ht::faceCutAt (noFace) == 0,
+               "camera picture: a face cut off at the upper or lower edge is noticed");
+    }
+    check (left.off && left.xCm < -4.5f && here.known && ! here.off, "seat zero: [here] makes the present pose the seat");
+    check (! otherEars.known && otherZero.known && ! otherZero.off, "seat zero: belongs to one ear file");
+}
+
 int main()
 {
+    timeBeginPeriod (1);   // a 1 ms sleep takes up to 16 ms otherwise; the ear-aim test waits for thousands of them and ran out of its minute now and then
+    {
+        // Windows 11 ignores that request for a program without a visible window unless it is told not to
+        PROCESS_POWER_THROTTLING_STATE st {};
+        st.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = 0x4;   // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, StateMask 0 = never ignore it
+        SetProcessInformation (GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof (st));
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        for (int i = 0; i < 100; ++i) Sleep (1);
+        std::printf ("[clock] a 1 ms sleep takes %.1f ms\n", (juce::Time::getMillisecondCounterHiRes() - t0) / 100.0);
+    }
     juce::ScopedJuceInitialiser_GUI init;
     {
         const auto d = realEarsData();
@@ -531,6 +739,7 @@ int main()
             prm.fitIterations = xtc::kOwnEarsFitIterations;
             prm.halfAngleDeg = ClearXtcProcessor::kSpeakerHalfAngleDeg;
             prm.maxBoostDb = 6.0; prm.minGainDb = -6.0; prm.bassEnvelopeDb = 12.0; prm.finePerEar = true;
+            prm.sideToneMatch = xtc::kSideToneMatch; prm.sideNaturalHz = xtc::kSideNaturalHz;
             const auto r = xtc::design (prm);
             auto p = make (48000.0, 480);
             const int lat = p->getLatencySamples(), off = lat - r.latency;
@@ -548,11 +757,18 @@ int main()
             for (int i = lat; i < 9600; ++i) wantM[(size_t) i] = in.getSample (0, i - lat);
             double lr = 0, eL = 0, eR = 0, monoErr = 0;
             for (int i = 0; i < 4800; ++i) lr = std::max (lr, std::abs (wantL[(size_t) i] - wantR[(size_t) i]));
+            // The first 128 taps are left out for the low-only alignment (16 more fade in); they must be next to empty
+            const int cut = xtc::kSideNaturalHz > 0.0 ? off + 144 : 0;
+            double left = 0.0, whole = 1.0e-30;
             for (int i = 0; i < 4800; ++i)
             {
-                eL = std::max (eL, std::abs (side.getSample (0, i) / 0.25 - wantL[(size_t) i]));
-                eR = std::max (eR, std::abs (-side.getSample (1, i) / 0.25 - wantR[(size_t) i]));
+                const double dL = std::abs (side.getSample (0, i) / 0.25 - wantL[(size_t) i]), dR = std::abs (-side.getSample (1, i) / 0.25 - wantR[(size_t) i]);
+                whole += wantL[(size_t) i] * wantL[(size_t) i] + wantR[(size_t) i] * wantR[(size_t) i];
+                if (i < cut) { left += dL * dL + dR * dR; continue; }
+                eL = std::max (eL, dL);
+                eR = std::max (eR, dR);
             }
+            const double leftOutDb = 10.0 * std::log10 (left / whole + 1.0e-30);
             for (int c = 0; c < 2; ++c)
                 for (int i = lat; i < 9600; ++i) monoErr = std::max (monoErr, std::abs ((double) mono.getSample (c, i) - wantM[(size_t) i]));
             // Tracked extended-bandwidth (6.0-9.0 kHz) lock check at sweet-spot (0, 0, 0) while preserving exact 0 dB mono delay
@@ -566,14 +782,47 @@ int main()
             for (int c = 0; c < 2; ++c)
                 for (int i = lat; i < 9600; ++i)
                     monoTrkErr = std::max (monoTrkErr, std::abs ((double) monoTrk.getSample (c, i) - wantM[(size_t) i]));
+            // Natural top: above 1.7 kHz the plugin plays what it plays with XTC off, for any sound and wherever the head is, also while it moves
+            double topErrDb = -200.0, lowSideDb = -200.0;
+            for (bool moving : { false, true })
+                for (double hz : { 1900.0, 3300.0, 7000.0, 500.0 })
+                {
+                    juce::AudioBuffer<float> sine (2, 24000);
+                    for (int i = 0; i < 24000; ++i)
+                    {
+                        const float v = 0.2f * (float) std::sin (2.0 * 3.14159265358979323846 * hz * i / 48000.0);
+                        sine.setSample (0, i, v);
+                        sine.setSample (1, i, 0.3f * v);
+                    }
+                    juce::AudioBuffer<float> played (sine);
+                    juce::MidiBuffer none;
+                    for (int pos = 0; pos < 24000; pos += 480)
+                    {
+                        const float turn = 2.0f * 3.14159265f * (float) pos / 12000.0f;
+                        cp2.setSimulatedHeadPose (true, moving ? 9.0f * std::sin (turn) : 8.0f, 4.0f, moving ? 20.0f * std::cos (turn) : 15.0f);
+                        juce::AudioBuffer<float> b (played.getArrayOfWritePointers(), 2, pos, 480);
+                        p->processBlock (b, none);
+                    }
+                    double err = 0.0, ref = 0.0;
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 12000; i < 24000; ++i)
+                        {
+                            const double e = played.getSample (c, i) - sine.getSample (c, i - lat);
+                            err += e * e; ref += (double) sine.getSample (c, i - lat) * sine.getSample (c, i - lat);
+                        }
+                    auto& worst = hz > 1700.0 ? topErrDb : lowSideDb;
+                    worst = std::max (worst, 10.0 * std::log10 (err / ref + 1.0e-20));
+                }
             cp2.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+            std::printf ("[natural top] head 8 cm to the side or moving: differs from XTC off by %.0f dB at 1.9-7 kHz, by %.0f dB at 500 Hz\n", topErrDb, lowSideDb);
+            check (xtc::kSideNaturalHz <= 0.0 || (topErrDb < -45.0 && lowSideDb > -20.0), "above 1.7 kHz XTC on is XTC off wherever the head is; below, XTC still works");
 
-            std::printf ("[LucidField LF03 engine] name=\"%s\"; v2 file: %s; %zu taps; filters differ by %.3f; plugin vs design: left %.1e, right %.1e; "
+            std::printf ("[LucidField LF03 engine] name=\"%s\"; v2 file: %s; %zu taps; filters differ by %.3f; plugin vs design: left %.1e, right %.1e, left out at the start %.0f dB; "
                          "tracked 6-9k delta %.2e; mono vs input %.1e (tracked %.1e); latency %d\n",
-                         p->getName().toRawUTF8(), loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), lr, eL, eR, hiBandDelta, monoErr, monoTrkErr, lat);
+                         p->getName().toRawUTF8(), loaded ? "per-ear data" : "NOT LOADED", r.hd.size(), lr, eL, eR, leftOutDb, hiBandDelta, monoErr, monoTrkErr, lat);
             check (p->getName() == "LucidField" && loaded && r.hd.size() == 4096 && ! r.hdR.empty() && lr > 1e-3
-                   && eL < 1e-4 && eR < 1e-4 && hiBandDelta > 1e-3 && monoErr < 1e-6 && monoTrkErr < 1e-6 && lat == 456,
-                   "LucidField 4096-tap LF03 engine matches xtc::design, activates tracked 6-9 kHz band, and preserves pure mono delay");
+                   && eL < 1e-4 && eR < 1e-4 && leftOutDb < -55.0 && hiBandDelta < 1e-4 && monoErr < 1e-6 && monoTrkErr < 1e-6 && lat == 456,
+                   "LucidField 4096-tap LF03 engine matches xtc::design, keeps the same filter while tracked at the zero pose, and preserves pure mono delay");
             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
             file2.deleteFile();
         }
@@ -1824,6 +2073,7 @@ int main()
 
             shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
             earAimPanelTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
+            seatZeroTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();
