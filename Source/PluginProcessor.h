@@ -6,6 +6,7 @@
 #include "Limiter.h"
 #include "EngineBridge.h"
 #include "HeadTrackBridge.h"
+#include "EarAim.h"
 #include "DynamicConvolver.h"
 #include "SpatialSeparator.h"
 
@@ -74,6 +75,8 @@ public:
     void setHeadTrackCameraDistCm (float distCm);
     void setHeadTrackAcousticScale (float scale);
     void triggerHeadTrackPendingTemplateSnapshot();
+    // Twin probe for the ear-aimed webcam zero, through the filter used while tracking (invalid without own-ear data)
+    xtc::aim::Probe makeAimProbe();
     void applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
                                            bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg);
     void setHeadTrackPreferredCamera (const juce::String& camName);
@@ -170,7 +173,7 @@ private:
     mutable juce::CriticalSection htCtrlLock;
     xtc::ht::HeadTrackSharedMap headTrackAudioShm;
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
-    void readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
+    bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };

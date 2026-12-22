@@ -17,6 +17,10 @@ struct Device { std::string name, id; };
 std::vector<Device> listDevices (bool capture);
 std::string findDeviceName (bool capture, const std::string& part);
 
+// Adds an inaudible (-90 dBFS RMS TPDF) keep-alive signal outside every sweep and its quiet guard margin
+// ([startL - 0.50 s, startR + sweepSec + 1.05 s]) so HDMI/eARC/AVR outputs never silence-gate during long waits.
+void applyKeepAliveOutsideSweeps (const Sequence& s, double fs, std::vector<float>& L, std::vector<float>& R);
+
 bool playAndRecord (const std::string& outPart, const std::string& inPart, const Sequence& s, const Prompts* prompts,
                     std::vector<std::vector<float>>* rec, double* recFs, std::string& error,
                     const std::function<void (double)>& progress = {}, const std::atomic<bool>* cancel = nullptr);
@@ -94,6 +98,11 @@ bool moveFileOver (const std::string& from, const std::string& to);
 // phaseCallback receives 0 = Left, 1 = Centre, 2 = Right. Never called automatically.
 bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* cancel,
                          const std::function<void (int)>& phaseCallback, std::string& error);
+
+// Streams stereo made on the fly: fill (L, R, n, sampleRate) writes the next n samples, called on this thread with about
+// 80 ms queued; it returns false to end. Ends with a short fade, also when cancelled. Other channels stay silent.
+bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,
+                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error);
 
 struct LoopbackReport
 {

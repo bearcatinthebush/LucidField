@@ -3,6 +3,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "PluginProcessor.h"
 #include "MeasurePanel.h"
+#include "EarAimPanel.h"
 #include "MeasureAudio.h"
 #include "Look.h"
 
@@ -50,6 +51,9 @@ public:
     void setTab (int t);
     bool isShowingCameraPreview() const noexcept { return tab == 1 && showCameraFeed; }
     void setShowCameraPreview (bool showCam);
+    void stopAim();                                  // ends [귀로 영점 맞추기] if it is running
+    EarAimPanel& getAimPanel() noexcept { return aimPanel; }
+    std::function<juce::String()> beforeAim;         // makes room for the probe sound, returns the output device
     void applyTheme();
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -70,6 +74,8 @@ private:
     juce::TextButton distMinusButton { juce::String::fromUTF8 ("\xe2\x88\x92") }, distPlusButton { "+" };
     juce::TextButton mirrorButton;
     juce::TextButton recenterBigButton;
+    juce::TextButton aimButton;               // [귀로 영점 맞추기]
+    EarAimPanel aimPanel;
 
     juce::Rectangle<int> stageArea, camRowArea, distBoxArea, distRowArea, actionRowArea;
 

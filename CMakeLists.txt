@@ -30,6 +30,7 @@ target_sources(ClearXTC PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
     Source/MeasurePanel.cpp
+    Source/EarAimPanel.cpp
     Source/MeasureAudio.cpp)
 # in-ear measurement in the panel: WASAPI (COM) and the Windows voice (SAPI)
 target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32)
@@ -71,6 +72,10 @@ target_include_directories(tuning_study PRIVATE Source)
 add_executable(xtc_design_test tests/design_test.cpp)
 target_include_directories(xtc_design_test PRIVATE Source)
 target_compile_definitions(xtc_design_test PRIVATE CLEARXTC_HRTF_FILE="data/sadie_hrir.xtch")
+
+# Ear-aimed webcam zero: arithmetic, signs, simulated listeners (no JUCE, no sound, no camera)
+add_executable(ear_aim_test tests/ear_aim_test.cpp)
+target_include_directories(ear_aim_test PRIVATE Source)
 
 # Developer tool: CPU cost of the filtering path (old stereo 4096-tap convolution vs delay + mono FIR)
 juce_add_console_app(cpu_bench PRODUCT_NAME "cpu_bench")

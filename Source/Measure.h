@@ -576,12 +576,211 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         if (r.peak[1] < r.peak[0] && eR > eL) { std::swap (rec[0], rec[1]); a.swapped = true; }
     }
 
+    // 2b) Per-sweep mid-sweep dropout check (9 overlapping 1-octave bands across 80 Hz .. 15 kHz):
+    //     catches speaker/HDMI/eARC dropouts that kill low/mid frequencies while leaving high-frequency
+    //     tails strong enough to pass broadband deconvolution peak detection (e.g. 40-1060 Hz mute).
+    struct SweepBandSpec { double fLo, fHi; };
+    static constexpr SweepBandSpec kDropoutBands[] = {
+        {   80.0,   160.0 },
+        {  140.0,   280.0 },
+        {  250.0,   500.0 },
+        {  450.0,   900.0 },
+        {  800.0,  1600.0 },
+        { 1400.0,  2800.0 },
+        { 2500.0,  5000.0 },
+        { 4500.0,  9000.0 },
+        { 7500.0, 15000.0 }
+    };
+    static constexpr size_t kNumDropoutBands = sizeof (kDropoutBands) / sizeof (kDropoutBands[0]);
+    size_t nDropoutBands = 0;
+    while (nDropoutBands < kNumDropoutBands && kDropoutBands[nDropoutBands].fHi <= 0.45 * fs)
+        ++nDropoutBands;
+
+    auto medianOf = [] (std::vector<double> v) -> double
+    {
+        if (v.empty()) return -120.0;
+        std::sort (v.begin(), v.end());
+        const size_t m = v.size() / 2;
+        return (v.size() & 1u) ? v[m] : 0.5 * (v[m - 1] + v[m]);
+    };
+
+    auto makeDropoutMsg = [] (int zoneIdx, int spkIdx, double fLo, double fHi) -> std::string
+    {
+        return "스피커 출력이 측정 도중 잠깐 끊겼습니다(" + std::to_string (zoneIdx + 1) + "구역 "
+             + (spkIdx == 0 ? "좌" : "우") + ", 약 "
+             + std::to_string ((int) std::lround (fLo)) + "~" + std::to_string ((int) std::lround (fHi))
+             + " Hz 구간 무음). 출력 장치(HDMI/eARC/DAC) 연결을 확인한 뒤 다시 측정하세요.";
+    };
+
+    auto checkSweepContinuity = [&] (int zoneIdx, int spkIdx, const Raw& r,
+                                     std::array<double, kNumDropoutBands>& outPsd,
+                                     std::string& outErr) -> bool
+    {
+        outPsd.fill (0.0);
+        if (nDropoutBands < 4) return true;
+
+        const int ipsiCh = spkIdx;
+        const auto& h = r.ear[ipsiCh];
+        const size_t pk = r.peak[ipsiCh];
+        if (h.empty() || pk >= h.size()) return true;
+
+        // A) Deconvolved per-band SNR & PSD on direct+early window vs pre-impulse noise windows
+        const size_t sigStart = pk > (size_t) pre ? pk - (size_t) pre : 0;
+        const size_t sigLen   = std::min (h.size() - sigStart, (size_t) pre + (size_t) std::lround (0.025 * fs));
+        if (sigLen < 64) return true;
+        size_t nFft = 1;
+        while (nFft < std::max<size_t> (sigLen, 4096)) nFft <<= 1;
+
+        std::vector<double> winTaper (sigLen, 1.0);
+        const size_t taper = std::max<size_t> (4, sigLen / 20);
+        for (size_t i = 0; i < taper && i < sigLen; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos (kPi * (double) i / (double) taper);
+            winTaper[i] = w;
+            winTaper[sigLen - 1 - i] = w;
+        }
+
+        auto bandPowers = [&] (size_t startIdx, std::array<double, kNumDropoutBands>& pwr,
+                               std::array<int, kNumDropoutBands>& bins)
+        {
+            std::vector<cd> buf (nFft, 0.0);
+            for (size_t i = 0; i < sigLen && startIdx + i < h.size(); ++i)
+                buf[i] = h[startIdx + i] * winTaper[i];
+            fft (buf, false);
+            pwr.fill (0.0);
+            bins.fill (0);
+            const double df = fs / (double) nFft;
+            for (size_t k = 1; k <= nFft / 2; ++k)
+            {
+                const double f = (double) k * df;
+                const double m2 = std::norm (buf[k]);
+                for (size_t b = 0; b < nDropoutBands; ++b)
+                {
+                    if (f >= kDropoutBands[b].fLo && f <= kDropoutBands[b].fHi)
+                    {
+                        pwr[b] += m2;
+                        ++bins[b];
+                    }
+                }
+            }
+        };
+
+        std::array<double, kNumDropoutBands> pSig {}, pNoise {};
+        std::array<int, kNumDropoutBands> binCnt {}, dummyCnt {};
+        bandPowers (sigStart, pSig, binCnt);
+
+        const size_t nBegin = pk > (size_t) (0.24 * fs) ? pk - (size_t) (0.24 * fs) : 0;
+        const size_t nEnd   = pk > (size_t) (0.04 * fs) ? pk - (size_t) (0.04 * fs) : 0;
+        int noiseWins = 0;
+        for (size_t pos = nBegin; pos + sigLen <= nEnd && noiseWins < 6; pos += sigLen)
+        {
+            std::array<double, kNumDropoutBands> pn {};
+            bandPowers (pos, pn, dummyCnt);
+            for (size_t b = 0; b < nDropoutBands; ++b) pNoise[b] += pn[b];
+            ++noiseWins;
+        }
+        if (noiseWins > 0)
+            for (size_t b = 0; b < nDropoutBands; ++b) pNoise[b] /= (double) noiseWins;
+
+        std::array<double, kNumDropoutBands> snrDb {}, psdDb {};
+        std::vector<double> psdVec;
+        psdVec.reserve (nDropoutBands);
+        for (size_t b = 0; b < nDropoutBands; ++b)
+        {
+            snrDb[b] = 10.0 * std::log10 ((pSig[b] + 1e-30) / (pNoise[b] + 1e-30));
+            psdDb[b] = 10.0 * std::log10 ((pSig[b] / (double) std::max (1, binCnt[b])) + 1e-30);
+            outPsd[b] = psdDb[b];
+            psdVec.push_back (psdDb[b]);
+        }
+        const double medPsdDb = medianOf (psdVec);
+
+        // B) Raw time-sliced sweep continuity (60 Hz 1-pole HPF rejects HVAC/sub rumble)
+        bool hasRaw = false;
+        double rawNoiseDb = -120.0, rawMedDb = -120.0;
+        std::array<double, kNumDropoutBands> rawBandDb {};
+        const size_t sw0 = r.seg + pk;
+        const size_t preRaw = (size_t) std::lround (0.25 * fs);
+        if (sw0 >= preRaw && sw0 + sweepN <= rec[(size_t) ipsiCh].size())
+        {
+            hasRaw = true;
+            const size_t totalRaw = preRaw + sweepN;
+            std::vector<double> hp (totalRaw, 0.0);
+            const double aHp = std::exp (-2.0 * kPi * 60.0 / fs);
+            double prevX = (double) rec[(size_t) ipsiCh][sw0 - preRaw];
+            double prevY = 0.0;
+            for (size_t i = 0; i < totalRaw; ++i)
+            {
+                const double x = (double) rec[(size_t) ipsiCh][sw0 - preRaw + i];
+                const double y = aHp * (prevY + x - prevX);
+                hp[i] = y;
+                prevX = x;
+                prevY = y;
+            }
+            auto rmsDbSlice = [&] (size_t fromIdx, size_t toIdx) -> double
+            {
+                if (toIdx <= fromIdx || fromIdx >= hp.size()) return -120.0;
+                toIdx = std::min (toIdx, hp.size());
+                double e = 0.0;
+                for (size_t i = fromIdx; i < toIdx; ++i) e += hp[i] * hp[i];
+                return 10.0 * std::log10 (e / (double) std::max<size_t> (1, toIdx - fromIdx) + 1e-24);
+            };
+            const double n1 = rmsDbSlice ((size_t) (0.01 * fs), (size_t) (0.09 * fs));
+            const double n2 = rmsDbSlice ((size_t) (0.11 * fs), (size_t) (0.19 * fs));
+            rawNoiseDb = std::min (n1, n2);
+
+            const double logSpan = std::log (Sequence::f2 / Sequence::f1);
+            std::vector<double> rawVec;
+            rawVec.reserve (nDropoutBands);
+            for (size_t b = 0; b < nDropoutBands; ++b)
+            {
+                const double tLo = s.sweepSec * std::log (kDropoutBands[b].fLo / Sequence::f1) / logSpan;
+                const double tHi = s.sweepSec * std::log (kDropoutBands[b].fHi / Sequence::f1) / logSpan;
+                const size_t i0 = preRaw + (size_t) std::lround (std::max (0.0, tLo) * fs);
+                const size_t i1 = preRaw + (size_t) std::lround (std::min (s.sweepSec, tHi) * fs);
+                rawBandDb[b] = rmsDbSlice (i0, i1);
+                rawVec.push_back (rawBandDb[b]);
+            }
+            rawMedDb = medianOf (rawVec);
+        }
+
+        double failLo = 1e9, failHi = 0.0;
+        bool anyFail = false;
+        for (size_t b = 0; b < nDropoutBands; ++b)
+        {
+            const double snrLim = (b == 0) ? 8.0 : 10.0;
+            const double dipLim = (b == 0) ? 20.0 : 16.0;
+            const double absLim = (b == 0) ? 36.0 : 32.0;
+            const bool failNoise = (noiseWins > 0 && snrDb[b] < snrLim && psdDb[b] < medPsdDb - dipLim);
+            const bool failHole  = (psdDb[b] < medPsdDb - absLim);
+            const bool failRaw   = (hasRaw && b >= 1 && rawMedDb > rawNoiseDb + 16.0
+                                    && rawBandDb[b] < rawNoiseDb + 6.0 && rawBandDb[b] < rawMedDb - 15.0);
+            if (failNoise || failHole || failRaw)
+            {
+                anyFail = true;
+                failLo = std::min (failLo, kDropoutBands[b].fLo);
+                failHi = std::max (failHi, kDropoutBands[b].fHi);
+            }
+        }
+        if (anyFail)
+        {
+            outErr = makeDropoutMsg (zoneIdx, spkIdx, failLo, failHi);
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<std::array<double, kNumDropoutBands>> spkBandPsd[2];
+    spkBandPsd[0].resize ((size_t) s.positions);
+    spkBandPsd[1].resize ((size_t) s.positions);
+
     std::vector<double> winL, winR;   // window starts in the recording (samples), per position
     for (int k = 0; k < s.positions; ++k)
     {
         if (cancelled()) return a;
         PositionResult pr;
         const auto rl = measure (s.startL (k)), rr = measure (s.startR (k));
+        if (! checkSweepContinuity (k, 0, rl, spkBandPsd[0][(size_t) k], a.error)) return a;
+        if (! checkSweepContinuity (k, 1, rr, spkBandPsd[1][(size_t) k], a.error)) return a;
         // window both ears from the ipsilateral direct sound (keeps the interaural delay)
         const size_t sl = rl.peak[0] - (size_t) pre, sr = rr.peak[1] - (size_t) pre;
         // one level for both speakers (the left sweep's): the speaker level difference stays in the
@@ -604,6 +803,42 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         pr.snr = sig - noise;
         pr.peakDb = 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12);
         a.pos.push_back (std::move (pr));
+    }
+
+    // 2c) Cross-sweep consistency per speaker & octave band (catches shorter partial dropouts on any single sweep)
+    if (s.positions >= 2 && nDropoutBands >= 4)
+    {
+        for (int spk = 0; spk < 2; ++spk)
+        {
+            std::array<double, kNumDropoutBands> spkMed {};
+            for (size_t b = 0; b < nDropoutBands; ++b)
+            {
+                std::vector<double> vals;
+                vals.reserve ((size_t) s.positions);
+                for (int k = 0; k < s.positions; ++k) vals.push_back (spkBandPsd[spk][(size_t) k][b]);
+                spkMed[b] = medianOf (std::move (vals));
+            }
+            for (int k = 0; k < s.positions; ++k)
+            {
+                double failLo = 1e9, failHi = 0.0;
+                bool anyDrop = false;
+                for (size_t b = 0; b < nDropoutBands; ++b)
+                {
+                    const double relLim = (b == 0) ? 18.0 : 15.0;
+                    if (spkBandPsd[spk][(size_t) k][b] < spkMed[b] - relLim)
+                    {
+                        anyDrop = true;
+                        failLo = std::min (failLo, kDropoutBands[b].fLo);
+                        failHi = std::max (failHi, kDropoutBands[b].fHi);
+                    }
+                }
+                if (anyDrop)
+                {
+                    a.error = makeDropoutMsg (k, spk, failLo, failHi);
+                    return a;
+                }
+            }
+        }
     }
 
     // 3) both speakers on one time base. The recorder runs on its own clock (tens of ppm off the PC's:
@@ -758,6 +993,8 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
         }
         if (cancel != nullptr && cancel->load())
             return res;
+        if (res.error.find ("끊겼습니다") != std::string::npos)
+            return res;
     }
 
     const Sequence candidates[] = {
@@ -772,6 +1009,8 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
         if (res.error.empty())
             return res;
         if (cancel != nullptr && cancel->load())
+            return res;
+        if (res.error.find ("끊겼습니다") != std::string::npos)
             return res;
         // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for 7-zone"
         if (lastErr.error.empty() || lastErr.error.find ("너무 짧습니다") != std::string::npos)

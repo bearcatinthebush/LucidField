@@ -323,7 +323,7 @@ void ResponseView::paint (juce::Graphics& g)
 
 //==============================================================================
 EngineMonitorCard::EngineMonitorCard (ClearXtcProcessor& processor)
-    : proc (processor)
+    : proc (processor), aimPanel (processor)
 {
     tabMonitorButton.setButtonText (K ("신호 모니터"));
     tabTrackButton.setButtonText   (K ("헤드트래킹"));
@@ -363,9 +363,21 @@ EngineMonitorCard::EngineMonitorCard (ClearXtcProcessor& processor)
     mirrorButton.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
     addChildComponent (mirrorButton);
 
-    recenterBigButton.setButtonText (K ("지금 자세를 영점(0)으로 맞춤"));
+    recenterBigButton.setButtonText (K ("지금 자세로 영점"));
     recenterBigButton.onClick = [this] { proc.triggerHeadTrackRecenter(); };
     addChildComponent (recenterBigButton);
+
+    aimButton.setButtonText (K ("귀로 영점 맞추기"));
+    aimButton.onClick = [this]
+    {
+        const auto device = beforeAim ? beforeAim() : juce::String();
+        aimPanel.setVisible (true);
+        updateChildVisibility();
+        aimPanel.start (device);
+    };
+    addChildComponent (aimButton);
+    aimPanel.onClose = [this] { updateChildVisibility(); repaint(); };
+    addChildComponent (aimPanel);
 
     applyTheme();
     setTab (0);
@@ -385,7 +397,9 @@ void EngineMonitorCard::applyTheme()
         ui::tinted (mirrorButton, ui::accentSoft(), ui::accent());
     else
         ui::plain (mirrorButton);
-    ui::primary (recenterBigButton);
+    ui::plain (recenterBigButton);
+    ui::primary (aimButton);
+    aimPanel.applyTheme();
 
     cameraCombo.setColour (juce::ComboBox::backgroundColourId, ui::isDark() ? ui::cardTint() : ui::card());
     cameraCombo.setColour (juce::ComboBox::textColourId, ui::text());
@@ -397,6 +411,8 @@ void EngineMonitorCard::applyTheme()
 void EngineMonitorCard::setTab (int t)
 {
     tab = juce::jlimit (0, 1, t);
+    if (tab != 1)
+        stopAim();
     tabMonitorButton.setToggleState (tab == 0, juce::dontSendNotification);
     tabTrackButton.setToggleState   (tab == 1, juce::dontSendNotification);
     updateChildVisibility();
@@ -410,9 +426,19 @@ void EngineMonitorCard::setShowCameraPreview (bool showCam)
     repaint();
 }
 
+void EngineMonitorCard::stopAim()
+{
+    if (! aimPanel.isVisible())
+        return;
+    aimPanel.stop();
+    aimPanel.setVisible (false);
+    updateChildVisibility();
+}
+
 void EngineMonitorCard::updateChildVisibility()
 {
-    const bool ht = (tab == 1);
+    const bool ht = (tab == 1) && ! aimPanel.isVisible();
+    aimButton.setVisible (ht);
     stageModeButton.setVisible (ht);
     cameraCombo.setVisible (ht);
     distMinusButton.setVisible (ht);
@@ -447,7 +473,11 @@ void EngineMonitorCard::resized()
     distMinusButton.setBounds (dbx.removeFromLeft (28));
     distPlusButton.setBounds  (dbx.removeFromRight (28));
 
-    recenterBigButton.setBounds (actionRowArea);
+    auto ar = actionRowArea;
+    recenterBigButton.setBounds (ar.removeFromLeft ((ar.getWidth() - 8) * 9 / 20));
+    ar.removeFromLeft (8);
+    aimButton.setBounds (ar);
+    aimPanel.setBounds (getLocalBounds().reduced (pad, 12).withTrimmedTop (36));
     updateChildVisibility();
 }
 
@@ -634,7 +664,7 @@ void EngineMonitorCard::paint (juce::Graphics& g)
 
     if (tab == 0)
         drawMonitorTab (g, r);
-    else
+    else if (! aimPanel.isVisible())
         drawHeadTrackTab (g, r);
 }
 
@@ -844,9 +874,14 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
         {
             g.setColour (juce::Colour (0xff94a3b8));
             g.setFont (ui::font (12.0f));
+            const bool hasPrefCam = (ctrl.preferredCamera[0] != '\0');
             const juce::String msg = ! htOn
                 ? K ("아래 [트래킹 켬]을 누르면 카메라가 켜집니다\n(끄면 카메라 전원·LED가 즉시 해제됨)")
-                : K ("실물 USB 웹캠 연결 대기 중\n(연결 시 720p 고프레임으로 자동 표시)");
+                : (trackerAlive && pose.status == xtc::ht::kStatusCameraError
+                       ? K ("선택한 카메라를 열 수 없습니다\n(다른 앱 점유 여부를 확인하세요)")
+                       : (hasPrefCam
+                              ? K ("선택한 웹캠이 연결되어 있지 않습니다\n(USB 케이블·허브 연결을 확인하세요)")
+                              : K ("실물 USB 웹캠 연결 대기 중\n(연결 시 720p 고프레임으로 자동 표시)")));
             g.drawFittedText (msg, viewRect.reduced (12.0f).toNearestInt(), juce::Justification::centred, 2);
         }
 
@@ -960,6 +995,11 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
     {
         poseLine = K ("선택한 카메라를 열 수 없습니다 · 다른 앱 점유를 확인하세요");
         poseCol = ui::bad();
+    }
+    else if (ctrl.preferredCamera[0] != '\0')
+    {
+        poseLine = K ("선택한 웹캠 연결 안 됨 · USB 연결을 확인하세요");
+        poseCol = ui::warn();
     }
     else
     {
@@ -1193,6 +1233,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
         }
         else
         {
+            monitorCard.stopAim();
             stopAudioHelperThread();
             measurePanel.setVisible (true);
         }
@@ -1222,6 +1263,8 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     {
         const bool next = ! htEnabledUi;
         htEnabledUi = next;
+        if (! next)
+            monitorCard.stopAim();
         proc.setHeadTrackingEnabled (next);
         if (next)
             monitorCard.setTab (1);   // automatically reveal Sweet-Spot Radar when enabled
@@ -1232,6 +1275,14 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     trackZeroButton.onClick = [this] { proc.triggerHeadTrackRecenter(); };
     addAndMakeVisible (trackToggleButton);
     addAndMakeVisible (trackZeroButton);
+    monitorCard.beforeAim = [this]
+    {
+        stopAudioHelperThread();
+        showBanner = false;
+        bannerCloseButton.setVisible (false);
+        resized();
+        return targetOutputDevice();
+    };
 
     engineSpecLabel.setFont (ui::font (12.0f));
     engineSpecLabel.setJustificationType (juce::Justification::centredLeft);
@@ -1310,6 +1361,7 @@ void ClearXtcEditor::toggleAudition()
     }
     if (measurePanel.isVisible())
         measurePanel.setVisible (false);
+    monitorCard.stopAim();
     stopAudioHelperThread();
     helperCancel = false;
     helperDone = false;
@@ -1349,6 +1401,7 @@ void ClearXtcEditor::runLoopbackVerify()
         measurePanel.setVisible (false);
     if (activeHelper != HelperTask::none)
         stopAudioHelperThread();
+    monitorCard.stopAim();
 
     helperCancel = false;
     helperDone = false;
@@ -1378,6 +1431,8 @@ void ClearXtcEditor::runLoopbackVerify()
 void ClearXtcEditor::updateOverlayVisibility()
 {
     const bool mp = measurePanel.isVisible();
+    if (mp)
+        monitorCard.stopAim();
     view.setVisible (! mp);
     monitorCard.setVisible (! mp);
     compareButton.setVisible (! mp);

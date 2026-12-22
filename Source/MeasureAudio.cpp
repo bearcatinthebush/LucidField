@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
+#include <filesystem>
+#include <mutex>
+#include <unordered_set>
 
 namespace xtc::meas
 {
@@ -138,7 +141,60 @@ struct Stream
     }
     ~Stream() { if (client) client->Release(); if (wf) CoTaskMemFree (wf); }
 };
+
+struct KeepAliveGen
+{
+    uint32_t rng = 0x517E1234u;
+    float next() noexcept
+    {
+        rng = rng * 1664525u + 1013904223u;
+        const double u1 = ((rng >> 8) / 16777216.0) - 0.5;
+        rng = rng * 1664525u + 1013904223u;
+        const double u2 = ((rng >> 8) / 16777216.0) - 0.5;
+        return (float) ((u1 + u2) * 8.0e-5);   // TPDF ~ -89.7 dBFS RMS (-82 dBFS peak), inaudible & toggles 16/24-bit PCM
+    }
+};
 } // namespace
+
+void applyKeepAliveOutsideSweeps (const Sequence& s, double fs, std::vector<float>& L, std::vector<float>& R)
+{
+    const size_t n = std::min (L.size(), R.size());
+    if (n == 0 || fs <= 0.0) return;
+
+    // Quiet guard margin around every zone's sweep pair: 0.50 s before L sweep through 1.05 s after R sweep stays 100% untouched.
+    constexpr double kPreGuardSec  = 0.50;
+    constexpr double kPostGuardSec = 1.05;
+    std::vector<std::pair<size_t, size_t>> quietRanges;
+    quietRanges.reserve ((size_t) std::max (0, s.positions));
+    for (int k = 0; k < s.positions; ++k)
+    {
+        const double t0 = std::max (0.0, s.startL (k) - kPreGuardSec);
+        const double t1 = s.startR (k) + s.sweepSec + kPostGuardSec;
+        const size_t i0 = std::min (n, (size_t) std::floor (t0 * fs));
+        const size_t i1 = std::min (n, (size_t) std::ceil  (t1 * fs));
+        if (i1 > i0) quietRanges.push_back ({ i0, i1 });
+    }
+
+    const size_t rampN = std::max<size_t> (1, (size_t) std::lround (0.005 * fs));
+    KeepAliveGen genL { 0x517E1234u }, genR { 0x9E3779B9u };
+    size_t rIdx = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        while (rIdx < quietRanges.size() && i >= quietRanges[rIdx].second)
+            ++rIdx;
+        if (rIdx < quietRanges.size() && i >= quietRanges[rIdx].first && i < quietRanges[rIdx].second)
+            continue;   // strictly untouched inside sweep + deconvolution guard window
+
+        float env = 1.0f;
+        if (rIdx < quietRanges.size() && quietRanges[rIdx].first > i && quietRanges[rIdx].first - i < rampN)
+            env = std::min (env, (float) (quietRanges[rIdx].first - i) / (float) rampN);
+        if (rIdx > 0 && i >= quietRanges[rIdx - 1].second && i - quietRanges[rIdx - 1].second < rampN)
+            env = std::min (env, (float) (i - quietRanges[rIdx - 1].second) / (float) rampN);
+
+        L[i] += env * genL.next();
+        R[i] += env * genR.next();
+    }
+}
 
 std::vector<Device> listDevices (bool capture)
 {
@@ -177,6 +233,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     const int chOut = out.wf->nChannels;
     std::vector<float> L, R;
     makeSequence (s, fsOut, L, R, prompts);
+    applyKeepAliveOutsideSweeps (s, fsOut, L, R);
     Ptr<IAudioRenderClient> rr;
     if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했습니다."; return false; }
 
@@ -444,10 +501,13 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     const auto beepCount = makeBeep (1000.0, 0.12);
     const auto beepEnd1  = makeBeep (990.0, 0.12);
 
-    // Continuous ring queue of scheduled stereo samples; guarantees exact sample-clock timestamps & zero clicks
+    // Continuous ring queue of scheduled stereo samples; guarantees exact sample-clock timestamps & zero clicks.
+    // Non-sweep waits/prompts receive an inaudible (-90 dBFS RMS) TPDF keep-alive so HDMI/eARC/AVR never silence-gates,
+    // while every sweep and its quiet guard margin (0.50 s pre-sweep, gapLR, 1.05 s post-sweep tail) stays strictly 0.0f.
     std::vector<float> qL, qR;
     size_t qRead = 0;
     uint64_t totalRendered = 0;
+    KeepAliveGen kaL { 0x517E1234u }, kaR { 0x9E3779B9u };
     auto compactQueue = [&]
     {
         if (qRead > 32768 && qRead * 2 >= qL.size())
@@ -459,16 +519,42 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     };
     auto queuedFrames = [&] () -> size_t { return qL.size() - qRead; };
     auto futureFrameIndex = [&] () -> uint64_t { return totalRendered + (uint64_t) queuedFrames(); };
-    auto appendSilence = [&] (double sec)
+    auto appendExactSilence = [&] (double sec)
     {
         const size_t n = (size_t) std::max<long> (0L, std::lround (sec * fsOut));
         qL.insert (qL.end(), n, 0.0f);
         qR.insert (qR.end(), n, 0.0f);
     };
-    auto appendMono = [&] (const std::vector<float>& clip)
+    auto appendKeepAlive = [&] (size_t n)
     {
-        qL.insert (qL.end(), clip.begin(), clip.end());
-        qR.insert (qR.end(), clip.begin(), clip.end());
+        qL.reserve (qL.size() + n);
+        qR.reserve (qR.size() + n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            qL.push_back (kaL.next());
+            qR.push_back (kaR.next());
+        }
+    };
+    auto appendSilence = [&] (double sec)
+    {
+        const size_t n = (size_t) std::max<long> (0L, std::lround (sec * fsOut));
+        appendKeepAlive (n);
+    };
+    auto appendMono = [&] (const std::vector<float>& clip, bool withKeepAlive = false)
+    {
+        if (! withKeepAlive)
+        {
+            qL.insert (qL.end(), clip.begin(), clip.end());
+            qR.insert (qR.end(), clip.begin(), clip.end());
+            return;
+        }
+        qL.reserve (qL.size() + clip.size());
+        qR.reserve (qR.size() + clip.size());
+        for (float v : clip)
+        {
+            qL.push_back (v + kaL.next());
+            qR.push_back (v + kaR.next());
+        }
     };
     auto appendSingleSpeaker = [&] (const std::vector<float>& clip, bool leftSpeaker)
     {
@@ -484,7 +570,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
         }
     };
 
-    // Build initial wait buffer (spoken prompt + 3-2-1 countdown beeps)
+    // Build initial wait buffer (spoken prompt + 3-2-1 countdown beeps + inaudible keep-alive)
     if (s.wait >= 4.0)
     {
         const size_t waitN = (size_t) std::lround (s.wait * fsOut);
@@ -497,7 +583,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
             const size_t ob = (size_t) std::lround ((s.wait - (double) c) * fsOut);
             for (size_t i = 0; i < beepCount.size() && ob + i < waitN; ++i) wBuf[ob + i] += beepCount[i];
         }
-        appendMono (wBuf);
+        appendMono (wBuf, true);
     }
     else if (s.wait > 0.05)
     {
@@ -612,17 +698,17 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
                     lockCbFired = true;
                 }
 
-                // Queue lock chime + 0.45 s quiet settle (>0.3 s deconvolution pre-window) + L sweep + gap + R sweep + 1.05 s tail
+                // Queue lock chime + 0.50 s strictly-zero settle (>0.3 s deconvolution pre-window) + L sweep + gap + R sweep + 1.05 s zero tail
                 appendMono (beepLock);
-                appendSilence (0.45);
+                appendExactSilence (0.50);
                 curSweepLStart = futureFrameIndex();
                 appendSingleSpeaker (sweepF, true);
                 curSweepLEnd = futureFrameIndex();
-                appendSilence (s.gapLRSec);
+                appendExactSilence (s.gapLRSec);
                 curSweepRStart = futureFrameIndex();
                 appendSingleSpeaker (sweepF, false);
                 curSweepREnd = futureFrameIndex();
-                appendSilence (1.05);
+                appendExactSilence (1.05);
                 curTailEnd = futureFrameIndex();
 
                 outSchedule.actualStartL[(size_t) zone] = (double) curSweepLStart / fsOut;
@@ -685,8 +771,15 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
             if (queuedFrames() < (size_t) want)
             {
                 const size_t deficit = (size_t) want - queuedFrames();
-                qL.insert (qL.end(), deficit, 0.0f);
-                qR.insert (qR.end(), deficit, 0.0f);
+                if (stage == GuidedStage::guidingPose || stage == GuidedStage::waitStart || stage == GuidedStage::finishing)
+                {
+                    appendKeepAlive (deficit);
+                }
+                else
+                {
+                    qL.insert (qL.end(), deficit, 0.0f);
+                    qR.insert (qR.end(), deficit, 0.0f);
+                }
             }
             BYTE* p = nullptr;
             if (want > 0 && SUCCEEDED (rr->GetBuffer (want, &p)))
@@ -868,11 +961,36 @@ void ensureParentAclInheritance (const std::string& utf8Path)
 bool moveFileOver (const std::string& from, const std::string& to)
 {
     const auto f = wide (from), t = wide (to);
+    const auto parentF = std::filesystem::path (f).parent_path().wstring();
+    const auto parentT = std::filesystem::path (t).parent_path().wstring();
+    const bool sameParent = (! parentT.empty() && parentF == parentT);
+
+    static std::mutex aclCacheLock;
+    static std::unordered_set<std::wstring> verifiedParents;
+
     for (int attempt = 0; attempt < 40; ++attempt)
     {
         if (MoveFileExW (f.c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING))
         {
-            ensureParentAclInheritance (to);
+            bool needAclCheck = true;
+            if (sameParent)
+            {
+                const std::lock_guard<std::mutex> l (aclCacheLock);
+                if (verifiedParents.count (parentT) > 0)
+                    needAclCheck = false;
+            }
+            if (needAclCheck)
+            {
+                ensureParentAclInheritance (to);
+                if (sameParent)
+                {
+                    // Once the parent directory itself is confirmed to pass inherited DACL to newly created siblings,
+                    // avoid redundant GetNamedSecurityInfoW / SetNamedSecurityInfoW syscalls on periodic flag heartbeats.
+                    ensureParentAclInheritance (utf8 (parentT.c_str()));
+                    const std::lock_guard<std::mutex> l (aclCacheLock);
+                    verifiedParents.insert (parentT);
+                }
+            }
             return true;
         }
         Sleep (5);
@@ -991,6 +1109,58 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     }
     out.client->Stop();
     return true;
+}
+
+bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,
+                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error)
+{
+    Com com;
+    Ptr<IMMDevice> outDev;
+    outDev.p = findDevice (eRender, outPart);
+    if (! outDev) { error = "출력 장치를 찾지 못했습니다."; return false; }
+    Stream out;
+    if (! out.open (outDev.p, error)) return false;
+    const double fs = out.wf->nSamplesPerSec;
+    const int chOut = out.wf->nChannels;
+    if (chOut < 2) { error = "스테레오 출력 장치가 아닙니다."; return false; }
+    Ptr<IAudioRenderClient> rr;
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 버퍼를 열지 못했습니다."; return false; }
+
+    const UINT32 queue = std::min<UINT32> (out.frames, (UINT32) std::lround (0.08 * fs));
+    std::vector<float> L (queue), R (queue);
+    bool ok = true, last = false;
+    out.client->Start();
+    while (! last)
+    {
+        UINT32 pad = 0;
+        if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼습니다."; ok = false; break; }
+        const UINT32 n = pad < queue ? queue - pad : 0;
+        if (n >= (UINT32) std::lround (0.01 * fs))
+        {
+            last = (cancel != nullptr && cancel->load()) || ! fill (L.data(), R.data(), (int) n, fs);
+            BYTE* ptr = nullptr;
+            if (last && cancel != nullptr && cancel->load())
+                fill (L.data(), R.data(), (int) n, fs);
+            if (FAILED (rr->GetBuffer (n, &ptr))) { error = "출력 장치가 끊겼습니다."; ok = false; break; }
+            float* f = (float*) ptr;
+            for (UINT32 i = 0; i < n; ++i)
+            {
+                const float g = last ? 1.0f - (float) (i + 1) / (float) n : 1.0f;
+                for (int c = 0; c < chOut; ++c)
+                    f[(size_t) i * chOut + c] = c == 0 ? g * L[i] : c == 1 ? g * R[i] : 0.0f;
+            }
+            rr->ReleaseBuffer (n, 0);
+        }
+        Sleep (5);
+    }
+    for (int i = 0; ok && i < 40; ++i)
+    {
+        UINT32 pad = 0;
+        if (FAILED (out.client->GetCurrentPadding (&pad)) || pad == 0) break;
+        Sleep (5);
+    }
+    out.client->Stop();
+    return ok;
 }
 
 bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, const std::atomic<bool>* cancel)

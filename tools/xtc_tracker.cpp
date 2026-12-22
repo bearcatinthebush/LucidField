@@ -43,8 +43,8 @@
 namespace
 {
 constexpr double kPi = 3.14159265358979323846;
-// Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
-constexpr float  kDefaultTanHalfHfov2 = 1.498f;
+using xtc::ht::kDefaultTanHalfHfov2;
+using xtc::ht::computeMetricPose;
 constexpr int    kWorkW = 320;
 constexpr int    kWorkH = 180;
 
@@ -979,30 +979,6 @@ struct OpticalPoseVision
     }
 };
 
-// Converts raw normalized face state -> calibrated metric listener pose (xCm, zCm, yawDeg)
-void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDeg,
-                        const xtc::ht::PersistedConfig& zeroCfg, bool mirrorX,
-                        float cameraDistCm, float acousticScale,
-                        float& outXCm, float& outZCm, float& outYawDeg) noexcept
-{
-    const float z0    = std::clamp (cameraDistCm, 30.0f, 280.0f);
-    const float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
-    const float refW  = zeroCfg.hasZero ? std::max (0.04f, zeroCfg.zeroFaceW) : std::max (0.04f, rawFaceW);
-    const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
-
-    const float zCur  = std::clamp (z0 * (refW / std::max (0.03f, rawFaceW)), 25.0f, 320.0f);
-    outZCm = std::clamp (z0 - zCur, -40.0f, 40.0f);   // + = leaned forward toward speakers
-
-    // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
-    const float sign  = mirrorX ? 1.0f : -1.0f;
-    const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
-    const float fovWidthAtZ = kDefaultTanHalfHfov2 * zCur;
-    outXCm   = std::clamp (sign * (rawCx - refCx) * fovWidthAtZ * scale, -65.0f, 65.0f);
-    // estimateYawRawSensorDeg already returns + when nose moves left in raw sensor (listener turned RIGHT);
-    // if camera pre-mirrors its UVC stream (mirrorX == true), invert yaw sign accordingly.
-    outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -35.0f, 35.0f);
-}
-
 // Downsamples 320x180 work luma -> 160x90 preview luma
 void buildPreview160x90 (const std::vector<uint8_t>& work320x180, uint8_t* dst160x90) noexcept
 {
@@ -1163,7 +1139,7 @@ int runTrackerDaemon()
 
     xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     xtc::ht::ControlBlock ctrl {};
-    if (! shm.readControl (ctrl))
+    if (! shm.readControl (ctrl) && ! shm.isControlInitialized())
     {
         ctrl.updatedMs           = xtc::ht::nowEpochMs();
         ctrl.enabled             = pcfg.enabled ? 1u : 0u;
@@ -1171,6 +1147,13 @@ int runTrackerDaemon()
         ctrl.cameraDistCm        = pcfg.cameraDistCm;
         ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
         ctrl.recenterToken       = pcfg.recenterToken;
+        if (pcfg.hasZero)
+        {
+            ctrl.zeroCx     = pcfg.zeroCx;
+            ctrl.zeroCy     = pcfg.zeroCy;
+            ctrl.zeroFaceW  = pcfg.zeroFaceW;
+            ctrl.zeroYawDeg = pcfg.zeroYawDeg;
+        }
         std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
         shm.writeControl (ctrl);
     }
@@ -1200,6 +1183,7 @@ int runTrackerDaemon()
     OneEuroFilter filtX { 1.0f, 0.20f, 1.5f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 1.1f, 0.22f, 1.5f };
 
     std::vector<CameraInfo> camList;
+    bool lastOpenFailed = false;
     int64_t lastCamEnumMs = 0;
     int64_t prevFrameTickUs = 0;
     float   smoothedFps = 0.0f;
@@ -1276,6 +1260,7 @@ int runTrackerDaemon()
         {
             activePrefCam = ctrl.preferredCamera;
             cam.close();
+            lastOpenFailed = false;
             vision.reset (vision.hasRefTpl);
             lastCamEnumMs = 0;
         }
@@ -1290,6 +1275,7 @@ int runTrackerDaemon()
             {
                 if (cam.open (camList[(size_t) idx]))
                 {
+                    lastOpenFailed = false;
                     vision.reset (vision.hasRefTpl);
                     if (! vision.hasRefTpl && pcfg.hasZero
                         && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath))
@@ -1298,6 +1284,14 @@ int runTrackerDaemon()
                     smoothedFps = cam.nominalFps;
                     prevFrameTickUs = qpcUs();
                 }
+                else
+                {
+                    lastOpenFailed = true;
+                }
+            }
+            else
+            {
+                lastOpenFailed = false;
             }
         }
 
@@ -1306,8 +1300,8 @@ int runTrackerDaemon()
             xtc::ht::PoseBlock waitPose {};
             waitPose.heartbeatMs = nowMs;
             waitPose.trackerPid  = myPid;
-            waitPose.status      = (! activePrefCam.empty() && ! camList.empty()) ? xtc::ht::kStatusCameraError
-                                                                                  : xtc::ht::kStatusWaitingCamera;
+            waitPose.status      = lastOpenFailed ? xtc::ht::kStatusCameraError
+                                                  : xtc::ht::kStatusWaitingCamera;
             waitPose.cameraCount = (uint32_t) std::min<size_t> (camList.size(), xtc::ht::kMaxCameras);
             for (uint32_t i = 0; i < waitPose.cameraCount; ++i)
                 std::snprintf (waitPose.cameras[i], sizeof (waitPose.cameras[i]), "%s", camList[i].name.c_str());
@@ -1322,6 +1316,7 @@ int runTrackerDaemon()
         {
             // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
             cam.close();
+            lastOpenFailed = false;
             vision.reset (vision.hasRefTpl);
             continue;
         }

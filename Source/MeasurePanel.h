@@ -43,6 +43,18 @@ public:
 
     static bool writeMeasuringFlag (juce::int64 untilMs);
 
+    // Process-wide ref-counted RAII lease for LucidField-measuring.flag:
+    // refreshes the flag on a dedicated background thread (zero disk I/O or ACL calls inside WASAPI loops)
+    // and only deletes the file when the last active holder (MeasurePanel / EarAimPanel) releases it.
+    class MeasuringFlagLease
+    {
+    public:
+        MeasuringFlagLease();
+        ~MeasuringFlagLease();
+        MeasuringFlagLease (const MeasuringFlagLease&) = delete;
+        MeasuringFlagLease& operator= (const MeasuringFlagLease&) = delete;
+    };
+
 private:
     enum class Kind { play, analyze, live, closedLoop, liveVerifyPlay, liveVerifyUsb };
     enum class UiMode { tracking7, quickFront2, liveVerify };
@@ -102,6 +114,7 @@ private:
     std::atomic<bool>  guidedInTarget   { false };
     std::atomic<bool>  guidedCamLocked  { false };
     std::atomic<bool>  guidedUsedWebcam { false };
+    std::atomic<bool>  camFallbackNotice { false };
     std::atomic<float> guidedRelX       { 0.0f };
     std::atomic<float> guidedRelZ       { 0.0f };
     std::atomic<float> guidedRelYaw     { 0.0f };

@@ -144,6 +144,38 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
         check (okF && okP && maxErr < 1e-6, "WAV 파일 읽기/쓰기");
     }
 
+    // Keep-alive outside sweeps: strictly 0.0f inside every sweep + guard margin [-0.50 s, +1.05 s], -90 dBFS RMS in waits
+    {
+        const Sequence s7 = Sequence::makeTracking7 (15.0);
+        std::vector<float> rawL, rawR, kaL, kaR;
+        makeSequence (s7, 48000.0, rawL, rawR, nullptr, true);
+        kaL = rawL; kaR = rawR;
+        applyKeepAliveOutsideSweeps (s7, 48000.0, kaL, kaR);
+        double maxSweepGuardDiff = 0.0;
+        for (int k = 0; k < s7.positions; ++k)
+        {
+            const size_t i0 = (size_t) std::max (0.0, std::floor ((s7.startL (k) - 0.50) * 48000.0));
+            const size_t i1 = std::min (rawL.size(), (size_t) std::ceil ((s7.startR (k) + s7.sweepSec + 1.05) * 48000.0));
+            for (size_t i = i0; i < i1; ++i)
+            {
+                maxSweepGuardDiff = std::max (maxSweepGuardDiff, (double) std::abs (kaL[i] - rawL[i]));
+                maxSweepGuardDiff = std::max (maxSweepGuardDiff, (double) std::abs (kaR[i] - rawR[i]));
+            }
+        }
+        double eWait = 0.0, pkWait = 0.0;
+        const size_t w0 = (size_t) (1.0 * 48000.0), w1 = (size_t) (5.0 * 48000.0);
+        for (size_t i = w0; i < w1; ++i)
+        {
+            eWait += 0.5 * ((double) kaL[i] * kaL[i] + (double) kaR[i] * kaR[i]);
+            pkWait = std::max (pkWait, (double) std::max (std::abs (kaL[i]), std::abs (kaR[i])));
+        }
+        const double rmsDb = 10.0 * std::log10 (eWait / (double) (w1 - w0) + 1e-30);
+        std::printf ("[keep-alive] 스윕·보호구간 오차 %.1e (기대 0), 대기구간 RMS %.1f dBFS (피크 %.1e)\n",
+                     maxSweepGuardDiff, rmsDb, pkWait);
+        check (maxSweepGuardDiff == 0.0 && rmsDb > -95.0 && rmsDb < -84.0 && pkWait < 1.0e-4,
+               "비(非)스윕 대기 구간 keep-alive 및 스윕 보호 구간 0.0f 유지");
+    }
+
     for (size_t subjIdx : { (size_t) 13, (size_t) 16 })   // two human subjects with 25/26/27 degree data
     {
         const auto& subj = raw.subj[subjIdx].second;
@@ -247,6 +279,62 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
         const auto a = analyze (out, fs, s, 6.0);
         check (a.error.empty(), "녹음에서 측정음을 찾지 못함");
         if (! a.error.empty()) { std::printf ("  %s\n", a.error.c_str()); continue; }
+
+        // Regression test (10th review #1): mid-sweep dropouts (40-1060 Hz mute) MUST be caught even when high-freq tail passes 0.3*mx!
+        if (subjIdx == 13)
+        {
+            const double logSpan = std::log (Sequence::f2 / Sequence::f1);
+            const double t40   = s.sweepSec * std::log (40.0   / Sequence::f1) / logSpan;
+            const double t1060 = s.sweepSec * std::log (1060.0 / Sequence::f1) / logSpan;
+            const double t450  = s.sweepSec * std::log (450.0  / Sequence::f1) / logSpan;
+            const double t1000 = s.sweepSec * std::log (1000.0 / Sequence::f1) / logSpan;
+            auto muteSliceToRoomNoise = [&] (std::vector<std::vector<float>>& rBuf, double swStartSec, double dt0, double dt1, double ampNoise, unsigned seed)
+            {
+                const size_t i0 = (size_t) std::lround (((double) lead + (swStartSec + dt0) * fs) / ratio);
+                const size_t i1 = std::min (rBuf[0].size(), (size_t) std::lround (((double) lead + (swStartSec + dt1) * fs) / ratio));
+                unsigned sRng = seed;
+                for (size_t i = i0; i < i1; ++i)
+                    for (size_t c = 0; c < 2; ++c)
+                    {
+                        sRng = sRng * 1664525u + 1013904223u;
+                        const double u = ((sRng >> 8) / 16777216.0) * 2.0 - 1.0;
+                        rBuf[c][i] = (float) (ampNoise * u);
+                    }
+            };
+
+            // 1A) Single sweep (5구역 우) loses 40-1060 Hz -> replaced with -43 dBFS ambient noise
+            auto outDropOne = out;
+            muteSliceToRoomNoise (outDropOne, s.startR (s.positions - 1), t40, t1060, 0.007, 1111u);
+            const auto aDropOne = analyze (outDropOne, fs, s, 6.0);
+            const bool caughtOne = (aDropOne.error.find ("끊겼습니다") != std::string::npos
+                                    && aDropOne.error.find ("5구역 우") != std::string::npos);
+            std::printf ("[중도 끊김 1개] %s -> %s\n", caughtOne ? "검출 성공" : "놓침", aDropOne.error.c_str());
+            check (caughtOne, "스윕 1개 중저역(40-1060 Hz) 중도 끊김 검출");
+
+            // 1B) ALL sweeps lose 40-1060 Hz simultaneously (worst case: cross-sweep median cannot catch it!)
+            auto outDropAll = out;
+            for (int kk = 0; kk < s.positions; ++kk)
+            {
+                muteSliceToRoomNoise (outDropAll, s.startL (kk), t40, t1060, 0.007, 2000u + (unsigned) kk * 2u);
+                muteSliceToRoomNoise (outDropAll, s.startR (kk), t40, t1060, 0.007, 2001u + (unsigned) kk * 2u);
+            }
+            const auto aDropAll = analyze (outDropAll, fs, s, 6.0);
+            const bool caughtAll = (aDropAll.error.find ("끊겼습니다") != std::string::npos);
+            std::printf ("[중도 끊김 전체] %s -> %s\n", caughtAll ? "검출 성공" : "놓침", aDropAll.error.c_str());
+            check (caughtAll, "전 스윕 중저역(40-1060 Hz) 중도 끊김 검출");
+
+            // 1C) Noiseless exact-zero 450-1000 Hz dropout on zone 3 Left
+            auto recZero = rec;
+            const size_t z0 = lead + (size_t) std::lround ((s.startL (2) + t450) * fs);
+            const size_t z1 = std::min (recZero[0].size(), lead + (size_t) std::lround ((s.startL (2) + t1000) * fs));
+            for (size_t i = z0; i < z1; ++i) { recZero[0][i] = 0.0f; recZero[1][i] = 0.0f; }
+            const auto aDropZero = analyze (recZero, fs, s, 6.0);
+            const bool caughtZero = (aDropZero.error.find ("끊겼습니다") != std::string::npos
+                                     && aDropZero.error.find ("3구역 좌") != std::string::npos);
+            std::printf ("[무잡음 0.0f 끊김] %s -> %s\n", caughtZero ? "검출 성공" : "놓침", aDropZero.error.c_str());
+            check (caughtZero, "무잡음 450-1000 Hz 완전 무음 중도 끊김 검출");
+        }
+
         std::printf ("\n%s", report (a).c_str());
         // both speakers on one time base: the recorder clock (40 ppm off) must be found and removed
         std::printf ("[시계] 녹음기 시계 차이 추정 %+.1f ppm (가짜 녹음: 40 ppm), 두 스피커 같은 시간축: %s\n", a.clockPpm, a.commonTime ? "예" : "아니오");

@@ -3,6 +3,9 @@
 #include "ClosedLoop.h"
 #include "Look.h"
 
+#include <chrono>
+#include <condition_variable>
+
 namespace
 {
 using ui::K;
@@ -77,22 +80,93 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Me
     return ok;
 }
 
-struct MeasuringFlag
+struct MeasuringFlagHub
 {
-    juce::int64 lastBeat = 0;
-    void beat()
+    std::mutex mtx;
+    std::mutex fileOpMtx;
+    std::condition_variable cv;
+    int refs = 0;
+    std::thread beatThread;
+
+    void acquire()
     {
-        const auto now = juce::Time::currentTimeMillis();
-        if (now - lastBeat < 1000) return;
-        lastBeat = now;
-        MeasurePanel::writeMeasuringFlag (now + 6000);
+        bool start = false;
+        {
+            std::lock_guard<std::mutex> l (mtx);
+            if (++refs == 1)
+                start = true;
+        }
+        if (start)
+        {
+            {
+                std::lock_guard<std::mutex> fl (fileOpMtx);
+                MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 6000);
+            }
+            std::lock_guard<std::mutex> l (mtx);
+            if (refs > 0 && ! beatThread.joinable())
+            {
+                beatThread = std::thread ([this]
+                {
+                    std::unique_lock<std::mutex> lk (mtx);
+                    while (refs > 0)
+                    {
+                        cv.wait_for (lk, std::chrono::milliseconds (1200), [this] { return refs <= 0; });
+                        if (refs <= 0) break;
+                        lk.unlock();
+                        {
+                            std::lock_guard<std::mutex> fl (fileOpMtx);
+                            bool alive = false;
+                            {
+                                std::lock_guard<std::mutex> rl (mtx);
+                                alive = (refs > 0);
+                            }
+                            if (alive)
+                                MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 6000);
+                        }
+                        lk.lock();
+                    }
+                });
+            }
+        }
     }
-    ~MeasuringFlag()
+
+    void release()
     {
-        const auto file = ClearXtcProcessor::getMeasuringFlagFile();
-        if (file != juce::File()) file.deleteFile();
+        std::thread toJoin;
+        bool checkDelete = false;
+        {
+            std::lock_guard<std::mutex> l (mtx);
+            if (refs > 0 && --refs == 0)
+            {
+                checkDelete = true;
+                toJoin = std::move (beatThread);
+            }
+        }
+        if (checkDelete)
+        {
+            cv.notify_all();
+            if (toJoin.joinable())
+                toJoin.join();
+            std::lock_guard<std::mutex> fl (fileOpMtx);
+            bool stillZero = false;
+            {
+                std::lock_guard<std::mutex> l (mtx);
+                stillZero = (refs == 0);
+            }
+            if (stillZero)
+            {
+                const auto file = ClearXtcProcessor::getMeasuringFlagFile();
+                if (file != juce::File()) file.deleteFile();
+            }
+        }
     }
 };
+
+MeasuringFlagHub& measuringFlagHub()
+{
+    static MeasuringFlagHub hub;
+    return hub;
+}
 
 struct ZoneInfo { const char* shortLabel; const char* guide; };
 const ZoneInfo kTrack7Zones[7] = {
@@ -329,6 +403,9 @@ bool MeasurePanel::writeMeasuringFlag (juce::int64 untilMs)
     return ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getMeasuringFlagFile(), juce::String (untilMs));
 }
 
+MeasurePanel::MeasuringFlagLease::MeasuringFlagLease()  { measuringFlagHub().acquire(); }
+MeasurePanel::MeasuringFlagLease::~MeasuringFlagLease() { measuringFlagHub().release(); }
+
 int MeasurePanel::currentActiveZoneIndex() const
 {
     if (! worker.joinable() || running == Kind::analyze || running == Kind::closedLoop)
@@ -360,6 +437,7 @@ void MeasurePanel::timerCallback()
             const bool alive  = (pose.heartbeatMs > 0 && (now - pose.heartbeatMs) < 2000);
             const bool locked = (en && alive && pose.status == xtc::ht::kStatusTracking && (now - pose.frameMs) < 700);
             if (en != camEnabledNow || alive != camTrackerAlive || locked != camTrackingNow
+                || pose.status != livePose.status
                 || (locked && (std::abs (pose.xCm - livePose.xCm) > 0.12f || std::abs (pose.yawDeg - livePose.yawDeg) > 0.35f)))
             {
                 dirtyVisual = true;
@@ -498,11 +576,12 @@ void MeasurePanel::drawCameraPreview (juce::Graphics& g, juce::Rectangle<float> 
     {
         g.setColour (juce::Colour (0xff94a3b8));
         g.setFont (ui::font (11.1f));
+        const bool hasPrefCam = (liveCtrl.preferredCamera[0] != '\0');
         const juce::String msg = ! camEnabledNow
             ? K ("웹캠 꺼짐\n(타이머 측정 가능)")
             : (camTrackerAlive && livePose.status == xtc::ht::kStatusCameraError
                    ? K ("카메라 점유됨")
-                   : K ("USB 웹캠 대기 중"));
+                   : (hasPrefCam ? K ("선택한 웹캠\n연결 안 됨") : K ("USB 웹캠 대기 중")));
         g.drawFittedText (msg, viewR.reduced (6.0f).toNearestInt(), juce::Justification::centred, 2);
     }
 
@@ -517,9 +596,15 @@ void MeasurePanel::drawCameraPreview (juce::Graphics& g, juce::Rectangle<float> 
     }
     else if (camEnabledNow)
     {
-        cap = (camTrackerAlive && livePose.status == xtc::ht::kStatusSearchingFace)
-            ? K ("얼굴 탐색 중...") : K ("웹캠 연결 대기");
-        capCol = ui::warn();
+        if (camTrackerAlive && livePose.status == xtc::ht::kStatusSearchingFace)
+            cap = K ("얼굴 탐색 중...");
+        else if (camTrackerAlive && livePose.status == xtc::ht::kStatusCameraError)
+            cap = K ("카메라 열기 실패");
+        else if (liveCtrl.preferredCamera[0] != '\0')
+            cap = K ("웹캠 USB 연결 확인");
+        else
+            cap = K ("웹캠 연결 대기");
+        capCol = (camTrackerAlive && livePose.status == xtc::ht::kStatusCameraError) ? ui::bad() : ui::warn();
     }
     else
     {
@@ -901,6 +986,7 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
     stopCandidatePreview();
     cancel = false; finished = false; elapsed = -1.0;
     guidedStage = -1; guidedZone = -1; guidedHold01 = 0.0f; guidedInTarget = false; guidedCamLocked = false; guidedUsedWebcam = false;
+    camFallbackNotice = false;
     running = kind;
     resultFile = juce::File();
     pendingCal = xtc::meas::UnifiedOpticalCalibration {};
@@ -925,6 +1011,12 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
         activeWaitLen = seq.wait;
         const auto mName = selectedProtocol == xtc::meas::Protocol::tracking7 ? K ("7구역 통합 측정") : K ("빠른 정면 측정");
         addLog (mName + K ("을 준비합니다. ") + juce::String ((int) seq.wait) + K ("초 뒤에 측정음이 나옵니다."));
+        if (camEnabledNow && ! (camTrackerAlive && (livePose.status == xtc::ht::kStatusSearchingFace
+                                                    || livePose.status == xtc::ht::kStatusTracking)))
+        {
+            camFallbackNotice = true;
+            addLog (K ("웹캠이 연결되어 있지 않아 일반 타이머 측정으로 진행합니다(웹캠 트래킹 측정을 원하면 USB 연결을 확인하세요)."));
+        }
     }
     worker = std::thread ([this, kind, wav] { work (kind, wav); });
     updateButtons();
@@ -1040,7 +1132,8 @@ void MeasurePanel::updateProgress()
             else
             {
                 const int k = juce::jlimit (1, seq.positions, (int) ((e - waitSec - seq.leadSec) / seq.period()) + 1);
-                t = K ("측정 구역 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
+                t = (camFallbackNotice.load() ? K ("웹캠 미연결(타이머) · ") : juce::String())
+                  + K ("측정 구역 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
                   + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
             }
         }
@@ -1294,8 +1387,7 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         std::string err;
         bool played = false;
         {
-            MeasuringFlag flag;
-            flag.beat();
+            MeasuringFlagLease flag;
             juce::Thread::sleep (400);
             played = playCustomAndRecord (U (xtcDevice()), inName,
                 [&] (double fsOut, int chOut, std::vector<std::vector<float>>& bufs, std::string& eOut)
@@ -1305,7 +1397,7 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                     return xtc::closedloop::makeClosedLoopSequence (clSpec, fsOut, baseRaw, bufs[0], bufs[1], eOut, &prompts);
                 },
                 usbLive ? &rec : nullptr, &fs, err,
-                [&] (double t) { elapsed = t; flag.beat(); }, &cancel);
+                [&] (double t) { elapsed = t; }, &cancel);
         }
         if (! played)
             return fail (S (err));
@@ -1345,21 +1437,30 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             text << S (err) << "\n";
 
         // Snapshot webcam state right before starting playback.
-        // Whenever head tracking is ENABLED, run playGuidedAndRecord so the listener can click Play from the desk
-        // and sit down during the 15 s countdown — face lock activates dynamically as soon as they sit, and any
-        // zone without lock falls back cleanly to the timer (noCamFallbackSec) without losing exact sweep timing!
+        // Only enter interactive playGuidedAndRecord when head tracking is enabled AND the tracker daemon has a live
+        // heartbeat with an open camera stream (kStatusSearchingFace or kStatusTracking). When the camera is unplugged
+        // or failing to open, fall back cleanly to fixed-schedule playAndRecord (200 ms full buffer, no dead pose waits).
         xtc::ht::ControlBlock startCtrl {};
         xtc::ht::PoseBlock startPose {};
         proc.getHeadTrackState (startCtrl, startPose);
-        const bool useGuided = (startCtrl.enabled != 0);
+        const int64_t startNowMs = xtc::ht::nowEpochMs();
+        const bool startTrackerAlive = (startPose.heartbeatMs > 0 && (startNowMs - startPose.heartbeatMs) < 2500);
+        const bool startCameraOpen   = startTrackerAlive
+                                    && (startPose.status == xtc::ht::kStatusSearchingFace
+                                        || startPose.status == xtc::ht::kStatusTracking);
+        const bool useGuided = (startCtrl.enabled != 0 && startCameraOpen);
+        if (startCtrl.enabled != 0 && ! startCameraOpen)
+        {
+            camFallbackNotice = true;
+            text << K ("웹캠이 연결되어 있지 않아 일반 타이머 측정으로 진행합니다(웹캠 트래킹 측정을 원하면 USB 연결을 확인하세요).\n");
+        }
 
         std::vector<ZoneAccum> accum ((size_t) juce::jmax (1, runSeq.positions));
         GuidedScheduleOut gSched;
         bool played = false;
         bool tplCaptured = false;
         {
-            MeasuringFlag flag;
-            flag.beat();
+            MeasuringFlagLease flag;
             juce::Thread::sleep (400);
             err.clear();
 
@@ -1411,7 +1512,6 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                         guidedRelX      = gp.relXCm;
                         guidedRelZ      = gp.relZCm;
                         guidedRelYaw    = gp.relYawDeg;
-                        flag.beat();
 
                         // Sample optical pose during the exact audible sweep window of this zone
                         if (gp.zoneIndex >= 0 && gp.zoneIndex < (int) accum.size()
@@ -1435,7 +1535,6 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                     [&] (double t)
                     {
                         elapsed = t;
-                        flag.beat();
                         xtc::ht::ControlBlock c {};
                         xtc::ht::PoseBlock p {};
                         if (proc.getHeadTrackState (c, p) && c.enabled != 0
@@ -1652,6 +1751,12 @@ void MeasurePanel::work (Kind kind, juce::File wav)
                 a = std::move (cand);
                 liveSession = s;
                 hasLiveSession = true;
+                matchedVarHist = true;
+                break;
+            }
+            if (cand.error.find ("끊겼습니다") != std::string::npos)
+            {
+                a = std::move (cand);
                 matchedVarHist = true;
                 break;
             }

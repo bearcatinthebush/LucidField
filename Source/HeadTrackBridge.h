@@ -142,6 +142,33 @@ struct PersistedConfig
     uint32_t    recenterToken       = 1;
 };
 
+// Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
+constexpr float kDefaultTanHalfHfov2 = 1.498f;
+
+// Converts raw normalized face state -> calibrated metric listener pose (xCm, zCm, yawDeg)
+inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDeg,
+                               const PersistedConfig& zeroCfg, bool mirrorX,
+                               float cameraDistCm, float acousticScale,
+                               float& outXCm, float& outZCm, float& outYawDeg) noexcept
+{
+    const float z0    = std::clamp (cameraDistCm, 30.0f, 280.0f);
+    const float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
+    const float refW  = zeroCfg.hasZero ? std::max (0.04f, zeroCfg.zeroFaceW) : std::max (0.04f, rawFaceW);
+    const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
+
+    const float zCur  = std::clamp (z0 * (refW / std::max (0.03f, rawFaceW)), 25.0f, 320.0f);
+    outZCm = std::clamp (z0 - zCur, -40.0f, 40.0f);   // + = leaned forward toward speakers
+
+    // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
+    const float sign  = mirrorX ? 1.0f : -1.0f;
+    const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
+    const float fovWidthAtZ = kDefaultTanHalfHfov2 * zCur;
+    outXCm   = std::clamp (sign * (rawCx - refCx) * fovWidthAtZ * scale, -65.0f, 65.0f);
+    // estimateYawRawSensorDeg already returns + when nose moves left in raw sensor (listener turned RIGHT);
+    // if camera pre-mirrors its UVC stream (mirrorX == true), invert yaw sign accordingly.
+    outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -35.0f, 35.0f);
+}
+
 #ifdef _WIN32
 inline std::wstring toWide (const std::string& utf8)
 {
@@ -848,21 +875,35 @@ public:
        #endif
     }
 
+    bool isControlInitialized() const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || lp->magic != kMagic || lp->version != kVersion) return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->control.seq;
+        return *seqPtr > 0ull;
+       #else
+        return false;
+       #endif
+    }
+
     bool readControl (ControlBlock& dst) const noexcept
     {
         const SharedLayout* lp = layout.load (std::memory_order_acquire);
         if (lp == nullptr || lp->magic != kMagic || lp->version != kVersion) return false;
        #ifdef _WIN32
         volatile const uint64_t* seqPtr = &lp->control.seq;
-        for (int attempt = 0; attempt < 4; ++attempt)
+        for (int attempt = 0; attempt < 128; ++attempt)
         {
             const uint64_t s1 = *seqPtr;
-            if ((s1 & 1ull) != 0ull) continue;
+            if (s1 == 0ull) return false;
+            if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
             std::memcpy (&dst, &lp->control, sizeof (ControlBlock));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
-            if (s1 == s2 && s1 > 0) return true;
+            if (s1 == s2) return true;
+            YieldProcessor();
         }
        #else
         (void) dst;
@@ -899,15 +940,17 @@ public:
         if (lp == nullptr || lp->magic != kMagic || lp->version != kVersion) return false;
        #ifdef _WIN32
         volatile const uint64_t* seqPtr = &lp->pose.seq;
-        for (int attempt = 0; attempt < 4; ++attempt)
+        for (int attempt = 0; attempt < 64; ++attempt)
         {
             const uint64_t s1 = *seqPtr;
-            if ((s1 & 1ull) != 0ull) continue;
+            if (s1 == 0ull) return false;
+            if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
             std::memcpy (&dst, &lp->pose, sizeof (PoseBlock));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
-            if (s1 == s2 && s1 > 0) return true;
+            if (s1 == s2) return true;
+            YieldProcessor();
         }
        #else
         (void) dst;
@@ -944,11 +987,12 @@ public:
             return false;
        #ifdef _WIN32
         volatile const uint64_t* seqPtr = &lp->preview.seq;
-        for (int attempt = 0; attempt < 4; ++attempt)
+        for (int attempt = 0; attempt < 64; ++attempt)
         {
             const uint64_t s1 = *seqPtr;
-            if ((s1 & 1ull) != 0ull || s1 == 0 || s1 == lastSeq)
+            if (s1 == 0ull || s1 == lastSeq)
                 return false;
+            if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
             const int64_t fm = lp->preview.frameMs;
             std::memcpy (dstGray, lp->preview.luma, kPreviewBytes);
@@ -960,6 +1004,7 @@ public:
                 frameMsOut = fm;
                 return true;
             }
+            YieldProcessor();
         }
        #else
         (void) dstGray; (void) lastSeq; (void) frameMsOut;

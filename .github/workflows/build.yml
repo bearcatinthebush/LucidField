@@ -16,6 +16,8 @@ jobs:
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
       - name: Design test
         run: build/Release/xtc_design_test.exe data/sadie_hrir.xtch
+      - name: Ear-aim test
+        run: build/Release/ear_aim_test.exe
       - name: Measurement self-test
         run: build/Release/xtc_measure.exe selftest data/sadie_hrir.xtch --save-recording build/fake_recording.wav
       - name: Processor test

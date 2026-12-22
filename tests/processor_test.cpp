@@ -22,6 +22,8 @@
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 
+static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& signalFolder);
+
 namespace
 {
 int failures = 0;
@@ -270,6 +272,141 @@ void perRate (double fs)
     }
 }
 } // namespace
+
+// The ear-aim panel from the button to the saved zero, without sound or camera: a pretend tracker writes head poses,
+// a pretend player takes the samples, and a pretend listener reads the right-feed delay of both sounds out of them
+// and presses the button of the one that misses the delay its head needs by more.
+static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
+{
+    using Phase = EarAimPanel::Phase;
+    const auto probe = proc.makeAimProbe();
+    std::atomic<bool> quit { false };
+    std::atomic<float> headCx { 0.5f };
+    std::thread tracker ([&]
+    {
+        xtc::ht::HeadTrackSharedMap shm;
+        shm.open (xtc::ht::sharedMapFilePathUtf8 (folder), true);
+        while (! quit)
+        {
+            xtc::ht::PoseBlock p {};
+            p.heartbeatMs = p.frameMs = xtc::ht::nowEpochMs();
+            p.status = xtc::ht::kStatusTracking;
+            p.rawCx = headCx; p.rawCy = 0.45f; p.rawFaceW = 0.2f; p.rawYawDeg = 1.0f;
+            shm.writePose (p);
+            juce::Thread::sleep (4);
+        }
+    });
+
+    EarAimPanel panel (proc);
+    panel.setSize (300, 380);
+    std::mutex lock;
+    std::vector<float> L, R;
+    bool waitForPause = false;
+    panel.silentPlayer = [&] (const std::atomic<bool>& cancel, const EarAimPanel::Fill& fill)
+    {
+        std::vector<float> l (480), r (480);
+        for (bool more = true; more && ! cancel;)
+        {
+            more = fill (l.data(), r.data(), 480, 48000.0);
+            {
+                const std::lock_guard<std::mutex> g (lock);
+                const bool quiet = std::all_of (l.begin(), l.end(), [] (float v) { return v == 0.0f; });
+                if (waitForPause && quiet) { waitForPause = false; L.clear(); R.clear(); }
+                if (! waitForPause && ! (quiet && L.empty())) { L.insert (L.end(), l.begin(), l.end()); R.insert (R.end(), r.begin(), r.end()); }
+            }
+            juce::Thread::sleep (1);
+        }
+        return true;
+    };
+    auto button = [&] (const char* text) -> juce::TextButton*
+    {
+        for (auto* c : panel.getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == juce::String::fromUTF8 (text)) return b;
+        return nullptr;
+    };
+    const double w0 = 2.0 * 3.14159265358979 * (probe.valid() ? probe.hz[0] : 1500);
+    auto delayOf = [&] (size_t from)   // right-feed delay (us) of one second of sound, from its lowest line
+    {
+        std::complex<double> x[2];
+        for (size_t i = 0; i < 48000; ++i)
+        {
+            const auto z = std::polar (1.0, -w0 * (double) i / 48000.0);
+            x[0] += (double) L[from + i] * z; x[1] += (double) R[from + i] * z;
+        }
+        return -std::arg (x[1] * probe.a[0][0] / (x[0] * probe.a[1][0])) / w0 * 1e6;
+    };
+    const float dist = 90.0f;
+    auto run = [&] (double needUs, bool hears)
+    {
+        headCx = 0.5f; waitForPause = false; L.clear(); R.clear();
+        panel.start ({});
+        int pressed = 0;
+        for (const auto t0 = juce::Time::getMillisecondCounter(); juce::Time::getMillisecondCounter() - t0 < 60000;)
+        {
+            panel.refreshNow();
+            if (panel.getPhase() == Phase::done || panel.getPhase() == Phase::failed) break;
+            auto* same = button ("비슷함");
+            juce::TextButton* press = nullptr;
+            if (same != nullptr && same->isEnabled())
+            {
+                const std::lock_guard<std::mutex> g (lock);
+                size_t start = 0;
+                while (start < L.size() && L[start] == 0.0f) ++start;
+                if (! waitForPause && L.size() >= start + 60000 + 4800 + 48000)
+                {
+                    const double need = needUs + xtc::aim::delayUsAt (-(headCx - 0.5) * xtc::ht::kDefaultTanHalfHfov2 * dist);
+                    const double a = std::abs (delayOf (start + 4800) - need), b = std::abs (delayOf (start + 60000 + 4800) - need);
+                    press = ! hears || std::abs (a - b) < 8.0 ? same : a > b ? button ("① 더 떨림") : button ("② 더 떨림");
+                    waitForPause = true;
+                }
+            }
+            if (press != nullptr) { press->onClick(); ++pressed; headCx = 0.5f + (pressed % 2 ? 0.006f : -0.006f); }
+            juce::Thread::sleep (2);
+        }
+        return pressed;
+    };
+    auto headAt = [&] (const xtc::ht::PersistedConfig& c)
+    {
+        float x, z, yaw;
+        xtc::ht::computeMetricPose (0.5f, 0.2f, 1.0f, c, false, dist, 1.0f, x, z, yaw);
+        return x;
+    };
+    proc.applyUnifiedHeadTrackCalibration (false, false, 1.0f, true, 0.44f, 0.5f, 0.21f, 0.0f);   // some old zero, tracking off
+    proc.setHeadTrackCameraDistCm (dist);
+    const auto before = xtc::ht::loadPersistedConfig (folder);
+
+    // 1) every answer "same": refused, nothing changes
+    const int n1 = run (0.0, false);
+    const auto mid = xtc::ht::loadPersistedConfig (folder);
+    const bool refused = panel.getPhase() == Phase::failed && std::abs (mid.zeroCx - before.zeroCx) < 1e-6f && ! mid.enabled;
+
+    // 2) closing in the middle: ends at once, nothing changes
+    panel.start ({});
+    juce::Thread::sleep (2600);
+    const bool wasListening = panel.getPhase() == Phase::listening;
+    const auto tStop = juce::Time::getMillisecondCounter();
+    panel.stop();
+    const auto stopMs = juce::Time::getMillisecondCounter() - tStop;
+    const auto mid2 = xtc::ht::loadPersistedConfig (folder);
+    const bool stopped = wasListening && ! panel.isRunning() && stopMs < 1500 && std::abs (mid2.zeroCx - before.zeroCx) < 1e-6f && ! mid2.enabled;
+
+    // 3) a head 1.6 cm to the right / 2 cm to the left of the spot: the new zero says so and tracking stays on
+    float got[2] = {}; int presses[2] = {}; bool on = true;
+    for (int k = 0; k < 2; ++k)
+    {
+        presses[k] = run (xtc::aim::delayUsAt (k == 0 ? 1.6 : -2.0), true);
+        const auto c = xtc::ht::loadPersistedConfig (folder);
+        got[k] = headAt (c);
+        on = on && c.enabled && panel.getPhase() == Phase::done;
+    }
+    const bool flagGone = ! ClearXtcProcessor::getMeasuringFlagFile().existsAsFile();
+    quit = true;
+    tracker.join();
+    std::printf ("[aim panel] all-same refused=%s (%d presses) | closing took %d ms, unchanged=%s | head +1.6 cm -> %+.2f (%d presses), -2.0 cm -> %+.2f (%d presses) | tracking on=%s, engine released=%s\n",
+                 refused ? "yes" : "NO", n1, (int) stopMs, stopped ? "yes" : "NO", got[0], presses[0], got[1], presses[1], on ? "yes" : "NO", flagGone ? "yes" : "NO");
+    check (refused && stopped, "ear-aim: a useless or interrupted run leaves zero and tracking as they were");
+    check (on && flagGone && std::abs (got[0] - 1.6f) < 0.5f && std::abs (got[1] + 2.0f) < 0.5f, "ear-aim: buttons lead to the right zero on the right side");
+}
 
 int main()
 {
@@ -1096,6 +1233,20 @@ int main()
                 ce->getResponseView().setTab (0);
             }
 
+            // Ear-aimed webcam zero: the probe exists with an own-ear measurement; the button opens nothing by itself
+            {
+                auto& cpAim = dynamic_cast<ClearXtcProcessor&> (*p);
+                const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                const auto probe = cpAim.makeAimProbe();
+                const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
+                double level = 0.0, side = 0.0;
+                for (size_t i = 0; i < probe.hz.size(); ++i) { level += std::norm (probe.a[0][i]) + std::norm (probe.a[1][i]); side += std::norm (probe.a[1][i]); }
+                std::printf ("[aim] probe lines=%d, other speaker carries %.0f %% of a left-only sound, made in %.0f ms\n", (int) probe.hz.size(), 100.0 * side / (level + 1e-30), ms);
+                check (probe.hz.size() == 101 && side > 0.002 * level && side < 0.5 * level, "ear-aim probe goes through the XTC filter");
+                auto& aim = ce->getMonitorCard().getAimPanel();
+                check (! aim.isVisible() && ! aim.isRunning(), "ear-aim is closed until asked for");
+            }
+
             // Re-open a fresh editor to verify Dark preference persisted on disk
             edTheme.reset();
             std::unique_ptr<juce::AudioProcessorEditor> edReload (p->createEditor());
@@ -1122,6 +1273,20 @@ int main()
                 ce2->getMonitorCard().setShowCameraPreview (false);
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_light_headtrack_radar.png");
+
+                auto& aim = ce2->getMonitorCard().getAimPanel();
+                using AimPhase = EarAimPanel::Phase;
+                aim.setVisible (true);
+                ce2->getMonitorCard().resized();
+                aim.showState (AimPhase::waiting, 0, -1);
+                snapTheme (*edReload, "aim_waiting.png");
+                aim.showState (AimPhase::listening, 6, 1);
+                snapTheme (*edReload, "aim_listening.png");
+                aim.showState (AimPhase::done, 14, -1, juce::String::fromUTF8 ("오른쪽으로 1.2 cm 어긋나 있었습니다.\n이제 웹캠이 알아서 맞춥니다."));
+                snapTheme (*edReload, "aim_done.png");
+                aim.showState (AimPhase::failed, 20, -1, juce::String::fromUTF8 ("답이 서로 엇갈려 영점을 바꾸지 않았습니다.\n조용할 때 다시 해 보세요."));
+                snapTheme (*edReload, "aim_failed.png");
+                ce2->getMonitorCard().stopAim();
 
                 ce2->getMonitorCard().setShowCameraPreview (true);
                 ce2->refreshUiNow();
@@ -1582,7 +1747,83 @@ int main()
             const auto lvVec = xtc::ht::loadLiveVerifyHistory (lvHistPath);
             const bool lvHistOk = lvHistApp && lvVec.size() == 2 && ! lvVec[0].xtcActive && lvVec[1].xtcActive && lvVec[1].activeTaps == 4096;
 
-            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk;
+            // 5) Seqlock contention + preview lease MUST NEVER wipe zeroCx/Cy/FaceW/YawDeg or tokens (10th review #5a)
+            bool seqlockZeroOk = false;
+            {
+                xtc::ht::HeadTrackSharedMap stressWriter;
+                const auto mapPath = ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString();
+                if (stressWriter.open (mapPath, true))
+                {
+                    xtc::ht::ControlBlock baseCtrl {};
+                    stressWriter.readControl (baseCtrl);
+                    std::atomic<bool> stopStress { false };
+                    std::thread writer ([&]
+                    {
+                        while (! stopStress.load (std::memory_order_relaxed))
+                        {
+                            baseCtrl.updatedMs = xtc::ht::nowEpochMs();
+                            stressWriter.writeControl (baseCtrl);
+                        }
+                    });
+                    for (int it = 0; it < 160; ++it)
+                    {
+                        cp2.renewHeadTrackPreviewLease (2000);
+                        xtc::ht::ControlBlock rc {}; xtc::ht::PoseBlock rp {};
+                        cp2.getHeadTrackState (rc, rp);
+                    }
+                    stopStress.store (true, std::memory_order_relaxed);
+                    writer.join();
+                    xtc::ht::ControlBlock afterStress {}; xtc::ht::PoseBlock dummyP {};
+                    cp2.getHeadTrackState (afterStress, dummyP);
+                    const bool preservedUnderLoad = (std::abs (afterStress.zeroCx - 0.53f) < 0.005f
+                                                     && std::abs (afterStress.zeroCy - 0.47f) < 0.005f
+                                                     && std::abs (afterStress.zeroFaceW - 0.21f) < 0.005f
+                                                     && std::abs (afterStress.zeroYawDeg - (-1.5f)) < 0.05f
+                                                     && afterStress.customZeroToken >= 1u
+                                                     && afterStress.pendingTplToken >= 1u);
+
+                    // Also verify cold-start recovery from LucidField-headtrack.cfg restores zero* when shm is empty
+                    stressWriter.close();
+                    p2.reset();
+                    ClearXtcProcessor::getHeadTrackMapFile().deleteFile();
+                    auto p3 = make (48000.0, 128);
+                    auto& cp3 = dynamic_cast<ClearXtcProcessor&> (*p3);
+                    cp3.renewHeadTrackPreviewLease (2000);
+                    xtc::ht::ControlBlock coldCtrl {}; xtc::ht::PoseBlock coldPose {};
+                    cp3.getHeadTrackState (coldCtrl, coldPose);
+                    const bool coldRestored = (std::abs (coldCtrl.zeroCx - 0.53f) < 0.005f
+                                               && std::abs (coldCtrl.zeroCy - 0.47f) < 0.005f
+                                               && std::abs (coldCtrl.zeroFaceW - 0.21f) < 0.005f
+                                               && std::abs (coldCtrl.zeroYawDeg - (-1.5f)) < 0.05f);
+                    seqlockZeroOk = preservedUnderLoad && coldRestored;
+                    p2 = std::move (p3);
+                }
+            }
+
+            // 6) Process-wide ref-counted MeasuringFlagLease: overlapping release must NOT delete flag,
+            //    and background thread must auto-refresh expiry without WASAPI-thread calls (10th review #4 & #5b)
+            bool flagLeaseOk = false;
+            {
+                const auto fFlag = ClearXtcProcessor::getMeasuringFlagFile();
+                fFlag.deleteFile();
+                auto lease1 = std::make_unique<MeasurePanel::MeasuringFlagLease>();
+                const bool created = fFlag.existsAsFile();
+                const int64_t ts1 = fFlag.loadFileAsString().trim().getLargeIntValue();
+                auto lease2 = std::make_unique<MeasurePanel::MeasuringFlagLease>();
+                lease1.reset();   // e.g. EarAimPanel ends while MeasurePanel still active
+                const bool keptAlive = fFlag.existsAsFile();
+                juce::Thread::sleep (1500);   // dedicated background heartbeat thread ticks at 1200 ms
+                const int64_t ts2 = fFlag.loadFileAsString().trim().getLargeIntValue();
+                lease2.reset();
+                const bool removedAtZero = ! fFlag.existsAsFile();
+                flagLeaseOk = created && keptAlive && (ts2 > ts1) && removedAtZero;
+                std::printf ("[measuring lease] created=%s overlapKept=%s bgRefreshed=%s(%lld->%lld) removed=%s\n",
+                             created ? "yes" : "NO", keptAlive ? "yes" : "NO", (ts2 > ts1) ? "yes" : "NO",
+                             (long long) ts1, (long long) ts2, removedAtZero ? "yes" : "NO");
+            }
+
+            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
+            earAimPanelTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();

@@ -361,19 +361,27 @@ void ClearXtcProcessor::clearCandidateAbPreview()
 
 //==============================================================================
 // 120 Hz Optical Head-Tracking Control & Shared-Memory Bridge
-void ClearXtcProcessor::readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const
+bool ClearXtcProcessor::readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const
 {
-    if (! headTrackCtrlShm.readControl (ctrl))
+    if (headTrackCtrlShm.readControl (ctrl))
+        return true;
+
+    ctrl = xtc::ht::ControlBlock {};
+    ctrl.updatedMs           = xtc::ht::nowEpochMs();
+    ctrl.enabled             = pcfg.enabled ? 1u : 0u;
+    ctrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
+    ctrl.cameraDistCm        = pcfg.cameraDistCm;
+    ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+    ctrl.recenterToken       = pcfg.recenterToken;
+    if (pcfg.hasZero)
     {
-        ctrl = xtc::ht::ControlBlock {};
-        ctrl.updatedMs           = xtc::ht::nowEpochMs();
-        ctrl.enabled             = pcfg.enabled ? 1u : 0u;
-        ctrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
-        ctrl.cameraDistCm        = pcfg.cameraDistCm;
-        ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
-        ctrl.recenterToken       = pcfg.recenterToken;
-        std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+        ctrl.zeroCx     = pcfg.zeroCx;
+        ctrl.zeroCy     = pcfg.zeroCy;
+        ctrl.zeroFaceW  = pcfg.zeroFaceW;
+        ctrl.zeroYawDeg = pcfg.zeroYawDeg;
     }
+    std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+    return false;
 }
 
 void ClearXtcProcessor::checkHeadTrackBridge()
@@ -393,8 +401,15 @@ void ClearXtcProcessor::checkHeadTrackBridge()
             xtc::ht::ControlBlock ctrl {};
             if (! headTrackCtrlShm.readControl (ctrl))
             {
-                readOrInitControlBlock (pcfg, ctrl);
-                headTrackCtrlShm.writeControl (ctrl);
+                if (! headTrackCtrlShm.isControlInitialized())
+                {
+                    readOrInitControlBlock (pcfg, ctrl);
+                    headTrackCtrlShm.writeControl (ctrl);
+                }
+                else
+                {
+                    ctrl.enabled = pcfg.enabled ? 1u : 0u;
+                }
             }
            #if JUCE_WINDOWS
             if (ctrl.enabled != 0)
@@ -610,11 +625,36 @@ void ClearXtcProcessor::renewHeadTrackPreviewLease (int64_t durationMs)
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
     const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
     if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
-    const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     xtc::ht::ControlBlock ctrl {};
-    readOrInitControlBlock (pcfg, ctrl);
+    if (! headTrackCtrlShm.readControl (ctrl))
+    {
+        // Never overwrite an already-initialized ControlBlock on transient seqlock contention
+        // (would risk wiping zeroCx/Cy/FaceW/YawDeg, customZeroToken, or pendingTplToken).
+        if (headTrackCtrlShm.isControlInitialized())
+            return;
+        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        readOrInitControlBlock (pcfg, ctrl);
+    }
     ctrl.previewUntilMs = xtc::ht::nowEpochMs() + juce::jmax<int64_t> (500, durationMs);
     headTrackCtrlShm.writeControl (ctrl);
+}
+
+xtc::aim::Probe ClearXtcProcessor::makeAimProbe()
+{
+    xtc::MeasuredSet ears;
+    {
+        const juce::ScopedLock sl (designLock);
+        ears = myEars;
+    }
+    if (ears.empty() || ! ears.perEar)
+        return {};
+    const double fs = 48000.0;
+    const auto r = xtc::design (readParams (fs, &ears));
+    const auto* hL = &r.hd;
+    const auto* hR = r.hdR.empty() ? &r.hd : &r.hdR;
+    for (const auto& pose : r.poseBank)
+        if (pose.kind == xtc::dyn::kPoseCenterTracked && ! pose.hdR.empty()) { hL = &pose.hd; hR = &pose.hdR; }
+    return xtc::aim::makeProbe (*hL, *hR, r.latency, fs, ears.front, ears.gridFs);
 }
 
 bool ClearXtcProcessor::getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const
@@ -639,6 +679,13 @@ bool ClearXtcProcessor::getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::
         outCtrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
         outCtrl.cameraDistCm        = pcfg.cameraDistCm;
         outCtrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        if (pcfg.hasZero)
+        {
+            outCtrl.zeroCx     = pcfg.zeroCx;
+            outCtrl.zeroCy     = pcfg.zeroCy;
+            outCtrl.zeroFaceW  = pcfg.zeroFaceW;
+            outCtrl.zeroYawDeg = pcfg.zeroYawDeg;
+        }
         std::snprintf (outCtrl.preferredCamera, sizeof (outCtrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
     }
     return cOk || pOk;
