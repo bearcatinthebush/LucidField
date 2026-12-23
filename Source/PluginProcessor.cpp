@@ -271,6 +271,13 @@ void ClearXtcProcessor::redesign (bool loadNow)
             bank.push_back (std::move (item));
         }
         dynamicConvolver.loadPoseBank (bank);
+        const int centreTap = r.latency - borrowedLookahead;
+        for (auto& item : bank)
+        {
+            item.hd  = xtc::addedBassFilter (item.hd, centreTap, designRate);
+            item.hdR = xtc::addedBassFilter (item.hdR, centreTap, designRate);
+        }
+        bassConvolver.loadPoseBank (bank, &dynamicConvolver);
     }
 
     Curves c;
@@ -839,6 +846,14 @@ void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm,
     simPoseEnabled.store (enable, std::memory_order_release);
 }
 
+void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align) noexcept
+{
+    dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand);
+    bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand);
+    wavefrontTracker.setHeadOffset (align, xCm, zCm);
+    bassTracker.setHeadOffset (align, xCm, zCm);
+}
+
 void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
 {
     if (measureBypass.load (std::memory_order_relaxed))
@@ -846,8 +861,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         heldXCm = heldZCm = heldYawDeg = 0.0f;
         liveHtOn.store (false, std::memory_order_relaxed);
         liveHtLocked.store (false, std::memory_order_relaxed);
-        dynamicConvolver.setTargetPose (0.0f, 0.0f, 0.0f);
-        wavefrontTracker.setHeadOffset (false, 0.0f, 0.0f);
+        setEnginePose (0.0f, 0.0f, 0.0f, false, false);
         liveTrackXCm.store (0.0f, std::memory_order_relaxed);
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
@@ -864,8 +878,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         liveHtOn.store (true, std::memory_order_relaxed);
         liveHtLocked.store (true, std::memory_order_relaxed);
         liveTrackFps.store (120.0f, std::memory_order_relaxed);
-        dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg, ! cmpBypass);
-        wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
+        setEnginePose (heldXCm, heldZCm, heldYawDeg, ! cmpBypass, ! cmpBypass);
         liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
         liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
         liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
@@ -891,8 +904,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         lastValidPoseMs = 0;
         liveHtLocked.store (false, std::memory_order_relaxed);
         liveTrackFps.store (0.0f, std::memory_order_relaxed);
-        dynamicConvolver.setTargetPose (0.0f, 0.0f, 0.0f);
-        wavefrontTracker.setHeadOffset (false, 0.0f, 0.0f);
+        setEnginePose (0.0f, 0.0f, 0.0f, false, false);
         liveTrackXCm.store (0.0f, std::memory_order_relaxed);
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
@@ -929,8 +941,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
     }
 
     const bool hiBandLock = (! cmpBypass) && (freshLock || (lastValidPoseMs > 0 && (nowMs - lastValidPoseMs) <= 1800));
-    dynamicConvolver.setTargetPose (heldXCm, heldZCm, heldYawDeg, hiBandLock);
-    wavefrontTracker.setHeadOffset (! cmpBypass, heldXCm, heldZCm);
+    setEnginePose (heldXCm, heldZCm, heldYawDeg, hiBandLock, ! cmpBypass);
     liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
     liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
     liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
@@ -1254,16 +1265,17 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     const int limLookahead   = std::max (1, totalLookahead - wfBaseDelay);
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
-    spatialSeparator.prepare (sampleRate);
     dynamicConvolver.prepare (sampleRate);
+    bassConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
-    wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
+    for (auto* t : { &wavefrontTracker, &bassTracker })
+        t->prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
-    diffWeights.assign ((size_t) maxBlock, 0.0f);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
     redesign (true);
     dynamicConvolver.reset();
+    bassConvolver.reset();
 
     centreDelay.prepare (mono);
     centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
@@ -1276,6 +1288,7 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     sideRefDelay.reset();
     scratch.setSize (2, maxBlock);
     sideBuf.setSize (2, maxBlock);
+    bassBuf.setSize (2, maxBlock);
 
     const int latency = xtcDelay + wfBaseDelay + limiter.getLatency();
     jassert (latency == xtcDelay - borrowedLookahead + wavefrontTracker.getBaseLatency() + limiter.getLatency());
@@ -1439,7 +1452,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDeltaSum2)
 {
     outDeltaSum2 = 0.0;
-    const bool sepActive = activeFilterTaps.load (std::memory_order_relaxed) > 0;
+    float minGain = 1.0f, minShare = 1.0f;
 
     outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
     for (int pos = 0; pos < n; pos += maxBlock)
@@ -1448,11 +1461,12 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         float* dIn = sideMonoIn.data();
         float* sbL = sideBuf.getWritePointer (0);
         float* sbR = sideBuf.getWritePointer (1);
+        float* addL = bassBuf.getWritePointer (0);
+        float* addR = bassBuf.getWritePointer (1);
         for (int i = 0; i < m; ++i)
         {
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
-            diffWeights[(size_t) i] = sepActive ? spatialSeparator.pushInputAndGetDiffuseWeight (rawL, rawR) : 0.0f;
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
@@ -1462,24 +1476,28 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             dIn[i]     = d;
         }
         dynamicConvolver.process (dIn, sbL, sbR, m);
+        bassConvolver.process (dIn, addL, addR, m);
         for (int i = 0; i < m; ++i)
         {
             const float g    = outGain.getNextValue();
             const float s    = L[pos + i];
             const float dRef = R[pos + i];
-            if (sepActive)
-                spatialSeparator.processSideSample (diffWeights[(size_t) i], s, g, sbL[i], sbR[i]);
             const float dl = (sbL[i] - dRef) * g;
             const float dr = (dRef - sbR[i]) * g;
             outDeltaSum2 += 0.5 * ((double) dl * (double) dl + (double) dr * (double) dr);
             L[pos + i] = (s + sbL[i]) * g;
             R[pos + i] = (s - sbR[i]) * g;
+            addL[i] *= g;
+            addR[i] *= -g;
         }
         wavefrontTracker.processInPlace (L + pos, R + pos, m);
+        bassTracker.processInPlace (addL, addR, m);
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        minGain  = std::min (minGain, limiter.process (L + pos, R + pos, addL, addR, m));
+        minShare = std::min (minShare, limiter.getLowestBassShare());
     }
-
-    return limiter.process (L, R, n);
+    bassShare.store (minShare, std::memory_order_relaxed);
+    return minGain;
 }
 
 void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)

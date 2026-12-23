@@ -359,7 +359,8 @@ public:
     }
 
     // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
-    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses)
+    // mixLike: a convolver holding filters for the same poses; its corner limits are taken over, so both always mix alike
+    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr)
     {
         const int curIdx     = activeBank.load (std::memory_order_acquire);
         const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
@@ -431,7 +432,12 @@ public:
 
         // Precompute exact offline frequency-envelope safety cap gamma_max in [1/|S|, 1.0] for every compound multi-axis corner
         for (float& g : b.cornerGamma) g = 1.0f;
-        if (M > 2 && maxLen > 0)
+        if (mixLike != nullptr)
+        {
+            const auto& like = mixLike->banks[(size_t) mixLike->activeBank.load (std::memory_order_acquire)];
+            std::copy (std::begin (like.cornerGamma), std::end (like.cornerGamma), std::begin (b.cornerGamma));
+        }
+        else if (M > 2 && maxLen > 0)
         {
             constexpr int kEnvN = 4096;
             constexpr int kEnvK = kEnvN / 2 + 1;

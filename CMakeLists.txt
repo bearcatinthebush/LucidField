@@ -103,6 +103,8 @@ target_link_libraries(xtc_measure PRIVATE ole32 shell32 sapi advapi32)
 # zero external DLLs; runs windowless in Session 1 and streams lock-free pose to audiodg.exe via shared memory).
 add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp)
 set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker")
+# C++/WinRT needs coroutines. In C++17 it falls back to <experimental/coroutine>, which newer MSVC (Visual Studio 2026) refuses
+target_compile_options(ClearXtcTracker PRIVATE /await:strict)
 target_include_directories(ClearXtcTracker PRIVATE Source)
 target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 windowsapp)
 

@@ -1720,134 +1720,62 @@ int main()
                "legacy state strips ears/head/angle and preserves output=-5.0 dB");
     }
     {
-        // Zero-latency Direct / Uncorrelated-Diffuse SpatialSeparator test:
-        //  1) Coherent signals (mono, hard-panned, anti-phase, panned, ORTF 14-sample time-panned) keep wDiff == 0.0f
-        //     and 0.00e+00 side-path deviation.
-        //  2) Sustained uncorrelated diffuse stereo field activates wDiff > 0.7f while preserving broadband energy (< +-0.35 dB).
-        xtc::SpatialSeparator sep;
-        sep.prepare (48000.0);
-        juce::Random rng (2026);
-        const int N = 48000;
-        std::vector<float> src ((size_t) N);
-        for (int i = 0; i < N; ++i) src[(size_t) i] = 0.25f * (rng.nextFloat() * 2.0f - 1.0f);
-
-        double maxCohErr = 0.0, maxCohW = 0.0;
-        // ORTF time-panned single source: R delayed by 14 samples (292 us) and scaled by 0.72
-        for (int i = 0; i < N; ++i)
+        // Loud music with a strong side bass: the gain of everything goes down by a dB at most, the rest is taken from the bass
+        // XTC adds. So the centre and the treble keep their balance and all but a dB of their level (a plain limiter pulls
+        // them down with the bass), nothing passes the ceiling, and the same programme 30 dB softer goes through untouched.
+        // A bass note alone stays clean; in the mix its share follows the peaks.
+        useRealEars();
+        const int n = 48000 * 3, block = 480;
+        const double w = juce::MathConstants<double>::twoPi / 48000.0, softer = 0.0316;
+        double level[3][3] = {}, rest[3] = {}, share[3] = {}, gainDb[3] = {}, peak = 0.0;
+        for (int q = 0; q < 3; ++q)     // the mix loud, the mix soft, the bass note alone and loud
         {
-            const float l = src[(size_t) i];
-            const float r = i >= 14 ? 0.72f * src[(size_t) (i - 14)] : 0.0f;
-            const float w = sep.pushInputAndGetDiffuseWeight (l, r);
-            float sbL = 0.5f * (l - r), sbR = sbL;
-            const float ref = sbL;
-            sep.processSideSample (w, 0.5f * (l + r), 1.0f, sbL, sbR);
-            maxCohW   = std::max (maxCohW, (double) w);
-            maxCohErr = std::max ({ maxCohErr, (double) std::abs (sbL - ref), (double) std::abs (sbR - ref) });
-        }
-
-        // Sustained uncorrelated stereo (Pop Chorus / diffuse field below -0.46 dBFS):
-        // Must remain 100% Pure LTI bit-identical (zero Schroeder all-pass smearing on dry stereo instruments!)
-        sep.reset();
-        double maxUncorrErr = 0.0, maxUncorrW = 0.0;
-        for (int i = 0; i < 48000; ++i)
-        {
-            const float l = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
-            const float r = 0.18f * (rng.nextFloat() * 2.0f - 1.0f);
-            const float w = sep.pushInputAndGetDiffuseWeight (l, r);
-            const float refS = 0.5f * (l - r);
-            float sbL = refS, sbR = refS;
-            sep.processSideSample (w, 0.5f * (l + r), 1.0f, sbL, sbR);
-            maxUncorrW   = std::max (maxUncorrW, (double) w);
-            maxUncorrErr = std::max ({ maxUncorrErr, (double) std::abs (sbL - refS), (double) std::abs (sbR - refS) });
-        }
-
-        // 3) Simultaneous phantom-centre vocal + panned instrument invariance & sub-bass (<180 Hz) headroom guard:
-        //    Even when a centre vocal and an asymmetric panned instrument play together below -0.46 dBFS,
-        //    0.5*(outL + outR) is bit-identical (0.00e+00) to the mid channel, and loud <180 Hz side peaks
-        //    are gently trimmed below the -0.30 dBFS (0.966) broadband limiter threshold.
-        sep.reset();
-        double multiSourceCentreErr = 0.0, singlePanErr = 0.0;
-        for (int i = 0; i < N; ++i)
-        {
-            const float vocal = 0.30f * std::sin (2.0f * 3.14159265f * 440.0f * (float) i / 48000.0f)
-                              + 0.12f * std::sin (2.0f * 3.14159265f * 5200.0f * (float) i / 48000.0f);
-            const float gtr   = src[(size_t) i];
-            const float l = vocal + 0.85f * gtr;
-            const float r = vocal + 0.25f * gtr;
-            const float mid = 0.5f * (l + r);
-            const float refS = 0.5f * (l - r);
-            float sbL = refS, sbR = refS;
-            const float wp = sep.pushInputAndGetDiffuseWeight (l, r);
-            sep.processSideSample (wp, mid, 1.0f, sbL, sbR);
-            multiSourceCentreErr = std::max (multiSourceCentreErr, 0.5 * std::abs ((double) sbL - (double) sbR));
-            singlePanErr = std::max ({ singlePanErr, (double) std::abs (sbL - refS), (double) std::abs (sbR - refS) });
-        }
-
-        // Sub-bass (<180 Hz) dynamic shelf guard test:
-        //  a) Steady-state peak stays below -0.30 dBFS (0.966) so the broadband limiter stops pumping midrange vocals.
-        //  b) Sudden loud step onset produces ZERO click discontinuity (maxStep <= 1.02 * maxDryStep).
-        //  c) Pure loud 75 Hz & 30 Hz sine waves exhibit < 0.20% (-54 dB) steady-state THD (no intra-cycle gain ripple).
-        sep.reset();
-        double maxSteadyPeak = 0.0, maxUnguardedPeak = 0.0, maxStepJump = 0.0, maxDryStep = 0.0;
-        float prevOutL = 0.0f, prevDryL = 0.0f;
-        for (int i = 0; i < 24000; ++i)
-        {
-            const float env = std::min (1.0f, (float) i / 32.0f);
-            const float subSide = env * 0.62f * std::sin (2.0f * 3.14159265f * 75.0f * (float) i / 48000.0f);
-            const float midVox  = env * 0.48f * std::sin (2.0f * 3.14159265f * 1200.0f * (float) i / 48000.0f);
-            const float l = midVox + subSide, r = midVox - subSide;
-            float sbL = subSide, sbR = subSide;
-            const float wg = sep.pushInputAndGetDiffuseWeight (l, r);
-            maxUnguardedPeak = std::max (maxUnguardedPeak, (double) std::max (std::abs (l), std::abs (r)));
-            sep.processSideSample (wg, midVox, 1.0f, sbL, sbR);
-            const float outL = midVox + sbL, outR = midVox - sbR;
-            if (i > 0)
+            auto p = make (48000.0, block, [] (juce::AudioProcessor& a) { setParam (a, "output", 0.0f); });
+            settle (*p, block);
+            juce::AudioBuffer<float> in (2, n);
+            for (int i = 0; i < n; ++i)
             {
-                maxDryStep  = std::max (maxDryStep,  (double) std::abs (l - prevDryL));
-                maxStepJump = std::max (maxStepJump, (double) std::abs (outL - prevOutL));
+                const double mid  = q == 2 ? 0.0 : 0.25 * std::sin (w * 1200.0 * i);
+                const double side = q == 2 ? 0.9 * std::sin (w * 110.0 * i) : 0.55 * std::sin (w * 110.0 * i) + 0.08 * std::sin (w * 2600.0 * i);
+                in.setSample (0, i, (float) ((q == 1 ? softer : 1.0) * (mid + side)));
+                in.setSample (1, i, (float) ((q == 1 ? softer : 1.0) * (mid - side)));
             }
-            prevDryL = l;
-            prevOutL = outL;
-            if (i >= 2400)
-                maxSteadyPeak = std::max (maxSteadyPeak, (double) std::max (std::abs (outL), std::abs (outR)));
-        }
-
-        // Steady-state 75 Hz AND 30 Hz sine THD check under active sub-bass gain reduction (input peak 1.12 -> guarded < 0.96)
-        auto measureSubThdPct = [&] (double freqHz, int settleSamples, int evalSamples)
-        {
-            sep.reset();
-            double cRe = 0.0, cIm = 0.0, totPwr = 0.0;
-            for (int i = 0; i < settleSamples + evalSamples; ++i)
+            const auto out = run (*p, in, block);
+            auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
+            share[q] = cp.getBassShare(); gainDb[q] = cp.getLimiterGainDb();
+            if (q != 1) peak = std::max (peak, (double) peakOf (out));
+            // last second: centre 1200 Hz, side 110 and 2600 Hz (all whole cycles), and what is none of them
+            std::vector<double> m (48000), d (48000);
+            for (int i = 0; i < 48000; ++i)
             {
-                const float sIn = 1.12f * std::sin (2.0f * 3.14159265358979323846f * (float) freqHz * (float) i / 48000.0f);
-                float sbL = sIn, sbR = sIn;
-                const float wg = sep.pushInputAndGetDiffuseWeight (sIn, -sIn);
-                sep.processSideSample (wg, 0.0f, 1.0f, sbL, sbR);
-                if (i >= settleSamples)
-                {
-                    const double y = (double) sbL;
-                    const double ph = 2.0 * 3.14159265358979323846 * freqHz * (double) (i - settleSamples) / 48000.0;
-                    cRe += y * std::cos (ph);
-                    cIm += y * std::sin (ph);
-                    totPwr += y * y;
-                }
+                const double l = out.getSample (0, n - 48000 + i), r = out.getSample (1, n - 48000 + i);
+                m[(size_t) i] = 0.5 * (l + r); d[(size_t) i] = 0.5 * (l - r);
             }
-            const double fundPwr = 2.0 * (cRe * cRe + cIm * cIm) / ((double) evalSamples * (double) evalSamples);
-            const double meanPwr = totPwr / (double) evalSamples;
-            return 100.0 * std::sqrt (std::max (0.0, meanPwr - fundPwr) / std::max (fundPwr, 1e-30));
-        };
-        const double thd75Pct = measureSubThdPct (75.0, 12000, 6400);  // 10 integer cycles of 75 Hz
-        const double thd30Pct = measureSubThdPct (30.0, 16000, 8000);  //  5 integer cycles of 30 Hz (1600 samples/cycle)
-
-        std::printf ("[sub-bass headroom guard] ORTF coherent err=%.2e | uncorrelated stereo LTI err=%.2e (maxW=%.4f) | "
-                     "multi-source vocal+pan: centreErr=%.2e sideErr=%.2e | sub-bass guard: %.3f -> %.3f (maxStep=%.4f vs dry=%.4f, THD 75Hz=%.4f%% 30Hz=%.4f%%)\n",
-                     maxCohErr, maxUncorrErr, maxUncorrW,
-                     multiSourceCentreErr, singlePanErr, maxUnguardedPeak, maxSteadyPeak, maxStepJump, maxDryStep, thd75Pct, thd30Pct);
-        check (maxCohW == 0.0 && maxCohErr == 0.0 && maxUncorrW == 0.0 && maxUncorrErr == 0.0
-               && multiSourceCentreErr == 0.0 && singlePanErr == 0.0
-               && maxUnguardedPeak > 1.05 && maxSteadyPeak < 0.966 && maxStepJump < 1.02 * maxDryStep
-               && thd75Pct < 0.20 && thd30Pct < 0.20,
-               "Pre-limiter sub-bass headroom guard is 0.00e+00 Pure LTI below -0.46 dBFS and click-free low-THD above");
+            auto take = [w] (std::vector<double>& x, double f)
+            {
+                double c = 0.0, e = 0.0;
+                for (size_t i = 0; i < x.size(); ++i) { c += x[i] * std::cos (w * f * (double) i); e += x[i] * std::sin (w * f * (double) i); }
+                c *= 2.0 / (double) x.size(); e *= 2.0 / (double) x.size();
+                for (size_t i = 0; i < x.size(); ++i) x[i] -= c * std::cos (w * f * (double) i) + e * std::sin (w * f * (double) i);
+                return std::hypot (c, e);
+            };
+            take (m, 110.0); take (m, 2600.0);   // unequal speakers put a little of the side into the centre sum
+            level[q][0] = take (m, 1200.0);
+            level[q][1] = take (d, 2600.0);
+            take (d, 1200.0);
+            level[q][2] = take (d, 110.0);
+            for (double v : d) rest[q] += v * v;
+            rest[q] = 100.0 * std::sqrt (2.0 * rest[q] / (double) d.size()) / level[q][2];
+        }
+        double kept[3];
+        for (int k = 0; k < 3; ++k) kept[k] = 20.0 * std::log10 (level[0][k] * softer / level[1][k]);
+        std::printf ("[shared limit] loud vs 30 dB softer: centre 1200 Hz %+.3f dB, side 2600 Hz %+.3f dB, side 110 Hz %+.2f dB (its share follows the peaks: %.2f %%) | "
+                     "110 Hz alone %.3f %% distortion | peak %.3f | added bass let through %.2f / %.2f / %.2f, limiter %.2f / %.2f / %.2f dB\n",
+                     kept[0], kept[1], kept[2], rest[0], rest[2], peak, share[0], share[1], share[2], gainDb[0], gainDb[1], gainDb[2]);
+        check (kept[0] < 0.0 && kept[0] > -1.02 && std::abs (kept[1] - kept[0]) < 0.05 && kept[2] < -3.0 && rest[0] < 4.0 && rest[2] < 0.1
+               && peak <= std::pow (10.0, -0.3 / 20.0) + 1e-4 && share[0] < 0.9 && share[1] == 1.0 && share[2] < 0.9
+               && gainDb[0] > -1.02 && gainDb[1] == 0.0 && gainDb[2] > -1.02,
+               "at the ceiling everything gives a dB at most, the bass XTC adds the rest");
     }
 
     // Real-time Head-Tracking Dynamic Sweep Click-Free & Phantom-Centre Wavefront Alignment Test

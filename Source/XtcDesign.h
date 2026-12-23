@@ -115,6 +115,33 @@ inline void fft (std::vector<cd>& a, bool inverse)
     }
 }
 
+// The bass that XTC adds through a side filter h: what is left of h without the plain delay it stands on (centreTap),
+// below 350-600 Hz. Cut out with a symmetric slope: it stays in step with h, so taking it back really lowers the peaks it
+// made (with a one-sided low-pass at the same place a quarter to a half of the limiting stayed). For Limiter.h.
+inline std::vector<float> addedBassFilter (const std::vector<float>& h, int centreTap, double fs)
+{
+    constexpr double kFullHz = 350.0, kGoneHz = 600.0;
+    size_t nfft = 1;
+    while (nfft < 4 * h.size()) nfft *= 2;
+    std::vector<cd> a (nfft);
+    for (size_t i = 0; i < h.size(); ++i) a[i] = (double) h[i];
+    if (centreTap >= 0 && centreTap < (int) h.size()) a[(size_t) centreTap] -= 1.0;
+    fft (a, false);
+    for (size_t k = 0; k <= nfft / 2; ++k)
+    {
+        const double f = (double) k * fs / (double) nfft;
+        const double w = f <= kFullHz ? 1.0 : f >= kGoneHz ? 0.0 : 0.5 + 0.5 * std::cos (kPi * std::log (f / kFullHz) / std::log (kGoneHz / kFullHz));
+        a[k] *= w;
+        if (k > 0 && k < nfft / 2) a[nfft - k] *= w;
+    }
+    fft (a, true);
+    std::vector<float> e (h.size());
+    const size_t fade = std::min (h.size(), (size_t) std::lround (fs / 750.0));   // 64 taps at 48 kHz: the slope reaches before tap 0
+    for (size_t i = 0; i < e.size(); ++i)
+        e[i] = (float) (a[i].real() * (i < fade ? 0.5 - 0.5 * std::cos (kPi * ((double) i + 0.5) / (double) fade) : 1.0));
+    return e;
+}
+
 // ---------------------------------------------------------------------------
 // Sphere head models. Radius = ITD-optimal radius of Algazi, Avendano & Duda (2001):
 //   a = 0.51*W/2 + 0.019*H/2 + 0.18*D/2 + 32 mm   (W width, H height, D depth, mm)

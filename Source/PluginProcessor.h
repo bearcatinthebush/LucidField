@@ -8,7 +8,6 @@
 #include "HeadTrackBridge.h"
 #include "EarAim.h"
 #include "DynamicConvolver.h"
-#include "SpatialSeparator.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -56,7 +55,7 @@ public:
     Curves getCurves() const;
     int getCurveVersion() const { return curveVersion.load(); }
     float getLimiterGainDb() const { return limiterGainDb.load(); }
-    float getDiffuseRatio() const noexcept { return spatialSeparator.getDiffuseRatio(); }
+    float getBassShare() const { return bassShare.load(); }   // of the bass XTC adds: the least let through in the last block
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -202,15 +201,17 @@ private:
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
+    xtc::dyn::DynamicSideConvolver bassConvolver;       // the bass XTC adds, alone: the limiter takes it back first (Limiter.h)
+    xtc::dyn::SpeakerWavefrontTracker bassTracker;
+    juce::AudioBuffer<float> bassBuf;
+    void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 1 << 16 };
     juce::SmoothedValue<float> outGain;
     LookaheadLimiter limiter;
-    xtc::SpatialSeparator spatialSeparator;
-    std::vector<float> diffWeights;
-    std::atomic<float> limiterGainDb { 0.0f };
+    std::atomic<float> limiterGainDb { 0.0f }, bassShare { 1.0f };
 
     std::atomic<bool> dirty { true };
     std::atomic<double> currentSampleRate { 0.0 };
