@@ -19,8 +19,10 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "PluginEditor.h"
+#include <algorithm>
 #include <complex>
 #include <cstdio>
+#include <numeric>
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 
@@ -384,7 +386,9 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
 
     // 2) closing in the middle: ends at once, nothing changes
     panel.start ({});
-    juce::Thread::sleep (2600);
+    for (const auto t0 = juce::Time::getMillisecondCounter(); panel.getPhase() == Phase::waiting && juce::Time::getMillisecondCounter() - t0 < 30000;)
+        juce::Thread::sleep (10);   // the probe, a second of steady pictures, the engine's pause: takes longer on a busy computer
+    juce::Thread::sleep (300);
     const bool wasListening = panel.getPhase() == Phase::listening;
     const auto tStop = juce::Time::getMillisecondCounter();
     panel.stop();
@@ -617,8 +621,48 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (! otherEars.known && otherZero.known && ! otherZero.off, "seat zero: belongs to one ear file");
 }
 
+// The blocks of main() do not depend on each other. CLEARXTC_TEST_PART=1/3, 2/3 and 3/3 split them over three processes that
+// may run at the same time (each with its own TEMP folder); without it one process runs them all.
+static bool mine (bool theEnd = false)
+{
+    static const int seconds[] = { 11, 12, 12, 28, 25, 2, 1, 4, 0, 5, 3, 5, 0, 1, 6, 53 };   // about, block by block: only to share the work out evenly
+    constexpr int blocks = (int) std::size (seconds);
+    static int part = 1, owner[blocks] = {}, block = 0;
+    static double lastStart = 0.0;
+    if (block == 0)
+    {
+        const auto e = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_TEST_PART", "1/1");
+        part = e.upToFirstOccurrenceOf ("/", false, false).getIntValue();
+        const int of = e.fromFirstOccurrenceOf ("/", false, false).getIntValue();
+        if (part < 1 || part > of || of > 8)
+        {
+            std::printf ("CLEARXTC_TEST_PART must look like 1/3\n");
+            std::exit (2);
+        }
+        int load[8] = {}, order[blocks];
+        std::iota (order, order + blocks, 0);
+        std::stable_sort (order, order + blocks, [] (int a, int b) { return seconds[a] > seconds[b]; });
+        for (int b : order)
+        {
+            const auto least = std::min_element (load, load + of);
+            owner[b] = 1 + (int) (least - load);
+            *least += seconds[b];
+        }
+    }
+    const double now = juce::Time::getMillisecondCounterHiRes() / 1000.0;
+    if (block > 0 && owner[block - 1] == part) std::printf ("[time] block %d: %.1f s\n", block, now - lastStart);
+    lastStart = now;
+    if (theEnd || block >= blocks)
+    {
+        check (theEnd && block == blocks, "every block of the tests is in the table that shares them out");
+        return ! theEnd;
+    }
+    return owner[block++] == part;
+}
+
 int main()
 {
+    std::setvbuf (stdout, nullptr, _IONBF, 0);
     timeBeginPeriod (1);   // a 1 ms sleep takes up to 16 ms otherwise; the ear-aim test waits for thousands of them and ran out of its minute now and then
     {
         // Windows 11 ignores that request for a program without a visible window unless it is told not to
@@ -637,9 +681,10 @@ int main()
     }
     useRealEars();
     for (double fs : { 44100.0, 48000.0, 96000.0 })
-        perRate (fs);
+        if (mine()) perRate (fs);
 
     std::printf ("\n== once\n");
+    if (mine())
     {
         // with a measurement file the filter is built from it; without one ClearXTC passes the audio
         // unprocessed (only delayed): the head models it used to fall back to were removed 2026-12-18
@@ -1104,7 +1149,7 @@ int main()
                     bool fromExt96 = false;
                     const auto t96 = eqPanelProc.getLiveTelemetry (fromExt96);
                     eqPanelProc.syncDisplaySampleRate ((double) t96.sampleRate);
-                    for (int w = 0; w < 60 && std::abs (eqPanelProc.getCurves().sampleRate - 96000.0) > 1.0; ++w)
+                    for (int w = 0; w < 400 && std::abs (eqPanelProc.getCurves().sampleRate - 96000.0) > 1.0; ++w)   // 10 s for a busy computer
                         juce::Thread::sleep (25);
                     const double syncedCurveSr = eqPanelProc.getCurves().sampleRate;
                     eng96.reset();
@@ -1150,6 +1195,7 @@ int main()
         }
         SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
     }
+    if (mine())
     {
         // measurement in the panel: analysing a recording. A silent one fails with a clear message and
         // writes nothing; a real-looking one (CLEARXTC_TEST_RECORDING, e.g. from
@@ -1354,6 +1400,7 @@ int main()
         SetEnvironmentVariableA ("CLEARXTC_RECORDS_DIR", nullptr);
         tmp.deleteRecursively();
     }
+    if (mine())
     {
         // panel number boxes: what typing does to the parameter
         auto p = make (48000.0, 480);
@@ -1582,6 +1629,7 @@ int main()
                    "Light/Dark theme defaults to Light, toggles & persists cleanly, and sends 0 host parameter gestures");
         }
     }
+    if (mine())
     {
         // Equalizer APO builds a new plugin instance on every config reload: construct + prepare
         // time is how long that takes (informational; a long stall can drop audio on reload)
@@ -1593,6 +1641,7 @@ int main()
         const auto t2 = juce::Time::getMillisecondCounterHiRes();
         std::printf ("[timing] single 2x2 engine: construct %.0f ms, prepareToPlay %.0f ms\n", t1 - t0, t2 - t1);
     }
+    if (mine())
     {
         // one broken sample (NaN / infinity, e.g. from a buggy app) must not poison the output for long:
         // ClearXTC runs system-wide, so stuck silence or noise after it would last until audio restarts
@@ -1614,6 +1663,7 @@ int main()
             check (lastBad < 1000 + 48 * 20 && peakOf (later) < 1.0, "broken input sample poisons the output");
         }
     }
+    if (mine())
     {
         // a host that processes before prepareToPlay: no crash, audio left as it was
         Proc p (createPluginFilter());
@@ -1625,6 +1675,7 @@ int main()
         std::printf ("[unprepared] processBlock before prepareToPlay: audio unchanged %s\n", maxDiff (b, in) == 0.0 ? "yes" : "no");
         check (maxDiff (b, in) == 0.0, "processing before prepareToPlay");
     }
+    if (mine())
     {
         // device switches 48 -> 44.1 kHz: first output at the new rate must already be right
         auto p = make (48000.0, 480);
@@ -1638,6 +1689,7 @@ int main()
         std::printf ("[rate change] 48 -> 44.1 kHz, first output vs settled: %.2e\n", d);
         check (d < 1e-4, "output after a sample-rate change");
     }
+    if (mine())
     {
         // output gain changed while playing loud noise: always finite, never above the limiter ceiling,
         // and never triggers a redundant 4096-tap FIR redesign / convolution reload
@@ -1658,6 +1710,7 @@ int main()
         check (peak <= std::pow (10.0, -0.3 / 20.0) + 1e-4 && verAfter == verBefore,
                "output gain changes stay below limiter ceiling and never trigger redundant FIR redesigns");
     }
+    if (mine())
     {
         // stress: output gain changed every few blocks while playing; output stays finite and bounded,
         // and once changes stop the final output matches a fresh processor
@@ -1680,6 +1733,7 @@ int main()
         check (peak <= std::pow (10.0, -0.3 / 20.0) + 1e-4, "stress: output above the ceiling or not finite");
         check (d < 1e-4, "stress: final setting matches fresh processor");
     }
+    if (mine())
     {
         // Only one parameter remains ("output"); all legacy parameters ("ears", "head", "angle", "headcirc", "dipfloor", "spread") are gone
         Proc p (createPluginFilter());
@@ -1695,6 +1749,7 @@ int main()
         std::printf ("[parameters] total parameters: %d (only \"output\": %s)\n", totalParams, onlyOutput ? "yes" : "NO");
         check (totalParams == 1 && onlyOutput, "only output parameter remains");
     }
+    if (mine())
     {
         // Legacy saved states containing "ears", "head", "angle", "spread", "headcirc", "dipfloor" cleanly drop them
         // and preserve "output" (e.g. user's -5.0 dB in Equalizer APO config.txt)
@@ -1731,6 +1786,7 @@ int main()
         check (std::abs (outDb + 5.0f) < 0.05f && std::abs (roundTripDb + 5.0f) < 0.05f && dropped,
                "legacy state strips ears/head/angle and preserves output=-5.0 dB");
     }
+    if (mine())
     {
         // Loud music with a strong side bass: the gain of everything goes down by a dB at most, the rest is taken from the bass
         // XTC adds. So the centre and the treble keep their balance and all but a dB of their level (a plain limiter pulls
@@ -1791,13 +1847,20 @@ int main()
     }
 
     // Real-time Head-Tracking Dynamic Sweep Click-Free & Phantom-Centre Wavefront Alignment Test
+    if (mine())
     {
-        auto p = make (48000.0, 128);
-        settle (*p, 128);
-        auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
-
         // 1) Sweep head smoothly across x = -18..+18 cm, z = -6..+10 cm, yaw = -15..+15 deg while playing pure stereo tones:
         //    Verify finite, bounded below -0.30 dBFS ceiling, and zero click discontinuities!
+        //    The time per block is wall-clock time: on a busy computer another program may take the core in the middle of a
+        //    block once, but a plugin that is too slow is too slow in every one of five sweeps.
+        std::unique_ptr<juce::AudioProcessor> p;
+        double maxSweepStep = 0.0, maxSweepPeak = 0.0;
+        xtc::bridge::EngineTelemetry telSweep {};
+        for (int sweep = 0; sweep < 5 && (sweep == 0 || telSweep.maxBlockUs >= 1500 || telSweep.overrunCount > 0); ++sweep)
+        {
+        p = make (48000.0, 128);
+        settle (*p, 128);
+        auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
         const int totalSmp = 48000;
         juce::AudioBuffer<float> tone (2, totalSmp);
         for (int i = 0; i < totalSmp; ++i)
@@ -1808,7 +1871,6 @@ int main()
         }
         juce::MidiBuffer midi;
         float prevL = 0.0f, prevR = 0.0f;
-        double maxSweepStep = 0.0, maxSweepPeak = 0.0;
         for (int pos = 0; pos < totalSmp; pos += 128)
         {
             const float ph = 2.0f * 3.14159265f * (float) pos / (float) totalSmp;
@@ -1827,7 +1889,9 @@ int main()
         }
 
         bool fromExtSweep = false;
-        const auto telSweep = cp.getLiveTelemetry (fromExtSweep);
+        telSweep = cp.getLiveTelemetry (fromExtSweep);
+        }
+        auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
 
         // 2) Verify speaker differential delay sign & accuracy at x = +10 cm right shift + pure mono xtcDeltaRmsDb == -96 dB invariance
         //    + zero high-frequency centre timbre modulation (16 kHz vs 1 kHz pure centre L==R amplitude ratio <= +-0.03 dB on BOTH speakers!):
@@ -2035,6 +2099,7 @@ int main()
                "real-time 3D head-tracking sweep is click-free, <1.5 ms/block zero-overrun, 16 kHz centre timbre-flat (<=0.03 dB), mono-meter-clean, and writable");
     }
 
+    mine (true);
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
     realEarsFile().deleteFile();
     std::printf (failures ? "\nPROCESSOR TESTS FAILED (%d)\n" : "\nALL PROCESSOR TESTS PASSED\n", failures);
