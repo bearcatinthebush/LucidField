@@ -819,8 +819,34 @@ struct OpticalPoseVision
             featCxPx  = cxPx;   // this picture IS yaw 0, so the parallax cue restarts from 0 as well
             fit       = { cxPx, cyPx, bwPx, 0.0f, bhPx / std::max (1.0f, bwPx), 1.0f };
             fitLocked = true;
-            refSize   = { fit.shape * pointShape, 0.0f };   // the edges follow with the mean of the zero (ZeroTaker)
+            refSize       = {};
+            refSize.shape = fit.shape * pointShape;   // the rulers follow with the mean of the zero (ZeroTaker)
         }
+    }
+
+    // Adds what the picture shows where the zero picture lies now
+    void addLaid (const uint8_t* img, std::vector<double>& sum) const
+    {
+        const float c = std::cos (fit.rollRad), s = std::sin (fit.rollRad);
+        for (int j = 0; j < kTplH; ++j)
+            for (int i = 0; i < kTplW; ++i)
+            {
+                const float dx = fit.w * (-0.42f + 0.84f * ((float) i / (float) (kTplW - 1)));
+                const float dy = fit.w * fit.shape * (-0.30f + 0.58f * ((float) j / (float) (kTplH - 1)));
+                sum[(size_t) (j * kTplW + i)] += sampleBilinear (img, kWorkW, kWorkH, fit.cx + dx * c - dy * s, fit.cy + dx * s + dy * c);
+            }
+    }
+
+    // The sum of several pictures becomes the zero picture
+    void setZeroPicture (const std::vector<double>& sum)
+    {
+        double m = 0.0, v = 0.0;
+        for (const double x : sum) m += x;
+        m /= (double) sum.size();
+        for (const double x : sum) v += (x - m) * (x - m);
+        v /= (double) sum.size();
+        if (v > 1.0e-3)
+            for (size_t i = 0; i < sum.size(); ++i) refTpl[i] = (float) ((sum[i] - m) / std::sqrt (v));
     }
 
     // Samples the picture where the points of the zero picture lie under the fit f and returns the likeness (-1..1).
@@ -983,25 +1009,27 @@ struct OpticalPoseVision
     // when the head nods (by 30 cm of distance for someone who reads in their lap), and the span between the head's outer edges
     // is exact but changes when the head turns or something behind it lines up with it (10 cm). The middle one counts; without
     // the edges it is the zero picture, kept within 6 % of the box. false: only the box is there.
-    // The zero picture: a head that turns gets narrower and one that nods gets flatter, but only one that comes closer grows,
-    // so where width and height have changed differently the larger one counts, otherwise their middle.
     bool widthByRulers (float& w) const noexcept
     {
-        float picture = 0.0f, edges = 0.0f;
-        if (hasRefTpl && fitLocked && refSize.shape > 0.0f)
-        {
-            const float taller = std::log (std::max (0.1f, fit.shape * pointShape / refSize.shape));
-            picture = fit.w * std::exp (taller * std::clamp (0.5f + 5.0f * taller, 0.0f, 1.0f));
-        }
-        if (silLocked && refSize.edges > 0.0f)
-            edges = silWidthAvg / refSize.edges;
+        const float box = boxWPx / refSize.box, picture = pictureWidth() / refSize.picture;
+        const float edges = silLocked && refSize.edges > 0.0f ? silWidthAvg / refSize.edges : 0.0f;
         if (picture > 0.0f && edges > 0.0f)
-            w = std::clamp (edges, std::min (boxWPx, picture), std::max (boxWPx, picture));
+            w = std::clamp (edges, std::min (box, picture), std::max (box, picture));
         else if (picture > 0.0f || edges > 0.0f)
-            w = std::clamp (std::max (picture, edges), 0.94f * boxWPx, 1.06f * boxWPx);
+            w = std::clamp (std::max (picture, edges), 0.94f * box, 1.06f * box);
         else
             return false;
         return true;
+    }
+
+    // By the size of the zero picture (0: not laid on). A head that turns gets narrower and one that nods gets flatter, but only
+    // one that comes closer grows: where width and height have changed differently the larger one counts, otherwise their middle.
+    float pictureWidth() const noexcept
+    {
+        if (! hasRefTpl || ! fitLocked || refSize.shape <= 0.0f)
+            return 0.0f;
+        const float taller = std::log (std::max (0.1f, fit.shape * pointShape / refSize.shape));
+        return fit.w * std::exp (taller * std::clamp (0.5f + 5.0f * taller, 0.0f, 1.0f));
     }
 
     // Head yaw (degrees, + = listener turned toward the RIGHT speaker => the features move LEFT against the head's edges in the
@@ -1586,9 +1614,9 @@ private:
     int64_t sinceUs = 0;
 };
 
-// A new zero: the picture of the face at this moment, and the mean of what is read on it during the next half second.
-// The noise of a single picture would stay in every later reading: two metres away in a dark room up to 14 cm of depth and
-// 5 deg of turn (drawn face, 2026-12-24).
+// A new zero: the mean picture of the face during half a second, and the mean of what is read on it. The noise of a single
+// picture would stay in every later reading: two metres away in a dark room up to 14 cm of depth and 5 deg of turn (drawn
+// face, 2026-12-24). What each ruler of the distance reads in that time is the width of the face from here on.
 struct ZeroTaker
 {
     bool busy = false;
@@ -1605,7 +1633,10 @@ struct ZeroTaker
         zero.zeroYawDeg = f.vision.rawYawDeg;
         busy    = true;
         untilUs = nowUs + 500000;
-        n = withEdges = 0; cx = cy = w = yaw = edges = 0.0;
+        laidOn.assign ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH), 0.0);
+        n = withEdges = withPicture = 0;
+        shape = 0.0;
+        cx = cy = w = yaw = edges = picture = box = 0.0;
     }
 
     // Once per picture. true when the zero is complete
@@ -1615,10 +1646,15 @@ struct ZeroTaker
             return false;
         if (following)
         {
-            cx += f.cx(); cy += f.cy(); w += f.faceW(); yaw += f.vision.rawYawDeg; ++n;
-            if (f.vision.silLocked)
+            const float point = f.window.pointW(), laid = f.vision.pictureWidth();
+            cx += f.cx(); cy += f.cy(); w += f.faceW(); yaw += f.vision.rawYawDeg; box += point * f.vision.boxWPx; ++n;
+            if (f.vision.silLocked) { edges   += point * f.vision.silWidthAvg; ++withEdges; }
+            if (laid > 0.0f)
             {
-                edges += f.vision.silWidthAvg / std::max (1.0f, f.vision.bwPx); ++withEdges;
+                picture += point * laid;
+                shape   += f.vision.fit.shape * f.vision.pointShape;
+                f.vision.addLaid (f.view().data(), laidOn);
+                ++withPicture;
             }
         }
         if (nowUs < untilUs)
@@ -1630,15 +1666,28 @@ struct ZeroTaker
             zero.zeroCy     = (float) (cy / n);
             zero.zeroFaceW  = (float) (w / n);
             zero.zeroYawDeg = (float) (yaw / n);
-            f.vision.refSize.edges = withEdges > n / 2 ? (float) (edges / withEdges) : 0.0f;
+            const double face = std::max (1.0e-3, w / n);
+            auto& read = f.vision.refSize;
+            read.box     = std::clamp ((float) (box / n / face), 0.75f, 1.35f);
+            read.edges   = withEdges > n / 2 ? (float) (edges / withEdges / face) : 0.0f;
+            read.picture = 1.0f;
+            if (withPicture > n / 2)
+            {
+                read.picture = std::clamp ((float) (picture / withPicture / face), 0.75f, 1.35f);
+                read.shape   = (float) (shape / withPicture);
+                f.vision.setZeroPicture (laidOn);
+            }
+            if (following)
+                f.vision.bwPx = (float) face / f.window.pointW();
         }
         return true;
     }
 
 private:
     int64_t untilUs = 0;
-    double  cx = 0.0, cy = 0.0, w = 0.0, yaw = 0.0, edges = 0.0;
-    int     n = 0, withEdges = 0;
+    double  cx = 0.0, cy = 0.0, w = 0.0, yaw = 0.0, edges = 0.0, picture = 0.0, box = 0.0, shape = 0.0;
+    std::vector<double> laidOn;
+    int     n = 0, withEdges = 0, withPicture = 0;
 };
 
 // The picture for the panel, never larger than the camera's own pixels: all of the camera's picture, or when the face is small
@@ -1990,26 +2039,28 @@ int runSelfTest()
     zeroHere();
     run (30, [&] (float s) { drawn[0].x = seatFar.x + s * sideFar / 3.0f; });
     bool  okDark = fol.dark.on && fol.window.k == 2;
-    float xDark = 0.0f;
+    float xDark = 0.0f, zDark = 0.0f;
     for (int i = 0; i < 20; ++i)      // the picture is noisy: the mean of a third of a second, as the filter after it does
     {
         run (1, still);
         okDark = poseFar() && okDark;
         xDark += xFar / 20.0f;
+        zDark += zFar / 20.0f;
     }
     if (! okFar || ! letGo || ! fooled || ! cameBack || ! okDark || std::abs (xSide - 30.0f) > 0.6f || std::abs (xTurn - xSide) > 1.0f
-        || std::abs (yawTurnFar - 12.0f) > 2.5f || std::abs (zTurn) > 4.0f || std::abs (zLean - 20.0f) > 1.5f || std::abs (xDark - 10.0f) > 0.8f)
+        || std::abs (yawTurnFar - 12.0f) > 2.5f || std::abs (zTurn) > 4.0f || std::abs (zLean - 20.0f) > 1.5f || std::abs (xDark - 10.0f) > 0.8f
+        || std::abs (zDark) > 5.0f)
     {
         std::printf ("FAIL selftest two metres: followed=%d, side=%.2f cm (want 30), turned yaw=%.2f deg (want 12) moved %.2f and %.2f cm, forward=%.2f cm (want 20), "
-                     "let go=%d, held by a pattern=%d and back to the listener=%d, dark followed=%d x=%.2f cm (want 10)\n",
-                     okFar, xSide, yawTurnFar, xTurn - xSide, zTurn, zLean, letGo, fooled, cameBack, okDark, xDark);
+                     "let go=%d, held by a pattern=%d and back to the listener=%d, dark followed=%d x=%.2f cm (want 10) forward=%.2f cm (want 0)\n",
+                     okFar, xSide, yawTurnFar, xTurn - xSide, zTurn, zLean, letGo, fooled, cameBack, okDark, xDark, zDark);
         return 7;
     }
 
     std::printf ("PASS ClearXtcTracker selftest: lateral=%+.2f cm (want +6.00), yaw=%+.2f deg (want +12.00, turnX=%+.2f cm), "
                  "roll10=%.1f deg (falseYaw=%.2f, roll+12yaw=%+.2f), box shapes: worst %.1f deg in front, %.1f at +12 deg, dark room=%+.2f cm (want +6.00), "
-                 "two metres away: side=%+.2f cm (want +30), yaw=%+.2f deg (want +12, distance %+.2f cm), forward=%+.2f cm (want +20), dark side=%+.2f cm (want +10)\n",
-                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw, worstFront, worstTurn, xCmDark, xSide, yawTurnFar, zTurn, zLean, xDark);
+                 "two metres away: side=%+.2f cm (want +30), yaw=%+.2f deg (want +12, distance %+.2f cm), forward=%+.2f cm (want +20), dark side=%+.2f cm (want +10, forward %+.2f)\n",
+                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw, worstFront, worstTurn, xCmDark, xSide, yawTurnFar, zTurn, zLean, xDark, zDark);
     return 0;
 }
 

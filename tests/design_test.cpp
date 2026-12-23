@@ -986,10 +986,12 @@ int main (int argc, char** argv)
         const double xtRob = score100ms (resRobust), xtSh = score100ms (resShort), xtLg = score100ms (resCached);
         std::printf ("[long XTCL/XTCF] cached %.1f ms vs uncached %.0f ms (diff %.2e); unseen 0-100 ms crosstalk 0.2-1.4 kHz: "
                      "robust %.1f dB, short-only %.1f dB, long %.1f dB\n", msCached, msUncached, cacheDiff, xtRob, xtSh, xtLg);
-        // A shared CI machine (GitHub sets CI=true) is slower and noisier: only the absolute limit is wider there
+        // What shows that the cache saves the work is the time without it (8 to 10 times as long, busy or idle). The absolute limit
+        // is for a wait one would notice: 110 ms on an idle computer, 170 ms when another program uses a third of it. A shared CI
+        // machine (GitHub sets CI=true) is slower still.
 #pragma warning (suppress : 4996)
-        const double cachedLimitMs = std::getenv ("CI") != nullptr ? 600.0 : 150.0;
-        check (cacheDiff < 1e-4 && msCached < cachedLimitMs && msCached * 4.0 < msUncached, "XTCF cache reproduces fitLong accurately and fast");
+        const double cachedLimitMs = std::getenv ("CI") != nullptr ? 600.0 : 300.0;
+        check (cacheDiff < 1e-4 && msCached < cachedLimitMs && msCached * 6.0 < msUncached, "XTCF cache reproduces fitLong accurately and fast");
         check (xtLg < xtSh - 2.5 && xtLg < xtRob - 4.0, "long XTCL fit cancels late low-mid reflections on an unseen sitting");
 
         // The long fit's weights: where the wanted sound vanishes at one ear, that bin must not outweigh all others

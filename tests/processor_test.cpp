@@ -1311,7 +1311,9 @@ int main()
             std::atomic<int> renewals { 0 };
             std::thread writer ([&] { while (! stop) { MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 60000); ++renewals; juce::Thread::sleep (2); } });
             int bad = 0, reads = 0;
-            for (const auto t0 = juce::Time::getMillisecondCounter(); juce::Time::getMillisecondCounter() - t0 < 3000; ++reads)
+            const auto t0 = juce::Time::getMillisecondCounter();
+            auto enough = [&] { const auto ms = juce::Time::getMillisecondCounter() - t0; return ms > 20000 || (ms > 3000 && renewals > 100 && reads > 1000); };
+            for (; ! enough(); ++reads)   // 3 s, longer on a busy computer
                 if (! flag.existsAsFile() || ! (flag.loadFileAsString().trim().getLargeIntValue() > juce::Time::currentTimeMillis())) ++bad;
             stop = true;
             writer.join();
@@ -1984,8 +1986,14 @@ int main()
     {
         // 1) Sweep head smoothly across x = -18..+18 cm, z = -6..+10 cm, yaw = -15..+15 deg while playing pure stereo tones:
         //    Verify finite, bounded below -0.30 dBFS ceiling, and zero click discontinuities!
-        //    The time per block is wall-clock time: on a busy computer another program may take the core in the middle of a
-        //    block once, but a plugin that is too slow is too slow in every one of five sweeps.
+        //    The time per block is wall-clock time: another program may take the core in the middle of a block. The audio engine
+        //    runs above all of them, so this does too; and a plugin that is too slow is too slow in every one of five sweeps.
+        struct LikeTheAudioThread
+        {
+            const int before = GetThreadPriority (GetCurrentThread());
+            LikeTheAudioThread()  { SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); }
+            ~LikeTheAudioThread() { SetThreadPriority (GetCurrentThread(), before); }
+        };
         std::unique_ptr<juce::AudioProcessor> p;
         double maxSweepStep = 0.0, maxSweepPeak = 0.0;
         xtc::bridge::EngineTelemetry telSweep {};
@@ -1993,6 +2001,7 @@ int main()
         {
         p = make (48000.0, 128);
         settle (*p, 128);
+        const LikeTheAudioThread raised;
         auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
         const int totalSmp = 48000;
         juce::AudioBuffer<float> tone (2, totalSmp);
@@ -2088,8 +2097,8 @@ int main()
             cp2.triggerHeadTrackPendingTemplateSnapshot();
             xtc::ht::ControlBlock cSnap {}; xtc::ht::PoseBlock pSnap {};
             cp2.getHeadTrackState (cSnap, pSnap);
-            const bool pendWritten = xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), pendTplPath, { 1.21f, 0.93f });
-            xtc::ht::RefFaceSize readSize, oldSize { 1.0f, 1.0f };
+            const bool pendWritten = xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), pendTplPath, { 1.21f, 0.93f, 1.04f, 0.97f });
+            xtc::ht::RefFaceSize readSize, oldSize { 1.0f, 1.0f, 1.1f, 1.1f };
 
             cp2.applyUnifiedHeadTrackCalibration (false, false, 1.18f, true, 0.53f, 0.47f, 0.21f, -1.5f);
             xtc::ht::ControlBlock cUni {};
@@ -2098,9 +2107,9 @@ int main()
             const auto pcfgUni = xtc::ht::loadPersistedConfig (htDirUtf8);
             const bool tplPromoted = pendWritten && cSnap.pendingTplToken >= 1u
                                   && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), liveTplPath, &readSize)
-                                  && readSize.shape == 1.21f && readSize.edges == 0.93f                  // of that face
+                                  && readSize.shape == 1.21f && readSize.edges == 0.93f && readSize.picture == 1.04f && readSize.box == 0.97f   // of that face
                                   && xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), oldTplPath, {})
-                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), oldTplPath, &oldSize) && oldSize.shape == 0.0f && oldSize.edges == 0.0f
+                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), oldTplPath, &oldSize) && oldSize.shape == 0.0f && oldSize.edges == 0.0f && oldSize.picture == 1.0f && oldSize.box == 1.0f
                                   && std::abs (readTpl[123] - fakeTpl[123]) < 1e-6f;
             const bool uniApplyOk = (cUni.customZeroToken >= 1u && cUni.mirrorX == 0u
                                      && std::abs (cUni.acousticScaleFactor - 1.18f) < 0.01f

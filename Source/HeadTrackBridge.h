@@ -325,11 +325,14 @@ inline std::string pendingRefTemplateFilePathUtf8 (const std::string& folder = d
     return (std::filesystem::u8path (folder) / "LucidField-pending-reftpl.bin").u8string();
 }
 
-// The face the zero picture was taken from (0: not known). Follows the picture in its file, where older versions do not look.
+// The face the zero picture was taken from. Follows the picture in its file, where older versions do not look.
 struct RefFaceSize
 {
-    float shape = 0.0f;    // height to width of the detector's box
-    float edges = 0.0f;    // from one outer edge of the head to the other, in widths of that box
+    float shape   = 0.0f;   // height to width of the detector's box, 0: not known (an older file)
+    // What each of the tracker's three rulers read at the zero, in face widths
+    float edges   = 0.0f;   // from one outer edge of the head to the other, 0: not seen
+    float picture = 1.0f;   // the zero picture laid onto the face
+    float box     = 1.0f;   // the detector's box
 };
 
 // Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
@@ -348,8 +351,8 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
         o.write ((const char*) &magic, 4);
         o.write ((const char*) &n, 4);
         o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
-        o.write ((const char*) &size.shape, 4);
-        o.write ((const char*) &size.edges, 4);
+        for (const float v : { size.shape, size.edges, size.picture, size.box })
+            o.write ((const char*) &v, 4);
     }
    #ifdef _WIN32
     if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
@@ -374,8 +377,14 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
     RefFaceSize size;
     if (! in.read ((char*) &size.shape, 4) || ! (size.shape > 0.3f && size.shape < 3.0f))
         size = {};
-    else if (! in.read ((char*) &size.edges, 4) || ! (size.edges > 0.4f && size.edges < 2.0f))
-        size.edges = 0.0f;
+    else
+    {
+        if (! in.read ((char*) &size.edges, 4) || ! (size.edges > 0.4f && size.edges < 2.0f))
+            size.edges = 0.0f;
+        for (float* v : { &size.picture, &size.box })
+            if (! in.read ((char*) v, 4) || ! (*v > 0.7f && *v < 1.4f))
+                *v = 1.0f;
+    }
     if (outSize != nullptr)
         *outSize = size;
     return true;
