@@ -416,7 +416,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 {
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
-    std::atomic<bool> faceAtTop { false }, faceLost { false };
+    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false };
     std::thread tracker ([&]
     {
         xtc::ht::HeadTrackSharedMap shm;
@@ -448,6 +448,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             p.rawCx = headCx; p.rawCy = headCy; p.rawFaceW = headW;
             p.faceBox[0] = headCx - 0.5f * headW; p.faceBox[1] = faceAtTop ? 0.0f : 0.25f; p.faceBox[2] = headW; p.faceBox[3] = 0.3f;
             if (faceLost) { p.status = xtc::ht::kStatusSearchingFace; p.rawCx = p.rawCy = 0.5f; p.faceBox[2] = p.faceBox[3] = 0.0f; }
+            if (covered) { p.confidence = -1.0f; p.meanLuma = 20.0f; p.frameWidth = 1280; p.frameHeight = 720; p.fps = 60.0f; }
             p.appliedRecenterTok = recenter;
             shm.writePose (p);
             juce::Thread::sleep (8);
@@ -558,7 +559,18 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
                 juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_face_cut_off.png"));
                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
             }
-            faceLost = faceAtTop = false;
+
+            // The lens cover is closed: the panel asks for the cover, not for the face
+            covered = true;
+            juce::Thread::sleep (60);
+            ce->refreshUiNow();
+            if (shots.isNotEmpty())
+            {
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_lens_covered.png"));
+                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+            }
+            faceLost = faceAtTop = covered = false;
             juce::Thread::sleep (60);
         }
         ed.reset();

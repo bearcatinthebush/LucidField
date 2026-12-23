@@ -7,7 +7,7 @@
 //       Tier 1 (Drift-Free Anchor): Windows.Media.FaceAnalysis::FaceDetector (built-in OS detector)
 //              with dark-room adaptive histogram/gamma lift so dim indirect room lighting works cleanly.
 //       Tier 2 (120 Hz Sub-Pixel Pose): Multi-patch Zero-Mean Normalized Cross-Correlation (ZNCC)
-//              translation/scale tracker + 3D ellipsoidal facial foreshortening yaw estimator (<0.25 ms/frame)
+//              translation/scale tracker + head turn from where the zero picture lies between the head's edges (0.5 ms/frame)
 //              smoothed through an adaptive 1-Euro filter (0.0 mm stationary jitter, <15 ms fast-move response).
 //   - Streams lock-free metric pose (xCm, zCm, yawDeg) + optional 160x90 luma preview via
 //     C:\ProgramData\ClearXTC\ClearXTC-headtrack-v1.bin to audiodg.exe and the VST3 UI panel.
@@ -356,7 +356,8 @@ struct CameraStream
     }
 
     // Reads next frame and box-downsamples directly to 320x180 luma (+12 dB spatial shot-noise reduction!)
-    bool grabWorkLuma (std::vector<uint8_t>& out320x180, float& meanLumaOut)
+    // allPixels: in dark rooms also the mean of every camera pixel instead of four per point (see DarkRoom)
+    bool grabWorkLuma (std::vector<uint8_t>& out320x180, float& meanLumaOut, std::vector<float>* allPixels = nullptr)
     {
         if (reader == nullptr)
             return false;
@@ -456,6 +457,8 @@ struct CameraStream
                     }
                 }
                 meanLumaOut = (float) ((double) totalY / (double) (kWorkW * kWorkH));
+                if (allPixels != nullptr)
+                    averageAllPixels (scanline0, rowPitch, *allPixels);
                 ok = true;
             }
 
@@ -467,6 +470,126 @@ struct CameraStream
         sample->Release();
         return ok;
     }
+
+private:
+    void averageAllPixels (const BYTE* scanline0, ptrdiff_t rowPitch, std::vector<float>& out) const
+    {
+        out.resize (kWorkW * kWorkH);
+        const int step = subtype == MFVideoFormat_RGB32 ? 4 : subtype == MFVideoFormat_YUY2 ? 2 : 1;
+        for (int dy = 0; dy < kWorkH; ++dy)
+        {
+            const int y0 = (int) ((uint64_t) dy * height / kWorkH), y1 = std::max (y0 + 1, (int) ((uint64_t) (dy + 1) * height / kWorkH));
+            for (int dx = 0; dx < kWorkW; ++dx)
+            {
+                const int x0 = (int) ((uint64_t) dx * width / kWorkW), x1 = std::max (x0 + 1, (int) ((uint64_t) (dx + 1) * width / kWorkW));
+                int sum = 0;
+                for (int y = y0; y < y1; ++y)
+                {
+                    const BYTE* q = scanline0 + (ptrdiff_t) y * rowPitch + (ptrdiff_t) x0 * step;
+                    if (step == 4)
+                        for (int x = x0; x < x1; ++x, q += 4) sum += ((int) q[2] * 77 + (int) q[1] * 150 + (int) q[0] * 29) >> 8;
+                    else
+                        for (int x = x0; x < x1; ++x, q += step) sum += *q;
+                }
+                out[(size_t) (dy * kWorkW + dx)] = (float) sum / (float) ((y1 - y0) * (x1 - x0));
+            }
+        }
+    }
+};
+
+//------------------------------------------------------------------------------
+// Dark rooms: once the camera cannot gain any more light, the contrast of its picture sinks while the noise stays. With a
+// quarter of the usual contrast the detector missed a slightly turned face every second time, with an eighth nearly always
+// (real pictures, darkened). Then, and only then, the pictures are made from every camera pixel (0.6 of the noise of four per
+// point) and brought to the brightness range of a lit room, because the size of the detector's box, and with it the
+// distance, depends on contrast and sharpness.
+struct DarkRoom
+{
+    bool on    = false;   // little contrast in the last pictures: read the next one with all pixels
+    bool blank = false;   // no scene at all (lens cover closed, no light): amplified noise must not pass for a face
+    bool wide  = false;   // leave room for a small bright face in a black room (tried in turn while searching)
+    std::vector<uint8_t> view;   // the picture to follow the face in, while on
+
+    // Call once per frame. work: the usual picture, all: the mean of all pixels (empty in the first dark frame)
+    void update (const std::vector<uint8_t>& work, const std::vector<float>& all)
+    {
+        int hist[256] = {};
+        for (uint8_t v : work) ++hist[v];
+        const int n = (int) work.size();
+        const float span = (float) (percentile (hist, 256, n, 0.98) - percentile (hist, 256, n, 0.04));
+        on = span < (on ? 75.0f : 60.0f);
+        if (! on)
+        {
+            blank = false;
+            return;
+        }
+        if (all.size() == work.size())
+            fine = all;
+        else
+            fine.assign (work.begin(), work.end());
+        int hist4[1024] = {};
+        for (float v : fine) ++hist4[std::clamp ((int) (v * 4.0f), 0, 1023)];
+        lo = (float) percentile (hist4, 1024, n, 0.04) * 0.25f;
+        hi = (float) percentile (hist4, 1024, n, 0.98) * 0.25f;
+        const float top = (float) percentile (hist4, 1024, n, 0.997) * 0.25f;
+        blank = top - lo < (blank ? 8.5f : 7.2f);   // the covered lens gives 6.5 from the darkest to the brightest point
+        if (wide)
+            hi = std::max (hi, lo + 0.75f * (top - lo));
+        toLitRange (fine, view);
+    }
+
+    // The picture for the detector: slightly smoothed as well
+    void lookPicture (std::vector<uint8_t>& out)
+    {
+        static constexpr float k[3] = { 0.4968f, 0.2275f, 0.0241f };   // Gauss, sigma 0.8 points
+        soft.resize (fine.size());
+        row.resize (fine.size());
+        for (int y = 0; y < kWorkH; ++y)
+            for (int x = 0; x < kWorkW; ++x)
+            {
+                const float* r = fine.data() + (size_t) y * kWorkW;
+                auto at = [&] (int i) { return r[std::clamp (i, 0, kWorkW - 1)]; };
+                row[(size_t) (y * kWorkW + x)] = k[0] * r[x] + k[1] * (at (x - 1) + at (x + 1)) + k[2] * (at (x - 2) + at (x + 2));
+            }
+        for (int y = 0; y < kWorkH; ++y)
+            for (int x = 0; x < kWorkW; ++x)
+            {
+                auto at = [&] (int j) { return row[(size_t) (std::clamp (j, 0, kWorkH - 1) * kWorkW + x)]; };
+                soft[(size_t) (y * kWorkW + x)] = k[0] * at (y) + k[1] * (at (y - 1) + at (y + 1)) + k[2] * (at (y - 2) + at (y + 2));
+            }
+        toLitRange (soft, out);
+    }
+
+    // A new face counts once it was seen twice in about the same place within 0.6 s: noise does not do that
+    bool confirmNew (float cx, float cy, float w, int64_t nowUs)
+    {
+        const bool same = nowUs - seenUs < 600000 && std::hypot (cx - seenX, cy - seenY) < 0.3f * w && std::abs (w - seenW) < 0.25f * w;
+        seenX = cx; seenY = cy; seenW = w; seenUs = nowUs;
+        return same;
+    }
+
+private:
+    static int percentile (const int* hist, int bins, int n, double part)
+    {
+        const double want = part * (double) n;
+        double acc = 0.0;
+        for (int i = 0; i < bins; ++i)
+            if ((acc += hist[i]) >= want)
+                return i;
+        return bins - 1;
+    }
+
+    void toLitRange (const std::vector<float>& src, std::vector<uint8_t>& dst) const
+    {
+        const float gain = 125.0f / std::max (6.0f, hi - lo);   // 4 % .. 98 % -> 40 .. 165, an evening room with the lamp on
+        dst.resize (src.size());
+        for (size_t i = 0; i < src.size(); ++i)
+            dst[i] = (uint8_t) std::clamp ((int) (40.5f + gain * (src[i] - lo)), 0, 255);
+    }
+
+    std::vector<float> fine, soft, row;
+    float   lo = 0.0f, hi = 0.0f, seenX = 0.0f, seenY = 0.0f, seenW = 0.0f;
+    int64_t seenUs = -10000000;
 };
 
 //------------------------------------------------------------------------------
@@ -476,7 +599,7 @@ struct OpticalPoseVision
     static constexpr int kTplW = 48;
     static constexpr int kTplH = 36;
 
-    // Reference template captured at zero-point (or initial frontal lock) for 3D ellipsoidal yaw estimation
+    // The zero picture: the face at the zero point (or at the first frontal lock), yaw 0
     bool  hasRefTpl = false;
     float refTpl[kTplW * kTplH] = {};
 
@@ -499,6 +622,12 @@ struct OpticalPoseVision
     float confidence = 0.0f;
     std::vector<uint8_t> prevLuma;
 
+    // The zero picture laid onto the face of the last picture (see fitZeroPicture)
+    struct PictureFit { float cx = 0.0f, cy = 0.0f, w = 0.0f, rollRad = 0.0f, shape = 1.0f, like = -1.0f; };
+    PictureFit fit;
+    bool fitLocked = false;
+    int  fitSearchWait = 0;
+
     void reset (bool keepRefTemplate = false)
     {
         trackingLocked = false;
@@ -508,6 +637,8 @@ struct OpticalPoseVision
         missedDetects  = 0;
         rawRollDeg     = 0.0f;
         confidence     = 0.0f;
+        fitLocked      = false;
+        fitSearchWait  = 0;
         prevLuma.clear();
     }
 
@@ -590,136 +721,181 @@ struct OpticalPoseVision
             std::memcpy (refTpl, tmp, sizeof (refTpl));
             hasRefTpl = true;
             featCxPx  = cxPx;   // this picture IS yaw 0, so the parallax cue restarts from 0 as well
+            fit       = { cxPx, cyPx, bwPx, 0.0f, bhPx / std::max (1.0f, bwPx), 1.0f };
+            fitLocked = true;
         }
     }
 
-    // Estimates head yaw angle (degrees, + = listener turned toward RIGHT speaker => nose shifts LEFT in raw unmirrored sensor!)
-    // Combines roll-decoupled 3D ellipsoidal template warp matching against refTpl + bilateral cheek-to-nose symmetry.
-    float estimateYawRawSensorDeg (const uint8_t* img) noexcept
+    // Samples the picture where the points of the zero picture lie under the fit f and returns the likeness (-1..1).
+    // Every second point of the 48x36, without the two outermost columns on each side.
+    static constexpr int kFitN = ((kTplW - 4) / 2) * (kTplH / 2);
+    float sampleFit (const uint8_t* img, const PictureFit& f, float* val, float* gx, float* gy) const noexcept
+    {
+        const float c = std::cos (f.rollRad), s = std::sin (f.rollRad);
+        double sv = 0.0, st = 0.0, svv = 0.0, stt = 0.0, svt = 0.0;
+        int k = 0;
+        for (int j = 0; j < kTplH; j += 2)
+            for (int i = 2; i < kTplW - 2; i += 2, ++k)
+            {
+                const float dx = f.w * (-0.42f + 0.84f * ((float) i / (float) (kTplW - 1)));
+                const float dy = f.w * f.shape * (-0.30f + 0.58f * ((float) j / (float) (kTplH - 1)));
+                const float px = f.cx + dx * c - dy * s, py = f.cy + dx * s + dy * c;
+                const float v  = sampleBilinear (img, kWorkW, kWorkH, px, py);
+                const float t  = refTpl[j * kTplW + i];
+                val[k] = v;
+                if (gx != nullptr)
+                {
+                    gx[k] = 0.5f * (sampleBilinear (img, kWorkW, kWorkH, px + 1.0f, py) - sampleBilinear (img, kWorkW, kWorkH, px - 1.0f, py));
+                    gy[k] = 0.5f * (sampleBilinear (img, kWorkW, kWorkH, px, py + 1.0f) - sampleBilinear (img, kWorkW, kWorkH, px, py - 1.0f));
+                }
+                sv += v; st += t; svv += (double) v * v; stt += (double) t * t; svt += (double) v * t;
+            }
+        const double n = (double) k, vv = svv - sv * sv / n, tt = stt - st * st / n;
+        return vv > 1.0 && tt > 1.0e-3 ? (float) ((svt - sv * st / n) / std::sqrt (vv * tt)) : -1.0f;
+    }
+
+    // Lays the zero picture onto the face: place, size, tilt and height-to-width together (Gauss-Newton with robust weights).
+    // The height to width must be free: the detector's box is 43x55 at one time and 44x38 at another, and a zero picture taken
+    // in one and compared in the shape of the other matched at any angle (-30 and +30 deg from a head kept still).
+    PictureFit refineFit (const uint8_t* img, PictureFit f, int steps) const noexcept
+    {
+        float val[kFitN], gx[kFitN], gy[kFitN], res[kFitN], sorted[kFitN];
+        PictureFit best = f;
+        best.like = sampleFit (img, f, val, nullptr, nullptr);
+        for (int step = 0; step < steps; ++step)
+        {
+            const float like = sampleFit (img, f, val, gx, gy);
+            if (like < 0.05f) break;
+            double mv = 0.0, mt = 0.0, tt = 0.0, tv = 0.0;
+            int k = 0;
+            for (int j = 0; j < kTplH; j += 2)
+                for (int i = 2; i < kTplW - 2; i += 2, ++k)
+                {
+                    const double t = refTpl[j * kTplW + i];
+                    mv += val[k]; mt += t; tt += t * t; tv += t * val[k];
+                }
+            const double n = (double) k, gain = (tv - mv * mt / n) / std::max (1.0e-3, tt - mt * mt / n), offset = (mv - gain * mt) / n;
+            k = 0;
+            for (int j = 0; j < kTplH; j += 2)
+                for (int i = 2; i < kTplW - 2; i += 2, ++k)
+                {
+                    res[k] = (float) (gain * refTpl[j * kTplW + i] + offset - val[k]);
+                    sorted[k] = std::abs (res[k]);
+                }
+            std::nth_element (sorted, sorted + kFitN / 2, sorted + kFitN);
+            const float scale = 4.5f * sorted[kFitN / 2] + 1.0e-3f;
+
+            // Unknowns: x, y, size, tilt, shape, gain, offset
+            constexpr int U = 7;
+            double q[U][U + 1] = {}, err = 0.0;
+            const float c = std::cos (f.rollRad), s = std::sin (f.rollRad);
+            k = 0;
+            for (int j = 0; j < kTplH; j += 2)
+                for (int i = 2; i < kTplW - 2; i += 2, ++k)
+                {
+                    const float u = -0.42f + 0.84f * ((float) i / (float) (kTplW - 1));
+                    const float v = -0.30f + 0.58f * ((float) j / (float) (kTplH - 1));
+                    const float x = u * c - v * f.shape * s, y = u * s + v * f.shape * c;
+                    const float r = res[k] / scale, wt = 1.0f / (1.0f + r * r);
+                    const double a[U] = { gx[k], gy[k], gx[k] * x + gy[k] * y, f.w * (gy[k] * x - gx[k] * y),
+                                          f.w * v * (gy[k] * c - gx[k] * s), -refTpl[j * kTplW + i], -1.0 };
+                    for (int m = 0; m < U; ++m)
+                    {
+                        for (int o = m; o < U; ++o) q[m][o] += wt * a[m] * a[o];
+                        q[m][U] += wt * a[m] * res[k];
+                    }
+                    err += wt * res[k] * res[k];
+                }
+            const double var = 12.0 * err / n;   // neighbouring points are alike, so they count for less
+            auto hold = [&] (int m, double sigma, double now) { q[m][m] += var / (sigma * sigma); q[m][U] -= var / (sigma * sigma) * now; };
+            hold (3, 0.26, f.rollRad);           // tilt around 0 +- 15 deg
+            hold (4, 0.30, f.shape - 1.05);
+            for (int m = 0; m < U; ++m)
+            {
+                q[m][m] = q[m][m] * 1.001 + 1.0e-9;
+                for (int o = 0; o < m; ++o) q[m][o] = q[o][m];
+            }
+            for (int m = 0; m < U; ++m)
+            {
+                const double pivot = q[m][m];
+                for (int o = m; o <= U; ++o) q[m][o] /= pivot;
+                for (int r = 0; r < U; ++r)
+                    if (r != m)
+                    {
+                        const double g = q[r][m];
+                        for (int o = m; o <= U; ++o) q[r][o] -= g * q[m][o];
+                    }
+            }
+            const float most = 0.08f * f.w;
+            const float mx = std::clamp ((float) q[0][U], -most, most), my = std::clamp ((float) q[1][U], -most, most), mw = std::clamp ((float) q[2][U], -most, most);
+            const float mr = std::clamp ((float) q[3][U], -0.12f, 0.12f), ms = std::clamp ((float) q[4][U], -0.10f, 0.10f);
+            f.cx += mx; f.cy += my;
+            f.w       = std::clamp (f.w + mw, 14.0f, 200.0f);
+            f.rollRad = std::clamp (f.rollRad + mr, -0.45f, 0.45f);
+            f.shape   = std::clamp (f.shape + ms, 0.60f, 1.60f);
+            f.like    = sampleFit (img, f, val, nullptr, nullptr);
+            if (f.like >= best.like - 0.002f) best = f;
+            if (std::abs (mx) + std::abs (my) + std::abs (mw) + 0.5f * f.w * (std::abs (mr) + std::abs (ms)) < 0.03f) break;
+        }
+        return best;
+    }
+
+    // Follows the zero picture from frame to frame; looks for it anew around the detector's box when it is lost.
+    bool fitZeroPicture (const uint8_t* img, bool mayLook) noexcept
+    {
+        auto nearBox = [&] (const PictureFit& f)
+        {
+            return std::hypot (f.cx - cxPx, f.cy - cyPx) < 0.40f * bwPx && f.w > 0.65f * bwPx && f.w < 1.55f * bwPx;
+        };
+        if (fitLocked)
+        {
+            fit = refineFit (img, fit, 6);
+            fitLocked = fit.like > 0.55f && nearBox (fit);
+        }
+        if (! fitLocked && mayLook && --fitSearchWait < 0)
+        {
+            constexpr int kBest = 4;
+            PictureFit top[kBest];
+            float val[kFitN];
+            for (float shape : { 0.87f, 1.24f })
+                for (float size : { 0.90f, 1.0f, 1.11f })
+                    for (int a = -3; a <= 3; ++a)
+                        for (int b = -3; b <= 3; ++b)
+                        {
+                            PictureFit f { cxPx + 0.05f * bwPx * (float) b, cyPx + 0.07f * bwPx * (float) a, bwPx * size, 0.0f, shape, -1.0f };
+                            f.like = sampleFit (img, f, val, nullptr, nullptr);
+                            for (int p = 0; p < kBest; ++p)
+                                if (f.like > top[p].like) std::swap (f, top[p]);
+                        }
+            PictureFit found;
+            for (const auto& start : top)
+                if (start.like > 0.2f)
+                {
+                    const PictureFit f = refineFit (img, start, 15);
+                    if (f.like > found.like && nearBox (f)) found = f;
+                }
+            fitLocked = found.like > 0.60f;
+            if (fitLocked) fit = found;
+            else           fitSearchWait = 6;   // about half a second
+        }
+        return fitLocked;
+    }
+
+    // Head yaw (degrees, + = listener turned toward the RIGHT speaker => the features move LEFT against the head's edges in the
+    // raw unmirrored picture): where the zero picture's features lie against the middle between the edges.
+    float estimateYawRawSensorDeg (const uint8_t* img, bool mayLook = false) noexcept
     {
         if (bwPx < 16.0f || bhPx < 16.0f)
             return rawYawDeg;
 
-        float yawFromTpl = 0.0f;
-        bool  tplValid   = false;
-        if (hasRefTpl)
+        const float reach = 0.44f * std::max (16.0f, bwPx);   // how far the features lie in front of the head's axis
+        if (hasRefTpl && fitZeroPicture (img, mayLook))
         {
-            // Under 3D cylindrical head rotation by angle psi (+ = listener turns right -> raw image shifts -u)
-            // plus in-plane head roll phi (de-rotated so tilting the head never injects fake yaw!):
-            auto scorePsiRollDeg = [&] (float psiDeg, float rollDegVal) -> float
-            {
-                const float rad  = psiDeg * (float) (kPi / 180.0);
-                const float sp   = std::sin (rad), cp = std::max (0.65f, std::cos (rad));
-                const float rRad = rollDegVal * (float) (kPi / 180.0);
-                const float cr   = std::cos (rRad), sr = std::sin (rRad);
-                double dot = 0.0, e2 = 0.0, s1 = 0.0;
-                int cnt = 0;
-                float vals[kTplW * kTplH];
-                for (int j = 0; j < kTplH; j += 2)
-                {
-                    const float v  = -0.30f + 0.58f * ((float) j / (float) (kTplH - 1));
-                    const float dy = v * bhPx;
-                    for (int i = 2; i < kTplW - 2; i += 2)
-                    {
-                        const float u    = -0.42f + 0.84f * ((float) i / (float) (kTplW - 1));
-                        const float uObs = u * cp - 0.44f * sp;
-                        const float dx   = uObs * bwPx;
-                        const float px   = cxPx + dx * cr - dy * sr;
-                        const float py   = cyPx + dx * sr + dy * cr;
-                        const float val  = sampleBilinear (img, kWorkW, kWorkH, px, py);
-                        vals[cnt] = val;
-                        s1 += val;
-                        ++cnt;
-                    }
-                }
-                const float mean = (float) (s1 / std::max (1, cnt));
-                double eRef = 0.0;
-                int idx = 0;
-                for (int j = 0; j < kTplH; j += 2)
-                    for (int i = 2; i < kTplW - 2; i += 2, ++idx)
-                    {
-                        const float dv = vals[idx] - mean;
-                        const float rv = refTpl[j * kTplW + i];
-                        dot  += (double) dv * (double) rv;
-                        e2   += (double) dv * (double) dv;
-                        eRef += (double) rv * (double) rv;
-                    }
-                return (e2 > 1.0 && eRef > 1.0) ? (float) (dot / std::sqrt (e2 * eRef)) : -1.0e9f;
-            };
-
-            auto searchYawFine = [&] (float centerDeg, float rollVal, float& outYaw, float& outScore)
-            {
-                float fBestDeg = centerDeg, fBestSc = scorePsiRollDeg (centerDeg, rollVal);
-                for (int d = -3; d <= 3; ++d)
-                {
-                    if (d == 0) continue;
-                    const float cand = std::clamp (centerDeg + (float) d, -30.0f, 30.0f);
-                    const float sc   = scorePsiRollDeg (cand, rollVal);
-                    if (sc > fBestSc) { fBestSc = sc; fBestDeg = cand; }
-                }
-                const float sL = scorePsiRollDeg (fBestDeg - 1.0f, rollVal);
-                const float sC = fBestSc;
-                const float sR = scorePsiRollDeg (fBestDeg + 1.0f, rollVal);
-                const float den = sL - 2.0f * sC + sR;
-                const float frac = std::abs (den) > 1.0e-5f ? std::clamp (0.5f * (sL - sR) / den, -0.5f, 0.5f) : 0.0f;
-                outYaw   = std::clamp (fBestDeg + frac, -32.0f, 32.0f);
-                outScore = sC;
-            };
-
-            // 1) Coarse-to-fine yaw search at current rawRollDeg first (never anchor roll against a stale yaw!)
-            float bestDeg = 0.0f, bestSc = -1.0e9f;
-            for (int d = -28; d <= 28; d += 4)
-            {
-                const float sc = scorePsiRollDeg ((float) d, rawRollDeg);
-                if (sc > bestSc) { bestSc = sc; bestDeg = (float) d; }
-            }
-            float sC = -1.0e9f;
-            searchYawFine (bestDeg, rawRollDeg, yawFromTpl, sC);
-
-            // 2) Drift-free 1D roll anchor refinement at the newly found yawFromTpl
-            {
-                float bestRoll = rawRollDeg;
-                float bestRSc  = scorePsiRollDeg (yawFromTpl, bestRoll);
-                for (int r = -18; r <= 18; r += 6)
-                {
-                    const float sc = scorePsiRollDeg (yawFromTpl, (float) r);
-                    if (sc > bestRSc + 0.015f) { bestRSc = sc; bestRoll = (float) r; }
-                }
-                for (int dr = -4; dr <= 4; dr += 2)
-                {
-                    const float cand = std::clamp (bestRoll + (float) dr, -22.0f, 22.0f);
-                    const float sc   = scorePsiRollDeg (yawFromTpl, cand);
-                    if (sc > bestRSc) { bestRSc = sc; bestRoll = cand; }
-                }
-                if (bestRSc > 0.35f)
-                {
-                    const float newRoll = std::clamp (0.55f * rawRollDeg + 0.45f * bestRoll, -22.0f, 22.0f);
-                    if (std::abs (newRoll - rawRollDeg) > 0.5f)
-                    {
-                        rawRollDeg = newRoll;
-                        searchYawFine (yawFromTpl, rawRollDeg, yawFromTpl, sC);
-                    }
-                    else
-                    {
-                        rawRollDeg = newRoll;
-                    }
-                }
-            }
-            tplValid = (sC > 0.35f);
+            featCxPx   = std::clamp (fit.cx, cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
+            rawRollDeg = fit.rollRad * (float) (180.0 / kPi);
         }
-
-        // featCxPx only ever integrates optical flow, so on its own it creeps to its +-32 deg rail and used to add up to
-        // 0.28 * 32 = 8.96 deg of false yaw. Leak it towards where the template match (against the zero picture, which
-        // cannot creep) puts the features: fast turns still come from the flow, the resting value from the template.
-        if (tplValid)
-            featCxPx += 0.10f * (cxPx - 0.42f * std::sin (yawFromTpl * (float) (kPi / 180.0)) * bwPx - featCxPx);
-
-        // Bilateral self-symmetry + feature-to-silhouette parallax cue:
-        const float duParallax = (featCxPx - cxPx) / std::max (16.0f, bwPx);
-        const float yawParallax = std::clamp ((float) (std::asin (std::clamp (-duParallax / 0.42f, -0.65f, 0.65f)) * 180.0 / kPi), -32.0f, 32.0f);
-        // Under head roll (>4 deg), lean heavier on de-rotated 3D template match since raw horizontal silhouette shifts slightly
-        const float tplWeight = std::abs (rawRollDeg) > 4.0f ? 0.88f : 0.72f;
-        return tplValid ? (tplWeight * yawFromTpl + (1.0f - tplWeight) * yawParallax) : yawParallax;
+        // Without a match featCxPx goes on from the optical flow alone
+        return std::clamp ((float) (std::asin (std::clamp ((cxPx - featCxPx) / reach, -0.65f, 0.65f)) * 180.0 / kPi), -32.0f, 32.0f);
     }
 
     // Refines the outer head silhouette center (cxPx) from left/right cheek-border horizontal gradients around guessCx
@@ -927,6 +1103,8 @@ struct OpticalPoseVision
 
         const float oldCxPx = cxPx;
         featCxPx = std::clamp (featCxPx + medDx, bwPx * 0.30f, (float) kWorkW - bwPx * 0.30f);
+        fit.cx += medDx;
+        fit.cy += medDy;
 
         // Separate true head translation from head-turn feature parallax using outer cheek/silhouette edges!
         float silCx = cxPx + medDx, silW = bwPx;
@@ -997,7 +1175,7 @@ struct OpticalPoseVision
             bhPx     += 0.12f * (bh - bhPx);
         }
         missedDetects = 0;
-        rawYawDeg     = estimateYawRawSensorDeg (curLuma.data());
+        rawYawDeg     = estimateYawRawSensorDeg (curLuma.data(), true);
         confidence    = std::max (confidence, 0.85f);
         prevLuma      = curLuma;
     }
@@ -1128,9 +1306,99 @@ int runSelfTest()
         return 4;
     }
 
+    // 4) Windows' detector gives boxes of two shapes (about 43x55 and 44x38 with the same lower edge). A zero pressed in the low
+    //    one must read the same angle when the box is the high one, and the other way round.
+    auto anchorShape = [&] (const std::vector<uint8_t>& f, bool low)
+    {
+        const float h = low ? 0.69f * bh0 : bh0;
+        vis.anchorWithDetectedBox (f, 160.0f - 0.5f * bw0, 90.0f + 0.5f * bh0 - h, bw0, h);
+    };
+    float yawShape[2][2][2] = {};   // [zero in the low box][box now low][facing front / +12 deg]
+    for (int zeroLow = 0; zeroLow < 2; ++zeroLow)
+        for (int nowLow = 0; nowLow < 2; ++nowLow)
+            for (int turn = 0; turn < 2; ++turn)
+            {
+                vis.reset();
+                vis.silWidthAvg = 0.0f;
+                anchorShape (f0, zeroLow != 0);
+                vis.captureZeroReferenceTemplate (f0.data());
+                const auto& f = turn == 0 ? f0 : fTurn;
+                for (int i = 0; i < 40; ++i)
+                {
+                    vis.stepInterFrame (f);
+                    anchorShape (f, nowLow != 0);
+                }
+                yawShape[zeroLow][nowLow][turn] = vis.rawYawDeg;
+            }
+    float worstFront = 0.0f, worstTurn = 0.0f;
+    for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b)
+        {
+            worstFront = std::max (worstFront, std::abs (yawShape[a][b][0]));
+            worstTurn  = std::max (worstTurn, std::abs (yawShape[a][b][1] - 12.0f));
+        }
+    if (worstFront > 1.5f || worstTurn > 2.5f)
+    {
+        std::printf ("FAIL selftest box shape: facing front up to %.1f deg off, at +12 deg up to %.1f deg off\n", worstFront, worstTurn);
+        return 5;
+    }
+
+    // 5) Dark room: a tenth of the contrast plus camera noise must give the same place as the lit pictures of 1). A lit picture
+    //    must not switch the dark mode on, and noise without a scene (lens cover) must count as blank.
+    uint32_t seed = 1u;
+    auto noise = [&seed]   // bell shaped, sigma 1
+    {
+        float s = 0.0f;
+        for (int i = 0; i < 4; ++i)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            s += (float) (seed >> 16) * (1.0f / 65536.0f);
+        }
+        return (s - 2.0f) * 1.732f;
+    };
+    std::vector<float>   allDark (f0.size());
+    std::vector<uint8_t> workDark (f0.size()), look;
+    auto darken = [&] (auto level)
+    {
+        for (size_t i = 0; i < allDark.size(); ++i)
+        {
+            allDark[i]  = 18.0f + level (i) + 0.8f * noise();
+            workDark[i] = (uint8_t) std::lround (allDark[i] + 1.1f * noise());
+        }
+    };
+    DarkRoom dark;
+    dark.update (f0, {});
+    const bool litUntouched = ! dark.on && ! dark.blank;
+    vis.reset();
+    vis.silWidthAvg = 0.0f;
+    for (int step = 0; step <= 8; ++step)
+    {
+        const float shift = shiftPx * (float) step / 8.0f;
+        const auto lit = renderSyntheticFace (160.0f + shift, 90.0f, bw0, bh0, 0.0f);
+        darken ([&] (size_t i) { return 0.1f * ((float) lit[i] - 16.0f); });
+        dark.update (workDark, dark.on ? allDark : std::vector<float>());
+        if (step == 0)
+            vis.anchorWithDetectedBox (dark.view, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
+        else
+            vis.stepInterFrame (dark.view);
+    }
+    dark.lookPicture (look);
+    float xCmDark = 0, zCmDark = 0, yawDark = 0;
+    computeMetricPose (vis.cxPx / (float) kWorkW, vis.bwPx / (float) kWorkW, vis.rawYawDeg,
+                       cfg, false, 90.0f, 1.0f, xCmDark, zCmDark, yawDark);
+    const bool darkFollowed = dark.on && ! dark.blank && look.size() == f0.size() && std::abs (xCmDark - targetXCm) < 0.6f;
+    darken ([] (size_t i) { const float r = std::hypot ((float) (i % kWorkW) / kWorkW - 0.5f, (float) (i / kWorkW) / kWorkH - 0.5f); return 7.0f * r * r; });
+    dark.update (workDark, allDark);
+    if (! litUntouched || ! darkFollowed || ! dark.on || ! dark.blank)
+    {
+        std::printf ("FAIL selftest dark room: lit untouched=%d, dark x=%.2f cm (want %.2f), covered lens seen=%d\n",
+                     litUntouched, xCmDark, targetXCm, dark.on && dark.blank);
+        return 6;
+    }
+
     std::printf ("PASS ClearXtcTracker selftest: lateral=%+.2f cm (want +6.00), yaw=%+.2f deg (want +12.00, turnX=%+.2f cm), "
-                 "roll10=%.1f deg (falseYaw=%.2f, roll+12yaw=%+.2f)\n",
-                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw);
+                 "roll10=%.1f deg (falseYaw=%.2f, roll+12yaw=%+.2f), box shapes: worst %.1f deg in front, %.1f at +12 deg, dark room=%+.2f cm (want +6.00)\n",
+                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw, worstFront, worstTurn, xCmDark);
     return 0;
 }
 
@@ -1219,6 +1487,8 @@ int runTrackerDaemon()
     uint32_t lastPendingTplTok = ctrl.pendingTplToken;
     std::string activePrefCam = ctrl.preferredCamera;
     std::vector<uint8_t> workLuma, normLuma;
+    std::vector<float> allPixels;
+    DarkRoom dark;
     uint8_t previewBuf[xtc::ht::kPreviewBytes] = {};
 
     const uint32_t myPid = (uint32_t) GetCurrentProcessId();
@@ -1339,7 +1609,8 @@ int runTrackerDaemon()
 
         // Grab next frame from camera (blocks inside Media Foundation until next 120 Hz / 60 Hz frame arrives!)
         float meanLuma = 0.0f;
-        if (! cam.grabWorkLuma (workLuma, meanLuma))
+        allPixels.clear();
+        if (! cam.grabWorkLuma (workLuma, meanLuma, dark.on ? &allPixels : nullptr))
         {
             // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
             cam.close();
@@ -1356,16 +1627,25 @@ int runTrackerDaemon()
         const float instFps = 1.0f / dtSec;
         smoothedFps = smoothedFps > 1.0f ? (0.92f * smoothedFps + 0.08f * instFps) : instFps;
 
+        // In a dark room all of the tracking below sees the prepared picture, otherwise the camera's own
+        dark.update (workLuma, allPixels);
+        const std::vector<uint8_t>& view = dark.on ? dark.view : workLuma;
+        if (dark.blank)
+            vision.trackingLocked = false;
+
         // Step 1: 120 Hz sub-pixel optical inter-frame tracking
-        bool trackedThisFrame = vision.stepInterFrame (workLuma);
+        bool trackedThisFrame = vision.stepInterFrame (view);
 
         // Step 2: Anchor with Windows FaceDetector every 6 frames when locked, or every 2nd frame while searching
         ++vision.framesSinceDetect;
         const int detectPeriod = vision.trackingLocked ? (smoothedFps > 85.0f ? 7 : 4) : 2;
-        if (faceDetector != nullptr && (! trackedThisFrame || vision.framesSinceDetect >= detectPeriod))
+        if (faceDetector != nullptr && ! dark.blank && (! trackedThisFrame || vision.framesSinceDetect >= detectPeriod))
         {
             vision.framesSinceDetect = 0;
-            OpticalPoseVision::normalizeLowLight (workLuma, normLuma);
+            if (dark.on)
+                dark.lookPicture (normLuma);
+            else
+                OpticalPoseVision::normalizeLowLight (workLuma, normLuma);
             try
             {
                 SoftwareBitmap bmp (BitmapPixelFormat::Gray8, kWorkW, kWorkH);
@@ -1392,14 +1672,24 @@ int runTrackerDaemon()
                         }
                         if (sc > bestScore) { bestScore = sc; bestB = b; }
                     }
-                    vision.anchorWithDetectedBox (workLuma, (float) bestB.X, (float) bestB.Y,
-                                                  (float) bestB.Width, (float) bestB.Height);
-                    trackedThisFrame = true;
+                    if (! dark.on || vision.trackingLocked
+                        || dark.confirmNew ((float) bestB.X + 0.5f * (float) bestB.Width, (float) bestB.Y + 0.5f * (float) bestB.Height,
+                                            (float) bestB.Width, curTickUs))
+                    {
+                        vision.anchorWithDetectedBox (view, (float) bestB.X, (float) bestB.Y,
+                                                      (float) bestB.Width, (float) bestB.Height);
+                        trackedThisFrame = true;
+                    }
                 }
-                else if (++vision.missedDetects >= 8)
+                else
                 {
-                    vision.trackingLocked = false;
-                    vision.confidence     = 0.0f;
+                    if (dark.on && ! vision.trackingLocked)
+                        dark.wide = ! dark.wide;   // not found: look with the other brightness range next time
+                    if (++vision.missedDetects >= 8)
+                    {
+                        vision.trackingLocked = false;
+                        vision.confidence     = 0.0f;
+                    }
                 }
             }
             catch (...) {}
@@ -1427,6 +1717,7 @@ int runTrackerDaemon()
             {
                 std::memcpy (vision.refTpl, promoted, sizeof (promoted));
                 vision.hasRefTpl = true;
+                vision.fitLocked = false;   // another picture now: look for it anew
                 pcfg.zeroYawDeg  = 0.0f;   // same: this picture is yaw 0
                 xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
             }
@@ -1447,11 +1738,11 @@ int runTrackerDaemon()
             pcfg.zeroCy      = vision.cyPx / (float) kWorkH;
             pcfg.zeroFaceW   = vision.bwPx / (float) kWorkW;
             pcfg.recenterToken = lastRecenterTok;
-            vision.captureZeroReferenceTemplate (workLuma.data());
+            vision.captureZeroReferenceTemplate (view.data());
             if (vision.hasRefTpl)
                 xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath);
             vision.rawRollDeg = 0.0f;
-            vision.rawYawDeg  = vision.estimateYawRawSensorDeg (workLuma.data());
+            vision.rawYawDeg  = vision.estimateYawRawSensorDeg (view.data());
             pcfg.zeroYawDeg   = vision.rawYawDeg;
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
@@ -1501,7 +1792,7 @@ int runTrackerDaemon()
         else
         {
             outPose.status     = xtc::ht::kStatusSearchingFace;
-            outPose.confidence = 0.0f;
+            outPose.confidence = dark.blank ? -1.0f : 0.0f;   // -1: the panel asks for the lens cover instead of the face
         }
         shm.writePose (outPose);
 

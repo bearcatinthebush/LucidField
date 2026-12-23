@@ -90,7 +90,7 @@ struct PoseBlock
     float    xCm                 = 0.0f;
     float    zCm                 = 0.0f;
     float    yawDeg              = 0.0f;
-    float    confidence          = 0.0f;     // 0..1 tracking confidence
+    float    confidence          = 0.0f;     // 0..1 tracking confidence; -1 = no picture at all (lens cover closed, no light)
     // Raw un-zeroed normalized coordinates (used for zero-point persistence & live measurement alignment)
     float    rawCx               = 0.5f;
     float    rawCy               = 0.5f;
@@ -104,6 +104,12 @@ struct PoseBlock
     uint32_t cameraCount         = 0;
     char     cameras[kMaxCameras][96] = {};
 };
+
+// The camera runs but shows nothing: the lens cover is closed or there is no light at all
+inline bool cameraSeesNothing (const PoseBlock& p) noexcept
+{
+    return p.status == kStatusSearchingFace && p.confidence < 0.0f;
+}
 
 struct PreviewBlock
 {

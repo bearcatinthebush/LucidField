@@ -685,7 +685,7 @@ void EngineMonitorCard::paint (juce::Graphics& g)
         }
         else if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
         {
-            badgeText = K ("얼굴 탐색 중");
+            badgeText = xtc::ht::cameraSeesNothing (pose) ? K ("렌즈 덮개 확인") : K ("얼굴 탐색 중");
             badgeTone = ui::Tone::warn;
         }
         else if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
@@ -951,7 +951,8 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
             camCap << (int) pose.frameWidth << "x" << (int) pose.frameHeight << " · "
                    << (int) std::lround (pose.fps) << " fps";
             if (pose.meanLuma > 0.5f)
-                camCap << (pose.meanLuma < 32.0f ? K (" · 조명 어두움") : K (" · 밝기 양호"));
+                camCap << (xtc::ht::cameraSeesNothing (pose) ? K (" · 깜깜함")
+                         : pose.meanLuma < 32.0f ? K (" · 조명 어두움") : K (" · 밝기 양호"));
         }
         else
         {
@@ -1065,7 +1066,8 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
     }
     else if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
     {
-        poseLine = lastFaceCut < 0 ? K ("얼굴이 화면 위로 벗어났어요 · 웹캠을 조금 위로 향하게 해 주세요")
+        poseLine = xtc::ht::cameraSeesNothing (pose) ? K ("화면이 깜깜해요 · 웹캠의 렌즈 덮개를 확인해 주세요")
+                 : lastFaceCut < 0 ? K ("얼굴이 화면 위로 벗어났어요 · 웹캠을 조금 위로 향하게 해 주세요")
                  : lastFaceCut > 0 ? K ("얼굴이 화면 아래로 벗어났어요 · 웹캠을 조금 아래로 향하게 해 주세요")
                                    : K ("카메라 연결됨 · 정면에 얼굴이 보이도록 앉아 주세요");
         poseCol = ui::warn();

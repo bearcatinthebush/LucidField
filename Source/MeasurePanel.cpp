@@ -597,7 +597,7 @@ void MeasurePanel::drawCameraPreview (juce::Graphics& g, juce::Rectangle<float> 
     else if (camEnabledNow)
     {
         if (camTrackerAlive && livePose.status == xtc::ht::kStatusSearchingFace)
-            cap = K ("얼굴 탐색 중...");
+            cap = xtc::ht::cameraSeesNothing (livePose) ? K ("렌즈 덮개 확인") : K ("얼굴 탐색 중...");
         else if (camTrackerAlive && livePose.status == xtc::ht::kStatusCameraError)
             cap = K ("카메라 열기 실패");
         else if (liveCtrl.preferredCamera[0] != '\0')
