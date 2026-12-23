@@ -2335,8 +2335,9 @@ int runTrackerDaemon()
         const int64_t curTickUs = qpcUs();
         const float dtSec = prevFrameTickUs > 0 ? std::clamp ((float) (curTickUs - prevFrameTickUs) * 1.0e-6f, 0.002f, 0.25f) : (1.0f / 60.0f);
         prevFrameTickUs = curTickUs;
-        const float instFps = 1.0f / dtSec;
-        smoothedFps = smoothedFps > 1.0f ? (0.92f * smoothedFps + 0.08f * instFps) : instFps;
+        // The interval is averaged, not its reciprocal: frames arrive unevenly (3 ms, then 30 ms), and the mean of 1 / dt
+        // showed 75 to 108 for a camera that gives 60
+        smoothedFps = smoothedFps > 1.0f ? 1.0f / (0.92f / smoothedFps + 0.08f * dtSec) : 1.0f / dtSec;
 
         // Steps 1 and 2: find the face or follow it
         follower.hasSeat = pcfg.hasZero && ! reach.out;
