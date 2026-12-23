@@ -992,6 +992,31 @@ int main (int argc, char** argv)
         check (cacheDiff < 1e-4 && msCached < cachedLimitMs && msCached * 4.0 < msUncached, "XTCF cache reproduces fitLong accurately and fast");
         check (xtLg < xtSh - 2.5 && xtLg < xtRob - 4.0, "long XTCL fit cancels late low-mid reflections on an unseen sitting");
 
+        // The long fit's weights: where the wanted sound vanishes at one ear, that bin must not outweigh all others
+        {
+            const size_t n = 400;
+            std::array<std::vector<cd>, 4> h;
+            for (size_t q = 0; q < 4; ++q)
+                for (size_t k = 0; k < n; ++k) h[q].push_back (std::polar (q == 0 || q == 3 ? 1.0 : 0.6, 0.02 * double (k) * double (q + 1)));
+            const std::vector<cd> hL (n, cd (0.4, 0.3)), hR (n, cd (-0.2, 0.5));
+            std::vector<double> plain, e, own;
+            wantedEnergy (h, 0, hL, hR, plain, own);
+            cd u0, v0, g0, u1, v1, g1;
+            earRow (h, 0, 0, u0, v0, g0);
+            const cd keep = h[0][0];
+            h[0][0] += 1.0;                                  // g and u are linear in the same-side path: step it, then solve for 0
+            earRow (h, 0, 0, u1, v1, g1);
+            const cd at0 = g0 + u0 * hL[0] + v0 * hR[0], slope = (g1 + u1 * hL[0] + v1 * hR[0]) - at0;
+            h[0][0] = keep - at0 / slope;
+            earRow (h, 0, 0, u0, v0, g0);
+            const double gone = std::norm (g0 + u0 * hL[0] + v0 * hR[0]);
+            wantedEnergy (h, 0, hL, hR, e, own);
+            const double most = *std::max_element (plain.begin(), plain.end());
+            std::printf ("[long fit weights] wanted sound at bin 0: %.1e -> weight %.1f times the usual one\n", gone, most / e[0]);
+            check (gone < 1e-20 && e[0] >= kLongWantedFloor * own[0] && most / e[0] < 100.0 && std::abs (e[300] / plain[300] - 1.0) < 1e-12,
+                   "a bin without wanted sound does not take over the long fit");
+        }
+
         // Side tone (kSideToneMatch): the side sound at the ears comes back toward its XTC-off level above 1 kHz,
         // the envelope holds, and below 700 Hz nothing changes
         {

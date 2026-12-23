@@ -861,6 +861,7 @@ constexpr double   kLongTailRidge = 0.85;
 constexpr double   kLongPrePenalty = 2.5;
 constexpr int      kLongAdmmIters = 10;
 constexpr double   kLongAdmmRho = 0.15;
+constexpr double   kLongWantedFloor = 0.15;   // see wantedEnergy
 inline double ownEarPerEarWeight (int position)
 {
     return position == 1 || position == 5 ? (double) ownEarPositionWeight (position) : 0.0;
@@ -1487,6 +1488,26 @@ inline bool isDefaultFineParams (const Params& p)
 
 // Long Precedence-weighted time-domain least-squares fit below kLongCrossoverHz, smoothly joined to the
 // short-window pooled fit above it (and below kLongLowHz).
+// What one ear gets of the wanted sound with the filters hL, hR (per bin, over kFineNormOctaves). The long fit weighs
+// every bin by 1 / this. Usually it is well above the ear's own two paths; where it happens to vanish (seen at 0-30 Hz,
+// inaudible), that one bin would get nearly all the weight and the filter would do little anywhere else: hence the floor.
+inline void wantedEnergy (const std::array<std::vector<cd>, 4>& h, size_t ear, const std::vector<cd>& hL, const std::vector<cd>& hR,
+                          std::vector<double>& e, std::vector<double>& own)
+{
+    cd u, v, g;
+    e.resize (hL.size());
+    own.resize (hL.size());
+    for (size_t k = 0; k < hL.size(); ++k)
+    {
+        earRow (h, ear, k, u, v, g);
+        e[k] = std::norm (g + u * hL[k] + v * hR[k]);
+        own[k] = std::norm (u) + std::norm (v);
+    }
+    octaveMean (e, kFineNormOctaves);
+    octaveMean (own, kFineNormOctaves);
+    for (size_t k = 0; k < e.size(); ++k) e[k] = std::max (e[k], kLongWantedFloor * own[k]);
+}
+
 inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::vector<FrontResponses>& longFront,
                           double fs, double maxBoostDb, double minGainDb, double bassEnvelopeDb,
                           int delay48k, double fadeStartHz, double fadeEndHz, bool withSpectra = true, bool roomTail = true)
@@ -1686,7 +1707,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     auto hL = baseL, hR = baseR;
     const int nVar = 2 * T;
     const size_t E = Ptd.size() * 2;
-    std::vector<double> A ((size_t) nVar * (size_t) nVar), rhs ((size_t) nVar), eSpec ((size_t) H), qDiag ((size_t) LnMax);
+    std::vector<double> A ((size_t) nVar * (size_t) nVar), rhs ((size_t) nVar), eSpec ((size_t) H), own, qDiag ((size_t) LnMax);
     std::vector<std::vector<cd>> wUList (E, std::vector<cd> ((size_t) K2)), wVList = wUList, wGList = wUList;
     std::vector<cd> shU ((size_t) K2), shV ((size_t) K2), shG ((size_t) K2);
     std::vector<std::vector<double>> urList (E), vrList (E);
@@ -1701,12 +1722,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
             for (size_t ear = 0; ear < 2; ++ear, ++eCursor)
             {
                 cd u, v, g;
-                for (int k = 0; k < H; ++k)
-                {
-                    earRow (h, ear, (size_t) k, u, v, g);
-                    eSpec[(size_t) k] = std::norm (g + u * hL[(size_t) k] + v * hR[(size_t) k]);
-                }
-                octaveMean (eSpec, kFineNormOctaves);
+                wantedEnergy (h, ear, hL, hR, eSpec, own);
                 for (int k = 0; k < K2; ++k)
                 {
                     earRow (h, ear, (size_t) k, u, v, g);
