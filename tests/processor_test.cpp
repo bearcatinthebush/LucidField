@@ -414,15 +414,77 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
     check (on && flagGone && std::abs (got[0] - 1.6f) < 0.5f && std::abs (got[1] + 2.0f) < 0.5f, "ear-aim: buttons lead to the right zero on the right side");
 }
 
+// The webcam picture in the window: a part of the scene, shown like a mirror, with places given in the camera's picture.
+// And the shared file it comes through: one left by an older version is shorter and keeps what is in it.
+static void cameraViewTest (const std::string& folder)
+{
+    ui::CameraView view;
+    auto fetch = [] (xtc::ht::PreviewBlock& b, uint64_t& seq)
+    {
+        if (seq == 2) return false;
+        seq = 2; b.width = 320; b.height = 180;
+        b.region[0] = 0.25f; b.region[1] = 0.2f; b.region[2] = b.region[3] = 0.5f;
+        for (int y = 0; y < 180; ++y) for (int x = 0; x < 320; ++x) b.luma[y * 320 + x] = x < 20 ? 250 : 5;   // bright at the camera's left
+        return true;
+    };
+    const bool fresh = view.update (fetch, true), again = view.update (fetch, true);
+    const auto frame = view.frameIn ({ 10.0f, 20.0f, 640.0f, 400.0f });
+    const auto a = view.onScreen (frame, 0.25f, 0.2f), b = view.onScreen (frame, 0.5f, 0.45f);
+    juce::Image shot (juce::Image::ARGB, 660, 440, true);
+    {
+        juce::Graphics g (shot);
+        const juce::Point<float> zero (0.375f, 0.325f);
+        const float face[4] = { 0.5f, 0.45f, 0.1f, 0.2f };
+        view.draw (g, { 10.0f, 20.0f, 640.0f, 400.0f }, &zero, face, 2.0f);
+    }
+    const auto right = shot.getPixelAt (640, 300), left = shot.getPixelAt (20, 300), cross = shot.getPixelAt (490, 300), outside = shot.getPixelAt (300, 30);
+    std::printf ("[camera picture] frame %s, corner %s, middle %s, right %d left %d zero line %d\n", frame.toString().toRawUTF8(),
+                 a.toString().toRawUTF8(), b.toString().toRawUTF8(), right.getRed(), left.getRed(), cross.getRed());
+    check (fresh && ! again && view.isMagnified() && frame == juce::Rectangle<float> (10.0f, 40.0f, 640.0f, 360.0f)
+           && a.getDistanceFrom ({ 650.0f, 40.0f }) < 0.1f && b.getDistanceFrom ({ 330.0f, 220.0f }) < 0.1f,
+           "camera picture: a part of the scene keeps its places and its shape");
+    check (right.getRed() > 200 && left.getRed() < 40 && cross.getRed() > 60 && outside.getAlpha() == 0, "camera picture: shown like a mirror, with the zero in it");
+
+    const auto file = juce::File (juce::String::fromUTF8 (folder.c_str())).getChildFile ("older-map.bin");
+    xtc::ht::SharedLayout older {};
+    older.control.seq = 2; older.control.enabled = 1; older.control.recenterToken = 77; older.control.zeroCx = 0.31f;
+    older.pose.seq = 4; older.pose.xCm = 3.5f;
+    juce::MemoryBlock bytes (&older, xtc::ht::kPreviewAt + 14424);       // the picture was 160 x 90 then
+    bytes.setSize (20480, true);
+    file.replaceWithData (bytes.getData(), bytes.getSize());
+    const auto path = file.getFullPathName().toStdString();
+    auto picture = std::make_unique<xtc::ht::PreviewBlock>();
+    uint64_t seq = 0;
+    bool readsOld = false, kept = false, passes = false;
+    {
+        xtc::ht::HeadTrackSharedMap reader, writer;
+        xtc::ht::ControlBlock c {}; xtc::ht::PoseBlock p {};
+        readsOld = reader.open (path, false) && reader.readControl (c) && c.recenterToken == 77u && reader.readPose (p) && p.xCm == 3.5f
+                && ! reader.readPreview (*picture, seq);
+        c = {}; p = {};
+        kept = writer.open (path, true) && writer.readControl (c) && c.enabled == 1u && c.recenterToken == 77u && c.zeroCx == 0.31f
+            && writer.readPose (p) && p.xCm == 3.5f && file.getSize() == (juce::int64) xtc::ht::kSharedMapBytes;
+        xtc::ht::HeadTrackSharedMap newReader;
+        picture->width = 640; picture->height = 360; picture->region[0] = 0.4f; picture->luma[640 * 360 - 1] = 123;
+        const bool wrote = writer.writePreview (*picture);
+        picture->region[0] = 0.0f; picture->luma[640 * 360 - 1] = 0;
+        passes = wrote && newReader.open (path, false) && newReader.readPreview (*picture, seq) && picture->region[0] == 0.4f
+              && picture->luma[640 * 360 - 1] == 123 && ! newReader.readPreview (*picture, seq);
+    }
+    file.deleteFile();
+    check (readsOld && kept && passes, "shared file: an older, shorter one is lengthened and keeps control and pose");
+}
+
 // The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.
 // A stand-in tracker does what the real one does with the two tokens (new zero -> file -> token published).
 static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 {
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
-    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false };
+    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, withPicture { false };
     std::thread tracker ([&]
     {
+        auto picture = std::make_unique<xtc::ht::PreviewBlock>();
         xtc::ht::HeadTrackSharedMap shm;
         shm.open (xtc::ht::sharedMapFilePathUtf8 (folder), true);
         xtc::ht::ControlBlock c {};
@@ -454,7 +516,21 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             if (faceLost) { p.status = xtc::ht::kStatusSearchingFace; p.rawCx = p.rawCy = 0.5f; p.faceBox[2] = p.faceBox[3] = 0.0f; }
             if (covered) { p.confidence = -1.0f; p.meanLuma = 20.0f; p.frameWidth = 1280; p.frameHeight = 720; p.fps = 60.0f; }
             p.appliedRecenterTok = recenter;
+            p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
+            p.xCm = 6.0f;
             shm.writePose (p);
+            if (withPicture)                      // a third of the scene around the face, as for a face two metres away
+            {
+                picture->width = 640; picture->height = 360;
+                picture->region[0] = headCx - 0.17f; picture->region[1] = 0.23f; picture->region[2] = picture->region[3] = 1.0f / 3.0f;
+                for (int y = 0; y < 360; ++y)
+                    for (int x = 0; x < 640; ++x)
+                    {
+                        const float dx = ((float) x / 640.0f - 0.51f) / 0.085f, dy = ((float) y / 360.0f - 0.51f) / 0.21f;
+                        picture->luma[y * 640 + x] = (uint8_t) (dx * dx + dy * dy < 1.0f ? 170 + (x / 2 + y / 2) % 2 * 30 : 40 + 60 * x / 640);
+                    }
+                shm.writePreview (*picture);
+            }
             juce::Thread::sleep (8);
         }
     });
@@ -478,7 +554,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     headTo (5.4f, 6.2f); proc.triggerHeadTrackRecenter();
     const auto faraway = settle();    line ("zero pressed 5.4 / 6.2 cm away", faraway);
     // The panel says so and offers the way back on the button people press by habit
-    bool did = false, wired = false, countdownOk = false;
+    bool did = false, wired = false, countdownOk = false, movedOk = false;
     xtc::ht::PersistedConfig restored;
     {
         headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (80.0f - 6.2f));     // sits up by 3 cm: shown, nothing else
@@ -576,6 +652,62 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             }
             faceLost = faceAtTop = covered = false;
             juce::Thread::sleep (60);
+
+            // The webcam now stands two metres away: the old zero cannot fit. The panel asks for a new one instead of offering the
+            // way back to the old seat, the sound does not follow, no zero is taken without a face, and the next one is the seat
+            auto save = [&] (const char* name)
+            {
+                if (shots.isEmpty()) return;
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);
+                juce::FileOutputStream out (juce::File (shots).getChildFile (name));
+                if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
+            };
+            auto engineFollows = [&]
+            {
+                run (proc, noise (12800, true, 0.1f), 128);
+                bool external = false;
+                const auto t = proc.getLiveTelemetry (external);
+                return ! external && (t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0;
+            };
+            juce::String ignored;
+            engineFollows();
+            const bool followedBefore = engineFollows();
+            const float oldZero = zeroCx();
+            proc.setHeadTrackCameraDistCm (200.0f);
+            headW = 0.056f; headCx = 0.48f; outOfReach = true; withPicture = true;
+            ce->getMonitorCard().setShowCameraPreview (true);
+            const auto moved = settle();
+            runFor (150, ignored);
+            save ("headtrack_webcam_moved.png");
+            const bool silent = ! engineFollows();
+            const bool asks = ! moved.known && ! moved.off && ! proc.restoreSeatZero()
+                           && findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기")) == nullptr && findButton (*ed, juce::String::fromUTF8 ("지금 자세로 영점")) != nullptr;
+            faceLost = true;
+            juce::Thread::sleep (750);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            runFor (4700, ignored);
+            const bool saysSo = findButton (*ed, juce::String::fromUTF8 ("안 보임")) != nullptr;
+            faceLost = false;
+            runFor (400, ignored);
+            const bool noZero = zeroCx() == oldZero;
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("안 보임"))) z->onClick();
+            runFor (3200, ignored);
+            outOfReach = false;
+            const auto newSeat = settle();
+            runFor (150, ignored);
+            save ("headtrack_webcam_far.png");
+            const auto file = xtc::ht::loadSeatZero (folder);
+            movedOk = followedBefore && silent && asks && saysSo && noZero && newSeat.known && ! newSeat.off && engineFollows()
+                   && std::abs (zeroCx() - 0.48f) < 1.0e-4f && file.camDistCm == 200.0f && std::abs (file.faceW - 0.056f) < 1.0e-4f;
+            std::printf ("  webcam moved to 2 m: followed before=%d, sound left alone=%d, asks for a new zero=%d, no face: says so=%d and keeps the zero=%d, new seat known=%d at %.4f / %.0f cm\n",
+                         followedBefore, silent, asks, saysSo, noZero, newSeat.known, zeroCx(), file.camDistCm);
+            withPicture = false;
+            ce->getMonitorCard().setShowCameraPreview (false);
+            proc.setHeadTrackCameraDistCm (80.0f);
+            headTo (0.0f, 0.0f);
+            juce::Thread::sleep (60);
+            proc.triggerHeadTrackRecenter();
+            settle();
         }
         ed.reset();
         proc.setHeadTrackingEnabled (false);
@@ -607,6 +739,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (did && back.known && ! back.off && std::abs (restored.zeroCx - 0.5f) < 0.001f && std::abs (restored.zeroFaceW - 0.14f) < 0.001f, "seat zero: put back while the head is elsewhere");
     check (wired, "seat zero: the panel's buttons change with it and change back");
     check (countdownOk, "seat zero: [zero] counts down from 3, takes the pose of that moment, and a second click cancels it");
+    check (movedOk, "seat zero: after the webcam was moved the old zero is not used, and a new one is asked for and taken");
     {
         const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };
         const float a = xtc::ht::computeHeightCm (up (3.0f, 80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                       // up, same distance
@@ -1948,13 +2081,15 @@ int main()
             // 4) Unified calibration atomic apply (customZeroToken + pendingTplToken + refTpl promotion) & multi-take ring history
             const std::string htDirUtf8 = htTmp.getFullPathName().toStdString();
             const std::string pendTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (htDirUtf8);
+            const std::string oldTplPath  = pendTplPath + ".old";
             const std::string liveTplPath = xtc::ht::refTemplateFilePathUtf8 (htDirUtf8);
             std::vector<float> fakeTpl (48 * 36, 0.0f), readTpl (48 * 36, 0.0f);
             for (size_t ti = 0; ti < fakeTpl.size(); ++ti) fakeTpl[ti] = (float) std::sin (0.017 * (double) ti);
             cp2.triggerHeadTrackPendingTemplateSnapshot();
             xtc::ht::ControlBlock cSnap {}; xtc::ht::PoseBlock pSnap {};
             cp2.getHeadTrackState (cSnap, pSnap);
-            const bool pendWritten = xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), pendTplPath);
+            const bool pendWritten = xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), pendTplPath, { 1.21f, 0.93f });
+            xtc::ht::RefFaceSize readSize, oldSize { 1.0f, 1.0f };
 
             cp2.applyUnifiedHeadTrackCalibration (false, false, 1.18f, true, 0.53f, 0.47f, 0.21f, -1.5f);
             xtc::ht::ControlBlock cUni {};
@@ -1962,7 +2097,10 @@ int main()
             cp2.getHeadTrackState (cUni, pUni);
             const auto pcfgUni = xtc::ht::loadPersistedConfig (htDirUtf8);
             const bool tplPromoted = pendWritten && cSnap.pendingTplToken >= 1u
-                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), liveTplPath)
+                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), liveTplPath, &readSize)
+                                  && readSize.shape == 1.21f && readSize.edges == 0.93f                  // of that face
+                                  && xtc::ht::saveRefTemplateFile (fakeTpl.data(), fakeTpl.size(), oldTplPath, {})
+                                  && xtc::ht::loadRefTemplateFile (readTpl.data(), readTpl.size(), oldTplPath, &oldSize) && oldSize.shape == 0.0f && oldSize.edges == 0.0f
                                   && std::abs (readTpl[123] - fakeTpl[123]) < 1e-6f;
             const bool uniApplyOk = (cUni.customZeroToken >= 1u && cUni.mirrorX == 0u
                                      && std::abs (cUni.acousticScaleFactor - 1.18f) < 0.01f
@@ -2077,6 +2215,7 @@ int main()
 
             shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
             earAimPanelTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
+            cameraViewTest (htDirUtf8);
             seatZeroTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);

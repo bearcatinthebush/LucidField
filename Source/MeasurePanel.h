@@ -4,6 +4,7 @@
 #include "PluginProcessor.h"
 #include "Measure.h"
 #include "Look.h"
+#include "CameraView.h"
 
 #include <atomic>
 #include <mutex>
@@ -96,16 +97,13 @@ private:
     bool previewingCandidate = false;
     int64_t lastPreviewRenewMs = 0;
 
-    // Live webcam snapshot & 160x90 preview frame inside the unified panel
+    // Live webcam snapshot & picture inside the unified panel
     xtc::ht::ControlBlock liveCtrl {};
     xtc::ht::PoseBlock    livePose {};
     bool camEnabledNow   = false;
     bool camTrackerAlive = false;
     bool camTrackingNow  = false;
-    juce::Image previewImage { juce::Image::ARGB, xtc::ht::kPreviewW, xtc::ht::kPreviewH, true };
-    uint8_t previewLuma[xtc::ht::kPreviewBytes] = {};
-    uint64_t previewSeq = 0;
-    bool hasPreviewFrame = false;
+    ui::CameraView cameraView;
 
     // Real-time interactive pose-lock telemetry from worker thread
     std::atomic<int>   guidedStage      { -1 };

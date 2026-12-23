@@ -442,8 +442,8 @@ void EngineMonitorCard::updateSeatButtons()
     const int left = zeroCountdown();
     if (left > 0)
         (zeroIsSeat ? aimButton : recenterBigButton).setButtonText (K ("정면을 봐 주세요 ") + juce::String (left));
-    if (left > 0 ? ! zeroIsSeat : seat.off) { ui::primary (recenterBigButton); ui::plain (aimButton); }
-    else                                    { ui::plain (recenterBigButton);   ui::primary (aimButton); }
+    if (left > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach) { ui::primary (recenterBigButton); ui::plain (aimButton); }
+    else                                                      { ui::plain (recenterBigButton);   ui::primary (aimButton); }
 }
 
 int EngineMonitorCard::zeroCountdown() const noexcept
@@ -455,7 +455,8 @@ void EngineMonitorCard::startZeroCountdown (bool thisIsTheMeasuredSeat)
 {
     zeroAtMs   = zeroAtMs > 0.0 ? 0.0 : juce::Time::getMillisecondCounterHiRes() + 3000.0;
     zeroIsSeat = thisIsTheMeasuredSeat;
-    zeroShown  = zeroCountdown();
+    zeroFailedAtMs = 0.0;
+    zeroShown  = zeroLook();
     updateSeatButtons();
     repaint();
 }
@@ -582,7 +583,9 @@ void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool exte
     smoothGr    = glide (smoothGr,    t.limiterGrDb);
 
     const int64_t nowEpoch = xtc::ht::nowEpochMs();
-    const bool trackerFresh = (ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700);
+    const bool faceSeen     = (ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700);
+    zeroOutOfReach          = faceSeen && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
+    const bool trackerFresh = faceSeen && ! zeroOutOfReach;
     const float targetX   = trackerFresh ? pose.xCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackXCm    : 0.0f);
     const float targetZ   = trackerFresh ? pose.zCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackZCm    : 0.0f);
     const float targetYaw = trackerFresh ? pose.yawDeg : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackYawDeg : 0.0f);
@@ -594,15 +597,22 @@ void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool exte
     recenterBigButton.setEnabled (htOn);
     if (! htOn)
         zeroAtMs = 0.0;
-    if (zeroAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() >= zeroAtMs)
+    if (const double nowHiRes = juce::Time::getMillisecondCounterHiRes(); zeroAtMs > 0.0 && nowHiRes >= zeroAtMs)
     {
-        zeroAtMs = 0.0;
-        proc.triggerHeadTrackRecenter (zeroIsSeat);
+        if (faceSeen)
+        {
+            zeroAtMs = 0.0;
+            proc.triggerHeadTrackRecenter (zeroIsSeat);
+        }
+        else if (nowHiRes >= zeroAtMs + 1500.0)   // lost only for a moment: wait for it, but not longer
+        {
+            zeroAtMs = 0.0;
+            zeroFailedAtMs = nowHiRes;
+        }
     }
 
     auto seatNow = proc.getSeatZeroState();
     seatNow.off = seatNow.off && htOn;
-    const bool seatChanged = seatNow.off != seat.off;
     seat = seatNow;
     const float targetUp = trackerFresh && seat.hasZero
                              ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW,
@@ -611,36 +621,21 @@ void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool exte
     smoothUpCm += 0.45f * (targetUp - smoothUpCm);
     if (trackerFresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
-    if (seatChanged || zeroCountdown() != zeroShown)
+    if (zeroLook() != zeroShown)
     {
-        zeroShown = zeroCountdown();
+        zeroShown = zeroLook();
         updateSeatButtons();
     }
 
     if (tab == 1 && showCameraFeed && ctrl.enabled != 0)
     {
         proc.renewHeadTrackPreviewLease (2000);
-        if (proc.readHeadTrackPreview (previewLuma, previewSeq))
-        {
-            juce::Image::BitmapData bd (previewImage, juce::Image::BitmapData::writeOnly);
-            const bool mirrorDraw = (ctrl.mirrorX == 0);   // natural mirror view for unmirrored UVC stream
-            for (int y = 0; y < xtc::ht::kPreviewH; ++y)
-            {
-                auto* dstRow = reinterpret_cast<juce::PixelARGB*> (bd.getLinePointer (y));
-                const uint8_t* srcRow = previewLuma + y * xtc::ht::kPreviewW;
-                for (int x = 0; x < xtc::ht::kPreviewW; ++x)
-                {
-                    const int sx = mirrorDraw ? (xtc::ht::kPreviewW - 1 - x) : x;
-                    const uint8_t lum = srcRow[sx];
-                    dstRow[x].setARGB (255, lum, lum, (uint8_t) juce::jmin (255, (int) lum + 6));
-                }
-            }
-            hasPreviewFrame = true;
-        }
+        cameraView.update ([this] (xtc::ht::PreviewBlock& picture, uint64_t& seq) { return proc.readHeadTrackPreview (picture, seq); },
+                           ctrl.mirrorX == 0);   // natural mirror view for unmirrored UVC stream
     }
     else if (ctrl.enabled == 0)
     {
-        hasPreviewFrame = false;
+        cameraView.clear();
     }
 
     repaint();
@@ -677,6 +672,11 @@ void EngineMonitorCard::paint (juce::Graphics& g)
         {
             badgeText = K ("트래킹 꺼짐");
             badgeTone = ui::Tone::sub;
+        }
+        else if (zeroOutOfReach)
+        {
+            badgeText = K ("영점 필요");
+            badgeTone = ui::Tone::warn;
         }
         else if (trackerLocked)
         {
@@ -826,7 +826,12 @@ void EngineMonitorCard::drawMonitorTab (juce::Graphics& g, juce::Rectangle<float
         const int64_t nowEpoch = xtc::ht::nowEpochMs();
         const bool locked = (pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700)
                          || ((tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0);
-        if (locked)
+        if (zeroOutOfReach)
+        {
+            line2 = K ("웹캠을 옮겼나요? 듣는 자리에서 영점을 다시 잡아 주세요");
+            c2 = ui::warn();
+        }
+        else if (locked)
         {
             line2 = K ("트래킹 보정 중: 가로 ") + fmtSignedVal (smoothXCm, 1, " cm")
                   + K (" · 회전 ") + fmtSignedVal (smoothYawDeg, 0, "°")
@@ -892,42 +897,15 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
 
     if (showCameraFeed)
     {
-        // Live 160x90 Camera Viewport
+        // Live camera picture
         const auto viewRect = st.reduced (8.0f).withTrimmedTop (26.0f).withTrimmedBottom (22.0f);
         g.setColour (juce::Colour (0xff0b0f16));
         g.fillRoundedRectangle (viewRect, 7.0f);
 
-        if (ctrl.enabled != 0 && hasPreviewFrame)
+        if (ctrl.enabled != 0 && cameraView.hasPicture())
         {
-            g.saveState();
-            g.reduceClipRegion (viewRect.toNearestInt());
-            g.drawImageWithin (previewImage, (int) viewRect.getX(), (int) viewRect.getY(),
-                               (int) viewRect.getWidth(), (int) viewRect.getHeight(),
-                               juce::RectanglePlacement::centred);
-
-            // Compute exact fitted image rectangle to overlay face bounding box & zero crosshair
-            const float scale = juce::jmin (viewRect.getWidth() / (float) xtc::ht::kPreviewW,
-                                            viewRect.getHeight() / (float) xtc::ht::kPreviewH);
-            const float iw = (float) xtc::ht::kPreviewW * scale, ih = (float) xtc::ht::kPreviewH * scale;
-            const juce::Rectangle<float> imgR (viewRect.getCentreX() - 0.5f * iw, viewRect.getCentreY() - 0.5f * ih, iw, ih);
-
-            // Center sweet-spot crosshair
-            g.setColour (juce::Colours::white.withAlpha (0.32f));
-            g.drawVerticalLine ((int) imgR.getCentreX(), imgR.getY() + 4.0f, imgR.getBottom() - 4.0f);
-            g.drawHorizontalLine ((int) imgR.getCentreY(), imgR.getX() + 4.0f, imgR.getRight() - 4.0f);
-
-            if (trackerLocked && pose.faceBox[2] > 0.02f)
-            {
-                const bool mirrorDraw = (ctrl.mirrorX == 0);
-                const float bxNorm = mirrorDraw ? (1.0f - pose.faceBox[0] - pose.faceBox[2]) : pose.faceBox[0];
-                const juce::Rectangle<float> fb (imgR.getX() + bxNorm * iw,
-                                                 imgR.getY() + pose.faceBox[1] * ih,
-                                                 pose.faceBox[2] * iw,
-                                                 pose.faceBox[3] * ih);
-                g.setColour (ui::good());
-                g.drawRoundedRectangle (fb, 4.0f, 1.8f);
-            }
-            g.restoreState();
+            const juce::Point<float> zero (seat.zeroCx, seat.zeroCy);
+            cameraView.draw (g, viewRect, seat.hasZero && ! zeroOutOfReach ? &zero : nullptr, trackerLocked ? pose.faceBox : nullptr, 1.8f);
         }
         else
         {
@@ -940,7 +918,7 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
                        ? K ("선택한 카메라를 열 수 없습니다\n(다른 앱 점유 여부를 확인하세요)")
                        : (hasPrefCam
                               ? K ("선택한 웹캠이 연결되어 있지 않습니다\n(USB 케이블·허브 연결을 확인하세요)")
-                              : K ("실물 USB 웹캠 연결 대기 중\n(연결 시 720p 고프레임으로 자동 표시)")));
+                              : K ("실물 USB 웹캠 연결 대기 중\n(연결하면 자동으로 보입니다)")));
             g.drawFittedText (msg, viewRect.reduced (12.0f).toNearestInt(), juce::Justification::centred, 2);
         }
 
@@ -953,6 +931,8 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
             if (pose.meanLuma > 0.5f)
                 camCap << (xtc::ht::cameraSeesNothing (pose) ? K (" · 깜깜함")
                          : pose.meanLuma < 32.0f ? K (" · 조명 어두움") : K (" · 밝기 양호"));
+            if (cameraView.isMagnified())
+                camCap << K (" · 확대");
         }
         else
         {
@@ -1031,7 +1011,7 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
         const float hx = cx + normX * rad;
         const float hy = cy - normZ * (rad * 0.68f);
         const float yawRad = smoothYawDeg * (juce::MathConstants<float>::pi / 180.0f);
-        const juce::Colour headCol = (! htOn) ? ui::muted() : (trackerLocked ? ui::teal() : ui::accent());
+        const juce::Colour headCol = (! htOn || zeroOutOfReach) ? ui::muted() : (trackerLocked ? ui::teal() : ui::accent());
 
         // Heading arrow (0 deg = straight up toward center between L & R speakers; +yaw = turned right)
         const float nx = hx + std::sin (yawRad) * 16.5f;
@@ -1054,6 +1034,16 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
     {
         poseLine = K ("음악을 듣는 자세로 정면을 봐 주세요 · ") + juce::String (zeroCountdown()) + K ("초 뒤에 영점을 잡습니다");
         poseCol = ui::accent();
+    }
+    else if (zeroFailed())
+    {
+        poseLine = K ("얼굴이 안 보여서 영점을 못 잡았어요");
+        poseCol = ui::warn();
+    }
+    else if (zeroOutOfReach)
+    {
+        poseLine = K ("웹캠을 옮겼나요? 듣는 자리에서 영점을 다시 잡아 주세요");
+        poseCol = ui::warn();
     }
     else if (trackerLocked)
     {
@@ -1607,10 +1597,11 @@ void ClearXtcEditor::updateHeadTrackButtons()
     trackZeroButton.setEnabled (htEnabledUi);
     // Pressed away from the measured seat, the same button puts the zero back
     const int left = monitorCard.zeroCountdown();
-    trackZeroButton.setButtonText (left > 0 ? K ("정면 ") + juce::String (left) : monitorCard.isZeroOffSeat() ? K ("되돌림") : K ("영점"));
+    trackZeroButton.setButtonText (left > 0 ? K ("정면 ") + juce::String (left) : monitorCard.zeroFailed() ? K ("안 보임")
+                                   : monitorCard.isZeroOffSeat() ? K ("되돌림") : K ("영점"));
     if (left > 0)
         ui::primary (trackZeroButton);
-    else if (monitorCard.isZeroOffSeat())
+    else if (monitorCard.isZeroOffSeat() || monitorCard.needsNewZero() || monitorCard.zeroFailed())
         ui::tinted (trackZeroButton, ui::warnSoft(), ui::warn());
     else
         ui::plain (trackZeroButton);
@@ -1699,8 +1690,8 @@ void ClearXtcEditor::timerCallback()
     proc.getHeadTrackState (htCtrl, htPose);
     const int64_t nowEpoch = xtc::ht::nowEpochMs();
     const bool newHtOn     = (htCtrl.enabled != 0) || ((tel.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
-    const bool newHtLocked = (htCtrl.enabled != 0 && htPose.status == xtc::ht::kStatusTracking && (nowEpoch - htPose.frameMs) < 700)
-                          || ((tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0);
+    const bool htFace      = htCtrl.enabled != 0 && htPose.status == xtc::ht::kStatusTracking && (nowEpoch - htPose.frameMs) < 700;
+    const bool newHtLocked = htFace ? htPose.zeroCalibrated != xtc::ht::kZeroOutOfReach : (tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0;
     if (newHtOn != htEnabledUi || newHtLocked != htLockedUi)
     {
         htEnabledUi = newHtOn;
@@ -1708,11 +1699,10 @@ void ClearXtcEditor::timerCallback()
         updateHeadTrackButtons();
     }
 
-    const bool zeroWasOff = monitorCard.isZeroOffSeat();
     monitorCard.update (tel, fromExternalEngine, compareOffState, htCtrl, htPose);
-    if (monitorCard.isZeroOffSeat() != zeroWasOff || monitorCard.zeroCountdown() != zeroShown)
+    if (monitorCard.zeroLook() != zeroShown)
     {
-        zeroShown = monitorCard.zeroCountdown();
+        zeroShown = monitorCard.zeroLook();
         updateHeadTrackButtons();
     }
 

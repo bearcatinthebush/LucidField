@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,8 +39,8 @@ namespace xtc::ht
 {
 constexpr uint32_t kMagic        = 0x43584854u;   // "CXHT"
 constexpr uint32_t kVersion      = 3u;
-constexpr int      kPreviewW     = 160;
-constexpr int      kPreviewH     = 90;
+constexpr int      kPreviewW     = 640;   // at most; PreviewBlock says how large the picture is
+constexpr int      kPreviewH     = 360;
 constexpr int      kPreviewBytes = kPreviewW * kPreviewH;
 constexpr int      kMaxCameras   = 8;
 
@@ -57,7 +58,7 @@ struct ControlBlock
     uint64_t seq                 = 0;        // seqlock (even = valid, odd = writing)
     int64_t  updatedMs           = 0;
     uint32_t enabled             = 0;        // 1 = run tracker & apply dynamic XTC, 0 = off (releases webcam)
-    uint32_t previewSubscribers  = 0;        // >0 or previewUntilMs > now -> publish 160x90 luma preview
+    uint32_t previewSubscribers  = 0;        // >0 or previewUntilMs > now -> publish the preview picture
     int64_t  previewUntilMs      = 0;        // timestamp lease from UI panel (expires automatically when panel closes)
     uint32_t recenterToken       = 0;        // increment to lock current raw face pose as (0 cm, 0 cm, 0 deg)
     uint32_t mirrorX             = 0;        // 1 = invert horizontal & yaw sign (for pre-mirrored cameras)
@@ -70,6 +71,15 @@ struct ControlBlock
     float    zeroFaceW           = 0.18f;
     float    zeroYawDeg          = 0.0f;
     char     preferredCamera[128]= {};       // "" = auto (real hardware UVC camera first), else exact/partial name
+};
+
+// PoseBlock::zeroCalibrated
+enum ZeroState : uint32_t
+{
+    kZeroNone       = 0,
+    kZeroFits       = 1,
+    kZeroOutOfReach = 2    // the face is far nearer or farther than at the zero: the webcam has been moved. The pose is then
+                           // counted from where the face was found and must not steer the sound
 };
 
 struct PoseBlock
@@ -98,7 +108,7 @@ struct PoseBlock
     float    rawYawDeg           = 0.0f;
     // Normalized face bounding box in raw image coordinates [0..1] (x, y, w, h)
     float    faceBox[4]          = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t zeroCalibrated      = 0;
+    uint32_t zeroCalibrated      = 0;        // kZeroNone, kZeroFits or kZeroOutOfReach
     uint32_t appliedRecenterTok  = 0;
     char     activeCamera[128]   = {};
     uint32_t cameraCount         = 0;
@@ -115,12 +125,14 @@ struct PreviewBlock
 {
     uint64_t seq                 = 0;        // seqlock
     int64_t  frameMs             = 0;
-    uint16_t width               = kPreviewW;
-    uint16_t height              = kPreviewH;
+    uint16_t width               = 0;
+    uint16_t height              = 0;
     uint32_t reserved            = 0;
-    uint8_t  luma[kPreviewBytes] = {};       // 160x90 8-bit grayscale (unmirrored raw sensor frame)
+    float    region[4]           = { 0.0f, 0.0f, 1.0f, 1.0f };   // which part of the camera's picture this is (x, y, w, h in 0..1)
+    uint8_t  luma[kPreviewBytes] = {};       // width x height 8-bit grayscale (unmirrored raw sensor frame)
 };
 
+// The preview comes last: it may grow without moving what the audio engine reads
 struct SharedLayout
 {
     uint32_t     magic   = kMagic;
@@ -130,8 +142,9 @@ struct SharedLayout
     PreviewBlock preview;
 };
 
-constexpr size_t kSharedMapBytes = 20480;
-static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 20 KB");
+constexpr size_t kSharedMapBytes = 262144;
+constexpr size_t kPreviewAt      = offsetof (SharedLayout, preview);
+static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 256 KB");
 
 struct PersistedConfig
 {
@@ -159,10 +172,10 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
 {
     const float z0    = std::clamp (cameraDistCm, 30.0f, 280.0f);
     const float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
-    const float refW  = zeroCfg.hasZero ? std::max (0.04f, zeroCfg.zeroFaceW) : std::max (0.04f, rawFaceW);
+    const float refW  = zeroCfg.hasZero ? std::max (0.02f, zeroCfg.zeroFaceW) : std::max (0.02f, rawFaceW);
     const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
 
-    const float zCur  = std::clamp (z0 * (refW / std::max (0.03f, rawFaceW)), 25.0f, 320.0f);
+    const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, 320.0f);
     outZCm = std::clamp (z0 - zCur, -40.0f, 40.0f);   // + = leaned forward toward speakers
 
     // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
@@ -175,13 +188,30 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -35.0f, 35.0f);
 }
 
+// How much closer to the camera a face of this width is than one of refFaceW (cm, not limited). Nobody leans that far:
+// beyond kOutOfReachCm it is the webcam that has been moved, or the listener sits somewhere else altogether.
+constexpr float kOutOfReachCm = 45.0f;
+inline float closerThanCm (float faceW, float refFaceW, float cameraDistCm) noexcept
+{
+    const float z0 = std::clamp (cameraDistCm, 30.0f, 280.0f);
+    return z0 - z0 * std::max (0.02f, refFaceW) / std::max (0.02f, faceW);
+}
+
+// The part of a depth reading worth following. The width of a face tells its distance to about 1.5 %: two metres away a
+// listener who sits still seems to move by up to 3 cm, and following that costs more than it brings.
+inline float trustedDepthCm (float zCm, float cameraDistCm) noexcept
+{
+    const float doubt = 0.015f * std::clamp (cameraDistCm, 30.0f, 280.0f);
+    return zCm * (1.0f - std::exp (-0.5f * (zCm / doubt) * (zCm / doubt)));
+}
+
 // Height of the head against the zero, + = higher (cm). Only shown in the panel: no filter depends on it, but the part
 // of the separation that comes from the room wears off with height as it does sideways, so it belongs to "the same seat".
 inline float computeHeightCm (float rawCy, float rawFaceW, float zeroCy, float zeroFaceW, float cameraDistCm,
                               float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
 {
     const float zCur = std::clamp (std::clamp (cameraDistCm, 30.0f, 280.0f)
-                                     * (std::max (0.04f, zeroFaceW) / std::max (0.03f, rawFaceW)), 25.0f, 320.0f);
+                                     * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)), 25.0f, 320.0f);
     return std::clamp ((zeroCy - rawCy) * kDefaultTanHalfHfov2 * frameAspect * zCur * std::clamp (acousticScale, 0.35f, 2.8f),
                        -40.0f, 40.0f);
 }
@@ -295,8 +325,15 @@ inline std::string pendingRefTemplateFilePathUtf8 (const std::string& folder = d
     return (std::filesystem::u8path (folder) / "LucidField-pending-reftpl.bin").u8string();
 }
 
+// The face the zero picture was taken from (0: not known). Follows the picture in its file, where older versions do not look.
+struct RefFaceSize
+{
+    float shape = 0.0f;    // height to width of the detector's box
+    float edges = 0.0f;    // from one outer edge of the head to the other, in widths of that box
+};
+
 // Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
-inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::string& filePathUtf8)
+inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::string& filePathUtf8, const RefFaceSize& size)
 {
     if (tpl == nullptr || count == 0) return false;
     std::error_code ec;
@@ -311,6 +348,8 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
         o.write ((const char*) &magic, 4);
         o.write ((const char*) &n, 4);
         o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
+        o.write ((const char*) &size.shape, 4);
+        o.write ((const char*) &size.edges, 4);
     }
    #ifdef _WIN32
     if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
@@ -322,7 +361,7 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
    #endif
 }
 
-inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8)
+inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8, RefFaceSize* outSize = nullptr)
 {
     if (outTpl == nullptr || expectedCount == 0) return false;
     std::ifstream in (std::filesystem::u8path (filePathUtf8), std::ios::binary);
@@ -330,7 +369,16 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
     uint32_t magic = 0, n = 0;
     if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &n, 4) || magic != 0x5254504Cu || n != (uint32_t) expectedCount)
         return false;
-    return (bool) in.read ((char*) outTpl, (std::streamsize) (expectedCount * sizeof (float)));
+    if (! in.read ((char*) outTpl, (std::streamsize) (expectedCount * sizeof (float))))
+        return false;
+    RefFaceSize size;
+    if (! in.read ((char*) &size.shape, 4) || ! (size.shape > 0.3f && size.shape < 3.0f))
+        size = {};
+    else if (! in.read ((char*) &size.edges, 4) || ! (size.edges > 0.4f && size.edges < 2.0f))
+        size.edges = 0.0f;
+    if (outSize != nullptr)
+        *outSize = size;
+    return true;
 }
 
 // Per-zone optical pose & sample-accurate sweep timing captured during unified head-tracking + ear measurement.
@@ -731,7 +779,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "has_zero")         cfg.hasZero             = (v == "1" || v == "true");
         else if (k == "zero_cx")          cfg.zeroCx              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
         else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.03f, 0.85f);
+        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
         else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
         else if (k == "recenter_token")   cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
     }
@@ -783,6 +831,8 @@ struct SeatZero
     float       cx      = 0.5f;
     float       cy      = 0.5f;
     float       faceW   = 0.18f;
+    float       yawDeg  = 0.0f;         // read on the face picture that belongs to it
+    float       camDistCm = 0.0f;       // the "distance" setting at that time, 0 = from an older version, not known
     int64_t     savedMs = 0;
 };
 
@@ -806,7 +856,7 @@ inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defa
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
         if (! o) return false;
         o << "ears=" << seat.earsId << "\ncamera=" << seat.camera << "\ncx=" << seat.cx << "\ncy=" << seat.cy
-          << "\nface_w=" << seat.faceW << "\nsaved_ms=" << seat.savedMs << "\n";
+          << "\nface_w=" << seat.faceW << "\nyaw=" << seat.yawDeg << "\ncam_dist=" << seat.camDistCm << "\nsaved_ms=" << seat.savedMs << "\n";
     }
    #ifdef _WIN32
     if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
@@ -834,11 +884,20 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
         else if (k == "camera")   s.camera  = v;
         else if (k == "cx")     { s.cx      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f); haveCx = true; }
         else if (k == "cy")       s.cy      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "face_w") { s.faceW   = std::clamp ((float) std::atof (v.c_str()), 0.03f, 0.85f); haveW = true; }
+        else if (k == "face_w") { s.faceW   = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f); haveW = true; }
+        else if (k == "yaw")      s.yawDeg  = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
+        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) std::atof (v.c_str()), 0.0f, 280.0f);
         else if (k == "saved_ms") s.savedMs = (int64_t) std::strtoll (v.c_str(), nullptr, 10);
     }
     s.valid = haveCx && haveW && ! s.earsId.empty();
     return s;
+}
+
+// The webcam has been moved since the seat was remembered: its position in the picture says nothing about the seat any more
+inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cameraDistCm) noexcept
+{
+    const float ratio = seat.camDistCm > 0.0f ? cameraDistCm / seat.camDistCm : 1.0f;
+    return ratio > 1.15f || ratio < 1.0f / 1.15f || std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm;
 }
 
 // Where the present zero lies, seen from the measured seat: + = right, + = forward (cm)
@@ -895,26 +954,31 @@ public:
         if (hf == INVALID_HANDLE_VALUE)
             return false;
 
-        bool newlySized = false;
-        if (writable)
+        // An older version left a shorter file (its preview was smaller): keep what is in it and only make it longer.
+        // Who may only read takes it as it is, as long as control and pose are there.
+        LARGE_INTEGER sz {};
+        const size_t had = GetFileSizeEx (hf, &sz) ? (size_t) sz.QuadPart : 0;
+        const bool newlySized = writable && had < kPreviewAt;
+        if (writable && had < kSharedMapBytes)
         {
-            LARGE_INTEGER sz {};
-            if (! GetFileSizeEx (hf, &sz) || (size_t) sz.QuadPart < kSharedMapBytes)
-            {
-                std::string zeros (kSharedMapBytes, '\0');
-                DWORD written = 0;
-                SetFilePointer (hf, 0, nullptr, FILE_BEGIN);
-                WriteFile (hf, zeros.data(), (DWORD) zeros.size(), &written, nullptr);
-                newlySized = true;
-            }
+            const std::string zeros (kSharedMapBytes - (newlySized ? 0 : had), '\0');
+            DWORD written = 0;
+            SetFilePointer (hf, newlySized ? 0 : (LONG) had, nullptr, FILE_BEGIN);
+            WriteFile (hf, zeros.data(), (DWORD) zeros.size(), &written, nullptr);
+        }
+        const size_t bytes = writable ? kSharedMapBytes : std::min (had, kSharedMapBytes);
+        if (bytes < kPreviewAt)
+        {
+            CloseHandle (hf);
+            return false;
         }
 
-        HANDLE hm = CreateFileMappingW (hf, psa, writable ? PAGE_READWRITE : PAGE_READONLY, 0, (DWORD) kSharedMapBytes, nullptr);
+        HANDLE hm = CreateFileMappingW (hf, psa, writable ? PAGE_READWRITE : PAGE_READONLY, 0, (DWORD) bytes, nullptr);
         CloseHandle (hf);
         if (hm == nullptr)
             return false;
 
-        void* ptr = MapViewOfFile (hm, writable ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, 0, 0, kSharedMapBytes);
+        void* ptr = MapViewOfFile (hm, writable ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, 0, 0, bytes);
         if (ptr == nullptr)
         {
             CloseHandle (hm);
@@ -931,6 +995,7 @@ public:
             MemoryBarrier();
         }
         mapHandle  = hm;
+        hasPreview = bytes >= sizeof (SharedLayout);
         isWritable = writable;
         path       = utf8File;
         layout.store (ptrLayout, std::memory_order_release);
@@ -956,6 +1021,7 @@ public:
         }
        #endif
         isWritable = false;
+        hasPreview = false;
         path.clear();
     }
 
@@ -1065,32 +1131,33 @@ public:
         return false;
     }
 
-    bool writePreview (const uint8_t* gray, int64_t frameMs) noexcept
+    bool writePreview (const PreviewBlock& src) noexcept
     {
         SharedLayout* lp = layout.load (std::memory_order_acquire);
-        if (lp == nullptr || ! isWritable || gray == nullptr) return false;
+        if (lp == nullptr || ! isWritable || ! hasPreview || (size_t) src.width * src.height > (size_t) kPreviewBytes) return false;
        #ifdef _WIN32
         volatile uint64_t* seqPtr = &lp->preview.seq;
         const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
         *seqPtr = wseq;
         MemoryBarrier();
-        lp->preview.frameMs = frameMs;
-        lp->preview.width   = kPreviewW;
-        lp->preview.height  = kPreviewH;
-        std::memcpy (lp->preview.luma, gray, kPreviewBytes);
+        lp->preview.frameMs = src.frameMs;
+        lp->preview.width   = src.width;
+        lp->preview.height  = src.height;
+        std::memcpy (lp->preview.region, src.region, sizeof (src.region));
+        std::memcpy (lp->preview.luma, src.luma, (size_t) src.width * src.height);
         MemoryBarrier();
         *seqPtr = wseq + 1ull;
         return true;
        #else
-        (void) gray; (void) frameMs;
+        (void) src;
         return false;
        #endif
     }
 
-    bool readPreview (uint8_t* dstGray, uint64_t& lastSeq, int64_t& frameMsOut) const noexcept
+    bool readPreview (PreviewBlock& dst, uint64_t& lastSeq) const noexcept
     {
         const SharedLayout* lp = layout.load (std::memory_order_acquire);
-        if (lp == nullptr || dstGray == nullptr || lp->magic != kMagic || lp->version != kVersion)
+        if (lp == nullptr || ! hasPreview || lp->magic != kMagic || lp->version != kVersion)
             return false;
        #ifdef _WIN32
         volatile const uint64_t* seqPtr = &lp->preview.seq;
@@ -1101,20 +1168,23 @@ public:
                 return false;
             if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
-            const int64_t fm = lp->preview.frameMs;
-            std::memcpy (dstGray, lp->preview.luma, kPreviewBytes);
+            dst.frameMs = lp->preview.frameMs;
+            dst.width   = lp->preview.width;
+            dst.height  = lp->preview.height;
+            std::memcpy (dst.region, lp->preview.region, sizeof (dst.region));
+            const size_t n = (size_t) dst.width * dst.height;
+            std::memcpy (dst.luma, lp->preview.luma, std::min (n, (size_t) kPreviewBytes));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
             if (s1 == s2)
             {
-                lastSeq    = s1;
-                frameMsOut = fm;
-                return true;
+                lastSeq = s1;
+                return n > 0 && n <= (size_t) kPreviewBytes;
             }
             YieldProcessor();
         }
        #else
-        (void) dstGray; (void) lastSeq; (void) frameMsOut;
+        (void) dst; (void) lastSeq;
        #endif
         return false;
     }
@@ -1123,6 +1193,7 @@ private:
     void*                      mapHandle  = nullptr;
     std::atomic<SharedLayout*> layout { nullptr };
     bool                       isWritable = false;
+    bool                       hasPreview = false;   // the file is long enough for it
     std::string                path;
 };
 

@@ -6,6 +6,7 @@
 #include "EarAimPanel.h"
 #include "MeasureAudio.h"
 #include "Look.h"
+#include "CameraView.h"
 
 #include <atomic>
 #include <mutex>
@@ -40,7 +41,7 @@ private:
 
 // Right card: dual-tab live engine telemetry & 120 Hz optical head-tracking control/radar/camera view:
 //   0 = 신호 모니터 (4 live audio meters directly from audiodg.exe + diagnostic summary)
-//   1 = 헤드트래킹  (Top-down Sweet-Spot Radar / Live 160x90 Camera View + camera selector + distance + zero-point)
+//   1 = 헤드트래킹  (Top-down Sweet-Spot Radar / Live Camera View + camera selector + distance + zero-point)
 class EngineMonitorCard : public juce::Component
 {
 public:
@@ -55,8 +56,12 @@ public:
     bool isZeroOffSeat() const noexcept { return seat.off; }   // the webcam zero was pressed away from the measured seat
     // [영점] takes the pose 3 s after the click. At the click itself the listener looks at this window and reaches for the
     // mouse: on 2026-12-23 that put the zero 4 cm beside the listening pose, with the head turned by more than 26 deg.
+    // Without a face in the picture at that moment there is no zero, and the card says so.
     void startZeroCountdown (bool thisIsTheMeasuredSeat = false);   // clicked again while it runs: cancelled
     int  zeroCountdown() const noexcept;                            // whole seconds left, 0 = not running
+    bool zeroFailed() const noexcept { return zeroFailedAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - zeroFailedAtMs < 5000.0; }
+    bool needsNewZero() const noexcept { return zeroOutOfReach; }   // the webcam was moved: the zero does not fit what it sees
+    int  zeroLook() const noexcept { return zeroCountdown() + (seat.off ? 16 : 0) + (zeroOutOfReach ? 32 : 0) + (zeroFailed() ? 64 : 0); }
     EarAimPanel& getAimPanel() noexcept { return aimPanel; }
     std::function<juce::String()> beforeAim;         // makes room for the probe sound, returns the output device
     void applyTheme();
@@ -90,18 +95,17 @@ private:
     xtc::ht::PoseBlock pose {};
     ClearXtcProcessor::SeatZeroState seat;    // webcam zero against the seat where the ears were measured
     double zeroAtMs = 0.0;                    // when the zero will be taken (getMillisecondCounterHiRes), 0 = no countdown
+    double zeroFailedAtMs = 0.0;              // when a zero could not be taken because no face was seen
     bool zeroIsSeat = false;
-    int  zeroShown = 0;                       // the number on the button
+    bool zeroOutOfReach = false;
+    int  zeroShown = 0;                       // what the buttons show (zeroLook)
     bool fromEngine = false;
     bool compareOffUi = false;
     float smoothMid = -96.0f, smoothSide = -96.0f, smoothDelta = -96.0f, smoothGr = 0.0f;
     float smoothXCm = 0.0f, smoothZCm = 0.0f, smoothYawDeg = 0.0f, smoothUpCm = 0.0f;
     int   lastFaceCut = 0;                  // where the picture cut the face when it was last seen (xtc::ht::faceCutAt)
 
-    uint64_t previewSeq = 0;
-    uint8_t  previewLuma[xtc::ht::kPreviewBytes] = {};
-    juce::Image previewImage { juce::Image::ARGB, xtc::ht::kPreviewW, xtc::ht::kPreviewH, true };
-    bool hasPreviewFrame = false;
+    ui::CameraView cameraView;
     juce::StringArray knownCameraItems;
     juce::StringArray localProbedCameras;
     int64_t lastLocalCamProbeMs = 0;
@@ -186,7 +190,7 @@ private:
     bool engineFollowed = false;
     bool htEnabledUi = false;
     bool htLockedUi = false;
-    int  zeroShown = 0;                              // countdown shown on [영점]
+    int  zeroShown = 0;                              // what [영점] shows (EngineMonitorCard::zeroLook)
     juce::int64 compareFlagWritten = 0, lastStatusRead = 0, compareSwitchedAt = 0;
 
     MeasurePanel measurePanel;

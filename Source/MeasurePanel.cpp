@@ -353,7 +353,7 @@ void MeasurePanel::toggleWebcam()
     }
     else
     {
-        hasPreviewFrame = false;
+        cameraView.clear();
         doneText = K ("웹캠을 껐습니다. 웹캠 없이 기존 음성 안내 + 고정 타이머로 귀 측정이 가능합니다.");
         doneTone = ui::Tone::sub;
     }
@@ -451,28 +451,13 @@ void MeasurePanel::timerCallback()
             if (en)
             {
                 proc.renewHeadTrackPreviewLease (2000);
-                if (proc.readHeadTrackPreview (previewLuma, previewSeq))
-                {
-                    juce::Image::BitmapData bd (previewImage, juce::Image::BitmapData::writeOnly);
-                    const bool mirrorDraw = (ctrl.mirrorX == 0);
-                    for (int y = 0; y < xtc::ht::kPreviewH; ++y)
-                    {
-                        auto* dstRow = reinterpret_cast<juce::PixelARGB*> (bd.getLinePointer (y));
-                        const uint8_t* srcRow = previewLuma + y * xtc::ht::kPreviewW;
-                        for (int x = 0; x < xtc::ht::kPreviewW; ++x)
-                        {
-                            const int sx = mirrorDraw ? (xtc::ht::kPreviewW - 1 - x) : x;
-                            const uint8_t lum = srcRow[sx];
-                            dstRow[x].setARGB (255, lum, lum, (uint8_t) juce::jmin (255, (int) lum + 6));
-                        }
-                    }
-                    hasPreviewFrame = true;
+                if (cameraView.update ([this] (xtc::ht::PreviewBlock& picture, uint64_t& seq) { return proc.readHeadTrackPreview (picture, seq); },
+                                       ctrl.mirrorX == 0))
                     dirtyVisual = true;
-                }
             }
-            else if (hasPreviewFrame)
+            else if (cameraView.hasPicture())
             {
-                hasPreviewFrame = false;
+                cameraView.clear();
                 dirtyVisual = true;
             }
         }
@@ -544,33 +529,12 @@ void MeasurePanel::drawCameraPreview (juce::Graphics& g, juce::Rectangle<float> 
     g.drawRoundedRectangle (r, 10.0f, camTrackingNow ? 1.4f : 1.0f);
 
     const auto viewR = r.reduced (4.0f).withTrimmedBottom (18.0f);
-    if (camEnabledNow && hasPreviewFrame)
+    if (camEnabledNow && cameraView.hasPicture())
     {
-        g.saveState();
-        g.reduceClipRegion (viewR.toNearestInt());
-        g.drawImageWithin (previewImage, (int) viewR.getX(), (int) viewR.getY(),
-                           (int) viewR.getWidth(), (int) viewR.getHeight(),
-                           juce::RectanglePlacement::centred);
-
-        const float sc = juce::jmin (viewR.getWidth() / (float) xtc::ht::kPreviewW,
-                                     viewR.getHeight() / (float) xtc::ht::kPreviewH);
-        const float iw = (float) xtc::ht::kPreviewW * sc, ih = (float) xtc::ht::kPreviewH * sc;
-        const juce::Rectangle<float> imgR (viewR.getCentreX() - 0.5f * iw, viewR.getCentreY() - 0.5f * ih, iw, ih);
-
-        g.setColour (juce::Colours::white.withAlpha (0.30f));
-        g.drawVerticalLine ((int) imgR.getCentreX(), imgR.getY() + 3.0f, imgR.getBottom() - 3.0f);
-        g.drawHorizontalLine ((int) imgR.getCentreY(), imgR.getX() + 3.0f, imgR.getRight() - 3.0f);
-
-        if (camTrackingNow && livePose.faceBox[2] > 0.02f)
-        {
-            const bool mirrorDraw = (liveCtrl.mirrorX == 0);
-            const float bxNorm = mirrorDraw ? (1.0f - livePose.faceBox[0] - livePose.faceBox[2]) : livePose.faceBox[0];
-            const juce::Rectangle<float> fb (imgR.getX() + bxNorm * iw, imgR.getY() + livePose.faceBox[1] * ih,
-                                             livePose.faceBox[2] * iw, livePose.faceBox[3] * ih);
-            g.setColour (ui::good());
-            g.drawRoundedRectangle (fb, 3.5f, 1.6f);
-        }
-        g.restoreState();
+        const auto now = proc.getSeatZeroState();
+        const juce::Point<float> zero (now.zeroCx, now.zeroCy);
+        cameraView.draw (g, viewR, now.hasZero && livePose.zeroCalibrated != xtc::ht::kZeroOutOfReach ? &zero : nullptr,
+                         camTrackingNow ? livePose.faceBox : nullptr, 1.6f);
     }
     else
     {

@@ -75,7 +75,7 @@ public:
     struct SeatZeroState
     {
         bool known = false, off = false; float xCm = 0.0f, zCm = 0.0f;
-        bool hasZero = false; float zeroCy = 0.5f, zeroFaceW = 0.18f;      // the present zero, for the height readout
+        bool hasZero = false; float zeroCx = 0.5f, zeroCy = 0.5f, zeroFaceW = 0.18f;   // the present zero, for the height readout and the picture
     };
     SeatZeroState getSeatZeroState();                 // present zero against the measured seat; the panel polls this
     bool restoreSeatZero();                           // puts the zero back to the measured seat, wherever the head is now
@@ -90,7 +90,7 @@ public:
     void setHeadTrackPreferredCamera (const juce::String& camName);
     void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
-    bool readHeadTrackPreview (uint8_t* dstGray160x90, uint64_t& lastSeq) const;
+    bool readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const;
     // Test / simulation injection hook (when no external webcam process is running in unit tests)
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg) noexcept;
 
@@ -187,6 +187,7 @@ private:
     std::string seatEarsId;
     int64_t seatEarsStamp = 0, seatCheckedMs = 0;
     uint32_t seatPendingToken = 0;                    // recenter token whose zero becomes the measured seat
+    int64_t  seatPendingSinceMs = 0;
     bool restoringSeat = false;
     SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };

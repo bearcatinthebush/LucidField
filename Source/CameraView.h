@@ -1,0 +1,93 @@
+#pragma once
+// The webcam picture as the tracker hands it over: the whole scene, or the part around the zero while the face is small.
+// Fetched, turned like a mirror and drawn with the face and the zero point in it. Used by the tracking card and by the
+// measurement panel.
+
+#include <juce_gui_basics/juce_gui_basics.h>
+#include "HeadTrackBridge.h"
+#include "Look.h"
+
+#include <memory>
+
+namespace ui
+{
+class CameraView
+{
+public:
+    // fetch: bool (xtc::ht::PreviewBlock&, uint64_t& lastSeq), true when it has a new picture
+    template <typename Fetch>
+    bool update (Fetch&& fetch, bool likeAMirror)
+    {
+        if (! fetch (*block, lastSeq))
+            return false;
+        const int w = block->width, h = block->height;
+        if (w <= 0 || h <= 0 || w * h > xtc::ht::kPreviewBytes)
+            return false;
+        if (picture.isNull() || picture.getWidth() != w || picture.getHeight() != h)
+            picture = juce::Image (juce::Image::ARGB, w, h, true);
+        mirrored = likeAMirror;
+        juce::Image::BitmapData bd (picture, juce::Image::BitmapData::writeOnly);
+        for (int y = 0; y < h; ++y)
+        {
+            auto* dst = reinterpret_cast<juce::PixelARGB*> (bd.getLinePointer (y));
+            const uint8_t* src = block->luma + (size_t) y * (size_t) w;
+            for (int x = 0; x < w; ++x)
+            {
+                const uint8_t lum = src[mirrored ? w - 1 - x : x];
+                dst[x].setARGB (255, lum, lum, (uint8_t) juce::jmin (255, (int) lum + 6));
+            }
+        }
+        return shown = true;
+    }
+
+    bool hasPicture() const noexcept { return shown; }
+    void clear() noexcept            { shown = false; }
+    bool isMagnified() const noexcept { return shown && block->region[2] < 0.95f; }   // only a part of the camera's picture
+    juce::Point<int> size() const noexcept { return { picture.getWidth(), picture.getHeight() }; }
+
+    // Where the picture lies in the area it is given
+    juce::Rectangle<float> frameIn (juce::Rectangle<float> area) const noexcept
+    {
+        const float w = (float) juce::jmax (1, picture.getWidth()), h = (float) juce::jmax (1, picture.getHeight());
+        const float s = juce::jmin (area.getWidth() / w, area.getHeight() / h);
+        return area.withSizeKeepingCentre (w * s, h * s);
+    }
+
+    // A point of the camera's picture (0..1) on the screen
+    juce::Point<float> onScreen (juce::Rectangle<float> frame, float cx, float cy) const noexcept
+    {
+        const float u = (cx - block->region[0]) / juce::jmax (0.01f, block->region[2]);
+        const float v = (cy - block->region[1]) / juce::jmax (0.01f, block->region[3]);
+        return { frame.getX() + (mirrored ? 1.0f - u : u) * frame.getWidth(), frame.getY() + v * frame.getHeight() };
+    }
+
+    // zero: the zero point in the camera's picture, nullptr without one. face: x, y, w, h, nullptr while none is followed
+    void draw (juce::Graphics& g, juce::Rectangle<float> area, const juce::Point<float>* zero, const float* face, float stroke) const
+    {
+        const auto frame = frameIn (area);
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (frame.getSmallestIntegerContainer().getIntersection (area.toNearestInt()));
+        g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+        g.drawImage (picture, frame);
+        if (zero != nullptr)
+        {
+            const auto p = onScreen (frame, zero->x, zero->y);
+            g.setColour (juce::Colours::white.withAlpha (0.34f));
+            g.drawVerticalLine   ((int) p.x, frame.getY() + 4.0f, frame.getBottom() - 4.0f);
+            g.drawHorizontalLine ((int) p.y, frame.getX() + 4.0f, frame.getRight() - 4.0f);
+        }
+        if (face != nullptr && face[2] > 0.0f && face[3] > 0.0f)
+        {
+            const auto a = onScreen (frame, face[0], face[1]), b = onScreen (frame, face[0] + face[2], face[1] + face[3]);
+            g.setColour (ui::good());
+            g.drawRoundedRectangle (juce::Rectangle<float> (a, b), 4.0f, stroke);
+        }
+    }
+
+private:
+    std::unique_ptr<xtc::ht::PreviewBlock> block = std::make_unique<xtc::ht::PreviewBlock>();
+    juce::Image picture;
+    uint64_t    lastSeq  = 0;
+    bool        mirrored = true, shown = false;
+};
+} // namespace ui
