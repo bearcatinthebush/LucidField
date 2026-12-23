@@ -1221,9 +1221,10 @@ int main (int argc, char** argv)
             return fr;
         };
 
-        const double trueX[7]   = { 0.0,   0.0,   0.0, 0.0, 0.0, -10.0, +10.0 };
-        const double trueZ[7]   = { 0.0,   0.0,   0.0, 8.0, 0.0,   0.0,   0.0 };
-        const double trueYaw[7] = { 0.0, -12.0, +12.0, 0.0, 0.0,   0.0,   0.0 };
+        // As real people do it (the user's own measurement of 2026-12-24): beside the seat they go on looking at the screen
+        const double trueX[7]   = { 0.0,  -1.7,  +4.6,  1.3, 0.0, -11.2, +15.1 };
+        const double trueZ[7]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8 };
+        const double trueYaw[7] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6 };
 
         const auto seq7 = meas::Sequence::makeTracking7 (0.5);
         std::vector<float> spkL, spkR;
@@ -1262,15 +1263,19 @@ int main (int argc, char** argv)
 
         if (an7.pos.size() == 7)
         {
-            std::printf ("  Acoustic pose self-calibration: yawL=%.1f° (true -12°), yawR=%+.1f° (true +12°), leanZ=%+.1f cm (true +8), shiftL=%.1f cm (true -10), shiftR=%+.1f cm (true +10), reflections=%zu\n",
-                         an7.pos[1].estYawDeg, an7.pos[2].estYawDeg, an7.pos[3].estZCm, an7.pos[5].estXCm, an7.pos[6].estXCm, an7.reflections.size());
+            double worstX = 0.0, worstZ = 0.0, worstYaw = 0.0;
+            std::printf ("  Acoustic pose self-calibration (true pose):");
+            for (size_t k : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6 })
+            {
+                const auto& q = an7.pos[k];
+                std::printf (" | %+.1f %+.1f cm %+.1f° (%+.1f %+.1f %+.1f)", q.estXCm, q.estZCm, q.estYawDeg, trueX[k], trueZ[k], trueYaw[k]);
+                worstX   = std::max (worstX,   std::abs (q.estXCm - trueX[k]));
+                worstZ   = std::max (worstZ,   std::abs (q.estZCm - trueZ[k]));
+                worstYaw = std::max (worstYaw, std::abs (q.estYawDeg - trueYaw[k]));
+            }
+            std::printf (" | reflections=%zu\n", an7.reflections.size());
             std::fflush (stdout);
-            check (std::abs (an7.pos[1].estYawDeg + 12.0f) < 3.5f
-                   && std::abs (an7.pos[2].estYawDeg - 12.0f) < 3.5f
-                   && std::abs (an7.pos[3].estZCm - 8.0f) < 2.0f
-                   && std::abs (an7.pos[5].estXCm + 10.0f) < 1.8f
-                   && std::abs (an7.pos[6].estXCm - 10.0f) < 1.8f
-                   && ! an7.reflections.empty(),
+            check (worstX < 1.8 && worstZ < 2.0 && worstYaw < 3.5 && ! an7.reflections.empty(),
                    "7-zone acoustic pose calibration recovers true lateral/depth cm, yaw deg, and room early reflections");
         }
 
@@ -1285,39 +1290,83 @@ int main (int argc, char** argv)
         MeasuredSet ms7;
         check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 5,
                "loadMeasuredSet reads all 5 off-center XTPM pose spectra");
+        {
+            static constexpr size_t zoneOf[6] = { 0, 1, 2, 3, 5, 6 };
+            bool whole = an7.pos.size() == 7;
+            for (const auto& cp : ms7.cachedPoses)
+                if (whole && cp.kind >= 1u && cp.kind <= 5u)
+                {
+                    const auto& q = an7.pos[zoneOf[cp.kind]];
+                    whole = cp.truePose && cp.xCm == q.estXCm && cp.zCm == q.estZCm && cp.yawDeg == q.estYawDeg;
+                }
+                else whole = false;
+            // Files of older versions know one coordinate of each pose; they are read, copied and used as before
+            meas::RawFile raw;
+            const auto f1 = (dir / "track7_v1.xtch").u8string();
+            bool old = meas::readXtch (f7, raw) && raw.cachedPoses.size() == 5 && raw.cachedPoses[0].truePose;
+            for (auto& cp : raw.cachedPoses) cp.truePose = false;
+            old = old && meas::writeXtch (f1, raw);
+            std::ifstream in1 (meas::pathOf (f1), std::ios::binary);
+            const std::vector<char> blob1 ((std::istreambuf_iterator<char> (in1)), std::istreambuf_iterator<char>());
+            MeasuredSet ms1;
+            old = old && blob1.size() == blob.size() && loadMeasuredSet (blob1.data(), blob1.size(), ms1, true) && ms1.cachedPoses.size() == 5;
+            for (const auto& cp : ms1.cachedPoses) old = old && ! cp.truePose;
+            check (whole, "every pose filter keeps the whole pose it was measured at (XTPM v2)");
+            check (old, "XTPM v1 files of older versions are still read as such");
+        }
 
         Params dp;
         dp.sampleRate = fs; dp.halfAngleDeg = 25.9; dp.measured = &ms7;
         dp.headModel = kMeasuredOriginalIndex; dp.fitIterations = kOwnEarsFitIterations;
         dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
+        dp.sideToneMatch = kSideToneMatch; dp.sideNaturalHz = kSideNaturalHz;   // as the plugin does
         const auto res7 = design (dp);
         check (res7.poseBank.size() == 5, "design() builds all 5 off-center 4096-tap pose FIRs alongside center filter");
 
-        // Evaluate actual 0-100 ms crosstalk cancellation at:
-        //   (A) Shifted right +6.5 cm (between center and +10 cm zone: out-of-sample interpolated position!)
-        //   (B) Head rotated right +10.0 deg (between center and +12 deg zone: out-of-sample interpolated yaw!)
+        // The pose bank as the plugin makes it; oldFile: as if it came from an XTPM v1 file (one coordinate per pose)
+        auto bankOf = [&] (bool oldFile)
+        {
+            std::vector<dyn::PoseFilterTapSet> bank;
+            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+            for (const auto& pf : res7.poseBank)
+            {
+                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.truePose });
+                if (! oldFile) continue;
+                auto& q = bank.back();
+                q.truePose = false;
+                if (q.kind != dyn::kPoseShiftLeft && q.kind != dyn::kPoseShiftRight) q.xCm = 0.0f;
+                if (q.kind != dyn::kPoseLeanFwd) q.zCm = 0.0f;
+                if (q.kind != dyn::kPoseYawLeft && q.kind != dyn::kPoseYawRight) q.yawDeg = 0.0f;
+            }
+            return bank;
+        };
+
+        // Evaluate actual 0-100 ms crosstalk with the engine as the plugin runs it (webcam 80 cm away, reading the head's
+        // rotation against itself; loudspeakers aligned below 1.1 kHz) for a head that really is at (x, z, yaw in the room)
+        constexpr double kCamCm = 80.0;
         auto evalDynamicVsStaticDb = [&] (float testXCm, float testZCm, float testYawDeg, double fLo, double fHi,
                                           double& outStaticDb, double& outTrackedDb)
         {
             const auto plant = synthPosePlant (testXCm, testZCm, testYawDeg);
-            std::vector<dyn::PoseFilterTapSet> bank;
-            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
-            for (const auto& pf : res7.poseBank)
-                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+            const auto bank = bankOf (false);
+            const float seenYawDeg = testYawDeg - (float) lookingAtCameraDeg (testXCm, testZCm, kCamCm);
 
             auto measureVirtualLeft = [&] (bool tracked)
             {
                 const int N = 16384;
                 dyn::DynamicSideConvolver conv; conv.prepare (fs); conv.loadPoseBank (bank); conv.reset();
-                dyn::SpeakerWavefrontTracker wf; wf.prepare (fs);
+                dyn::SpeakerWavefrontTracker wf;
+                wf.prepare (fs, dyn::SpeakerWavefrontTracker::kSincHalfTaps + dyn::SpeakerWavefrontTracker::lowAlignLookahead (fs), true);
                 if (tracked)
                 {
-                    conv.setTargetPose (testXCm, testZCm, testYawDeg);
+                    conv.setTargetPose (testXCm, testZCm, seenYawDeg, false, (float) kCamCm);
                     wf.setHeadOffset (true, testXCm, testZCm, 200.0, 25.9);
-                    // Settle smoothers on silence first (represents listener seated at moved pose)
-                    std::vector<float> z (4096, 0.0f), zL (4096, 0.0f), zR (4096, 0.0f);
-                    conv.process (z.data(), zL.data(), zR.data(), 4096);
-                    wf.processInPlace (zL.data(), zR.data(), 4096);
+                    // Settle smoothers on silence first (represents listener seated at moved pose): the delay glides by
+                    // 0.0014 samples per sample at most, 15 cm take 0.3 s
+                    const int settle = 28800;
+                    std::vector<float> z ((size_t) settle, 0.0f), zL ((size_t) settle, 0.0f), zR ((size_t) settle, 0.0f);
+                    conv.process (z.data(), zL.data(), zR.data(), settle);
+                    wf.processInPlace (zL.data(), zR.data(), settle);
                 }
                 // Virtual-Left unit impulse: rawL = 1, rawR = 0 => s = 0.5, d = 0.5
                 std::vector<float> dIn ((size_t) N, 0.0f), sbL ((size_t) N, 0.0f), sbR ((size_t) N, 0.0f);
@@ -1358,16 +1407,35 @@ int main (int argc, char** argv)
             outTrackedDb = measureVirtualLeft (true);
         };
 
-        double stShiftHi = 0, trShiftHi = 0, stYawMid = 0, trYawMid = 0;
-        evalDynamicVsStaticDb (6.5f, 0.0f,  0.0f, 1600.0, 3500.0, stShiftHi, trShiftHi);
-        evalDynamicVsStaticDb (0.0f, 0.0f, 10.0f,  400.0, 2200.0, stYawMid,  trYawMid);
-        std::printf ("  Out-of-sample +6.5 cm lateral shift (1.6-3.5 kHz): static %+.1f dB -> head-tracked %+.1f dB (gain %+.1f dB)\n",
-                     stShiftHi, trShiftHi, stShiftHi - trShiftHi);
-        std::printf ("  Out-of-sample +10.0 deg head turn   (0.4-2.2 kHz): static %+.1f dB -> head-tracked %+.1f dB (gain %+.1f dB)\n",
-                     stYawMid, trYawMid, stYawMid - trYawMid);
-        check (trShiftHi < stShiftHi - 5.0, "head tracking recovers >5 dB 1.6-3.5 kHz cancellation under +6.5 cm lateral shift");
-        // Only 3 of the 10 deg are followed on purpose (usableYawDeg): all of them gave 3.5 dB and more here, but cost 6-8 dB when the camera was wrong
-        check (trYawMid  < stYawMid  - 2.0, "multi-pose XTPM interpolation recovers >2 dB 0.4-2.2 kHz cancellation under +10 deg head turn, using 3 deg of it");
+        {
+            // The seat, the measured poses (moving to the side also turned the head: only the filter made there fits) and
+            // two places between them: 6.5 cm to the right looking at the screen, and turned by 10 deg at the seat
+            struct Spot { const char* name; float x, z, yaw; };
+            const Spot spots[] = { { "seat", 0, 0, 0 },
+                                   { "turned left (measured)", (float) trueX[1], (float) trueZ[1], (float) trueYaw[1] },
+                                   { "turned right (measured)", (float) trueX[2], (float) trueZ[2], (float) trueYaw[2] },
+                                   { "leaning forward (measured)", (float) trueX[3], (float) trueZ[3], (float) trueYaw[3] },
+                                   { "left (measured)", (float) trueX[5], (float) trueZ[5], (float) trueYaw[5] },
+                                   { "right (measured)", (float) trueX[6], (float) trueZ[6], (float) trueYaw[6] },
+                                   { "6.5 cm right", 6.5f, 0.0f, (float) lookingAtCameraDeg (6.5, 0.0, kCamCm) },
+                                   { "turned by 10 deg", 0.0f, 0.0f, 10.0f } };
+            double st[8] = {}, tr[8] = {};
+            for (int i = 0; i < 8; ++i)
+            {
+                evalDynamicVsStaticDb (spots[i].x, spots[i].z, spots[i].yaw, 250.0, 1000.0, st[i], tr[i]);
+                std::printf ("  crosstalk 250-1000 Hz, %-27s no tracking %+.1f dB -> tracked %+.1f dB\n", spots[i].name, st[i], tr[i]);
+            }
+            check (std::abs (st[0] - tr[0]) < 0.05, "at the seat head tracking plays the front filter and nothing else");
+            double worstMeasured = -99.0, leastGain = 99.0;
+            for (int i = 1; i <= 5; ++i)
+            {
+                worstMeasured = std::max (worstMeasured, tr[i]);
+                leastGain     = std::min (leastGain, st[i] - tr[i]);
+            }
+            check (worstMeasured < -20.0 && leastGain > 5.0, "back in any measured pose the separation is over 20 dB, more than 5 dB better than without tracking");
+            check (tr[4] < tr[0] + 1.0 && tr[5] < tr[0] + 1.0, "11 cm to the left and 15 cm to the right it is as deep as at the seat");
+            check (tr[6] < st[6] - 10.0 && tr[7] < st[7] - 1.0, "between the measured poses head tracking helps as well");
+        }
 
         // 3) Verify legacy 5-position turned-head yaw extraction sign (MyEars-2 = -12 deg left turn, MyEars-3 = +12 deg right turn)
         //    and compareSeatingToExisting right-shift direction sign (+4 cm right -> "오른쪽")!
@@ -1590,23 +1658,26 @@ int main (int argc, char** argv)
                     opt[(size_t) k].camValid   = true;
                     opt[(size_t) k].meanXCm    = -(float) trueX[k] * 0.80f + 0.5f;   // inverted & 0.8x scaled + offset
                     opt[(size_t) k].meanZCm    =  (float) trueZ[k] + 0.2f;
-                    opt[(size_t) k].meanYawDeg = -(float) trueYaw[k] - 0.5f;         // inverted yaw
+                    opt[(size_t) k].meanYawDeg = -(float) (trueYaw[k] - lookingAtCameraDeg (trueX[k], trueZ[k], kCamCm)) - 0.5f;   // inverted, and read against the camera
                     opt[(size_t) k].rawCx      = (k == 0) ? 0.52f : (k == 4) ? 0.54f : 0.50f;
                     opt[(size_t) k].rawCy      = 0.48f;
                     opt[(size_t) k].rawFaceW   = 0.20f;
                     opt[(size_t) k].rawYawDeg  = (k == 0) ? -1.0f : (k == 4) ? 1.0f : 0.0f;
                 }
-                const auto cal = meas::applyOpticalPoseCalibration (anVar, opt, false, 1.0f);
+                const auto cal = meas::applyOpticalPoseCalibration (anVar, opt, false, 1.0f, (float) kCamCm);
+                double camYawOff = 0.0;
+                for (size_t k = 0; k < anVar.pos.size() && k < 7; ++k)
+                    camYawOff = std::max (camYawOff, std::abs (anVar.pos[k].camYawDeg - trueYaw[k]));
                 const auto offP = meas::buildOffCenterPoseSpectra (anVar, 25.9);
-                std::printf ("  Unified variable-schedule + optical cal: matchedHint=%s mirrorFlip=%s scale=%.3f (want ~1.25) zeroCx=%.3f (want 0.530) offPoses=%zu\n",
+                std::printf ("  Unified variable-schedule + optical cal: matchedHint=%s mirrorFlip=%s scale=%.3f (want ~1.25) zeroCx=%.3f (want 0.530) offPoses=%zu, rotation in the room off by %.1f deg at most\n",
                              anVar.matchedHintSchedule ? "yes" : "NO", cal.mirrorFlipped ? "yes" : "NO",
-                             cal.newScale, cal.zeroCx, offP.size());
+                             cal.newScale, cal.zeroCx, offP.size(), camYawOff);
                 check (anVar.error.empty() && anVar.matchedHintSchedule && anVar.commonTime
                        && cal.applied && cal.mirrorFlipped && cal.mirrorX
                        && cal.scaleCalibrated && std::abs (cal.newScale - 1.25f) < 0.14f
                        && cal.hasZero && std::abs (cal.zeroCx - 0.53f) < 0.005f
                        && offP.size() == 5
-                       && anVar.pos[6].hasCamPose && anVar.pos[6].camXCm > 8.0f && anVar.pos[1].camYawDeg < -10.0f,
+                       && anVar.pos[6].hasCamPose && anVar.pos[6].camXCm > 8.0f && camYawOff < 2.0,
                        "Variable-schedule WAV analysis auto-matches hint, fixes inverted mirrorX, recovers acoustic scale, averages Front zero, and anchors XTPM");
             }
 
@@ -1674,12 +1745,62 @@ int main (int argc, char** argv)
                        "Live Active-XTC verification resists REC clicks, detects swapped mics, and reports honest XTC-on/bypass/poor verdicts");
             }
 
-            // 7b) A wrongly read head rotation may move the filters only a little: 2 deg are ignored, 3 deg are used at most
+            // 7a) Weights between poses that are known whole (dyn::PoseBlend)
             {
-                std::vector<dyn::PoseFilterTapSet> bank;
-                bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
-                for (const auto& pf : res7.poseBank)
-                    bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+                const auto bank = bankOf (false);
+                const int M = (int) bank.size();
+                dyn::PoseBlend blend;
+                blend.prepare (bank.data(), M);
+                auto at = [&] (float x, float z, float yaw)
+                {
+                    std::array<float, dyn::kMaxPoseBins> w {};
+                    blend.weights (x, z, yaw, w.data(), 0);
+                    return w;
+                };
+                const auto front = at (0, 0, 0);
+                float leastOwn = 1.0f, worstSum = 0.0f, lowest = 0.0f, biggestStep = 0.0f, farOut = 1.0f;
+                for (int m = 1; m < M; ++m)
+                    leastOwn = std::min (leastOwn, at (bank[(size_t) m].xCm, bank[(size_t) m].zCm, bank[(size_t) m].yawDeg)[(size_t) m]);
+                std::array<float, dyn::kMaxPoseBins> last {};
+                for (int i = 0; i <= 4000; ++i)                   // a walk through and far beyond the measured poses, 1 mm and 0.15 deg at most per step
+                {
+                    const double t = i / 4000.0 * 2.0 * kPi;
+                    const auto w = at ((float) (30.0 * std::sin (t)), (float) (14.0 * std::sin (2.0 * t + 0.4)), (float) (24.0 * std::sin (3.0 * t + 1.0)));
+                    float sum = 0.0f;
+                    for (int m = 0; m < M; ++m)
+                    {
+                        sum += w[(size_t) m];
+                        lowest = std::min (lowest, w[(size_t) m]);
+                        if (i > 0) biggestStep = std::max (biggestStep, std::abs (w[(size_t) m] - last[(size_t) m]));
+                    }
+                    worstSum = std::max (worstSum, std::abs (sum - 1.0f));
+                    last = w;
+                }
+                for (const auto& p : bank)
+                    if (p.kind == dyn::kPoseShiftRight)
+                    {
+                        const auto w = at (2.5f * p.xCm, p.zCm, 2.0f * p.yawDeg);
+                        for (int m = 0; m < M; ++m) if (bank[(size_t) m].kind == p.kind) farOut = w[(size_t) m];
+                    }
+                std::printf ("[pose blend] front %.4f, own filter back in its pose %.3f at least, sum off by %.1e, lowest weight %.3f, biggest step %.3f, far to the right %.2f of that filter\n",
+                             front[0], leastOwn, worstSum, lowest, biggestStep, farOut);
+                check (blend.points == M && front[0] == 1.0f && leastOwn > 0.95f, "a measured pose gets its own filter, the seat nothing but the front filter");
+                check (worstSum < 1.0e-5f && lowest >= 0.0f && biggestStep < 0.03f && farOut > 0.9f, "pose weights are positive, sum to 1, move smoothly and stay at the last measured pose outside");
+
+                // The webcam reads the rotation against itself
+                check (std::abs (dyn::roomYawDeg (0.0f, 10.0f, 0.0f, 80.0f) + 7.125f) < 0.01f && dyn::roomYawDeg (1.9f, 0.0f, 0.0f, 80.0f) == 0.0f
+                       && std::abs (dyn::roomYawDeg (-12.0f, -10.0f, 5.0f, 80.0f) - (-10.0f + 7.595f)) < 0.01f,
+                       "somebody beside the seat who looks at the screen has turned in the room; 2 deg are left to the camera");
+
+                // A bank of an old file is mixed as before
+                const auto oldBank = bankOf (true);
+                blend.prepare (oldBank.data(), M);
+                check (blend.points == 0, "old files with one coordinate per pose keep their own weights");
+            }
+
+            // 7b) Old files: a wrongly read head rotation may move the filters only a little: 2 deg are ignored, 3 deg are used at most
+            {
+                const auto bank = bankOf (true);
                 float w22[dyn::kMaxPoseBins] = {}, w1[dyn::kMaxPoseBins] = {};
                 dyn::computePoseWeights (bank.data(), (int) bank.size(), 0.0f, 0.0f, dyn::usableYawDeg (22.0f), w22, false, nullptr);
                 dyn::computePoseWeights (bank.data(), (int) bank.size(), 0.0f, 0.0f, dyn::usableYawDeg (-1.9f), w1, false, nullptr);
@@ -1697,12 +1818,9 @@ int main (int argc, char** argv)
             }
 
             // 8) 8th-review #1: Compound multi-axis pose (+8 cm right + -10 deg yaw left) first-order affine delta synthesis
-            //    with offline frequency-envelope safety cap (<= +0.5 dB over base pose spectra) vs static & simplex average!
+            //    with offline frequency-envelope safety cap (<= +0.5 dB over base pose spectra): files of older versions
             {
-                std::vector<dyn::PoseFilterTapSet> bank;
-                bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
-                for (const auto& pf : res7.poseBank)
-                    bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR });
+                const auto bank = bankOf (true);
 
                 // Verify raw affine weights at (+8 cm, 0, -10 deg): offSum > 1 -> w[0] < 0, sum == 1.0
                 float wRaw[dyn::kMaxPoseBins] = {};
@@ -1752,15 +1870,9 @@ int main (int argc, char** argv)
                     maxOverEnvDb = std::max (maxOverEnvDb, db (std::abs (AffR[(size_t) k]) / envR[(size_t) k]));
                 }
 
-                // Compare compound-pose (+8 cm right, -10 deg yaw left) 0.4-2.5 kHz crosstalk: static vs affine delta tracked!
-                double stComp = 0.0, trComp = 0.0;
-                evalDynamicVsStaticDb (8.0f, 0.0f, -10.0f, 400.0, 2500.0, stComp, trComp);
-                std::printf ("  Compound pose (+8 cm, -10 deg yaw): wSum=%.5f w0=%.3f maxOverEnv=%+.2f dB (cap +0.55) | static %+.1f dB -> affine %+.1f dB (gain %+.1f dB)\n",
-                             wSum, wRaw[0], maxOverEnvDb, stComp, trComp, stComp - trComp);
-                check (std::abs (wSum - 1.0f) < 1e-4f && wRaw[0] < -0.05f
-                       && maxOverEnvDb <= 0.56
-                       && trComp < stComp - 4.0,
-                       "Compound pose affine delta keeps sum(w)==1, bounds spectral envelope <= +0.55 dB, and gains >4 dB on compound shift+yaw");
+                std::printf ("  Compound pose (+8 cm, -10 deg yaw), old file: wSum=%.5f w0=%.3f maxOverEnv=%+.2f dB (cap +0.55)\n", wSum, wRaw[0], maxOverEnvDb);
+                check (std::abs (wSum - 1.0f) < 1e-4f && wRaw[0] < -0.05f && maxOverEnvDb <= 0.56,
+                       "Compound pose affine delta keeps sum(w)==1 and bounds the spectral envelope <= +0.55 dB");
             }
         }
 

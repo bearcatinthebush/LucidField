@@ -1007,12 +1007,12 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
         g.drawHorizontalLine ((int) cy, cx - rad - 8.0f, cx + rad + 8.0f);
         g.drawVerticalLine ((int) cx, cy - rad * 0.75f, cy + rad * 0.75f);
 
-        // Measured zone anchor dots (+-10 cm lateral, +8 cm forward)
+        // Measured zone anchor dots (+-8 cm lateral, +8 cm forward)
         if (tel.poseBins >= 5)
         {
             g.setColour (ui::teal().withAlpha (0.45f));
-            g.fillEllipse (cx - rad * 0.42f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
-            g.fillEllipse (cx + rad * 0.42f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
+            g.fillEllipse (cx - rad * 0.33f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
+            g.fillEllipse (cx + rad * 0.33f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
             g.fillEllipse (cx - 3.0f, cy - rad * 0.28f - 3.0f, 6.0f, 6.0f);
         }
 

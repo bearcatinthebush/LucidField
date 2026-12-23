@@ -9,6 +9,8 @@
 //      energy-normalized 1/r level pre-compensator that locks direct-sound arrival times of both speakers
 //      to the listener's tracked head center (xCm, zCm) across +-60 cm movement.
 
+#include "HeadAlign.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,6 +44,7 @@ struct PoseFilterTapSet
     float              yawDeg = 0.0f;
     std::vector<float> hd;
     std::vector<float> hdR;
+    bool               truePose = false;   // xCm, zCm and yawDeg are all three where this filter was measured, see PoseBlend
 };
 
 //------------------------------------------------------------------------------
@@ -260,6 +263,114 @@ inline void computePoseWeights (const PoseFilterTapSet* poses, int numPoses,
 }
 
 //------------------------------------------------------------------------------
+// The head's rotation in the room from what the webcam reads of it. The first 2 deg are left to the camera's errors.
+inline float roomYawDeg (float cameraYawDeg, float xCm, float zCm, float cameraDistCm) noexcept
+{
+    const float turn = std::max (0.0f, std::abs (cameraYawDeg) - kYawDeadDeg);
+    return (cameraYawDeg < 0.0f ? -turn : turn) + (float) lookingAtCameraDeg (xCm, zCm, cameraDistCm);
+}
+
+//------------------------------------------------------------------------------
+// Which of the measured filters to use, and how much of each, for a head at (xCm, zCm, yawDeg): the weights of ordinary
+// kriging between the poses the filters were really measured at (2026-12-24). The rule above knows one coordinate of
+// each filter only: somebody who moves to the left also turns and leans a little, and back in that very pose the filter
+// made there got a third to two thirds of the mix, a turned one a quarter. Here it gets all of it.
+// Both engines scored on the user's own recordings (sound on one side only, 250-1000 Hz, 150 ms, a webcam 80 cm away
+// with errors of 0.7 cm, 2 cm and 3 deg), old rule -> this one: back in a measured pose, turned 11.4 -> 14.5 dB, leaning
+// forward 15.6 -> 17.9, to the side 13.0 -> 17.6; another recording of the same night 10.5 -> 13.2, 15.8 -> 15.5 and
+// 12.2 -> 15.2; other days +0.4 to +1.0 dB; the front 15.5 -> 16.0, 14.8 -> 15.2 and 10.4 -> 10.5.
+// In the gaps between the poses, some 7 cm from the next one, it gains 0 to 1 dB only: there no choice of weights gets
+// beyond 14-16 dB (17 at the seat). Weights are never negative and sum to 1: no mix is louder than what it is made of.
+struct PoseBlend
+{
+    static constexpr double kReach[3] = { 9.0, 13.0, 20.0 };   // cm, cm, deg: how far a filter stays like itself
+    static constexpr double kDoubt    = 0.01;                  // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
+
+    int    points = 0;                                         // 0: not all poses are known, use computePoseWeights
+    int    index[kMaxPoseBins] = {};
+    double at[kMaxPoseBins][3] = {}, lowest[3] = {}, highest[3] = {};
+    double solved[kMaxPoseBins + 1][kMaxPoseBins + 1] = {};
+
+    static double likeness (const double* a, const double* b) noexcept
+    {
+        double d2 = 0.0;
+        for (int c = 0; c < 3; ++c)
+            d2 += (a[c] - b[c]) * (a[c] - b[c]) / (kReach[c] * kReach[c]);
+        const double r = std::sqrt (3.0 * d2);
+        return (1.0 + r) * std::exp (-r);
+    }
+
+    void prepare (const PoseFilterTapSet* poses, int numPoses) noexcept
+    {
+        points = 0;
+        int n = 0;
+        for (int m = 0; m < std::min (numPoses, kMaxPoseBins); ++m)
+        {
+            if (m > 0 && poses[m].kind == kPoseCenterTracked) continue;
+            if (m > 0 && ! poses[m].truePose) return;
+            index[n] = m;
+            at[n][0] = m == 0 ? 0.0 : (double) poses[m].xCm;
+            at[n][1] = m == 0 ? 0.0 : (double) poses[m].zCm;
+            at[n][2] = m == 0 ? 0.0 : (double) poses[m].yawDeg;
+            for (int c = 0; c < 3; ++c)
+            {
+                lowest[c]  = n == 0 ? at[n][c] : std::min (lowest[c],  at[n][c]);
+                highest[c] = n == 0 ? at[n][c] : std::max (highest[c], at[n][c]);
+            }
+            ++n;
+        }
+        if (n < 2) return;
+
+        const int N = n + 1;                                   // the last row makes the weights sum to 1
+        double a[kMaxPoseBins + 1][2 * (kMaxPoseBins + 1)] = {};
+        for (int i = 0; i < N; ++i)
+        {
+            for (int j = 0; j < N; ++j)
+                a[i][j] = i < n && j < n ? likeness (at[i], at[j]) + (i == j && i > 0 ? kDoubt : 0.0) : (i == j ? 0.0 : 1.0);
+            a[i][N + i] = 1.0;
+        }
+        for (int c = 0; c < N; ++c)
+        {
+            int p = c;
+            for (int i = c + 1; i < N; ++i)
+                if (std::abs (a[i][c]) > std::abs (a[p][c])) p = i;
+            if (std::abs (a[p][c]) < 1.0e-12) return;
+            for (int j = 0; j < 2 * N; ++j) std::swap (a[c][j], a[p][j]);
+            const double scale = 1.0 / a[c][c];
+            for (int j = 0; j < 2 * N; ++j) a[c][j] *= scale;
+            for (int i = 0; i < N; ++i)
+                if (const double f = a[i][c]; i != c && f != 0.0)
+                    for (int j = 0; j < 2 * N; ++j) a[i][j] -= f * a[c][j];
+        }
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j)
+                solved[i][j] = a[i][N + j];
+        points = n;
+    }
+
+    // yawInRoomDeg: against the front of the measurement, not against the camera (roomYawDeg)
+    // outWeights[kMaxPoseBins]; the weight of the front goes to centreIdx
+    void weights (float xCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
+    {
+        for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
+        double head[3] = { xCm, zCm, yawInRoomDeg };
+        for (int c = 0; c < 3; ++c) head[c] = std::clamp (head[c], lowest[c], highest[c]);   // outside: as at the edge
+        double like[kMaxPoseBins + 1], w[kMaxPoseBins], sum = 0.0;
+        for (int i = 0; i < points; ++i) like[i] = likeness (head, at[i]);
+        like[points] = 1.0;
+        for (int i = 0; i < points; ++i)
+        {
+            double s = 0.0;
+            for (int j = 0; j <= points; ++j) s += solved[i][j] * like[j];
+            w[i] = s > 1.0e-6 ? s : 0.0;
+            sum += w[i];
+        }
+        for (int i = 0; i < points; ++i)
+            outWeights[index[i] == 0 ? centreIdx : index[i]] = (float) (w[i] / sum);
+    }
+};
+
+//------------------------------------------------------------------------------
 // Zero-Latency Two-Stage Partitioned Mono-to-Stereo Dynamic Convolver
 class DynamicSideConvolver
 {
@@ -293,6 +404,7 @@ public:
         std::vector<cf> h2L, h2R;   // size kMaxPoseBins * kMaxP2 * kK2
         // Offline-computed safe affine delta scale cap gamma_max in [1/|S|, 1.0] per 5-bit orthogonal axis corner mask
         float cornerGamma[32] = {};
+        PoseBlend blend;
 
         void allocateOnce()
         {
@@ -393,6 +505,7 @@ public:
             b.meta[(size_t) m].xCm    = poses[(size_t) m].xCm;
             b.meta[(size_t) m].zCm    = poses[(size_t) m].zCm;
             b.meta[(size_t) m].yawDeg = poses[(size_t) m].yawDeg;
+            b.meta[(size_t) m].truePose = poses[(size_t) m].truePose;
 
             const auto& srcL = poses[(size_t) m].hd;
             const auto& srcR = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
@@ -429,6 +542,8 @@ public:
                 FastRealFft<kN2>::rfft (pad2, &b.h2R[(size_t) ((m * kMaxP2 + q) * kK2)]);
             }
         }
+
+        b.blend.prepare (poses.data(), M);
 
         // Precompute exact offline frequency-envelope safety cap gamma_max in [1/|S|, 1.0] for every compound multi-axis corner
         for (float& g : b.cornerGamma) g = 1.0f;
@@ -527,11 +642,20 @@ public:
         return banks[(size_t) activeBank.load (std::memory_order_acquire)].numPoses;
     }
 
-    void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false) noexcept
+    // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
+    void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f) noexcept
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
-        computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
+        if (b.blend.points > 1)
+        {
+            int centre = 0;
+            for (int m = 1; trackedHiBand && m < b.numPoses; ++m)
+                if (b.meta[(size_t) m].kind == kPoseCenterTracked) { centre = m; break; }
+            b.blend.weights (xCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
+        }
+        else
+            computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
         for (int m = 0; m < kMaxPoseBins; ++m)
             targetWeights[(size_t) m] = w[m];
     }
@@ -927,9 +1051,7 @@ public:
     // plays exactly what it plays with XTC off, wherever the head is and whatever the camera thinks. The delay is taken
     // back by phase alone (mixing a delayed and an undelayed copy would cut a hole at the crossover), which needs
     // lowAlignLookahead() samples of look-ahead on top of the sinc's.
-    static constexpr double kLowAlignHz      = 1100.0;   // half of the delay is gone here ...
-    static constexpr double kLowAlignSigmaHz = 180.0;    // ... along a bell-shaped slope this wide: 55-70 dB clean from 1.7 kHz
-    static constexpr double kLowAlignMaxUs   = 625.0;    // 24 cm to the side; farther out it stays there
+    // The slope (lowAlignShare in HeadAlign.h) leaves everything from 1.7 kHz up clean by 55-70 dB.
     static constexpr int    kLowAlignSteps   = 30;
 
     static int lowAlignLookahead (double sampleRate) noexcept
@@ -980,7 +1102,6 @@ public:
             return;
         }
         constexpr double deg2rad = 3.14159265358979323846 / 180.0;
-        constexpr double cCmPerS = 34300.0;
         const double spkX = speakerDistCm * std::sin (halfAngleDeg * deg2rad);
         const double spkZ = speakerDistCm * std::cos (halfAngleDeg * deg2rad);
         const double x = std::clamp ((double) xCm, -65.0, 65.0);
@@ -989,7 +1110,7 @@ public:
         const double dL = std::hypot (spkX + x, std::max (35.0, spkZ - z));
         const double dR = std::hypot (spkX - x, std::max (35.0, spkZ - z));
         // Positive diffSec => Left speaker is farther (listener moved RIGHT) => delay closer Right speaker!
-        const double diffSec = (dL - dR) / cCmPerS;
+        const double diffSec = headDelaySeconds (x, z, speakerDistCm, halfAngleDeg);
         tgtDiffSmp = std::clamp ((float) (diffSec * sr), -maxDelaySamples, maxDelaySamples);
         if (lowOnly)
         {
@@ -1122,11 +1243,11 @@ private:
         for (int k = 1; k <= top; ++k)
         {
             const double f = (double) k * sr / (double) nfft, w = 2.0 * pi * (double) k / (double) nfft;
-            const double released = 0.5 * (1.0 + std::erf ((f - kLowAlignHz) / (kLowAlignSigmaHz * std::sqrt (2.0))));
+            const double share = lowAlignShare (f);
             const double turnRe = std::cos (w), turnIm = std::sin (w);
             for (int i = 1; i <= kLowAlignSteps; ++i)
             {
-                const double ph = -w * lowStepSmp * (double) i * (1.0 - released);
+                const double ph = -w * lowStepSmp * (double) i * share;
                 double re = (std::cos (ph) - 1.0) * 2.0 / nfft, im = std::sin (ph) * 2.0 / nfft;
                 const double sRe = std::cos (-w * base), sIm = std::sin (-w * base), r0 = re * sRe - im * sIm;
                 im = re * sIm + im * sRe;

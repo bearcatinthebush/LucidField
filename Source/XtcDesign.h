@@ -13,6 +13,8 @@
 //   * |H_d| is capped at maxBoost (only bites in the deep bass).
 #pragma once
 
+#include "HeadAlign.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -281,7 +283,7 @@ struct MeasuredSubject
 // left speaker at the left ear, left at the right, right at the left, right at the right.
 struct FrontResponses { std::array<std::vector<float>, 4> h; };
 
-// Precomputed delay-normalized off-center pose inverse spectrum stored in the optional "XTPM" v1 trailer
+// Precomputed delay-normalized off-center pose inverse spectrum stored in the optional "XTPM" trailer
 // (built from 7-zone tracking ear measurements: Yaw-L, Yaw-R, Lean-Fwd, Shift-L, Shift-R).
 struct CachedPoseSpectrum
 {
@@ -289,6 +291,9 @@ struct CachedPoseSpectrum
     float    xCm    = 0.0f;   // acoustically measured lateral offset (+right, -left)
     float    zCm    = 0.0f;   // acoustically measured forward offset (+forward)
     float    yawDeg = 0.0f;   // acoustically measured head rotation (+right, -left)
+    // XTPM v2 (2026-12-24): all three are where the head really was, and the filter was fitted to what the engine makes of
+    // the loudspeakers there (HeadAlign.h). v1 kept one of the three, set the others to 0 and moved whole loudspeakers.
+    bool     truePose = false;
     double   binHz  = 0.0;
     std::vector<cd> hL, hR;
 };
@@ -632,11 +637,12 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t pver = 0, ptag = 0, nPoses = 0;
         if (rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-            && pver == 1 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+            && (pver == 1 || pver == 2) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
         {
             for (uint32_t m = 0; m < nPoses; ++m)
             {
                 CachedPoseSpectrum cp;
+                cp.truePose = pver == 2;
                 uint32_t pBins = 0;
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
@@ -939,6 +945,7 @@ struct Result
         float    xCm    = 0.0f;
         float    zCm    = 0.0f;
         float    yawDeg = 0.0f;
+        bool     truePose = false;   // see CachedPoseSpectrum
         std::vector<float> hd, hdR;
     };
 
@@ -2341,18 +2348,21 @@ inline Result design (const Params& p)
                     }
         });
     // the same for a head-tracking pose filter, from the 6 ms responses of its own zone in the ear file
-    auto matchPoseTone = [&] (uint32_t kind, double xCm, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
+    auto matchPoseTone = [&] (const CachedPoseSpectrum& pose, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
     {
+        const uint32_t kind = pose.kind;
         static constexpr int zone[5] = { 2, 3, 4, 6, 7 };        // MyEars-<n> of kinds 1..5
         const MeasuredSubject* s = nullptr;
         for (const auto& q : p.measured->subjects)
             if (kind >= 1u && kind <= 5u && q.position == zone[kind - 1u] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
         if (s == nullptr) return;
         double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
-        if (kind >= 4u)
+        if (pose.truePose)
+            lag = std::clamp (headDelaySeconds (pose.xCm, pose.zCm, 200.0, p.halfAngleDeg), -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+        else if (kind >= 4u)
         {
             const double a = p.halfAngleDeg * kPi / 180.0, sx = 200.0 * std::sin (a), sz = 200.0 * std::cos (a);
-            const double dL = std::hypot (sx + xCm, sz), dR = std::hypot (sx - xCm, sz);
+            const double dL = std::hypot (sx + pose.xCm, sz), dR = std::hypot (sx - pose.xCm, sz);
             lag  = (dL - dR) / 34300.0;
             gain = std::clamp (dR / dL, 0.75, 1.33);
         }
@@ -2365,7 +2375,7 @@ inline Result design (const Params& p)
             for (int k = 0; k < Hn; ++k)
             {
                 const double f = double (k) * binHz;
-                const cd r = std::polar (gain, -2.0 * kPi * f * lag);
+                const cd r = std::polar (gain, -2.0 * kPi * f * lag * (pose.truePose ? lowAlignShare (f) : 1.0));
                 const cd x = p.measured->ratio (s->xLogMag, s->xPhase, f) * r, y = p.measured->ratio (s->yLogMag, s->yPhase, f) / r;
                 on[(size_t) k]  = std::norm (XL[(size_t) k] - x * XR[(size_t) k]) + std::norm (y * XL[(size_t) k] - XR[(size_t) k]);
                 off[(size_t) k] = std::norm (1.0 - x) + std::norm (y - 1.0);
@@ -2427,9 +2437,10 @@ inline Result design (const Params& p)
                 pf.xCm    = cp.xCm;
                 pf.zCm    = cp.zCm;
                 pf.yawDeg = cp.yawDeg;
+                pf.truePose = cp.truePose;
                 pf.hd     = firFrom (pHL);
                 pf.hdR    = firFrom (pHR);
-                if (sideTone) matchPoseTone (cp.kind, cp.xCm, pHL, pHR, pf.hd, pf.hdR);
+                if (sideTone) matchPoseTone (cp, pHL, pHR, pf.hd, pf.hdR);
                 res.poseBank.push_back (std::move (pf));
             }
         }

@@ -198,6 +198,7 @@ private:
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
     float   heldXCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
+    float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;

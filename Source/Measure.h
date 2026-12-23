@@ -387,7 +387,7 @@ struct PositionResult
     bool   hasCamPose   = false;
     float  camXCm       = 0.0f;
     float  camZCm       = 0.0f;
-    float  camYawDeg    = 0.0f;
+    float  camYawDeg    = 0.0f;   // in the room, like estYawDeg (the camera itself reads 0 when somebody beside the seat looks at it)
     float  camStdXCm    = 0.0f;
     float  camStdYawDeg = 0.0f;
 };
@@ -450,6 +450,25 @@ inline void delayIR (std::vector<float>& h, double d)
     for (size_t i = 0; i < h.size(); ++i) X[i] = h[i];
     fft (X, false);
     for (size_t k = 0; k <= n / 2; ++k) X[k] *= std::polar (1.0, -2.0 * kPi * double (k) * d / double (n));
+    X[n / 2] = X[n / 2].real();
+    for (size_t k = 1; k < n / 2; ++k) X[n - k] = std::conj (X[k]);
+    fft (X, true);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = (float) X[i].real();
+}
+
+// h with its lows delayed the way the engine delays the near loudspeaker's (lowAlignShare)
+inline void delayLowIR (std::vector<float>& h, double seconds, double fs)
+{
+    if (h.empty() || std::abs (seconds) < 1.0e-9) return;
+    size_t n = 1; while (n < 2 * h.size()) n <<= 1;
+    std::vector<cd> X (n, 0.0);
+    for (size_t i = 0; i < h.size(); ++i) X[i] = h[i];
+    fft (X, false);
+    for (size_t k = 0; k <= n / 2; ++k)
+    {
+        const double f = double (k) * fs / double (n);
+        X[k] *= std::polar (1.0, -2.0 * kPi * f * seconds * lowAlignShare (f));
+    }
     X[n / 2] = X[n / 2].real();
     for (size_t k = 1; k < n / 2; ++k) X[n - k] = std::conj (X[k]);
     fft (X, true);
@@ -1062,7 +1081,8 @@ struct UnifiedOpticalCalibration
 //   4) Stamps calibrated webcam coordinates into Analysis::pos[k] so XTPM pose filters match tracker space 1:1
 inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                                                               const std::vector<OpticalZoneSample>& zones,
-                                                              bool mirrorXAtCapture, float scaleAtCapture)
+                                                              bool mirrorXAtCapture, float scaleAtCapture,
+                                                              float camDistAtCapture = 90.0f)
 {
     UnifiedOpticalCalibration cal;
     cal.mirrorX  = mirrorXAtCapture;
@@ -1158,7 +1178,8 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         a.pos[k].hasCamPose   = true;
         a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
         a.pos[k].camZCm       = std::clamp (zones[k].meanZCm - z0, -35.0f, 35.0f);
-        a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f);
+        a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
+                                + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, camDistAtCapture);
         a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;
         a.pos[k].camStdYawDeg = zones[k].stdYawDeg;
         if (a.pos[k].camStdXCm > 1.5f || a.pos[k].camStdYawDeg > 3.0f)
@@ -1220,8 +1241,9 @@ inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
             case 2:  return { PoseAxis::yawRight,  +12.0f,  +6.5f, +22.0f, 6.0f, 99.0f };
             case 3:  return { PoseAxis::leanFwd,    +8.0f,  +4.5f, +16.0f, 6.0f, 8.0f };
             case 4:  return { PoseAxis::front,       0.0f,  -3.0f,  +3.0f, 3.0f, 5.0f };
-            case 5:  return { PoseAxis::shiftLeft, -10.0f, -18.0f,  -5.5f, 99.0f, 8.5f };
-            case 6:  return { PoseAxis::shiftRight,+10.0f,  +5.5f, +18.0f, 99.0f, 8.5f };
+            // Asked for 10 cm the user moved 8 to 19 (13 on average); 8 leave the smallest gaps to the seat (see PoseBlend)
+            case 5:  return { PoseAxis::shiftLeft,  -8.0f, -13.0f,  -5.0f, 99.0f, 8.5f };
+            case 6:  return { PoseAxis::shiftRight, +8.0f,  +5.0f, +13.0f, 99.0f, 8.5f };
             default: break;
         }
     }
@@ -1431,13 +1453,17 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     uint32_t validCount = 0;
+    bool truePoses = true;
     for (const auto& cp : poses)
         if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 8)
+        {
             ++validCount;
+            truePoses = truePoses && cp.truePose;
+        }
     if (validCount == 0) return;
 
     o.write ("XTPM", 4);
-    u32 (1);
+    u32 (truePoses ? 2 : 1);
     u32 (kFineCacheTag);
     u32 (validCount);
     uint32_t written = 0;
@@ -1501,7 +1527,9 @@ inline void appendLongAndCache (std::ostream& o, uint32_t longTaps,
         appendPosesTrailer (o, *offPoses);
 }
 
-// Precomputes full 150 ms delay-normalized off-center pose spectra (XTPM) from a 7-zone tracking measurement
+// Precomputes full 150 ms delay-normalized off-center pose spectra (XTPM) from a 7-zone tracking measurement.
+// Every zone keeps the pose the head really had there (moving to the left also turns and leans a little), and its filter
+// is fitted to what the engine makes of the loudspeakers in that pose: the near one delayed below 1.1 kHz (HeadAlign.h).
 inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis& a, double angle)
 {
     std::vector<CachedPoseSpectrum> out;
@@ -1509,60 +1537,22 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
         return out;
 
     // Zone indices in tracking7: 1=YawLeft(k=1), 2=YawRight(k=2), 3=LeanFwd(k=3), 4=ShiftLeft(k=5), 5=ShiftRight(k=6)
-    struct ZoneMap { size_t posIdx; uint32_t kind; float nomX, nomZ, nomYaw; };
-    const ZoneMap zones[] = {
-        { 1, 1u,   0.0f, 0.0f, -12.0f },
-        { 2, 2u,   0.0f, 0.0f, +12.0f },
-        { 3, 3u,   0.0f, 8.0f,   0.0f },
-        { 5, 4u, -10.0f, 0.0f,   0.0f },
-        { 6, 5u, +10.0f, 0.0f,   0.0f }
-    };
-
-    const double spkX = 200.0 * std::sin (std::abs (angle) * kPi / 180.0);
-    const double spkZ = 200.0 * std::cos (std::abs (angle) * kPi / 180.0);
+    struct ZoneMap { size_t posIdx; uint32_t kind; };
+    const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u } };
 
     for (const auto& zm : zones)
     {
-        if (zm.posIdx >= a.pos.size()) continue;
         PositionResult pr = a.pos[zm.posIdx];
-        float xCm    = pr.hasCamPose ? pr.camXCm    : pr.estXCm;
-        float zCm    = pr.hasCamPose ? pr.camZCm    : pr.estZCm;
-        float yawDeg = pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg;
-        // Sanity clamp / fallback to nominal sign if listener moved only slightly
-        if (zm.kind == 1u && yawDeg > -2.0f) yawDeg = std::min (yawDeg, -4.0f);
-        if (zm.kind == 2u && yawDeg < +2.0f) yawDeg = std::max (yawDeg, +4.0f);
-        if (zm.kind == 3u && zCm    < +1.5f) zCm    = std::max (zCm,    +3.5f);
-        if (zm.kind == 4u && xCm    > -1.5f) xCm    = std::min (xCm,    -4.0f);
-        if (zm.kind == 5u && xCm    < +1.5f) xCm    = std::max (xCm,    +4.0f);
+        const float xCm    = std::clamp (pr.hasCamPose ? pr.camXCm    : pr.estXCm,    -60.0f, 60.0f);
+        const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -45.0f, 45.0f);
+        const float yawDeg = std::clamp (pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg, -45.0f, 45.0f);
 
-        // Orthogonalize basis pose coordinates and apply SpeakerWavefrontTracker differential delay & 1/r normalization
-        // ONLY to lateral-shift poses (kinds 4 & 5, which are driven by xCm alongside SpeakerWavefrontTracker).
-        // Pure yaw (kinds 1 & 2) and forward-lean (kind 3) poses run when xCm == 0 (wavefront delay == 0), so their
-        // natural inter-speaker arrival geometry must remain intact inside the 2x2 pose FIR!
-        if (zm.kind == 1u || zm.kind == 2u) { xCm = 0.0f; zCm = 0.0f; }
-        else if (zm.kind == 3u)             { xCm = 0.0f; yawDeg = 0.0f; }
-        else if (zm.kind == 4u || zm.kind == 5u)
-        {
-            zCm = 0.0f; yawDeg = 0.0f;
-            const double dL = std::hypot (spkX + (double) xCm, std::max (35.0, spkZ - (double) zCm));
-            const double dR = std::hypot (spkX - (double) xCm, std::max (35.0, spkZ - (double) zCm));
-            const double wfDiffSamples = ((dL - dR) / 34300.0) * a.fs;
-            if (std::abs (wfDiffSamples) > 1.0e-4)
-            {
-                delayIR (pr.lFromR,    wfDiffSamples);
-                delayIR (pr.rFromR,    wfDiffSamples);
-                delayIR (pr.longIR[2], wfDiffSamples);
-                delayIR (pr.longIR[3], wfDiffSamples);
-            }
-            const float gRatio = std::clamp ((float) (dR / std::max (20.0, dL)), 0.75f, 1.33f);
-            if (std::abs (gRatio - 1.0f) > 1.0e-4f)
-            {
-                for (float& v : pr.lFromR)    v *= gRatio;
-                for (float& v : pr.rFromR)    v *= gRatio;
-                for (float& v : pr.longIR[2]) v *= gRatio;
-                for (float& v : pr.longIR[3]) v *= gRatio;
-            }
-        }
+        const double lag = std::clamp (headDelaySeconds (xCm, zCm, 200.0, std::abs (angle)),
+                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+        const bool rightIsNear = lag > 0.0;
+        for (auto* h : { rightIsNear ? &pr.lFromR    : &pr.lFromL,    rightIsNear ? &pr.rFromR    : &pr.rFromL,
+                         rightIsNear ? &pr.longIR[2] : &pr.longIR[0], rightIsNear ? &pr.longIR[3] : &pr.longIR[1] })
+            delayLowIR (*h, std::abs (lag), a.fs);
 
         std::vector<FrontResponses> f6, lf;
         if (angle > 0.0)
@@ -1583,6 +1573,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             cp.xCm    = xCm;
             cp.zCm    = zCm;
             cp.yawDeg = yawDeg;
+            cp.truePose = true;
             cp.binHz  = fit.binHz;
             cp.hL     = std::move (fit.hL);
             cp.hR     = std::move (fit.hR);
@@ -1729,11 +1720,12 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         uint32_t pver = 0, ptag = 0, nPoses = 0;
                         if (rd (magic, 4) && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && pver == 1 && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+                            && (pver == 1 || pver == 2) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
                         {
                             for (uint32_t m = 0; m < nPoses; ++m)
                             {
                                 CachedPoseSpectrum cp;
+                                cp.truePose = pver == 2;
                                 uint32_t pBins = 0;
                                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)

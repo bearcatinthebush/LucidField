@@ -175,8 +175,8 @@ const ZoneInfo kTrack7Zones[7] = {
     { "③ 우회전 12°",  "제자리에서 고개만 오른쪽 스피커 절반쯤 회전" },
     { "④ 앞숙임 8cm",  "정면을 본 채 상체만 앞으로 살짝 숙임" },
     { "⑤ 정면 2",      "다시 처음 정면 중앙 자세로 정확히 복귀" },
-    { "⑥ 좌이동 10cm", "정면을 본 채 상체를 왼쪽으로 주먹 하나 이동" },
-    { "⑦ 우이동 10cm", "정면을 본 채 상체를 오른쪽으로 주먹 하나 이동" }
+    { "⑥ 좌이동 8cm",  "화면을 본 채 상체를 왼쪽으로 살짝 이동" },
+    { "⑦ 우이동 8cm",  "화면을 본 채 가운데에서 오른쪽으로 살짝 이동" }
 };
 
 const ZoneInfo kQuick2Zones[2] = {
@@ -771,7 +771,7 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
                 ? K ("자동 발사 대기 중: [측정음 재생] 또는 [USB로 바로 측정]을 누르면 각 구역 자세 잠금 후 자동 진행됩니다")
                 : (camEnabledNow
                     ? K ("웹캠 켜짐: [측정음 재생] 후 15초 내 자리에 앉으면 얼굴 잠금과 동시에 자세 유도 자동 발사가 켜집니다")
-                    : K ("웹캠 없이도 측정 가능 · 1단계 [웹캠 켜기]를 누르면 자세 유도 + 영점·배율 교정까지 한 번에 진행됩니다")));
+                    : K ("[웹캠 켜기]를 먼저 누르고 재면 움직일 때 더 잘 맞습니다 · 웹캠 없이도 잴 수 있습니다")));
         g.drawText (idleTxt, gaugeR.reduced (8.0f, 0.0f), juce::Justification::centredLeft, true);
     }
 
@@ -1838,7 +1838,8 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             os.rawYawDeg  = z.rawYawDeg;
             optZones.push_back (os);
         }
-        workerCal = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture);
+        workerCal = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
+                                                 liveSession.camDistAtCapture);
         if (workerCal.applied)
         {
             text << S (workerCal.summaryLog);

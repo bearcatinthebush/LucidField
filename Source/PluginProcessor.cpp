@@ -266,6 +266,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.xCm    = pf.xCm;
             item.zCm    = pf.zCm;
             item.yawDeg = pf.yawDeg;
+            item.truePose = pf.truePose;
             item.hd     = early (pf.hd);
             item.hdR    = early (pf.hdR.empty() ? pf.hd : pf.hdR);
             bank.push_back (std::move (item));
@@ -848,8 +849,8 @@ void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm,
 
 void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align) noexcept
 {
-    dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand);
-    bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand);
+    dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm);
+    bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm);
     wavefrontTracker.setHeadOffset (align, xCm, zCm);
     bassTracker.setHeadOffset (align, xCm, zCm);
 }
@@ -893,7 +894,10 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
     if (headTrackAudioShm.isOpen())
     {
         if (headTrackAudioShm.readControl (ctrl))
+        {
             htOn = (ctrl.enabled != 0);
+            cameraDistCm = juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm);
+        }
         havePose = headTrackAudioShm.readPose (pose);
     }
 
