@@ -119,6 +119,12 @@ public:
     // The webcam has been carried to another place: no turn explains what it sees, and the zero fits nothing until there is a new one
     bool carried() const noexcept { return valid && elsewhere >= 4; }
 
+    // The room has been seen where it was, not long ago, and nothing has spoken against it since: the zero fits, wherever the
+    // listener sits. In the dark the room cannot be seen; a webcam is hardly ever carried about then
+    bool stands (int64_t nowUs) const noexcept { return valid && sureUs != 0 && elsewhere == 0 && nowUs - sureUs < 1800000000; }
+    // A room is known, but not looked at yet since the start
+    bool asks() const noexcept { return valid && sureUs == 0 && elsewhere == 0 && missed < 3; }
+
     bool turned() const noexcept { return valid && ! still; }
     bool knows()  const noexcept { return valid; }
 

@@ -29,10 +29,30 @@ public:
 
     // Place of the head: where the centre of the zero picture lies if the head is only moved, not turned. A head turns about the
     // middle between its ears, not about its face.
-    float headX (const PictureFit& f) const noexcept { return f.cx + (kFaceDepth * std::sin (f.turnRad) * std::cos (f.nodRad) - middle) * f.w; }
+    float headX (const PictureFit& f) const noexcept { return f.cx + (kFaceDepth * (std::sin (f.turnRad + front) * std::cos (f.nodRad) - std::sin (front)) - middle) * f.w; }
+
+    // How far the face in the picture was turned from the webcam when it was taken (rad): it is laid onto a head turned like that.
+    // Taken for a face seen from the front, one that was turned by 12 deg made every nod of 15 deg a turn of 8 (drawn head)
+    void setFront (float turnRad)
+    {
+        turnRad = std::clamp (turnRad, -0.6f, 0.6f);
+        if (zero.empty() || std::abs (turnRad - front) < 0.02f) return;
+        front = turnRad;
+        makePoints (highOfZero > 0.0f ? highOfZero : 1.2f);
+    }
+
+    float frontOfPicture() const noexcept { return front; }
 
     // Where the middle of the face lies in the zero picture (face widths from its centre, + = to the right)
     float middleInZero() const noexcept { return middle; }
+
+    // The zero picture shows no face: what looked like its middle says nothing
+    void forgetMiddle()
+    {
+        if (middle == 0.0f || zero.empty()) return;
+        middle = 0.0f;
+        makePoints (highOfZero > 0.0f ? highOfZero : 1.2f);
+    }
 
     // high: height to width of the face the zero picture was taken from, 0: not known. true: it is another picture than before
     bool setZeroPicture (const float* picture, float high)
@@ -41,17 +61,19 @@ public:
             return false;
         zero.assign (picture, picture + kW * kH);
         highOfZero = high;
+        front      = 0.0f;
         middle     = findMiddle (zero);
         makePoints (high > 0.0f ? high : 1.2f);
         return true;
     }
 
     // Any other picture of a face, cut out around its middle by cut()
-    void setPicture (const std::vector<float>& picture, float high)
+    void setPicture (const std::vector<float>& picture, float high, float turnRad = 0.0f)
     {
         zero       = picture;
         highOfZero = high;
         middle     = 0.0f;
+        front      = std::clamp (turnRad, -0.6f, 0.6f);
         makePoints (high);
     }
 
@@ -94,7 +116,7 @@ public:
         {
             if (! cut (img, width, height, at, face))
                 return at;
-            setPicture (face, at.shape * shapeOfPoint);
+            setPicture (face, at.shape * shapeOfPoint, pass == 0 ? 0.0f : -0.5f * laid.turnRad);
             setCameraPicture (mirrored, width, height, shapeOfPoint, nearnessOfFace);
             PictureFit best;
             if (pass == 0)
@@ -159,7 +181,7 @@ public:
             f.w       = std::clamp (f.w + size, 14.0f, 200.0f);
             f.rollRad = std::clamp (f.rollRad + tilt, -0.45f, 0.45f);
             f.shape   = std::clamp (f.shape + high, 0.60f, 1.60f);
-            f.turnRad = std::clamp (f.turnRad + turn, -0.95f, 0.95f);
+            f.turnRad = std::clamp (f.turnRad + turn, -0.95f - front, 0.95f - front);
             f.nodRad  = std::clamp (f.nodRad + nod, -0.60f, 0.60f);
             f.like    = read<3> (f);
             if (f.like >= best.like - 0.002f)
@@ -179,7 +201,7 @@ public:
             for (int a = -reach; a <= reach; ++a)
                 for (int b = -reach; b <= reach; ++b)
                 {
-                    PictureFit f { x + w * (0.07f * (float) b - 0.2f * std::sin (turn)), y + 0.07f * w * (float) a, w * size, 0.0f, high, -1.0f, turn };
+                    PictureFit f { x + w * (0.07f * (float) b - 0.2f * std::sin (turn + front)), y + 0.07f * w * (float) a, w * size, 0.0f, high, -1.0f, turn };
                     f.like = read<1> (f);
                     if (f.like > best.like) best = f;
                 }
@@ -205,14 +227,15 @@ private:
     static constexpr int kEdge = 2;                // columns left out on each side: there is hair as often as skin
     static constexpr int kRow  = kW - 2 * kEdge, kN = kRow * kH;
     static constexpr int kBlur = 5;                // points
+    static constexpr int kAcross = 93;             // places across the head, a hundredth of its width apart
     enum { X, Y, SIZE, TILT, SHAPE, TURN, NOD, GAIN, U };
 
-    struct Point { float u, v, z, nx, ny, nz, shade; };   // place, depth against kFaceDepth, direction of the skin, the zero picture
+    struct Point { float u, v, z, was, nx, ny, nz, shade; };   // place, depth against kFaceDepth and towards the camera in the picture, direction of the skin, the picture
     std::vector<Point>  points;
     std::vector<__m128> read3, soft, half;         // per point {1, zero picture, camera, -} {x, y, size, tilt} {shape, turn, nod, -gain}
     std::vector<float>  seen, off, sorted;
     std::vector<float>  zero;
-    float  highOfZero = 0.0f, middle = 0.0f;
+    float  highOfZero = 0.0f, middle = 0.0f, front = 0.0f;
     double sumTT = 0.0, sumVT = 0.0, sumSeen = 0.0;
 
     const uint8_t* img = nullptr;
@@ -289,19 +312,42 @@ private:
     void makePoints (float high)
     {
         points.clear();
+        const float cf = std::cos (front), sf = std::sin (front);
+        float skin[kAcross];
         for (int j = 0; j < kH; ++j)
+        {
+            // The low boxes have the same lower edge as the high ones. In the high ones the eyes are 2.5 cm above the middle and
+            // the lips 4.7 cm below it (zero picture of the listener, 2026-12-24)
+            const float v = -0.30f + 0.58f * ((float) j / (float) (kH - 1)), y = v * high + 0.5f * (kBoxShape - high) + 0.065f, e = 0.02f;
+            const auto  place = [] (int n) { return 0.01f * (float) (n - kAcross / 2); };
+            if (front != 0.0f)
+                for (int n = 0; n < kAcross; ++n) skin[n] = depth (place (n), y) - kFaceDepth;
             for (int i = kEdge; i < kW - kEdge; ++i)
             {
-                const float u = -0.42f + 0.84f * ((float) i / (float) (kW - 1)) - middle, v = -0.30f + 0.58f * ((float) j / (float) (kH - 1));
-                // The low boxes have the same lower edge as the high ones. In the high ones the eyes are 2.5 cm above the middle and
-                // the lips 4.7 cm below it (zero picture of the listener, 2026-12-24)
-                const float y = v * high + 0.5f * (kBoxShape - high) + 0.065f, e = 0.02f;
+                const float seenAt = -0.42f + 0.84f * ((float) i / (float) (kW - 1)) - middle;
+                float u = seenAt;
+                bool  hit = true;
+                if (front != 0.0f)
+                {
+                    // Of the places on the turned head that lie behind this point of the picture the nearest is the one that is seen
+                    float nearest = -1.0e9f;
+                    hit = false;
+                    for (int n = 0; n + 1 < kAcross; ++n)
+                    {
+                        const float a = place (n) * cf - skin[n] * sf - seenAt, b = place (n + 1) * cf - skin[n + 1] * sf - seenAt;
+                        if ((a > 0.0f) == (b > 0.0f)) continue;
+                        const float s = a / (a - b), x = place (n) + 0.01f * s, closer = x * sf + (skin[n] + s * (skin[n + 1] - skin[n])) * cf;
+                        if (closer > nearest) { nearest = closer; u = x; hit = true; }
+                    }
+                }
+                const float z  = depth (u, y) - kFaceDepth;
                 const float dx = (depth (u + e, y) - depth (u - e, y)) / (2.0f * e), dy = (depth (u, y + e) - depth (u, y - e)) / (2.0f * e);
                 const float l  = 1.0f / std::sqrt (1.0f + dx * dx + dy * dy);
-                points.push_back ({ u, v, depth (u, y) - kFaceDepth, -dx * l, -dy * l, l, zero[(size_t) (j * kW + i)] });
-                if (std::abs (u) > 0.40f)
+                points.push_back ({ u, v, z, u * sf + z * cf, -dx * l, -dy * l, l, zero[(size_t) (j * kW + i)] });
+                if (std::abs (u) > 0.40f || ! hit)
                     points.back().nx = points.back().ny = points.back().nz = 0.0f;     // hair, an ear or the wall: never counts
             }
+        }
         read3.resize (3 * kN); soft.resize (3 * kN); half.resize (3 * kN);
         seen.resize (kN); off.resize (kN); sorted.resize (kN);
     }
@@ -311,7 +357,7 @@ private:
     // away from everything. Returns the likeness.
     template <int R> float read (const PictureFit& f) noexcept
     {
-        const float c = std::cos (f.rollRad), s = std::sin (f.rollRad), ct = std::cos (f.turnRad), st = std::sin (f.turnRad),
+        const float c = std::cos (f.rollRad), s = std::sin (f.rollRad), ct = std::cos (f.turnRad + front), st = std::sin (f.turnRad + front),
                     cn = std::cos (f.nodRad), sn = std::sin (f.nodRad), perShape = 1.0f / pointShape;
         const float right = (float) (imgW - 3) - 1.0e-3f, bottom = (float) (imgH - 3) - 1.0e-3f;
         double n = 0.0;
@@ -321,7 +367,7 @@ private:
             const float  y0 = q.v * f.shape;
             const float  y1 = y0 * cn + q.z * sn * perShape, z1 = -y0 * pointShape * sn + q.z * cn;
             const float  x2 = q.u * ct - z1 * st, z2 = q.u * st + z1 * ct;
-            const float  p  = f.w * (1.0f + nearness * (z2 - q.z));            // what comes closer to the camera grows
+            const float  p  = f.w * (1.0f + nearness * (z2 - q.was));          // what comes closer to the camera grows
             const float  x  = p * (x2 * c - y1 * s), y = p * (x2 * s + y1 * c);
             const float  facing = q.nx * st + (q.nz * cn - q.ny * sn) * ct;    // 0 and less: turned away from the camera
             const float  wt = std::clamp ((facing - 0.08f) * 4.0f, 0.0f, 1.0f);

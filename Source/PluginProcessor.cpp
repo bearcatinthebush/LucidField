@@ -513,7 +513,7 @@ void ClearXtcProcessor::triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat)
     xtc::ht::PoseBlock pose {};
     const bool seen = headTrackCtrlShm.readPose (pose) && pose.status == xtc::ht::kStatusTracking;
     if (thisIsTheMeasuredSeat || ! seat.valid || webcamElsewhere() || seat.earsId != earsFileId()
-        || xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW, seen ? pose.rawCy : pcfg.zeroCy))
+        || (! webcamStands() && xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW, seen ? pose.rawCy : pcfg.zeroCy)))
     {
         seatPendingToken   = ctrl.recenterToken;
         seatPendingSinceMs = ctrl.updatedMs;
@@ -573,6 +573,14 @@ bool ClearXtcProcessor::webcamElsewhere() const
         && xtc::ht::nowEpochMs() - pose.heartbeatMs < 2000;
 }
 
+// The tracker sees by the room in the picture that the webcam stands where it stood: a zero far from the seat is only another place
+bool ClearXtcProcessor::webcamStands() const
+{
+    xtc::ht::ControlBlock ctrl {};
+    xtc::ht::PoseBlock pose {};
+    return getHeadTrackState (ctrl, pose) && pose.zeroCalibrated == xtc::ht::kZeroInRoom && xtc::ht::nowEpochMs() - pose.heartbeatMs < 2000;
+}
+
 ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
 {
     const juce::ScopedLock sl (htCtrlLock);
@@ -599,7 +607,7 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
     seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
     seatState.followed = cfg.zeroFollowed;
     if (seat.valid && cfg.hasZero && seatPendingToken == 0 && ! webcamElsewhere() && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
-        && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy))
+        && (webcamStands() || ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy)))
     {
         seatState.known = true;
         xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
@@ -616,7 +624,7 @@ bool ClearXtcProcessor::restoreSeatZero()
     const auto folder = getSignalFolder().getFullPathName().toStdString();
     const auto seat = xtc::ht::loadSeatZero (folder);
     const auto cfg = xtc::ht::loadPersistedConfig (folder);
-    if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy))
+    if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId() || (! webcamStands() && xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy)))
         return false;
     // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
     std::vector<float> tpl (48 * 36);

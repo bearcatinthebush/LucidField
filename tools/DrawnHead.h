@@ -13,6 +13,7 @@ struct DrawnHead
 {
     float x = 0.0f, y = 0.0f, away = 60.0f;       // cm from the webcam: + = to the listener's right (left in the picture), + = down
     float yaw = 0.0f, nod = 0.0f, roll = 0.0f;    // deg: + = turned to the listener's right, looking down, tilted clockwise in the picture
+    float deep = 1.0f;                            // not all faces are equally deep from the ears to the nose
 
     static constexpr float kView = 1.498f;        // width of the picture over the distance, as the tracker takes it
 
@@ -44,8 +45,9 @@ struct DrawnHead
             {
                 const Vec d = turn.toHead ({ ((float) px + 0.5f - 0.5f * (float) width) / f, ((float) py + 0.5f - 0.5f * (float) height) / f, -1.0f });
                 float nearest = 1.0e9f, shade = -1.0f;
-                for (const Part& part : parts)
+                for (Part part : parts)
                 {
+                    part.at.z *= deep; part.size.z *= deep;
                     const Vec   q { (eye.x - part.at.x) / part.size.x, (eye.y - part.at.y) / part.size.y, (eye.z - part.at.z) / part.size.z };
                     const Vec   e { d.x / part.size.x, d.y / part.size.y, d.z / part.size.z };
                     const float a = dot (e, e), b = dot (q, e), inside = b * b - a * (dot (q, q) - 1.0f);
@@ -53,7 +55,7 @@ struct DrawnHead
                     const float t = (-b - std::sqrt (inside)) / a;
                     if (t <= 0.0f || t >= nearest) continue;
                     const Vec p { eye.x + t * d.x, eye.y + t * d.y, eye.z + t * d.z };
-                    if (part.kind == Hair && p.y > -5.4f + 0.35f * std::sin (2.0f * p.x) && (p.z > 3.2f || p.y > 2.0f) && p.z > -1.5f) continue;
+                    if (part.kind == Hair && p.y > -5.4f + 0.35f * std::sin (2.0f * p.x) && (p.z > 3.2f * deep || p.y > 2.0f) && p.z > -1.5f) continue;
                     nearest = t;
                     Vec n { (q.x + t * e.x) / part.size.x, (q.y + t * e.y) / part.size.y, (q.z + t * e.z) / part.size.z };
                     const float l = 1.0f / std::sqrt (dot (n, n));

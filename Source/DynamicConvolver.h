@@ -1111,7 +1111,7 @@ public:
         const double spkX = speakerDistCm * std::sin (halfAngleDeg * deg2rad);
         const double spkZ = speakerDistCm * std::cos (halfAngleDeg * deg2rad);
         const double x = std::clamp ((double) xCm, -65.0, 65.0);
-        const double z = std::clamp ((double) zCm, -45.0, 45.0);
+        const double z = std::clamp ((double) zCm, -45.0, 75.0);       // the desk may stand 60 cm in front of the seat
 
         const double dL = std::hypot (spkX + x, std::max (35.0, spkZ - z));
         const double dR = std::hypot (spkX - x, std::max (35.0, spkZ - z));

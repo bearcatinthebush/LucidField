@@ -509,7 +509,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 {
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
-    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, withPicture { false }, unplugged { false };
+    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, inRoom { false }, withPicture { false }, unplugged { false };
     std::thread tracker ([&]
     {
         auto picture = std::make_unique<xtc::ht::PreviewBlock>();
@@ -548,7 +548,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             if (unplugged) { p.status = xtc::ht::kStatusWaitingCamera; p.frameMs = 0; }
             p.appliedRecenterTok = recenter;
             p.cameraDistCm = xtc::ht::distanceByFaceCm (xtc::ht::loadPersistedConfig (folder).zeroFaceW);
-            p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
+            p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : inRoom ? xtc::ht::kZeroInRoom : xtc::ht::kZeroFits;
             p.xCm = 6.0f;
             shm.writePose (p);
             if (withPicture && ! unplugged)       // a third of the scene around the face, as for a face two metres away
@@ -593,7 +593,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     headTo (5.4f, 6.2f); proc.triggerHeadTrackRecenter();
     const auto faraway = settle();    line ("zero pressed 5.4 / 6.2 cm away", faraway);
     // The panel says so and offers the way back on the button people press by habit
-    bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false, turnedOk = false;
+    bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false, turnedOk = false, deskOk = false;
     xtc::ht::PersistedConfig restored;
     {
         headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (awayCm - 6.2f));     // sits up by 3 cm: shown, nothing else
@@ -786,6 +786,28 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
                 std::printf ("  webcam turned: the panel tells=%d, the seat stays known=%d off=%d\n", ce->getSidePanel().webcamTurned(), after.known, after.off);
             }
 
+            // At the desk, 57 cm in front of the seat, and the room shows that the webcam stands where it stood: a zero taken there is
+            // one beside the seat. Were the webcam taken for moved, the desk would become the measured seat
+            {
+                const auto seatThen = xtc::ht::loadSeatZero (folder);
+                const float d = xtc::ht::distanceByFaceCm (seatThen.faceW), wasW = headW, wasCx = headCx;
+                inRoom = true;
+                headW  = seatThen.faceW * d / (d - 57.0f);
+                headCx = 0.5f + (seatThen.cx - 0.5f) * d / (d - 57.0f);
+                juce::Thread::sleep (60);
+                proc.triggerHeadTrackRecenter();
+                const auto atDesk   = settle();
+                const auto seatNow  = xtc::ht::loadSeatZero (folder);
+                const bool goesBack = proc.restoreSeatZero();
+                const auto after    = settle();
+                deskOk = atDesk.known && atDesk.off && std::abs (atDesk.zCm - 57.0f) < 0.5f && std::abs (atDesk.xCm) < 0.5f && seatNow.faceW == seatThen.faceW && seatNow.cx == seatThen.cx
+                      && goesBack && after.known && ! after.off;
+                std::printf ("  zero at the desk: seat known=%d off=%d %+.1f / %+.1f cm, goes back=%d (%+.1f / %+.1f cm)\n", atDesk.known, atDesk.off, atDesk.xCm, atDesk.zCm, goesBack, after.xCm, after.zCm);
+                inRoom = false;
+                headW = wasW; headCx = wasCx;
+                juce::Thread::sleep (60);
+            }
+
             // Switched off: the switch stays where it was put although the engine still reports the tracking for a moment
             withPicture = false;
             engineFollows();
@@ -837,6 +859,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (unpluggedOk, "camera picture: goes away when the webcam is unplugged");
     check (switchOk, "head-tracking switch: does not jump back while the engine still reports the tracking");
     check (tiltOk, "seat zero: after the webcam was tilted the next zero is the seat, and the panel says that it was taken");
+    check (deskOk, "seat zero: a zero taken at the desk half a metre in front does not replace the seat while the webcam stands");
     check (turnedOk, "seat zero: when the tracker has moved it after a turned webcam, the panel says so and the seat stays known");
     {
         const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };

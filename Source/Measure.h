@@ -939,7 +939,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
                 a.pos[k].estXCm    = (float) std::clamp (xCm, -45.0, 45.0);
-                a.pos[k].estZCm    = (float) std::clamp (zCm, -60.0, 60.0);
+                a.pos[k].estZCm    = (float) std::clamp (zCm, -60.0, 90.0);
                 a.pos[k].estYawDeg = (float) std::clamp (yawDeg, -35.0, 35.0);
                 (void) spanSec;
             }
@@ -1205,7 +1205,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         if (! zones[k].camValid) continue;
         a.pos[k].hasCamPose   = true;
         a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
-        a.pos[k].camZCm       = std::clamp ((zones[k].meanZCm - z0) * scaleMul, -60.0f, 60.0f);
+        a.pos[k].camZCm       = std::clamp ((zones[k].meanZCm - z0) * scaleMul, -60.0f, 90.0f);
         a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
                                 + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, camDistAtCapture);
         a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;
@@ -1273,7 +1273,8 @@ inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
             case 5:  return { PoseAxis::shiftLeft,  -8.0f, -13.0f,  -5.0f, 99.0f, 8.5f };
             case 6:  return { PoseAxis::shiftRight, +8.0f,  +5.0f, +13.0f, 99.0f, 8.5f };
             // Sequence::kDeskPose. Wide: it is wherever the listener really sits there, and the webcam reads that depth 5 to 12 cm off
-            case 7:  return { PoseAxis::leanFwd,   +25.0f, +13.0f, +42.0f, 12.0f, 12.0f };
+            // The listener at whose desk this was tried worked 57 cm in front of the seat (2026-12-25)
+            case 7:  return { PoseAxis::leanFwd,   +25.0f, +13.0f, +75.0f, 12.0f, 12.0f };
             default: break;
         }
     }
@@ -1596,7 +1597,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
         if (zm.posIdx >= a.pos.size()) continue;   // seven poses: recorded before 2026-12-24
         PositionResult pr = a.pos[zm.posIdx];
         const float xCm    = std::clamp (pr.hasCamPose ? pr.camXCm    : pr.estXCm,    -60.0f, 60.0f);
-        const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 60.0f);
+        const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 90.0f);
         const float yawDeg = std::clamp (pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg, -45.0f, 45.0f);
 
         const double lag = std::clamp (headDelaySeconds (xCm, zCm, 200.0, std::abs (angle)),

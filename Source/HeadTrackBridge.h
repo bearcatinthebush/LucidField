@@ -78,6 +78,8 @@ enum ZeroState : uint32_t
 {
     kZeroNone       = 0,
     kZeroFits       = 1,
+    kZeroInRoom     = 3,   // it fits, and the room in the picture shows that the webcam stands where it stood: the listener may sit
+                           // anywhere, at the desk half a metre in front of the seat too
     kZeroOutOfReach = 2    // the face is far nearer or farther than at the zero: the webcam has been moved. The pose is then
                            // counted from where the face was found and must not steer the sound
 };
@@ -108,7 +110,7 @@ struct PoseBlock
     float    rawYawDeg           = 0.0f;
     // Normalized face bounding box in raw image coordinates [0..1] (x, y, w, h)
     float    faceBox[4]          = { 0.0f, 0.0f, 0.0f, 0.0f };
-    uint32_t zeroCalibrated      = 0;        // kZeroNone, kZeroFits or kZeroOutOfReach
+    uint32_t zeroCalibrated      = 0;        // kZeroNone, kZeroFits, kZeroInRoom or kZeroOutOfReach
     uint32_t appliedRecenterTok  = 0;
     char     activeCamera[128]   = {};
     uint32_t cameraCount         = 0;
@@ -183,6 +185,8 @@ inline float webcamDistanceCm (const PoseBlock& pose, const ControlBlock& ctrl) 
     return asDistanceCm (pose.cameraDistCm >= kNearestCm && pose.cameraDistCm <= kFarthestCm ? pose.cameraDistCm : ctrl.cameraDistCm);
 }
 
+constexpr float kFarthestPoseCm = 90.0f;      // forwards or backwards. A desk may stand 60 cm in front of the seat
+
 // Converts raw normalized face state -> calibrated metric listener pose (xCm, zCm, yawDeg)
 inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDeg,
                                const PersistedConfig& zeroCfg, bool mirrorX,
@@ -197,7 +201,7 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
     // The scale tells how much larger this listener's face is than most: everything is farther away by as much
     const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
-    outZCm = std::clamp ((z0 - zCur) * scale, -60.0f, 60.0f);   // + = leaned forward toward speakers
+    outZCm = std::clamp ((z0 - zCur) * scale, -kFarthestPoseCm, kFarthestPoseCm);   // + = leaned forward toward speakers
 
     // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
     const float sign  = mirrorX ? 1.0f : -1.0f;
@@ -361,6 +365,9 @@ struct RefFaceSize
     float edges   = 0.0f;   // from one outer edge of the head to the other, 0: not seen
     float picture = 1.0f;   // the zero picture laid onto the face
     float box     = 1.0f;   // the detector's box
+    float front   = kFrontNotRead;   // how far the listener was turned from the webcam at the zero (rad)
+    static constexpr float kFrontNotRead = 9.0f;
+    bool  frontRead() const noexcept { return std::abs (front) < 1.0f; }
 };
 
 // The width of a face is counted by the detector's box, which also tells the distance. In versions before 2026-12-25 each zero
@@ -393,7 +400,7 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
         o.write ((const char*) &magic, 4);
         o.write ((const char*) &n, 4);
         o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
-        for (const float v : { size.shape, size.edges, size.picture, size.box })
+        for (const float v : { size.shape, size.edges, size.picture, size.box, size.front })
             o.write ((const char*) &v, 4);
     }
    #ifdef _WIN32
@@ -426,6 +433,8 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
         for (float* v : { &size.picture, &size.box })
             if (! in.read ((char*) v, 4) || ! (*v > 0.7f && *v < 1.4f))
                 *v = 1.0f;
+        if (! in.read ((char*) &size.front, 4) || ! size.frontRead())
+            size.front = RefFaceSize::kFrontNotRead;                    // not in the files of versions before 2026-12-25 03:00
     }
     if (outSize != nullptr)
         *outSize = size;

@@ -682,9 +682,11 @@ struct MirrorVotes
     void forget() noexcept { *this = {}; }
     bool empty() const noexcept { return count == 0; }
 
-    void add (float turnRad, float like) noexcept
+    // seenAt: how far the head was turned in that look, from the camera and from the picture. Seen from the front both are exact,
+    // a turn is read too large or too small by up to a third, as noses stand out by different amounts
+    void add (float turnRad, float like, float seenAt = 0.0f) noexcept
     {
-        const float at = turnRad * (float) (180.0 / kPi) + 45.0f, weight = 4.0f * (like - 0.5f) * std::max (0.0f, like - 0.5f);
+        const float at = turnRad * (float) (180.0 / kPi) + 45.0f, weight = 4.0f * (like - 0.5f) * std::max (0.0f, like - 0.5f) / (1.0f + seenAt * seenAt / 0.015f);
         if (weight <= 0.0f)
             return;
         ++count;
@@ -703,8 +705,11 @@ struct MirrorVotes
         known = mass[best] > 0.25f && mass[best] > 1.5f * others;
     }
 
+    void know (float turnRad) noexcept { forget(); for (int i = 0; i < 4; ++i) add (turnRad, 1.0f); }     // read earlier; ten looks that say otherwise count more
+
     bool  sure() const noexcept { return known; }
     float turn() const noexcept { return mean; }      // rad
+    int   looks() const noexcept { return count; }
 
 private:
     static constexpr int kBins = 91;                  // a degree each, -45 ... 45
@@ -784,8 +789,11 @@ struct OpticalPoseVision
     float       widthThen = 0.0f;         // the width at that look
     HeadFit     mirror;                   // working space
     MirrorVotes zeroFront;                // how far the head is turned from the camera at the zero
+    bool        zeroShowsFace = false;    // the zero picture is like its mirror image, or it has been found on the face
+    bool        eager = false;            // a zero is being taken: every look of the detector goes into the mirror as well
     int         sinceMirror = 0;          // looks of the detector since the last one in the mirror
     int         noMirror    = 0;          // and how many of those told nothing
+    int         otherwise   = 0;          // ... or, one after the other, another turn than the picture on the face
     float glideTurn = 0.0f, glideX = 0.0f, glideSize = 0.0f;   // what is left of the step from one picture to the other
     float zeroSize  = 1.0f;               // what the detector's box makes of the width where the zero picture does not fit well
     std::vector<uint8_t> mirrored;
@@ -911,7 +919,10 @@ struct OpticalPoseVision
         // The same part of the face every time, that of a high box around its middle: not the middle of the head's outline, which
         // hair, an ear or something behind it move to one side, and not that of a low box, which leaves the eyes out
         const bool  on = hasRefTpl && fitLocked, seen = missedDetects == 0 && seenW > 0.0f;
-        const float x  = seen ? seenX : on ? fit.cx : cxPx, high = HeadFit::kBoxShape / pointShape * bwPx;
+        const PictureFit face = seen ? inMirror (img) : PictureFit();
+        const bool  clear = isClear (face), told = ! clear && onFace() && laid().like > 0.93f && (onOwn ? own.front : zeroFront).sure();
+        const float front = clear ? face.turnRad : told ? (onOwn ? own.front : zeroFront).turn() + laid().turnRad : xtc::ht::RefFaceSize::kFrontNotRead;
+        const float x  = clear ? face.cx : told ? laid().cx : seen ? seenX : on ? fit.cx : cxPx, high = HeadFit::kBoxShape / pointShape * bwPx;
         const float y  = (seen ? seenEnd : on ? fit.cy + 0.5f * fit.shape * fit.w : cyPx + 0.5f * bhPx) - 0.5f * high;
         float tmp[kTplW * kTplH];
         if (extractFaceTemplate (img, x, y, bwPx, high, tmp))
@@ -929,7 +940,17 @@ struct OpticalPoseVision
             zeroSize  = 1.0f;
             refSize       = {};
             refSize.shape = fit.shape * pointShape;   // the rulers follow with the mean of the zero (ZeroTaker)
+            refSize.front = front;
             head.setZeroPicture (refTpl, refSize.shape);
+            zeroFront.forget();
+            zeroShowsFace = clear;
+            head.forgetMiddle();                      // cut around the middle, or nothing is known of it
+            if (refSize.frontRead())
+            {
+                if (clear) zeroFront.add (front, face.like, front);
+                else       zeroFront.know (front);
+                head.setFront (front);
+            }
             fit.cx  += head.middleInZero() * fit.w;
             featCxPx = fit.cx;
         }
@@ -967,8 +988,16 @@ struct OpticalPoseVision
         {
             forgetViews();                     // they were measured against the zero before
             zeroFront.forget();
+            if (refSize.frontRead())
+            {
+                zeroFront.know (refSize.front);
+                head.forgetMiddle();           // it was cut around the middle
+                head.setFront (refSize.front);
+            }
             zeroInMirror();
         }
+        if (zeroFront.sure() && std::abs (zeroFront.turn()) < 0.32f && std::abs (zeroFront.turn() - head.frontOfPicture()) > 0.05f)
+            head.setFront (zeroFront.turn());      // from further aside its middle is not known well enough for that
         const bool wasOwn = onOwn, was = onFace() && sinceFound > 20;      // just found it may still be in the wrong place
         fitZeroPicture (img, look);
         followOwnView (img, look);
@@ -995,7 +1024,12 @@ struct OpticalPoseVision
             const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fit.w / refSize.picture), 0.88f, 1.12f);
             zeroSize += 0.05f * (to - zeroSize);
         }
-        if (look && ++sinceMirror >= 5 && (! onFace() || laid().like < 0.70f || needsPicture() || (onOwn && ! own.sure)
+        if (look && fitLocked && fit.like > 0.85f && std::abs (fit.turnRad) > 0.12f)
+            zeroShowsFace = true;              // it turns with the face
+        // Both pictures lie on the face, and of one it is known how far it was turned from the webcam: so it is of the other
+        if (look && fitLocked && own.locked && std::min (fit.like, own.fit.like) > 0.80f && own.front.sure() && ! zeroFront.sure())
+            zeroFront.add (own.front.turn() + own.fit.turnRad - fit.turnRad, 0.5f * (fit.like + own.fit.like), std::hypot (own.front.turn(), fit.turnRad - own.fit.turnRad));
+        if (look && ++sinceMirror >= (eager ? 1 : 5) && (eager || ! onFace() || laid().like < 0.70f || needsPicture() || (onOwn && ! own.sure)
                                            || sinceMirror >= (zeroFront.sure() ? 40 : 15)))
         {
             sinceMirror = 0;
@@ -1026,7 +1060,7 @@ struct OpticalPoseVision
         with.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
         const PictureFit f = with.aroundBox (x + 0.2f * std::sin (turn) * seenW, y, seenW, high, turn, on ? 1 : 2);
         ++again;
-        if (f.like < (on ? std::max (0.65f, laid().like + 0.05f) : mine ? 0.72f : 0.72f + 0.5f * std::max (0.0f, std::abs (f.nodRad) - 0.12f)) || std::hypot (f.cx - x, f.cy - y) > 0.45f * seenW || f.w < 0.70f * seenW || f.w > 1.45f * seenW)
+        if (f.like < (on ? std::max (0.65f, laid().like + 0.05f) : mine ? 0.72f : 0.72f + 0.5f * std::max (0.0f, std::abs (f.nodRad) - 0.12f)) + (mine || zeroShowsFace ? 0.0f : 0.10f) || std::hypot (f.cx - x, f.cy - y) > 0.45f * seenW || f.w < 0.70f * seenW || f.w > 1.45f * seenW)
             return false;
         (mine ? own.fit : fit) = f;
         (mine ? own.locked : fitLocked) = true;
@@ -1049,13 +1083,19 @@ struct OpticalPoseVision
     // another amount: likeness alone does not tell that the turn is then read too large and the distance too short
     float zeroFits() const noexcept { return fit.like - 0.5f * std::max (0.0f, std::abs (fit.nodRad) - 0.12f); }
 
+    // How far the listener was turned from the webcam at the zero. Where neither the zero picture nor anything since then has
+    // told it, he is taken to have looked at the webcam, as nearly everybody does. Not if that picture shows a face well and the
+    // mirror does not: then the webcam stands aside
+    bool  knowsFront() const noexcept { return zeroFront.sure() || ! zeroShowsFace; }
+    float zeroTurn() const noexcept   { return zeroFront.sure() ? zeroFront.turn() : 0.0f; }
+
     // Turn of the head from the zero (rad) and its middle, as the picture on it says
     float laidTurn() const noexcept { return onOwn ? own.fit.turnRad + own.turn : fit.turnRad; }
     float laidX() const noexcept
     {
         if (! onOwn)
             return head.headX (fit);
-        const float zero = zeroFront.sure() ? zeroFront.turn() : 0.0f, now = zero + laidTurn();
+        const float zero = zeroTurn(), now = zero + laidTurn();
         return own.fit.cx + own.size * own.fit.w * (HeadFit::kFaceDepth * (std::sin (now) * std::cos (own.fit.nodRad) - std::sin (zero)) - head.middleInZero());
     }
     float laidWidth() const noexcept { return onOwn ? own.fit.w * own.size : fit.w / refSize.picture * zeroSize; }
@@ -1088,10 +1128,11 @@ struct OpticalPoseVision
             {
                 // The detector's box is rough and changes with the pose, but it does not drift: its mean over many looks counts
                 own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
-                if (own.front.sure() && zeroFront.sure())
+                if (own.front.sure() && knowsFront())
                 {
-                    const float to = own.front.turn() - zeroFront.turn();
-                    own.turn += std::clamp (to - own.turn, -0.006f, 0.006f);      // 5 deg a second
+                    // 5 deg a second, and faster from far off
+                    const float to = own.front.turn() - zeroTurn(), most = std::max (0.006f, 0.10f * std::abs (to - own.turn));
+                    own.turn += std::clamp (to - own.turn, -most, most);
                     own.sure  = std::abs (to - own.turn) < 0.03f;
                 }
             }
@@ -1104,7 +1145,7 @@ struct OpticalPoseVision
                     if (++own.laid == 8)
                     {
                         for (size_t i = 0; i < more.size(); ++i) own.picture[i] = (float) (own.sum[i] / own.laid);
-                        own.head.setPicture (own.picture, own.high);
+                        own.head.setPicture (own.picture, own.high, own.head.frontOfPicture());
                     }
                 }
             }
@@ -1136,33 +1177,57 @@ struct OpticalPoseVision
         own.fit    = f;
         own.locked = true;
         own.usedAt = ++views;
+        if (own.front.sure() && knowsFront()) own.turn = own.front.turn() - zeroTurn();
         const bool was = onFace();
         onOwn = true;
         if (was)
             keepOn();
     }
 
-    // How far the face is turned from the camera, read in the mirror. Also takes the picture when there is none that fits
-    void lookInMirror (const uint8_t* img)
+    // The face where the detector saw it, held against its mirror image
+    PictureFit placeOfFace() const noexcept
+    {
+        const bool  on   = onFace() && laid().like > 0.5f;
+        const float high = HeadFit::kBoxShape / pointShape;
+        return { on ? laid().cx : seenX, seenEnd - 0.5f * high * seenW, seenW, on ? laid().rollRad : 0.0f, high };
+    }
+    PictureFit inMirror (const uint8_t* img)
     {
         mirrored.resize ((size_t) (kWorkW * kWorkH));
         for (int y = 0; y < kWorkH; ++y)
             std::reverse_copy (img + y * kWorkW, img + (y + 1) * kWorkW, mirrored.begin() + y * kWorkW);
+        return mirror.againstMirror (img, mirrored.data(), kWorkW, kWorkH, pointShape, nearness, placeOfFace());
+    }
+    static bool isClear (const PictureFit& seen) noexcept { return seen.like > 0.80f && std::abs (seen.turnRad) < 0.32f; }
+
+    // How far the face is turned from the camera, read in the mirror. Also takes the picture when there is none that fits
+    void lookInMirror (const uint8_t* img)
+    {
         const bool  on   = onFace() && laid().like > 0.5f;
         const float high = HeadFit::kBoxShape / pointShape;
-        PictureFit  at { on ? laid().cx : seenX, seenEnd - 0.5f * high * seenW, seenW, on ? laid().rollRad : 0.0f, high };
-        const PictureFit seen = mirror.againstMirror (img, mirrored.data(), kWorkW, kWorkH, pointShape, nearness, at);
-        const bool clear = seen.like > 0.80f && std::abs (seen.turnRad) < 0.32f;
-        if (clear && fitLocked && fit.like > 0.80f) zeroFront.add (seen.turnRad - fit.turnRad, seen.like);
-        if (clear && own.locked && own.fit.like > 0.75f) own.front.add (seen.turnRad - own.fit.turnRad, seen.like);
+        PictureFit  at   = placeOfFace();
+        const PictureFit seen = inMirror (img);
+        const bool clear = isClear (seen);
+        if (clear && fitLocked && fit.like > 0.80f) zeroFront.add (seen.turnRad - fit.turnRad, seen.like, std::hypot (seen.turnRad, fit.turnRad));
+        if (clear && own.locked && own.fit.like > 0.75f)
+        {
+            own.front.add (seen.turnRad - own.fit.turnRad, seen.like, std::hypot (seen.turnRad, own.fit.turnRad));
+            if (own.front.sure() && std::abs (own.front.turn() - own.head.frontOfPicture()) > 0.05f)
+                own.head.setFront (own.front.turn());
+        }
+
+        // A picture taken in the middle of a movement may have got a wrong turn, and one that fits only so-so asks for nothing:
+        // the turn stayed 35 deg wrong for 13 s while the mirror showed the face from the front (2026-12-25)
+        if (clear && on && knowsFront())
+            otherwise = std::abs (seen.turnRad - zeroTurn() - laidTurn()) > 0.17f ? otherwise + 1 : 0;
 
         // A new picture: the ones there are do not fit, or it will be good to have for the next turn
-        const bool poor = ! on || laid().like < 0.70f, spare = on && ! poor && needsPicture();
+        const bool poor = ! on || laid().like < 0.70f || (clear && otherwise >= 2 && laid().like < 0.80f), spare = on && ! poor && needsPicture();
         if ((! poor && ! spare) || tried < 3)
             return;
         if (! clear && ! spare && ++noMirror < (on ? 6 : 3))
             return;
-        noMirror = 0;
+        noMirror = otherwise = 0;
         if (seen.like > 0.60f) at = seen;
         at.w = seenW;
         std::vector<float> taken;
@@ -1174,7 +1239,7 @@ struct OpticalPoseVision
         own.usedAt = ++views;
         own.high   = at.shape * pointShape;
         own.picture = taken;
-        own.head.setPicture (own.picture, own.high);
+        own.head.setPicture (own.picture, own.high, clear ? seen.turnRad : 0.0f);
         own.sum.assign (own.picture.begin(), own.picture.end());
         own.laid  = 1;
         own.looks = 0;
@@ -1184,9 +1249,9 @@ struct OpticalPoseVision
             own.size = 0.5f * (own.size + 1.0f / refSize.picture);      // the width so far may lag behind; the box is of this moment
         own.has  = own.locked = true;
         own.front.forget();
-        if (clear) own.front.add (seen.turnRad, seen.like);
-        const bool known = clear && zeroFront.sure();
-        own.turn  = known ? seen.turnRad - zeroFront.turn() : on || sinceFit < kHoldFit ? before : clear ? seen.turnRad : 0.0f;
+        if (clear) own.front.add (seen.turnRad, seen.like, seen.turnRad);
+        const bool known = clear && knowsFront();
+        own.turn  = known ? seen.turnRad - zeroTurn() : on || sinceFit < kHoldFit ? before : clear ? seen.turnRad : 0.0f;
         own.sure  = known;
         own.aside = clear ? std::abs (seen.turnRad) > 0.15f : ! on || std::abs (own.turn) > 0.15f;
         if (spare && ! onOwn)
@@ -1218,8 +1283,22 @@ struct OpticalPoseVision
         for (int y = 0; y < kWorkH; ++y)
             std::reverse_copy (a.begin() + y * kWorkW, a.begin() + (y + 1) * kWorkW, b.begin() + y * kWorkW);
         const PictureFit seen = mirror.againstMirror (a.data(), b.data(), kWorkW, kWorkH, 1.0f, 0.08f, { 0.5f * kWorkW + head.middleInZero() * w, 0.5f * kWorkH, w, 0.0f, high });
-        if (std::abs (seen.turnRad) < 0.32f)
-            zeroFront.add (seen.turnRad, seen.like);
+        zeroShowsFace = seen.like > 0.70f;
+        if (! zeroShowsFace)
+        {
+            // Something was before the face, or it was seen from too far aside for the mirror. Neither told its middle, and what
+            // the mirror read of half a face is as little worth (a book up to the nose: 6 deg, drawn head)
+            head.forgetMiddle();
+            if (std::abs (refSize.front) < 0.25f)
+            {
+                refSize.front = xtc::ht::RefFaceSize::kFrontNotRead;
+                zeroFront.forget();
+                head.setFront (0.0f);
+            }
+            return;
+        }
+        if (std::abs (seen.turnRad) < 0.32f && ! zeroFront.sure())
+            zeroFront.add (seen.turnRad, seen.like, seen.turnRad);
     }
 
     bool nearBox (const PictureFit& f) const noexcept
@@ -1237,17 +1316,18 @@ struct OpticalPoseVision
         if (fitLocked)
         {
             fit = head.refine (fit, 6);
-            fitLocked = fit.like > 0.48f && ! (look && ! nearBox (fit));
+            fitLocked = fit.like > (zeroShowsFace ? 0.48f : 0.65f) && ! (look && ! nearBox (fit));
         }
         if (look)
         {
             ++fitTry;
             PictureFit found;
+            const float least = zeroShowsFace ? 0.60f : 0.80f;       // a picture without a face fits everywhere a little
             if (! fitLocked && onOwn)
             {
                 if (fitTry % 6 == 0)
                     found = head.aroundBox (seenX, seenY, seenW, high, std::clamp (laidTurn(), -0.7f, 0.7f), 1);
-                if (found.like < 0.60f || ! nearBox (found)) found.like = -1.0f;
+                if (found.like < least || ! nearBox (found)) found.like = -1.0f;
             }
             else if (! fitLocked)
             {
@@ -1255,7 +1335,7 @@ struct OpticalPoseVision
                     for (const float turn : kTurns)
                         if (const PictureFit f = head.aroundBox (seenX, seenY, seenW, high, turn, 2); f.like > found.like && nearBox (f))
                             found = f;
-                if (found.like < 0.60f) found.like = -1.0f;
+                if (found.like < least) found.like = -1.0f;
             }
             else if (fitTry % (fit.like < 0.75f ? 1 : 4) == 0)
             {
@@ -1264,6 +1344,7 @@ struct OpticalPoseVision
             }
             if (found.like > 0.0f)
             {
+                zeroShowsFace = zeroShowsFace || (! fitLocked && found.like > 0.85f);
                 fit       = found;
                 fitLocked = true;
             }
@@ -1922,23 +2003,26 @@ private:
 // Whether the zero still fits what the camera sees. A face that is found more than 45 cm away from it: the webcam has been moved,
 // or the listener sits somewhere else altogether. Until there is a new zero the pose is then counted from there. Somebody who
 // was followed all the way only leans forward, over the desk for example, and the zero stays for a minute (on 2026-12-24 the
-// listener leaned 48 cm to the keyboard, and the head jumped back to the zero point).
+// listener leaned 48 cm to the keyboard, and the head jumped back to the zero point). Where the room is known (RoomKeeper), it
+// tells for certain whether the webcam still stands: on 2026-12-25 the listener worked at the desk 57 cm in front of the seat,
+// and after that minute a new zero was asked for.
 struct ZeroReach
 {
+    enum Webcam { unknown, asked, stands };         // what the room says; asked: it will be known in a moment
     bool out = false;
     xtc::ht::PersistedConfig instead;
 
     // For every picture in which the face is followed
-    void update (const xtc::ht::PersistedConfig& zero, float cx, float cy, float faceW, float yawDeg, float cameraDistCm, int64_t nowUs)
+    void update (const xtc::ht::PersistedConfig& zero, float cx, float cy, float faceW, float yawDeg, float cameraDistCm, Webcam webcam, int64_t nowUs)
     {
         const float away = std::abs (xtc::ht::closerThanCm (faceW, zero.zeroFaceW, cameraDistCm));
-        const bool  now  = zero.hasZero && away > (out ? xtc::ht::kOutOfReachCm - 8.0f : xtc::ht::kOutOfReachCm);
+        const bool  now  = zero.hasZero && webcam != stands && away > (out ? xtc::ht::kOutOfReachCm - 8.0f : xtc::ht::kOutOfReachCm);
         if (nowUs - lastUs > 1500000) cameFromZero = false;      // the face was lost in between
         if (! now)                    cameFromZero = true;
         lastUs = nowUs;
         if (now == out)               { sinceUs = 0; return; }
         if (sinceUs == 0)             { sinceUs = nowUs; return; }
-        if (nowUs - sinceUs < (now && cameFromZero ? 60000000 : 700000)) return;
+        if (nowUs - sinceUs < (now && cameFromZero ? 60000000 : now && webcam == asked ? 10000000 : 700000)) return;
         sinceUs = 0;
         out     = now;
         instead = zero;
@@ -1972,7 +2056,7 @@ struct ZeroTaker
         zero.zeroFaceW  = f.faceW();
         zero.zeroYawDeg = f.vision.rawYawDeg;
         zero.cameraDistCm = xtc::ht::distanceByFaceCm (zero.zeroFaceW);
-        busy    = true;
+        busy    = f.vision.eager = true;
         untilUs = nowUs + 500000;
         laidOn.assign ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH), 0.0);
         n = withEdges = withPicture = 0;
@@ -2000,7 +2084,7 @@ struct ZeroTaker
         }
         if (nowUs < untilUs)
             return false;
-        busy = false;
+        busy = f.vision.eager = false;
         if (n >= 5)
         {
             zero.zeroCx     = (float) (cx / n);
@@ -2011,6 +2095,7 @@ struct ZeroTaker
             const double face = std::max (1.0e-3, box / n);
             auto& read = f.vision.refSize;
             read.box     = 1.0f;
+            read.front   = f.vision.zeroFront.sure() ? f.vision.zeroFront.turn() : xtc::ht::RefFaceSize::kFrontNotRead;
             read.edges   = withEdges > n / 2 ? (float) (edges / withEdges / face) : 0.0f;
             read.picture = 1.0f;
             if (withPicture > n / 2)
@@ -2145,6 +2230,8 @@ struct TestRoom
     float   boxAside = 0.0f;       // how far beside the face they lie (face widths)
     float   light    = 1.0f;       // less: a dark room, with noise
     bool    blind    = false;      // the detector finds nothing: a hand before the mouth, a quick movement
+    enum Before { Nothing, Hand, Book };
+    Before  before   = Nothing;    // a hand on the cheek, before one eye, the nose and half of the mouth, or a book before all but the brows
     float   cameraCm;
     int64_t clockUs  = 0, tickUs = 16667;
     FaceFollower             fol;
@@ -2182,11 +2269,13 @@ struct TestRoom
 
     bool step()
     {
-        if (light < 1.0f || picture.empty() || std::memcmp (drawn.data(), heads.data(), std::min (drawn.size(), heads.size()) * sizeof (DrawnHead)) != 0 || drawn.size() != heads.size())
+        if (light < 1.0f || picture.empty() || std::memcmp (drawn.data(), heads.data(), std::min (drawn.size(), heads.size()) * sizeof (DrawnHead)) != 0 || drawn.size() != heads.size() || before != beforeDrawn)
         {
             picture = empty;
             for (const auto& head : heads) head.draw (picture, w, h);
             drawn = heads;
+            if (beforeDrawn = before; before != Nothing)
+                drawBefore (heads[0]);
         }
         if (light < 1.0f)
             for (auto& v : picture) v = (uint8_t) std::clamp ((int) (18.5f + light * ((float) v - 16.0f) + 3.0f * noise()), 0, 255);
@@ -2232,11 +2321,75 @@ private:
     int w, h;
     std::vector<uint8_t> empty, picture;
     std::vector<DrawnHead> drawn;
+    Before beforeDrawn = Nothing;
+
+    void drawBefore (const DrawnHead& head)
+    {
+        const bool  book = before == Book;
+        const float perCm = (float) w / (DrawnHead::kView * (head.away - 10.0f)), wide = book ? 9.0f : 5.5f;
+        const float mx = 0.5f * (float) w - (head.x - (book ? 0.0f : 3.5f)) * perCm, my = 0.5f * (float) h + (head.y + (book ? 6.0f : 4.5f)) * perCm;
+        for (int y = std::max (0, (int) (my - 9.0f * perCm)); y < std::min (h, (int) (my + 9.0f * perCm)); ++y)
+            for (int x = std::max (0, (int) (mx - wide * perCm)); x < std::min (w, (int) (mx + wide * perCm)); ++x)
+            {
+                const float u = ((float) x - mx) / perCm, v = ((float) y - my) / perCm;
+                if (book)
+                    picture[(size_t) (y * w + x)] = (uint8_t) (120.0f + 60.0f * std::sin (0.8f * u + 0.5f * v) + 35.0f * std::sin (0.9f * v - 0.4f * u + 1.0f));
+                else if (u * u / 30.0f + v * v / 80.0f < 1.0f)
+                    picture[(size_t) (y * w + x)] = (uint8_t) (std::abs (std::fmod (u + 0.3f * v + 40.0f, 1.9f) - 0.95f) < 0.16f ? 95 : 168);      // four fingers
+            }
+    }
     uint32_t seed = 1u;
 };
 
+// The zero picture shows no face that can be found again, because something was before it (on 2026-12-25 the listener's did not
+// fit any more), or the webcam stands aside and sees the front from the side. The posture then changes again and again, and the
+// head is followed by pictures taken on the way: their errors must not add up
+struct LongRun { const char* what; int postures = 0, lost = 0; float turned = 0.0f, meanTurned = 0.0f, side = 0.0f; };
+LongRun postureAfterPosture (const char* what, TestRoom::Before before, float front, float deep, bool hidden, int postures)
+{
+    LongRun out { what, postures };
+    DrawnHead seat { 1.0f, -5.0f, 190.0f, front };
+    seat.deep = deep;
+    TestRoom r (1920, 1080, 190.0f, 0.60f);
+    r.heads = { seat };
+    r.rest (40);
+    r.before = before;
+    r.rest (5);
+    r.takeZero();
+    r.before = TestRoom::Nothing;
+    r.rest (20);
+    std::mt19937 rng (11);
+    const auto in = [&rng] (float a, float b) { return a + (b - a) * (float) (rng() >> 8) / 16777216.0f; };
+    const auto seen = [] (float x, float away) { return std::atan2 (x, away) * (float) (180.0 / kPi); };
+    for (int i = 0; i < postures; ++i)
+    {
+        const DrawnHead from = r.heads[0];
+        const float x = seat.x + in (-8.0f, 8.0f), y = seat.y + in (-4.0f, 4.0f), away = seat.away + in (-45.0f, 12.0f), turn = front + (front > 0.0f ? in (-30.0f, 8.0f) : in (-28.0f, 28.0f)), nod = in (-20.0f, 20.0f);
+        r.before = hidden && i % 2 ? TestRoom::Book : TestRoom::Nothing;        // the face is hidden while it turns
+        r.blind  = r.before != TestRoom::Nothing;
+        r.run (30, [&] (float s) { r.heads[0] = { from.x + s * (x - from.x), from.y + s * (y - from.y), from.away + s * (away - from.away), from.yaw + s * (turn - from.yaw), from.nod + s * (nod - from.nod), 0.0f, deep }; });
+        r.before = TestRoom::Nothing;
+        r.blind  = false;
+        r.rest (20);
+        r.run (15, [&] (float s) { r.heads[0].yaw = turn + s * (front - turn); });
+        if (! r.rest (45)) ++out.lost;
+        const float a = std::abs (r.yawDeg - (seen (x, away) - seen (seat.x, seat.away)));
+        out.turned = std::max (out.turned, a);
+        out.meanTurned += a / (float) postures;
+        out.side = std::max (out.side, std::abs (r.xCm - (x - seat.x)));
+    }
+    return out;
+}
+
 int runSelfTest()
 {
+    std::future<LongRun> longRuns[] = {
+        std::async (std::launch::async, postureAfterPosture, "a hand on the cheek at the zero", TestRoom::Hand, 0.0f, 1.0f, false, 20),
+        std::async (std::launch::async, postureAfterPosture, "a book before a deeper face at the zero", TestRoom::Book, 0.0f, 1.3f, false, 20),
+        std::async (std::launch::async, postureAfterPosture, "a book at the zero, hidden now and then", TestRoom::Book, 0.0f, 1.0f, true, 20),
+        std::async (std::launch::async, postureAfterPosture, "a good zero, hidden now and then", TestRoom::Nothing, 0.0f, 1.0f, true, 20),
+        std::async (std::launch::async, postureAfterPosture, "webcam 12 deg aside", TestRoom::Nothing, 12.0f, 1.0f, false, 20),
+        std::async (std::launch::async, postureAfterPosture, "webcam 25 deg aside", TestRoom::Nothing, 25.0f, 1.0f, false, 20) };
     int  failed = 0;
     auto expect = [&failed] (const char* what, const TestRoom& r, bool followed, float x, float z, float yaw, float dx, float dz, float dyaw)
     {
@@ -2321,7 +2474,8 @@ int runSelfTest()
         const DrawnHead seat { -4.7f, -10.9f, 200.0f };
         TestRoom r (1920, 1080, 200.0f, 0.555f);
         ZeroReach reach;
-        auto reaches = [&] { reach.update (r.zero, r.fol.cx(), r.fol.cy(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero.cameraDistCm, r.clockUs); };
+        auto webcam  = ZeroReach::unknown;
+        auto reaches = [&] { reach.update (r.zero, r.fol.cx(), r.fol.cy(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero.cameraDistCm, webcam, r.clockUs); };
         r.heads = { seat };
         r.rest (40);
         const bool window = r.fol.window.k == 2;
@@ -2366,6 +2520,11 @@ int runSelfTest()
         r.heads = { { seat.x, seat.y, 148.0f } };
         for (int i = 0; i < 90; ++i) if (r.step()) reaches();
         const bool moved = reach.out;
+        webcam = ZeroReach::stands;
+        for (int i = 0; i < 60; ++i) if (r.step()) reaches();
+        check ("2 m: it does as soon as the room shows that the webcam stands", moved && ! reach.out);
+        webcam = ZeroReach::unknown;
+        for (int i = 0; i < 90; ++i) if (r.step()) reaches();
         r.heads = { seat };
         for (int i = 0; i < 90; ++i) if (r.step()) reaches();
         check ("2 m: found anew 52 cm away the zero does not fit, back at the seat it does", moved && ! reach.out);
@@ -2458,6 +2617,43 @@ int runSelfTest()
         }
     }
 
+    // 6) The long runs that were started at the beginning
+    for (auto& run : longRuns)
+    {
+        const LongRun l = run.get();
+        std::printf ("     %s, %d postures: turn at most %.1f deg off, %.1f on the average, side at most %.1f cm%s\n", l.what, l.postures, l.turned, l.meanTurned, l.side, l.lost ? ", lost" : "");
+        check ("    errors do not add up", l.lost == 0 && l.turned < 6.0f && l.side < 1.6f);
+    }
+
+    // 7) A picture taken in the middle of a movement got a wrong turn and fits only so-so. The mirror tells better
+    for (const float wrong : { -0.60f, 0.35f })
+    {
+        TestRoom r (1920, 1080, 190.0f, 0.60f);
+        r.heads = { { 1.0f, -5.0f, 190.0f } };
+        r.rest (40);
+        r.before = TestRoom::Book;
+        r.rest (5);
+        r.takeZero();
+        r.before = TestRoom::Nothing;
+        r.rest (120);
+        auto& own = r.fol.vision.own;
+        const bool was = r.fol.vision.onOwn && own.sure && std::abs (r.yawDeg) < 3.0f;
+        float m = 0.0f, v = 0.0f;
+        for (const float x : own.picture) m += x / (float) own.picture.size();
+        for (const float x : own.picture) v += (x - m) * (x - m) / (float) own.picture.size();
+        for (auto& x : own.picture) x += 0.74f * std::sqrt (v) * r.noise();
+        own.laid = 8;
+        own.head.setPicture (own.picture, own.high, own.head.frontOfPicture());
+        own.front.forget();
+        own.turn = wrong;
+        own.sure = false;
+        r.rest (6);
+        const float at = r.yawDeg, fits = own.fit.like;
+        const bool on = r.rest (114);
+        std::printf ("     fits %.2f, %.0f deg wrong: %.1f deg after 0.1 s, %.1f after 2 s\n", fits, wrong * 57.3f, at, r.yawDeg);
+        check ("a picture with a wrong turn that fits so-so does not stay", was && on && fits > 0.70f && fits < 0.75f && std::abs (r.yawDeg) < 3.0f && std::abs (r.xCm) < 1.0f);
+    }
+
     // The zero in the room: a webcam that is turned, in changing light and with a listener who moves
     {
         using namespace xtc::room;
@@ -2511,6 +2707,7 @@ int runSelfTest()
 
         start (*keeper);
         const bool quiet = ! watch (*keeper, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && keeper->knows() && ! keeper->turned();
+        bool told = keeper->stands (t) && ! keeper->asks() && ! keeper->stands (t + 1900000000);
         check ("room: noted, and nothing moves while the webcam stands still", quiet && ! watch (*keeper, wall, Turn(), 0.6f, 0.4f, 0.03f, 3) && off (Turn(), first, zero.zeroCx, zero.zeroCy) < 0.001f);
 
         const Turn a = degrees (3.0f, -4.5f, 1.0f);
@@ -2525,7 +2722,9 @@ int runSelfTest()
         const Turn b = degrees (1.0f, -2.0f, 0.3f);
         const auto later = std::make_unique<RoomKeeper>();
         start (*later);
+        told = told && later->asks() && ! later->stands (t);
         const bool again = watch (*later, wall, b, 1.1f, 0.2f, 0.02f, 3);
+        told = told && later->stands (t) && ! later->asks();
         check ("room: also when it is turned while the PC is off", again && zero.zeroFollowed == 2 && off (b, first, zero.zeroCx, zero.zeroCy) < 0.5f);
 
         // Another zero in the known room, then a turn
@@ -2554,6 +2753,7 @@ int runSelfTest()
         const auto stood = zero;
         wall.aside = 30.0f;
         const bool stays = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 5) && stood.zeroCx == zero.zeroCx, says = later->carried();
+        told = told && ! later->stands (t) && ! later->asks();
         wall.aside = 0.0f;
         const bool takesBack = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 2) && ! later->carried();
         wall.aside = 30.0f;
@@ -2562,6 +2762,7 @@ int runSelfTest()
         zero.zeroCx -= 0.03f;
         const bool newPlace = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 3) && again2 && ! later->carried() && later->knows() && ! later->turned();
         check ("room: a webcam carried to another place is noticed, until it is back or there is a new zero", stays && says && takesBack && newPlace);
+        check ("room: it tells whether the webcam still stands", told && later->stands (t));
         wall.aside = 0.0f;
         zero.zeroCx += 0.03f;
         watch (*later, wall, a, 1.0f, 0.0f, 0.0f, 3);
@@ -3015,7 +3216,7 @@ int runTrackerDaemon()
 
             const bool wasOut = reach.out;
             const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw);
-            reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, curTickUs);
+            reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, room.stands (curTickUs) ? ZeroReach::stands : room.asks() ? ZeroReach::asked : ZeroReach::unknown, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
             float xRaw = 0.0f, zRaw = 0.0f, yawRaw = 0.0f;
             // Counted in the room, so that forward and sideways stay what they were at the zero
@@ -3044,7 +3245,8 @@ int runTrackerDaemon()
             outPose.status     = xtc::ht::kStatusSearchingFace;
             outPose.confidence = follower.blank() ? -1.0f : 0.0f;   // -1: the panel asks for the lens cover instead of the face
         }
-        outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out || room.carried() ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
+        outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out || room.carried() ? xtc::ht::kZeroOutOfReach
+                               : room.stands (curTickUs) ? xtc::ht::kZeroInRoom : xtc::ht::kZeroFits;
         shm.writePose (outPose);
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)
