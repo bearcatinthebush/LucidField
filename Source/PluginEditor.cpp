@@ -370,18 +370,10 @@ SidePanel::SidePanel (ClearXtcProcessor& processor)
         else if (id - 2 < cameras.size())
             proc.setHeadTrackPreferredCamera (cameras[id - 2]);
     };
-    for (auto* b : { &nearer, &farther })
-    {
-        ui::style (*b, Kind::text);
-        b->getProperties().set ("px", 17.0);
-        b->setRepeatSpeed (400, 120);
-    }
-    nearer.onClick  = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm - 5.0f); };
-    farther.onClick = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm + 5.0f); };
     mirrorSwitch.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
 
     for (juce::Component* c : { (juce::Component*) &checkButton, (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
-                                (juce::Component*) &nearer, (juce::Component*) &farther, (juce::Component*) &mirrorSwitch, (juce::Component*) &aimPanel })
+                                (juce::Component*) &mirrorSwitch, (juce::Component*) &aimPanel })
         addChildComponent (c);
     setTab (Tab::position);
 }
@@ -439,7 +431,7 @@ void SidePanel::updateChildren()
     for (auto& b : tabs) b.setVisible (! aiming);
     checkButton.setVisible (tab == Tab::signal);
     for (auto* b : { &zeroButton, &aimButton }) b->setVisible (tab == Tab::position && ! aiming);
-    for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &nearer, (juce::Component*) &farther, (juce::Component*) &mirrorSwitch })
+    for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &mirrorSwitch })
         c->setVisible (tab == Tab::camera);
 
     const int count = zeroCountdown();
@@ -472,18 +464,16 @@ void SidePanel::resized()
     const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 330.0f);
     meterHeight = 38.0f * scale;
 
-    // Webcam: the picture in the shape of the webcam's own, and three lines
+    // Webcam: the picture in the shape of the webcam's own, and two lines
     if (tab == Tab::camera)
     {
-        const float h = juce::jmin ((float) width * 9.0f / 16.0f, (float) (bottom - 40 - 31 - 90));
+        const float h = juce::jmin ((float) width * 9.0f / 16.0f, (float) (bottom - 40 - 31 - 60));
         pictureArea = { (float) left, 40.0f, h * 16.0f / 9.0f, h };
         rowTop = pictureArea.getBottom() + 31.0f;
-        rowHeight = juce::jlimit (28.0f, 42.0f, ((float) bottom - rowTop) / 3.0f);
+        rowHeight = juce::jlimit (28.0f, 42.0f, ((float) bottom - rowTop) / 2.0f);
         auto middle = [&] (int row) { return (int) std::lround (rowTop + ((float) row + 0.5f) * rowHeight); };
         cameraCombo.setBounds (left + 56, middle (0) - 13, width - 56, 26);
-        farther.setBounds (right - 20, middle (1) - 14, 28, 28);
-        nearer.setBounds (right - 116, middle (1) - 14, 28, 28);
-        mirrorSwitch.setBounds (right - 34, middle (2) - 12, 34, 24);
+        mirrorSwitch.setBounds (right - 34, middle (1) - 12, 34, 24);
     }
     else
     {
@@ -566,7 +556,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     const float z = fresh ? pose.zCm : engineFollows ? t.trackZCm : 0.0f;
     // The camera sees how far the head is turned away from itself; shown is the turn in the room, as the engine uses it
     const float yaw = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
-                    + (float) xtc::lookingAtCameraDeg (x, z, juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm));
+                    + (float) xtc::lookingAtCameraDeg (x, z, xtc::ht::webcamDistanceCm (pose, ctrl));
     xCm    += 0.45f * (x - xCm);
     zCm    += 0.45f * (z - zCm);
     yawDeg += 0.45f * (yaw - yawDeg);
@@ -607,7 +597,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     seat.off = seat.off && trackingOn;
     if (! firstLook && seat.followed > followedBefore)
         webcamTurnedAtMs = ms;
-    const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, ctrl.cameraDistCm, ctrl.acousticScaleFactor) : 0.0f;
+    const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, xtc::ht::distanceByFaceCm (seat.zeroFaceW), ctrl.acousticScaleFactor) : 0.0f;
     upCm += 0.45f * (up - upCm);
     if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
@@ -639,7 +629,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         look << m.text << m.more << (int) m.warn;
     }
     else
-        look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' ' << (int) std::lround (ctrl.cameraDistCm)
+        look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' '
              << (int) xtc::ht::cameraSeesNothing (pose) << (int) trackerAlive << (int) pose.status;
     if (look != drawn || newPicture)
     {
@@ -939,8 +929,8 @@ void SidePanel::paintCamera (juce::Graphics& g)
     }
 
     const auto f = ui::font (12.5f);
-    const char* names[] = { "카메라", "거리", "좌우 반전" };
-    for (int i = 0; i < 3; ++i)
+    const char* names[] = { "카메라", "좌우 반전" };
+    for (int i = 0; i < 2; ++i)
     {
         const float y = rowTop + (float) i * rowHeight, base = y + 0.5f * rowHeight + 4.75f;
         if (i > 0)
@@ -949,8 +939,6 @@ void SidePanel::paintCamera (juce::Graphics& g)
             g.fillRect (x0, y, x1 - x0, 1.0f);
         }
         ui::say (g, f, ui::sub(), K (names[i]), x0, base);
-        if (i == 1)
-            ui::say (g, f, ui::ink(), juce::String ((int) std::lround (ctrl.cameraDistCm > 10.0f ? ctrl.cameraDistCm : 90.0f)) + " cm", x1 - 54.0f, base, 0.5f);
     }
 }
 

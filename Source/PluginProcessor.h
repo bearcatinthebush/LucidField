@@ -81,7 +81,6 @@ public:
     SeatZeroState getSeatZeroState();                 // present zero against the measured seat; the panel polls this
     bool restoreSeatZero();                           // puts the zero back to the measured seat, wherever the head is now
     void setHeadTrackMirrorX (bool mirror);
-    void setHeadTrackCameraDistCm (float distCm);
     void setHeadTrackAcousticScale (float scale);
     void triggerHeadTrackPendingTemplateSnapshot();
     // Twin probe for the ear-aimed webcam zero, through the filter used while tracking (invalid without own-ear data)
@@ -184,6 +183,7 @@ private:
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
     bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
     std::string earsFileId();                         // content id of the active ear file (cached by its time and size)
+    bool webcamElsewhere() const;
     void rememberSeatZero (const xtc::ht::PersistedConfig& zero, const std::string& folder);
     std::string seatEarsId;
     int64_t seatEarsStamp = 0, seatCheckedMs = 0;

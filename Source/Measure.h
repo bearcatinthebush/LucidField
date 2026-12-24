@@ -1205,7 +1205,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         if (! zones[k].camValid) continue;
         a.pos[k].hasCamPose   = true;
         a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
-        a.pos[k].camZCm       = std::clamp (zones[k].meanZCm - z0, -60.0f, 60.0f);
+        a.pos[k].camZCm       = std::clamp ((zones[k].meanZCm - z0) * scaleMul, -60.0f, 60.0f);
         a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
                                 + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, camDistAtCapture);
         a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;

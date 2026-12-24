@@ -62,7 +62,7 @@ struct ControlBlock
     int64_t  previewUntilMs      = 0;        // timestamp lease from UI panel (expires automatically when panel closes)
     uint32_t recenterToken       = 0;        // increment to lock current raw face pose as (0 cm, 0 cm, 0 deg)
     uint32_t mirrorX             = 0;        // 1 = invert horizontal & yaw sign (for pre-mirrored cameras)
-    float    cameraDistCm        = 90.0f;    // nominal camera-to-face distance (30..280 cm)
+    float    cameraDistCm        = 90.0f;    // how far away the webcam was at the last zero, as long as the tracker does not say (webcamDistanceCm)
     float    acousticScaleFactor = 1.0f;     // auto-calibrated ratio against in-ear speed-of-sound measurement
     uint32_t customZeroToken     = 0;        // increment to apply exact calibrated (zeroCx, zeroCy, zeroFaceW, zeroYawDeg) + promote pending refTpl
     uint32_t pendingTplToken     = 0;        // increment at Zone 0 lock to snapshot frontal refTpl to pending-reftpl.bin without altering live zero
@@ -113,6 +113,7 @@ struct PoseBlock
     char     activeCamera[128]   = {};
     uint32_t cameraCount         = 0;
     char     cameras[kMaxCameras][96] = {};
+    float    cameraDistCm        = 0.0f;     // how far away the webcam is, told by the size of the face at the zero; 0: not known
 };
 
 // The camera runs but shows nothing: the lens cover is closed or there is no light at all
@@ -145,6 +146,7 @@ struct SharedLayout
 constexpr size_t kSharedMapBytes = 262144;
 constexpr size_t kPreviewAt      = offsetof (SharedLayout, preview);
 static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 256 KB");
+static_assert (sizeof (ControlBlock) == 200 && sizeof (PoseBlock) == 1008, "a tracker and a plugin of two versions share this memory for a moment");
 
 struct PersistedConfig
 {
@@ -165,23 +167,40 @@ struct PersistedConfig
 // Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
 constexpr float kDefaultTanHalfHfov2 = 1.498f;
 
+// How far away the webcam is nobody has to type in: the size of the face at the zero tells it. The detector's box around an
+// adult's face is this wide (one user at 75, 80 and 180 cm: 15.9, 16.9 and 16.1 cm). Faces differ by some 5 %, less than a
+// guessed distance is wrong, and to the side the error of the lens drops out: there the face itself is the ruler.
+constexpr float kFaceBoxCm = 16.4f;
+constexpr float kNearestCm = 30.0f, kFarthestCm = 450.0f;                      // where a webcam may stand
+inline float asDistanceCm (float cm) noexcept { return std::clamp (cm, kNearestCm, kFarthestCm); }
+inline float distanceByFaceCm (float faceW) noexcept
+{
+    return asDistanceCm (kFaceBoxCm / (kDefaultTanHalfHfov2 * std::max (0.02f, faceW)));
+}
+
+inline float webcamDistanceCm (const PoseBlock& pose, const ControlBlock& ctrl) noexcept
+{
+    return asDistanceCm (pose.cameraDistCm >= kNearestCm && pose.cameraDistCm <= kFarthestCm ? pose.cameraDistCm : ctrl.cameraDistCm);
+}
+
 // Converts raw normalized face state -> calibrated metric listener pose (xCm, zCm, yawDeg)
 inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDeg,
                                const PersistedConfig& zeroCfg, bool mirrorX,
                                float cameraDistCm, float acousticScale,
                                float& outXCm, float& outZCm, float& outYawDeg) noexcept
 {
-    const float z0    = std::clamp (cameraDistCm, 30.0f, 280.0f);
+    const float z0    = asDistanceCm (cameraDistCm);
     const float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
     const float refW  = zeroCfg.hasZero ? std::max (0.02f, zeroCfg.zeroFaceW) : std::max (0.02f, rawFaceW);
     const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
 
-    const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, 320.0f);
-    outZCm = std::clamp (z0 - zCur, -60.0f, 60.0f);   // + = leaned forward toward speakers
+    const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
+    // The scale tells how much larger this listener's face is than most: everything is farther away by as much
+    const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
+    outZCm = std::clamp ((z0 - zCur) * scale, -60.0f, 60.0f);   // + = leaned forward toward speakers
 
     // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
     const float sign  = mirrorX ? 1.0f : -1.0f;
-    const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
     // The place beside the camera's axis now less that at the zero point: straight forward from a zero beside the middle of the
     // picture is not a step to the side
     outXCm   = std::clamp (sign * kDefaultTanHalfHfov2 * ((rawCx - 0.5f) * zCur - (refCx - 0.5f) * z0) * scale, -65.0f, 65.0f);
@@ -196,7 +215,7 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
 constexpr float kOutOfReachCm = 45.0f;
 inline float closerThanCm (float faceW, float refFaceW, float cameraDistCm) noexcept
 {
-    const float z0 = std::clamp (cameraDistCm, 30.0f, 280.0f);
+    const float z0 = asDistanceCm (cameraDistCm);
     return z0 - z0 * std::max (0.02f, refFaceW) / std::max (0.02f, faceW);
 }
 
@@ -204,7 +223,7 @@ inline float closerThanCm (float faceW, float refFaceW, float cameraDistCm) noex
 // listener who sits still seems to move by up to 3 cm, and following that costs more than it brings.
 inline float trustedDepthCm (float zCm, float cameraDistCm) noexcept
 {
-    const float doubt = 0.015f * std::clamp (cameraDistCm, 30.0f, 280.0f);
+    const float doubt = 0.015f * asDistanceCm (cameraDistCm);
     return zCm * (1.0f - std::exp (-0.5f * (zCm / doubt) * (zCm / doubt)));
 }
 
@@ -213,8 +232,8 @@ inline float trustedDepthCm (float zCm, float cameraDistCm) noexcept
 inline float computeHeightCm (float rawCy, float rawFaceW, float zeroCy, float zeroFaceW, float cameraDistCm,
                               float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
 {
-    const float zCur = std::clamp (std::clamp (cameraDistCm, 30.0f, 280.0f)
-                                     * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)), 25.0f, 320.0f);
+    const float z0   = asDistanceCm (cameraDistCm);
+    const float zCur = std::clamp (z0 * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
     return std::clamp ((zeroCy - rawCy) * kDefaultTanHalfHfov2 * frameAspect * zCur * std::clamp (acousticScale, 0.35f, 2.8f),
                        -40.0f, 40.0f);
 }
@@ -343,6 +362,20 @@ struct RefFaceSize
     float picture = 1.0f;   // the zero picture laid onto the face
     float box     = 1.0f;   // the detector's box
 };
+
+// The width of a face is counted by the detector's box, which also tells the distance. In versions before 2026-12-25 each zero
+// took over the ruler of the one before, and that crept away from the box (15 % within a day): a zero of theirs is recounted.
+inline bool countByTheBox (float& faceW, RefFaceSize& size) noexcept
+{
+    const float by = std::clamp (size.box, 0.5f, 2.0f);
+    if (std::abs (by - 1.0f) < 1.0e-3f)
+        return false;
+    faceW         = std::clamp (faceW * by, 0.02f, 0.85f);
+    size.edges   /= by;
+    size.picture /= by;
+    size.box      = 1.0f;
+    return true;
+}
 
 // Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
 inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::string& filePathUtf8, const RefFaceSize& size)
@@ -497,7 +530,7 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         else if (k == "webcam_driven") out.webcamDriven     = (v == "1");
         else if (k == "webcam_used")   out.webcamUsed       = (v == "1");
         else if (k == "mirror_x")      out.mirrorXAtCapture = (v == "1");
-        else if (k == "cam_dist_cm")   out.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+        else if (k == "cam_dist_cm")   out.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
         else if (k == "scale")         out.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
         else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
         else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
@@ -546,7 +579,7 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
                     else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
                     else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
                     else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
-                    else if (k == "cam_dist_cm")   cur.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+                    else if (k == "cam_dist_cm")   cur.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
                     else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
                     else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                     else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
@@ -648,7 +681,7 @@ inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string
                 else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
                 else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
                 else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
-                else if (k == "cam_dist_cm")   cur.camDistAtCapture = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+                else if (k == "cam_dist_cm")   cur.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
                 else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
                 else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                 else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
@@ -791,7 +824,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         const std::string v = line.substr (eq + 1);
         if      (k == "enabled")          cfg.enabled             = (v == "1" || v == "true");
         else if (k == "mirror_x")         cfg.mirrorX             = (v == "1" || v == "true");
-        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = std::clamp ((float) std::atof (v.c_str()), 30.0f, 280.0f);
+        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = asDistanceCm ((float) std::atof (v.c_str()));
         else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
         else if (k == "preferred_camera") cfg.preferredCamera     = v;
         else if (k == "has_zero")         cfg.hasZero             = (v == "1" || v == "true");
@@ -852,7 +885,7 @@ struct SeatZero
     float       cy      = 0.5f;
     float       faceW   = 0.18f;
     float       yawDeg  = 0.0f;         // read on the face picture that belongs to it
-    float       camDistCm = 0.0f;       // the "distance" setting at that time, 0 = from an older version, not known
+    float       camDistCm = 0.0f;       // how far away the webcam was, 0 = from an older version, not known
     int64_t     savedMs = 0;
 };
 
@@ -906,7 +939,7 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
         else if (k == "cy")       s.cy      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
         else if (k == "face_w") { s.faceW   = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f); haveW = true; }
         else if (k == "yaw")      s.yawDeg  = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
-        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) std::atof (v.c_str()), 0.0f, 280.0f);
+        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) std::atof (v.c_str()), 0.0f, kFarthestCm);
         else if (k == "saved_ms") s.savedMs = (int64_t) std::strtoll (v.c_str(), nullptr, 10);
     }
     s.valid = haveCx && haveW && ! s.earsId.empty();
@@ -917,22 +950,22 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
 // Who sits up or sinks down in the same seat does so by less than 10 cm. A webcam tilted by 4.3 degrees lifts a head two metres
 // away by 15 cm (on 2026-12-24 it was 35 cm between two zeros of one day, and the old seat went on being offered).
 constexpr float kTiltedCm = 15.0f;
-inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cyNow, float cameraDistCm) noexcept
+inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cyNow) noexcept
 {
-    const float ratio = seat.camDistCm > 0.0f ? cameraDistCm / seat.camDistCm : 1.0f;
-    return ratio > 1.15f || ratio < 1.0f / 1.15f || std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm
+    const float cameraDistCm = distanceByFaceCm (seat.faceW);
+    return std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm
         || std::abs (computeHeightCm (cyNow, faceWNow, seat.cy, seat.faceW, cameraDistCm, 1.0f)) > kTiltedCm;
 }
 
 // Where the present zero lies, seen from the measured seat: + = right, + = forward (cm)
-inline void zeroOffsetFromSeat (const SeatZero& seat, const PersistedConfig& zero, bool mirrorX, float cameraDistCm,
+inline void zeroOffsetFromSeat (const SeatZero& seat, const PersistedConfig& zero, bool mirrorX,
                                 float acousticScale, float& outXCm, float& outZCm) noexcept
 {
     PersistedConfig ref;
     ref.hasZero = true;
     ref.zeroCx = seat.cx; ref.zeroCy = seat.cy; ref.zeroFaceW = seat.faceW;
     float yaw = 0.0f;
-    computeMetricPose (zero.zeroCx, zero.zeroFaceW, 0.0f, ref, mirrorX, cameraDistCm, acousticScale, outXCm, outZCm, yaw);
+    computeMetricPose (zero.zeroCx, zero.zeroFaceW, 0.0f, ref, mirrorX, distanceByFaceCm (seat.faceW), acousticScale, outXCm, outZCm, yaw);
 }
 
 class HeadTrackSharedMap

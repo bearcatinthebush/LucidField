@@ -24,7 +24,7 @@ struct DrawnHead
     {
         const Vec   m  = Turn (*this).toView ({ 0.0f, 1.05f, 5.0f });
         const float mx = 0.5f + (m.x - x) / ((away - m.z) * kView), my = 0.5f + (m.y + y) / ((away - m.z) * kView) * width / height;
-        const float w  = 17.0f / (away * kView), whole = 1.28f * w * width / height, h = low ? 0.69f * whole : whole;
+        const float w  = 16.4f / (away * kView), whole = 1.28f * w * width / height, h = low ? 0.69f * whole : whole;
         return { mx - 0.5f * w, my + 0.5f * whole - h, w, h };
     }
 

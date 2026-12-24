@@ -108,7 +108,6 @@ private:
     juce::TextButton tabs[3];
     juce::TextButton checkButton, zeroButton, aimButton;
     juce::ComboBox   cameraCombo;
-    juce::TextButton nearer { juce::String::fromUTF8 ("\xe2\x88\x92") }, farther { "+" };
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
     EarAimPanel      aimPanel;
     int left = 0, right = 0, bottom = 0;                            // of what is drawn; the panel itself is a little larger

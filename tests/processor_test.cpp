@@ -304,6 +304,7 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
             p.heartbeatMs = p.frameMs = xtc::ht::nowEpochMs();
             p.status = xtc::ht::kStatusTracking;
             p.rawCx = headCx; p.rawCy = 0.45f; p.rawFaceW = 0.2f; p.rawYawDeg = 1.0f;
+            p.cameraDistCm = xtc::ht::distanceByFaceCm (p.rawFaceW);
             shm.writePose (p);
             ++pictures;
             juce::Thread::sleep (4);
@@ -357,7 +358,7 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
         }
         return -std::arg (x[1] * probe.a[0][0] / (x[0] * probe.a[1][0])) / w0 * 1e6;
     };
-    const float dist = 90.0f;
+    const float dist = xtc::ht::distanceByFaceCm (0.2f);
     auto run = [&] (double needUs, bool hears)
     {
         headCx = 0.5f; wanted = -1;
@@ -395,7 +396,6 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
         return x;
     };
     proc.applyUnifiedHeadTrackCalibration (false, false, 1.0f, true, 0.44f, 0.5f, 0.21f, 0.0f);   // some old zero, tracking off
-    proc.setHeadTrackCameraDistCm (dist);
     const auto before = xtc::ht::loadPersistedConfig (folder);
 
     // 1) every answer "same": refused, nothing changes
@@ -527,12 +527,14 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
                 {
                     custom = c.customZeroToken;
                     cfg.hasZero = true; cfg.zeroCx = c.zeroCx; cfg.zeroCy = c.zeroCy; cfg.zeroFaceW = c.zeroFaceW;
+                    cfg.cameraDistCm = xtc::ht::distanceByFaceCm (cfg.zeroFaceW);
                     xtc::ht::savePersistedConfig (cfg, folder);
                 }
                 if (c.recenterToken != recenter)
                 {
                     recenter = c.recenterToken;
                     cfg.hasZero = true; cfg.zeroCx = headCx; cfg.zeroCy = headCy; cfg.zeroFaceW = headW;
+                    cfg.cameraDistCm = xtc::ht::distanceByFaceCm (cfg.zeroFaceW);
                     xtc::ht::savePersistedConfig (cfg, folder);
                 }
             }
@@ -545,6 +547,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             if (covered) { p.confidence = -1.0f; p.meanLuma = 20.0f; p.frameWidth = 1280; p.frameHeight = 720; p.fps = 60.0f; }
             if (unplugged) { p.status = xtc::ht::kStatusWaitingCamera; p.frameMs = 0; }
             p.appliedRecenterTok = recenter;
+            p.cameraDistCm = xtc::ht::distanceByFaceCm (xtc::ht::loadPersistedConfig (folder).zeroFaceW);
             p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
             p.xCm = 6.0f;
             shm.writePose (p);
@@ -564,7 +567,6 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
         }
     });
     juce::File (juce::String::fromUTF8 (xtc::ht::seatZeroFilePathUtf8 (folder).c_str())).deleteFile();
-    proc.setHeadTrackCameraDistCm (80.0f);
     {
         // On a busy computer the map still shows the last pose of the ear-aim test when the thread above has not had its turn yet
         xtc::ht::HeadTrackSharedMap shm;
@@ -573,10 +575,11 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
         for (int i = 0; i < 1000 && ! (shm.readPose (p) && p.rawFaceW == 0.14f); ++i) juce::Thread::sleep (5);
     }
     auto settle = [&] { juce::Thread::sleep (450); proc.getSeatZeroState(); juce::Thread::sleep (450); return proc.getSeatZeroState(); };
+    const float awayCm = xtc::ht::distanceByFaceCm (0.14f);
     auto headTo = [&] (float xCm, float zCm)     // the pose a real head would show, seen from cx 0.5 / width 0.14
     {
-        headW = 0.14f * 80.0f / (80.0f - zCm);
-        headCx = 0.5f - xCm / (xtc::ht::kDefaultTanHalfHfov2 * (80.0f - zCm));
+        headW = 0.14f * awayCm / (awayCm - zCm);
+        headCx = 0.5f - xCm / (xtc::ht::kDefaultTanHalfHfov2 * (awayCm - zCm));
     };
     auto line = [] (const char* what, const ClearXtcProcessor::SeatZeroState& s)
     { std::printf ("  %s: known=%d off=%d %+.1f / %+.1f cm\n", what, s.known, s.off, s.xCm, s.zCm); };
@@ -593,7 +596,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false, turnedOk = false;
     xtc::ht::PersistedConfig restored;
     {
-        headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (80.0f - 6.2f));     // sits up by 3 cm: shown, nothing else
+        headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (awayCm - 6.2f));     // sits up by 3 cm: shown, nothing else
         proc.setHeadTrackingEnabled (true);
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
         if (auto* ce = dynamic_cast<ClearXtcEditor*> (ed.get()))
@@ -708,7 +711,6 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             engineFollows();
             const bool followedBefore = engineFollows();
             const float oldZero = zeroCx();
-            proc.setHeadTrackCameraDistCm (200.0f);
             headW = 0.056f; headCx = 0.48f; outOfReach = true; withPicture = true;
             ce->getSidePanel().setTab (SidePanel::Tab::camera);
             const auto moved = settle();
@@ -748,7 +750,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             ce->refreshUiNow();
             const auto file = xtc::ht::loadSeatZero (folder);
             movedOk = followedBefore && silent && asks && saysSo && noZero && newSeat.known && ! newSeat.off && engineFollows()
-                   && std::abs (zeroCx() - 0.48f) < 1.0e-4f && file.camDistCm == 200.0f && std::abs (file.faceW - 0.056f) < 1.0e-4f;
+                   && std::abs (zeroCx() - 0.48f) < 1.0e-4f && std::abs (file.camDistCm - xtc::ht::distanceByFaceCm (0.056f)) < 0.1f && std::abs (file.faceW - 0.056f) < 1.0e-4f;
             std::printf ("  webcam moved to 2 m: followed before=%d, sound left alone=%d, asks for a new zero=%d, no face: says so=%d and keeps the zero=%d, new seat known=%d at %.4f / %.0f cm\n",
                          followedBefore, silent, asks, saysSo, noZero, newSeat.known, zeroCx(), file.camDistCm);
             // Tilted on its stand, the webcam sees the same seat 17 cm higher up: the next zero is a new seat, not one that is off
@@ -795,7 +797,6 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             ce->refreshUiNow();
             switchOk = sw != nullptr && stillReported && findButton (*ed, juce::String::fromUTF8 ("헤드트래킹 꺼짐")) != nullptr;
             proc.setHeadTrackingEnabled (true);
-            proc.setHeadTrackCameraDistCm (80.0f);
             headTo (0.0f, 0.0f);
             juce::Thread::sleep (60);
             proc.triggerHeadTrackRecenter();
@@ -2274,7 +2275,7 @@ int main()
         const double hfTiltDbR = std::abs (20.0 * std::log10 (std::max (1e-12, rms16kR) / std::max (1e-12, rms1kR)));
         cp.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
 
-        // 3) Verify calling getHeadTrackState() BEFORE setHeadTrackingCameraDistCm / setHeadTrackMirrorX never locks control shm as read-only:
+        // 3) Verify calling getHeadTrackState() BEFORE setHeadTrackMirrorX never locks control shm as read-only:
         bool shmCtrlOk = false;
         {
             const auto htTmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_ht_ctrl_test");
@@ -2286,10 +2287,9 @@ int main()
             xtc::ht::ControlBlock cBefore {}, cAfter {};
             xtc::ht::PoseBlock pBefore {}, pAfter {};
             cp2.getHeadTrackState (cBefore, pBefore);   // read first!
-            cp2.setHeadTrackCameraDistCm (105.0f);
             cp2.setHeadTrackMirrorX (true);
             cp2.getHeadTrackState (cAfter, pAfter);
-            shmCtrlOk = (std::abs (cAfter.cameraDistCm - 105.0f) < 0.1f && cAfter.mirrorX == 1u);
+            shmCtrlOk = (cBefore.mirrorX == 0u && cAfter.mirrorX == 1u);
 
             // 4) Unified calibration atomic apply (customZeroToken + pendingTplToken + refTpl promotion) & multi-take ring history
             const std::string htDirUtf8 = htTmp.getFullPathName().toStdString();

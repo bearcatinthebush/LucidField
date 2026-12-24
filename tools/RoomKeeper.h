@@ -107,6 +107,15 @@ public:
         return moves;
     }
 
+    // The width of the zero is counted in another way now (countByTheBox); its place is the same
+    void recounted (float before, float now)
+    {
+        if (! valid || std::abs (shown.w - before) > 3.0e-6f) return;
+        place.w *= now / before;
+        shown.w  = now;
+        save();
+    }
+
     // The webcam has been carried to another place: no turn explains what it sees, and the zero fits nothing until there is a new one
     bool carried() const noexcept { return valid && elsewhere >= 4; }
 
@@ -287,7 +296,7 @@ private:
             seat = xtc::ht::loadSeatZero (folder);          // as it reads after rounding
         }
         save();
-        say ("webcam turned", c.agree, c.visible, by * std::clamp (zero.cameraDistCm, 30.0f, 280.0f) / focal);
+        say ("webcam turned", c.agree, c.visible, by * xtc::ht::asDistanceCm (zero.cameraDistCm) / focal);
         return true;
     }
 

@@ -512,8 +512,8 @@ void ClearXtcProcessor::triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat)
     const auto seat = xtc::ht::loadSeatZero (sigFolder);
     xtc::ht::PoseBlock pose {};
     const bool seen = headTrackCtrlShm.readPose (pose) && pose.status == xtc::ht::kStatusTracking;
-    if (thisIsTheMeasuredSeat || ! seat.valid || seat.earsId != earsFileId()
-        || xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW, seen ? pose.rawCy : pcfg.zeroCy, pcfg.cameraDistCm))
+    if (thisIsTheMeasuredSeat || ! seat.valid || webcamElsewhere() || seat.earsId != earsFileId()
+        || xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW, seen ? pose.rawCy : pcfg.zeroCy))
     {
         seatPendingToken   = ctrl.recenterToken;
         seatPendingSinceMs = ctrl.updatedMs;
@@ -564,6 +564,15 @@ void ClearXtcProcessor::rememberSeatZero (const xtc::ht::PersistedConfig& zero, 
         xtc::ht::saveRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::seatTemplateFilePathUtf8 (folder), size);
 }
 
+// The tracker sees that no zero of the past fits: the webcam stands in another place now
+bool ClearXtcProcessor::webcamElsewhere() const
+{
+    xtc::ht::ControlBlock ctrl {};
+    xtc::ht::PoseBlock pose {};
+    return getHeadTrackState (ctrl, pose) && pose.status == xtc::ht::kStatusTracking && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach
+        && xtc::ht::nowEpochMs() - pose.heartbeatMs < 2000;
+}
+
 ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
 {
     const juce::ScopedLock sl (htCtrlLock);
@@ -589,11 +598,11 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
     seatState = SeatZeroState {};
     seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
     seatState.followed = cfg.zeroFollowed;
-    if (seat.valid && cfg.hasZero && seatPendingToken == 0 && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
-        && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.cameraDistCm))
+    if (seat.valid && cfg.hasZero && seatPendingToken == 0 && ! webcamElsewhere() && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
+        && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy))
     {
         seatState.known = true;
-        xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.cameraDistCm, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
+        xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
         // What a wrong zero costs since the top is left alone (one side at 280-1000 Hz, the user's own ears): 4 cm sideways 3.4 dB
         // right after measuring and 0.8 dB on another day, 8 cm forward 4.7 and 1.2 dB. The centre keeps its tone (0.3 dB).
         seatState.off = std::abs (seatState.xCm) > 4.0f || std::abs (seatState.zCm) > 8.0f;
@@ -607,7 +616,7 @@ bool ClearXtcProcessor::restoreSeatZero()
     const auto folder = getSignalFolder().getFullPathName().toStdString();
     const auto seat = xtc::ht::loadSeatZero (folder);
     const auto cfg = xtc::ht::loadPersistedConfig (folder);
-    if (! seat.valid || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.cameraDistCm))
+    if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy))
         return false;
     // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
     std::vector<float> tpl (48 * 36);
@@ -637,24 +646,6 @@ void ClearXtcProcessor::setHeadTrackMirrorX (bool mirror)
     readOrInitControlBlock (pcfg, ctrl);
     ctrl.updatedMs = xtc::ht::nowEpochMs();
     ctrl.mirrorX   = mirror ? 1u : 0u;
-    headTrackCtrlShm.writeControl (ctrl);
-}
-
-void ClearXtcProcessor::setHeadTrackCameraDistCm (float distCm)
-{
-    distCm = juce::jlimit (30.0f, 280.0f, distCm);
-    const juce::ScopedLock sl (htCtrlLock);
-    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
-    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
-    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
-    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-    pcfg.cameraDistCm = distCm;
-    xtc::ht::savePersistedConfig (pcfg, sigFolder);
-
-    xtc::ht::ControlBlock ctrl {};
-    readOrInitControlBlock (pcfg, ctrl);
-    ctrl.updatedMs    = xtc::ht::nowEpochMs();
-    ctrl.cameraDistCm = distCm;
     headTrackCtrlShm.writeControl (ctrl);
 }
 
@@ -714,6 +705,7 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
         pcfg.zeroCy     = juce::jlimit (0.05f, 0.95f, zeroCy);
         pcfg.zeroFaceW  = juce::jlimit (0.02f, 0.85f, zeroFaceW);
         pcfg.zeroYawDeg = juce::jlimit (-45.0f, 45.0f, zeroYawDeg);
+        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
         // Promote pending Zone-0 refTpl immediately on disk too in case tracker daemon is not running yet
         std::vector<float> tmpTpl (48 * 36);
         xtc::ht::RefFaceSize size;
@@ -910,9 +902,11 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         if (headTrackAudioShm.readControl (ctrl))
         {
             htOn = (ctrl.enabled != 0);
-            cameraDistCm = juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm);
+            cameraDistCm = xtc::ht::webcamDistanceCm ({}, ctrl);
         }
         havePose = headTrackAudioShm.readPose (pose);
+        if (havePose)
+            cameraDistCm = xtc::ht::webcamDistanceCm (pose, ctrl);
     }
 
     liveHtOn.store (htOn, std::memory_order_relaxed);

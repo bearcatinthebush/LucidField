@@ -1280,7 +1280,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         liveSession.webcamDriven     = (useGuided && gSched.usedPoseAutoTrigger
                                         && gSched.actualStartL.size() == (size_t) runSeq.positions);
         liveSession.mirrorXAtCapture = (startCtrl.mirrorX != 0);
-        liveSession.camDistAtCapture = startCtrl.cameraDistCm > 10.0f ? startCtrl.cameraDistCm : 90.0f;
+        liveSession.camDistAtCapture = xtc::ht::webcamDistanceCm (startPose, startCtrl);
         liveSession.scaleAtCapture   = startCtrl.acousticScaleFactor > 0.1f ? startCtrl.acousticScaleFactor : 1.0f;
         liveSession.sweepSec         = runSeq.sweepSec;
         liveSession.gapLRSec         = runSeq.gapLRSec;

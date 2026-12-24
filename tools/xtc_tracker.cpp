@@ -1722,9 +1722,9 @@ struct FaceFollower
 
 private:
     std::vector<float>   fine, big;
-    std::vector<uint8_t> work, prepared, bytes;
+    std::vector<uint8_t> work, prepared, bytes, resized;
     int64_t nearUs = -10000000, farUs = -10000000, othersUs = 0;
-    int     othersSeen = 0;
+    int     othersSeen = 0, shown = 0;
 
     static void toBytes (const std::vector<float>& src, std::vector<uint8_t>& dst)
     {
@@ -1750,7 +1750,24 @@ private:
     {
         if (dark.on) dark.lookPicture (prepared);
         else         OpticalPoseVision::normalizeLowLight (work, prepared);
-        return findFaces (prepared, kWorkW, kWorkH);
+        // The detector looks for faces of a few sizes and gives whole points: its box is up to 3 % too wide or too narrow, and as
+        // long as nothing moves always in the same way. The picture is shown to it a little larger or smaller each time, and the
+        // mean of the boxes tells the size of the face to half a per cent (real webcam, two metres away, 2026-12-25).
+        static constexpr float kShown[6] = { 1.0f, 0.84f, 1.12f, 0.92f, 1.06f, 0.88f };
+        const float k = vision.trackingLocked ? kShown[shown++ % 6] : 1.0f;
+        if (k == 1.0f)
+            return findFaces (prepared, kWorkW, kWorkH);
+        const int w = (int) std::lround (k * (float) kWorkW), h = (int) std::lround (k * (float) kWorkH);
+        const float sx = (float) kWorkW / (float) w, sy = (float) kWorkH / (float) h;
+        resized.resize ((size_t) (w * h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                resized[(size_t) (y * w + x)] = (uint8_t) (0.5f + OpticalPoseVision::sampleBilinear (prepared.data(), kWorkW, kWorkH, ((float) x + 0.5f) * sx - 0.5f, ((float) y + 0.5f) * sy - 0.5f));
+        auto found = findFaces (resized, w, h);
+        if (found.empty())
+            return findFaces (prepared, kWorkW, kWorkH);
+        for (auto& f : found) { f.x *= sx; f.w *= sx; f.y *= sy; f.h *= sy; }
+        return found;
     }
 
     // How unlike the listener at the zero point a face is (parts of the picture): distance in face widths, and size.
@@ -1936,13 +1953,16 @@ private:
 
 // A new zero: the mean picture of the face during half a second, and the mean of what is read on it. The noise of a single
 // picture would stay in every later reading: two metres away in a dark room up to 14 cm of depth and 5 deg of turn (drawn
-// face, 2026-12-24). What each ruler of the distance reads in that time is the width of the face from here on.
+// face, 2026-12-24). The width of the face from here on is that of the detector's box, whatever the rulers said before: it does
+// not creep from one zero to the next, and it tells how far away the webcam is.
 struct ZeroTaker
 {
     bool busy = false;
 
     void start (FaceFollower& f, xtc::ht::PersistedConfig& zero, int64_t nowUs)
     {
+        if (f.vision.missedDetects == 0)
+            f.vision.bwPx = f.vision.boxWPx;
         f.vision.captureZeroReferenceTemplate (f.view().data());
         f.vision.rawRollDeg = 0.0f;
         f.vision.rawYawDeg  = f.vision.estimateYawRawSensorDeg (f.view().data());
@@ -1951,12 +1971,13 @@ struct ZeroTaker
         zero.zeroCy     = f.cy();
         zero.zeroFaceW  = f.faceW();
         zero.zeroYawDeg = f.vision.rawYawDeg;
+        zero.cameraDistCm = xtc::ht::distanceByFaceCm (zero.zeroFaceW);
         busy    = true;
         untilUs = nowUs + 500000;
         laidOn.assign ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH), 0.0);
         n = withEdges = withPicture = 0;
         shape = 0.0;
-        cx = cy = w = yaw = edges = picture = box = 0.0;
+        cx = cy = yaw = edges = picture = box = 0.0;
     }
 
     // Once per picture. true when the zero is complete
@@ -1967,7 +1988,7 @@ struct ZeroTaker
         if (following)
         {
             const float point = f.window.pointW(), laid = f.vision.pictureWidth();
-            cx += f.cx(); cy += f.cy(); w += f.faceW(); yaw += f.vision.rawYawDeg; box += point * f.vision.boxWPx; ++n;
+            cx += f.cx(); cy += f.cy(); yaw += f.vision.rawYawDeg; box += point * f.vision.boxWPx; ++n;
             if (f.vision.silLocked) { edges   += point * f.vision.silWidthAvg; ++withEdges; }
             if (laid > 0.0f)
             {
@@ -1984,11 +2005,12 @@ struct ZeroTaker
         {
             zero.zeroCx     = (float) (cx / n);
             zero.zeroCy     = (float) (cy / n);
-            zero.zeroFaceW  = (float) (w / n);
+            zero.zeroFaceW  = (float) (box / n);
             zero.zeroYawDeg = withPicture > n / 2 ? 0.0f : (float) (yaw / n);   // the mean picture itself is the front
-            const double face = std::max (1.0e-3, w / n);
+            zero.cameraDistCm = xtc::ht::distanceByFaceCm (zero.zeroFaceW);
+            const double face = std::max (1.0e-3, box / n);
             auto& read = f.vision.refSize;
-            read.box     = std::clamp ((float) (box / n / face), 0.75f, 1.35f);
+            read.box     = 1.0f;
             read.edges   = withEdges > n / 2 ? (float) (edges / withEdges / face) : 0.0f;
             read.picture = 1.0f;
             if (withPicture > n / 2)
@@ -2005,7 +2027,7 @@ struct ZeroTaker
 
 private:
     int64_t untilUs = 0;
-    double  cx = 0.0, cy = 0.0, w = 0.0, yaw = 0.0, edges = 0.0, picture = 0.0, box = 0.0, shape = 0.0;
+    double  cx = 0.0, cy = 0.0, yaw = 0.0, edges = 0.0, picture = 0.0, box = 0.0, shape = 0.0;
     std::vector<double> laidOn;
     int     n = 0, withEdges = 0, withPicture = 0;
 };
@@ -2142,13 +2164,14 @@ struct TestRoom
         fol.findFaces = [this] (const std::vector<uint8_t>&, int width, int height)
         {
             std::vector<FaceBox> found;
-            const bool inWindow = width == kWorkW && height == kWorkH && ! fol.window.whole();
+            const bool inWindow = width < 400 && ! fol.window.whole();      // the window is shown larger and smaller in turn
+            const float shown = (float) width / (float) kWorkW;
             for (const auto& head : heads)
             {
                 auto b = head.box ((float) w, (float) h, lowBoxes);
                 b.x += boxAside * b.w;
-                const float x0 = inWindow ? fol.window.fromX (b.x) : b.x * (float) width,        y0 = inWindow ? fol.window.fromY (b.y) : b.y * (float) height;
-                const float bw = inWindow ? b.w / fol.window.pointW() : b.w * (float) width, bh = inWindow ? b.h / fol.window.pointH() : b.h * (float) height;
+                const float x0 = inWindow ? shown * fol.window.fromX (b.x) : b.x * (float) width,        y0 = inWindow ? shown * fol.window.fromY (b.y) : b.y * (float) height;
+                const float bw = inWindow ? shown * b.w / fol.window.pointW() : b.w * (float) width, bh = inWindow ? shown * b.h / fol.window.pointH() : b.h * (float) height;
                 if (head.facesTheCamera() && ! blind && bw >= 24.0f && x0 >= 0.0f && y0 >= 0.0f && x0 + bw <= (float) width && y0 + bh <= (float) height)
                     found.push_back ({ std::round (x0), std::round (y0), std::round (bw), std::round (bh) });
             }
@@ -2170,7 +2193,7 @@ struct TestRoom
         CameraPicture pic;
         pic.top = picture.data(); pic.pitch = w; pic.width = (uint32_t) w; pic.height = (uint32_t) h; pic.step = 1;
         fol.step (pic, 1.0e6f / (float) tickUs, clockUs += tickUs);
-        computeMetricPose (fol.cx(), fol.faceW(), fol.vision.rawYawDeg, zero, false, cameraCm, 1.0f, xCm, zCm, yawDeg);
+        computeMetricPose (fol.cx(), fol.faceW(), fol.vision.rawYawDeg, zero, false, zero.hasZero ? zero.cameraDistCm : cameraCm, 1.0f, xCm, zCm, yawDeg);
         return fol.vision.trackingLocked && fol.tracked;
     }
     // move (s): s goes from 0 to 1. True when the face was followed all the time
@@ -2298,11 +2321,13 @@ int runSelfTest()
         const DrawnHead seat { -4.7f, -10.9f, 200.0f };
         TestRoom r (1920, 1080, 200.0f, 0.555f);
         ZeroReach reach;
-        auto reaches = [&] { reach.update (r.zero, r.fol.cx(), r.fol.cy(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.cameraCm, r.clockUs); };
+        auto reaches = [&] { reach.update (r.zero, r.fol.cx(), r.fol.cy(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero.cameraDistCm, r.clockUs); };
         r.heads = { seat };
         r.rest (40);
         const bool window = r.fol.window.k == 2;
         r.takeZero();
+        std::printf ("     told by the face the webcam is %.0f cm away\n", r.zero.cameraDistCm);
+        check ("2 m: the distance is known without asking", std::abs (r.zero.cameraDistCm - 200.0f) < 10.0f);
         const float atSeat = seenTurned (seat.x, 200.0f);
         bool on = r.run (40, [&] (float s) { r.heads[0].x = seat.x + 30.0f * s; }) && r.rest (10);
         expect ("2 m: 30 cm to the right", r, on && window, 30.0f, 0.0f, seenTurned (seat.x + 30.0f, 200.0f) - atSeat, 0.8f, 4.0f, 3.0f);
@@ -2366,6 +2391,29 @@ int runSelfTest()
         }
         r.xCm = x; r.zCm = z; r.yawDeg = yaw;
         expect ("2 m, dark: 10 cm to the right", r, on && r.fol.dark.on && r.fol.window.k == 2, 10.0f, 0.0f, seenTurned (seat.x + 10.0f, 200.0f) - atSeat, 0.9f, 6.0f, 4.0f);
+    }
+
+    // The zero is pressed again and again, in every posture: the width of the face must not creep away from the detector's box
+    {
+        const DrawnHead seat { 2.0f, -9.0f, 185.0f };
+        TestRoom r (1920, 1080, 185.0f, 0.60f);
+        r.heads = { seat };
+        r.rest (40);
+        r.takeZero();
+        const float first = r.zero.zeroFaceW;
+        float most = 0.0f;
+        for (int i = 0; i < 12; ++i)
+        {
+            const DrawnHead from = r.heads[0];
+            DrawnHead to = seat;
+            if (i < 11) { to.away = seat.away + (i % 3 == 0 ? -18.0f : i % 3 == 1 ? 14.0f : 4.0f); to.nod = i % 2 ? 14.0f : -16.0f; to.yaw = i % 4 == 1 ? 9.0f : -6.0f; to.x = seat.x + (i % 2 ? 5.0f : -4.0f); }
+            r.run (25, [&] (float s) { auto& h = r.heads[0]; h.away = from.away + s * (to.away - from.away); h.nod = from.nod + s * (to.nod - from.nod); h.yaw = from.yaw + s * (to.yaw - from.yaw); h.x = from.x + s * (to.x - from.x); });
+            r.rest (60);                                  // a second still, as during the countdown
+            r.takeZero();
+            most = std::max (most, std::abs (r.zero.zeroFaceW * to.away / (first * seat.away) - 1.0f));
+        }
+        std::printf ("     twelve zeros one after the other: the width of the face is at most %.1f %% off, the distance ends at %.0f of 185 cm\n", 100.0f * most, r.zero.cameraDistCm);
+        check ("the width of the face does not creep from zero to zero", most < 0.03f && std::abs (r.zero.zeroFaceW / first - 1.0f) < 0.012f);
     }
 
     // 5) The zero is pressed by someone who leans back with the face raised, and who then sits up
@@ -2524,6 +2572,28 @@ int runSelfTest()
         check ("room: another room moves nothing", alone && before.zeroCx == zero.zeroCx && before.zeroCy == zero.zeroCy);
         zero.zeroCx = 0.5f;
         check ("room: a bare wall is not noted", ! watch (*later, bare, Turn(), 1.0f, 0.0f, 0.0f, 4) && ! later->knows());
+
+        // The width of an older version's zero is recounted by the box: the room is still known, and a turn still moves the zero
+        {
+            std::filesystem::remove (folder / "LucidField-room.bin", ec);
+            zero.zeroCx = 0.52f; zero.zeroCy = 0.46f; zero.zeroFaceW = 0.0503f;
+            const Spot old { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+            const auto before = std::make_unique<RoomKeeper>(), after = std::make_unique<RoomKeeper>();
+            start (*before);
+            const bool noted = ! watch (*before, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && watch (*before, wall, a, 1.0f, 0.0f, 0.0f, 3) && before->turned();
+            xtc::ht::RefFaceSize size { 1.2f, 0.9f, 1.1f, 1.18f };
+            const float was = zero.zeroFaceW;
+            const bool counted = xtc::ht::countByTheBox (zero.zeroFaceW, size) && ! xtc::ht::countByTheBox (zero.zeroFaceW, size)
+                              && std::abs (zero.zeroFaceW / was - 1.18f) < 1.0e-5f && size.box == 1.0f && size.shape == 1.2f
+                              && std::abs (size.edges * 1.18f - 0.9f) < 1.0e-5f && std::abs (size.picture * 1.18f - 1.1f) < 1.0e-5f;
+            xtc::ht::savePersistedConfig (zero, folder.u8string());
+            zero = xtc::ht::loadPersistedConfig (folder.u8string());          // as it reads after rounding
+            start (*after);
+            after->recounted (was, zero.zeroFaceW);
+            const bool same = ! watch (*after, wall, a, 1.0f, 0.0f, 0.0f, 3) && after->turned();
+            const bool follows = watch (*after, wall, c, 1.0f, 0.0f, 0.0f, 3) && off (c, old, zero.zeroCx, zero.zeroCy) < 0.5f && std::abs (zero.zeroFaceW / (1.18f * old.w) - 1.0f) < 0.02f;
+            check ("room: the zero of an older version is recounted and keeps its place in the room", noted && counted && same && follows);
+        }
         std::filesystem::remove_all (folder, ec);
     }
 
@@ -2625,12 +2695,33 @@ int runTrackerDaemon()
         };
     const std::string refTplPath     = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
     const std::string pendingTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
+    const float widthBefore = pcfg.zeroFaceW;
     if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize))
     {
         vision.hasRefTpl = true;
         if (vision.refSize.shape <= 0.0f)
             pcfg.zeroYawDeg = 0.0f;   // from an older build, which stored its drifted +-9 deg here
+        if (xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize))
+        {
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
+        }
     }
+    if (auto seat = xtc::ht::loadSeatZero (sigFolder); seat.valid)       // the zero of the seat where the ears were measured as well
+    {
+        std::vector<float> picture ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH));
+        xtc::ht::RefFaceSize size;
+        const auto path = xtc::ht::seatTemplateFilePathUtf8 (sigFolder);
+        if (xtc::ht::loadRefTemplateFile (picture.data(), picture.size(), path, &size) && xtc::ht::countByTheBox (seat.faceW, size))
+        {
+            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW);
+            xtc::ht::saveSeatZero (seat, sigFolder);
+            xtc::ht::saveRefTemplateFile (picture.data(), picture.size(), path, size);
+        }
+    }
+    if (pcfg.hasZero)
+        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
     std::error_code noPicture;
     std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // of a measurement long past
     OneEuroFilter filtX { 1.0f, 0.20f, 1.5f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 1.1f, 0.22f, 1.5f };
@@ -2646,6 +2737,8 @@ int runTrackerDaemon()
     ZeroTaker taker;
     xtc::room::RoomKeeper room;
     room.open (sigFolder);
+    if (pcfg.zeroFaceW != widthBefore)
+        room.recounted (widthBefore, pcfg.zeroFaceW);
     std::vector<float> roomPicture;
     uint32_t lastCustomZeroTok = ctrl.customZeroToken;
     uint32_t lastPendingTplTok = ctrl.pendingTplToken;
@@ -2678,12 +2771,10 @@ int runTrackerDaemon()
         const bool prefChanged = (activePrefCam != ctrl.preferredCamera);
         if (prefChanged || (pcfg.enabled != (ctrl.enabled != 0))
             || (pcfg.mirrorX != (ctrl.mirrorX != 0))
-            || std::abs (pcfg.cameraDistCm - ctrl.cameraDistCm) > 0.05f
             || std::abs (pcfg.acousticScaleFactor - ctrl.acousticScaleFactor) > 0.005f)
         {
             pcfg.enabled             = (ctrl.enabled != 0);
             pcfg.mirrorX             = (ctrl.mirrorX != 0);
-            pcfg.cameraDistCm        = std::clamp (ctrl.cameraDistCm, 30.0f, 280.0f);
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
             pcfg.preferredCamera     = ctrl.preferredCamera;
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
@@ -2734,7 +2825,7 @@ int runTrackerDaemon()
         }
 
         // The webcam was moved near or away: another picture format may suit it better. 1080p at up to 60 fps does for both
-        const bool farAway = ctrl.cameraDistCm >= 130.0f;
+        const bool farAway = pcfg.cameraDistCm >= 130.0f;
         if (cam.reader != nullptr && farAway != openedFar)
         {
             openedFar = farAway;
@@ -2841,6 +2932,7 @@ int runTrackerDaemon()
             pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
             pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
             pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
             float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
             if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &vision.refSize))
             {
@@ -2893,6 +2985,7 @@ int runTrackerDaemon()
         }
         if (room.step (pcfg, cam.cameraName, ! taker.busy, curTickUs))
         {
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
@@ -2907,6 +3000,7 @@ int runTrackerDaemon()
         outPose.fps                = smoothedFps;
         outPose.meanLuma           = follower.meanLuma;
         outPose.appliedRecenterTok = appliedRecenterTok;
+        outPose.cameraDistCm       = pcfg.hasZero ? pcfg.cameraDistCm : 0.0f;
         std::snprintf (outPose.activeCamera, sizeof (outPose.activeCamera), "%s", cam.cameraName.c_str());
         outPose.cameraCount = (uint32_t) std::min<size_t> (camList.size(), xtc::ht::kMaxCameras);
         for (uint32_t i = 0; i < outPose.cameraCount; ++i)
@@ -2920,14 +3014,16 @@ int runTrackerDaemon()
             const float rawFh = follower.faceH();
 
             const bool wasOut = reach.out;
-            reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, ctrl.cameraDistCm, curTickUs);
+            const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw);
+            reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
             float xRaw = 0.0f, zRaw = 0.0f, yawRaw = 0.0f;
             // Counted in the room, so that forward and sideways stay what they were at the zero
             const bool inRoom = room.turned() && ! reach.out && ! room.carried() && ! taker.busy;
             const auto at = inRoom ? room.toRoom ({ rawCx, rawCy, rawFw }) : xtc::room::Spot { rawCx, rawCy, rawFw };
-            computeMetricPose (at.cx, at.w, vision.rawYawDeg, inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg,
-                               ctrl.mirrorX != 0, ctrl.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
+            const auto& from = inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg;
+            outPose.cameraDistCm = from.hasZero ? xtc::ht::distanceByFaceCm (from.zeroFaceW) : away;
+            computeMetricPose (at.cx, at.w, vision.rawYawDeg, from, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
 
             outPose.status     = xtc::ht::kStatusTracking;
             outPose.xCm        = filtX.filter (xRaw, dtSec);

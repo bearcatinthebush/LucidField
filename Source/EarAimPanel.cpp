@@ -10,6 +10,7 @@ struct Webcam
 {
     ClearXtcProcessor& proc;
     int64_t lastFrame = 0, seenMs = 0;
+    float   distCm = 90.0f;                  // how far away it is
     xtc::ht::ControlBlock ctrl {};
     // true with a new picture of a tracked face
     bool read (xtc::aim::HeadReading& out)
@@ -20,6 +21,7 @@ struct Webcam
             return false;
         lastFrame = p.frameMs;
         seenMs = now;
+        distCm = xtc::ht::webcamDistanceCm (p, ctrl);
         out = { p.rawCx, p.rawCy, p.rawFaceW, p.rawYawDeg };
         return true;
     }
@@ -119,7 +121,7 @@ void EarAimPanel::work (std::string device)
             const auto now = juce::Time::getMillisecondCounter();
             if (cam.read (r))
             {
-                if (! seen.empty() && std::abs (movedUs (seen.front(), r, false, cam.ctrl.cameraDistCm, 1.0f)) > 30.0) seen.clear();
+                if (! seen.empty() && std::abs (movedUs (seen.front(), r, false, cam.distCm, 1.0f)) > 30.0) seen.clear();
                 if (seen.empty()) from = now;
                 seen.push_back (r);
             }
@@ -138,7 +140,7 @@ void EarAimPanel::work (std::string device)
     const bool mir = ctrl.mirrorX != 0;
     proc.triggerHeadTrackPendingTemplateSnapshot();   // the zero applied at the end keeps the face picture its rotation refers to
 
-    Run trials (probe, ref, mir, ctrl.cameraDistCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt());
+    Run trials (probe, ref, mir, cam.distCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt());
     std::string error;
     bool played = false;
     {

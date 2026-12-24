@@ -284,7 +284,7 @@ inline xtc::ht::PersistedConfig zeroFor (const HeadReading& ref, double offsetUs
 {
     auto c = zeroAt (ref);
     const double want = lateralCmFor (offsetUs), cmPerWidth = (mirrorX ? 1.0 : -1.0) * xtc::ht::kDefaultTanHalfHfov2
-                      * std::clamp (cameraDistCm, 30.0f, 280.0f) * std::clamp (scale, 0.35f, 2.8f);
+                      * xtc::ht::asDistanceCm (cameraDistCm) * std::clamp (scale, 0.35f, 2.8f);
     c.zeroCx = (float) (ref.cx - want / cmPerWidth);
     return c;
 }
