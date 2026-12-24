@@ -877,7 +877,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     {
         const std::string howMany = std::to_string (positions);
         texts = {
-            { "start", waitTxt + "초 뒤에 " + howMany + "구역 정밀 측정을 시작합니다. 녹음을 켜고 평소 자리에 앉아 정면을 보세요." },
+            { "start", waitTxt + "초 뒤에 " + howMany + "구역 정밀 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
             { "pos2",  "고개만 왼쪽으로 조금 돌리세요. 정면과 왼쪽 스피커 중간입니다." },
             { "pos3",  "고개만 오른쪽으로 조금 돌리세요. 정면과 오른쪽 스피커 중간입니다." },
             { "pos4",  "정면을 보고, 상체를 앞으로 살짝만 숙이세요." },
@@ -899,7 +899,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     else if (protocol == Protocol::quickFront2)
     {
         texts = {
-            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 평소 자리에 앉아 두 스피커 한가운데를 보세요." },
+            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 음악 들을 때처럼 앉아 두 스피커 한가운데를 보세요." },
             { "pos2",  "그대로 움직이지 말고 정면을 유지하세요." },
             { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
         };
@@ -907,7 +907,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     else
     {
         texts = {
-            { "start", waitTxt + "초 뒤에 시작합니다. 녹음을 켜고, 평소 자리에 앉아 두 스피커 한가운데를 보세요. 측정음이 나올 때는 움직이지 마세요." },
+            { "start", waitTxt + "초 뒤에 시작합니다. 녹음을 켜고, 음악 들을 때처럼 앉아 두 스피커 한가운데를 보세요. 측정음이 나올 때는 움직이지 마세요." },
             { "pos2", "고개를 왼쪽으로, 코끝 1센티만." },
             { "pos3", "정면에서 오른쪽으로, 코끝 1센티만." },
             { "pos4", "정면에서, 몸을 2센티만 앞으로." },

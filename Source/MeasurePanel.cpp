@@ -170,7 +170,7 @@ MeasuringFlagHub& measuringFlagHub()
 
 struct ZoneInfo { const char* shortLabel; const char* guide; };
 const ZoneInfo kTrack7Zones[] = {
-    { "① 정면 1",      "평소 자리에 앉아 두 스피커 한가운데 응시" },
+    { "① 정면 1",      "음악 들을 때처럼 앉아 두 스피커 한가운데 응시" },
     { "② 좌회전",      "제자리에서 고개만 왼쪽 스피커 절반쯤 회전 (12°)" },
     { "③ 우회전",      "제자리에서 고개만 오른쪽 스피커 절반쯤 회전 (12°)" },
     { "④ 앞숙임",      "정면을 본 채 상체만 앞으로 살짝 숙임 (8 cm)" },
@@ -181,7 +181,7 @@ const ZoneInfo kTrack7Zones[] = {
 };
 
 const ZoneInfo kQuick2Zones[2] = {
-    { "① 정면 기준 1", "평소 자리에 앉아 두 스피커 한가운데 응시" },
+    { "① 정면 기준 1", "음악 들을 때처럼 앉아 두 스피커 한가운데 응시" },
     { "② 정면 기준 2", "움직이지 말고 같은 정면 자세 그대로 유지 (시계·SNR 보정)" }
 };
 
@@ -254,7 +254,6 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     playButton.setButtonText       (K ("측정음 재생"));
     analyzeButton.setButtonText    (K ("녹음 파일 분석"));
     liveButton.setButtonText       (K ("USB로 바로 측정"));
-    closedLoopButton.setButtonText (K ("폐루프 보정"));
     stopButton.setButtonText       (K ("멈추기"));
     previewAbButton.setButtonText  (K ("새 측정 미리듣기"));
     useButton.setButtonText        (K ("이 측정값 쓰기"));
@@ -265,7 +264,6 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     playButton.onClick       = [this] { start (uiMode == UiMode::liveVerify ? Kind::liveVerifyPlay : Kind::play); };
     analyzeButton.onClick    = [this] { chooseRecording(); };
     liveButton.onClick       = [this] { start (uiMode == UiMode::liveVerify ? Kind::liveVerifyUsb  : Kind::live); };
-    closedLoopButton.onClick = [this] { start (Kind::closedLoop); };
     stopButton.onClick       = [this] { cancel = true; };
     previewAbButton.onClick  = [this] { toggleCandidatePreview(); };
     useButton.onClick        = [this] { useMeasurement(); };
@@ -273,7 +271,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     logButton.onClick        = [this] { showLog (! logShown); };
 
     for (auto* b : { &modeTrack7Button, &modeQuickButton, &modeVerifyButton, &camToggleButton,
-                     &playButton, &analyzeButton, &liveButton, &closedLoopButton,
+                     &playButton, &analyzeButton, &liveButton,
                      &stopButton, &previewAbButton, &useButton, &closeButton, &logButton })
         addAndMakeVisible (*b);
 
@@ -380,7 +378,7 @@ void MeasurePanel::applyTheme()
     ui::primary (playButton);
     ui::primary (analyzeButton);
     ui::primary (useButton);
-    for (auto* b : { &liveButton, &closedLoopButton, &stopButton, &closeButton, &logButton })
+    for (auto* b : { &liveButton, &stopButton, &closeButton, &logButton })
         ui::plain (*b);
 
     if (previewingCandidate)
@@ -409,7 +407,7 @@ MeasurePanel::MeasuringFlagLease::~MeasuringFlagLease() { measuringFlagHub().rel
 
 int MeasurePanel::currentActiveZoneIndex() const
 {
-    if (! worker.joinable() || running == Kind::analyze || running == Kind::closedLoop)
+    if (! worker.joinable() || running == Kind::analyze)
         return -1;
     if (guidedUsedWebcam.load())
         return guidedZone.load();
@@ -834,8 +832,6 @@ void MeasurePanel::resized()
     auto r = getLocalBounds().reduced (22, 14);
     auto top = r.removeFromTop (32);
     closeButton.setBounds (top.removeFromRight (74));
-    top.removeFromRight (6);
-    closedLoopButton.setBounds (top.removeFromRight (86));
     top.removeFromRight (8);
     modeVerifyButton.setBounds (top.removeFromRight (74));
     modeQuickButton.setBounds (top.removeFromRight (74));
@@ -914,7 +910,6 @@ void MeasurePanel::updateButtons()
     playButton.setEnabled (! busy);
     analyzeButton.setEnabled (! busy);
     liveButton.setEnabled (! busy);
-    closedLoopButton.setEnabled (! busy && hasBaseFile);
     closeButton.setEnabled (! busy);
     stopButton.setVisible (busy);
     const bool canUse = hasResultToUse() && ! busy;
@@ -964,12 +959,6 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
         activeWaitLen = seq.wait;
         addLog (K ("실시간 활성 XTC·트래킹 실측 검증을 시작합니다 (XTC가 켜진 상태 그대로 유지 · ")
                 + juce::String ((int) seq.wait) + K ("초 뒤 검증음 재생 · 원하는 자세에서 정지 유지)."));
-    }
-    else if (kind == Kind::closedLoop)
-    {
-        const double wSec = juce::jmin (seq.wait, 15.0);
-        activeWaitLen = wSec;
-        addLog (K ("폐루프 2차 잔차 검증·보정을 준비합니다. ") + juce::String ((int) wSec) + K ("초 뒤에 검증음이 나옵니다 (정면을 본 채로 움직이지 마세요)."));
     }
     else
     {
@@ -1025,10 +1014,10 @@ bool MeasurePanel::pollJob()
                      << (pendingCal.mirrorFlipped ? K ("·좌우반전") : juce::String())
                      << K (" 교정 준비됨");
         doneTone = good ? ui::Tone::good : ui::Tone::warn;
-        if (! good || text.contains (K ("실측 검증")) || text.contains (K ("폐루프 2단계")))
+        if (! good || text.contains (K ("실측 검증")))
             showLog (true);
     }
-    else if ((running == Kind::play || running == Kind::closedLoop || running == Kind::liveVerifyPlay) && reason.isEmpty())
+    else if ((running == Kind::play || running == Kind::liveVerifyPlay) && reason.isEmpty())
     {
         doneText = (running == Kind::liveVerifyPlay)
             ? K ("실측 검증음 재생 완료 · 녹음을 멈추고 [녹음 파일 분석]을 누르세요")
@@ -1083,12 +1072,7 @@ void MeasurePanel::updateProgress()
         else
         {
             const double tot = activeTotalLen.load() > 1.0 ? activeTotalLen.load() : seq.length();
-            if (running == Kind::closedLoop)
-            {
-                t = K ("폐루프 2차 검증음 재생 중 · 남은 시간 ")
-                  + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
-            }
-            else if (running == Kind::liveVerifyPlay || running == Kind::liveVerifyUsb)
+            if (running == Kind::liveVerifyPlay || running == Kind::liveVerifyUsb)
             {
                 const int k = seq.poseAt (e - waitSec + seq.wait) + 1;
                 t = K ("실측 검증 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
@@ -1324,57 +1308,6 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         if (kind == Kind::liveVerifyPlay)
         {
             text << K ("실시간 활성 XTC·트래킹 검증음 재생이 끝났습니다. 녹음을 멈추고 [녹음 파일 분석]을 누르면 현재 자세의 대역별 실측 분리도(dB)를 보여줍니다.");
-            finish();
-            return;
-        }
-        if (rec.empty() || rec[0].empty())
-            return fail (K ("USB 녹음기에서 소리가 녹음되지 않았습니다."));
-        newRecordDir();
-        writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
-    }
-    else if (kind == Kind::closedLoop)
-    {
-        const auto baseFile = ClearXtcProcessor::getMyEarsFile();
-        RawFile baseRaw;
-        if (baseFile == juce::File() || ! baseFile.existsAsFile() || ! readXtch (U (baseFile.getFullPathName()), baseRaw))
-            return fail (K ("기존 내 귀 측정 파일을 찾지 못했습니다. 먼저 귀 측정을 완료하세요."));
-
-        xtc::closedloop::ClosedLoopSpec clSpec;
-        clSpec.wait = juce::jmin (runSeq.wait, 15.0);
-        activeWaitLen = clSpec.wait;
-        activeTotalLen = clSpec.length();
-
-        const auto want = env ("CLEARXTC_MEASURE_IN");
-        std::string inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findDeviceName (true, "H1");
-        if (inName.empty() && want.isEmpty()) inName = findDeviceName (true, "ZOOM");
-        const bool usbLive = ! inName.empty();
-
-        const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_cl_voice");
-        Prompts prompts;
-        std::string voiceErr;
-        if (clSpec.wait >= 4.0 && makeVoicePrompts (U (voiceDir.getFullPathName()), clSpec.wait, 2, voiceErr) > 0)
-            loadPrompts (U (voiceDir.getFullPathName()), 2, prompts);
-
-        std::string err;
-        bool played = false;
-        {
-            MeasuringFlagLease flag;
-            juce::Thread::sleep (400);
-            played = playCustomAndRecord (U (xtcDevice()), inName,
-                [&] (double fsOut, int chOut, std::vector<std::vector<float>>& bufs, std::string& eOut)
-                {
-                    if (chOut < 2) { eOut = "스테레오 출력 장치가 아닙니다."; return false; }
-                    bufs.resize (2);
-                    return xtc::closedloop::makeClosedLoopSequence (clSpec, fsOut, baseRaw, bufs[0], bufs[1], eOut, &prompts);
-                },
-                usbLive ? &rec : nullptr, &fs, err,
-                [&] (double t) { elapsed = t; }, &cancel);
-        }
-        if (! played)
-            return fail (S (err));
-        if (! usbLive)
-        {
-            text << K ("폐루프 검증음 재생이 끝났습니다. 녹음기를 멈추고 USB로 연결한 뒤 [녹음 파일 분석]으로 WAV를 불러오면 자동 판별·2차 보정됩니다.");
             finish();
             return;
         }
@@ -1638,41 +1571,12 @@ void MeasurePanel::work (Kind kind, juce::File wav)
         return;
     }
 
-    // 1) Auto-detect Closed-Loop 2nd-Stage Residual Calibration recording
-    if (baseFile != juce::File() && baseFile.existsAsFile()
-        && (kind == Kind::closedLoop || xtc::closedloop::isClosedLoopRecording (rec, fs)))
+    // 1) A recording of the closed-loop correction (taken out on 2026-12-24, see MeasurePanel.h) holds sweeps that have been
+    //    through the filter: never an ear measurement
+    if (xtc::closedloop::isClosedLoopRecording (rec, fs))
     {
-        RawFile baseRaw, refinedRaw;
-        if (! readXtch (U (baseFile.getFullPathName()), baseRaw))
-        {
-            reason = K ("기존 내 귀 측정 파일을 읽지 못했습니다.");
-            text << reason;
-            logFile.replaceWithText (text);
-            finish();
-            return;
-        }
-        xtc::closedloop::ClosedLoopSpec clSpec;
-        const auto rep = xtc::closedloop::analyzeClosedLoop (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel);
-        if (! rep.ok)
-        {
-            reason = S (rep.error);
-            text << reason << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
-            logFile.replaceWithText (text);
-            finish();
-            return;
-        }
-        text << S (rep.summaryText);
-        const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
-        if (writeXtch (U (file.getFullPathName()), refinedRaw))
-        {
-            result = file;
-            text << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
-        }
-        else
-        {
-            reason = K ("2차 보정 측정 파일을 저장하지 못했습니다: ") + file.getFullPathName();
-            text << "\n" << reason;
-        }
+        reason = K ("폐루프 녹음입니다. 이 보정은 이득이 없어 뺐습니다. 귀 측정 녹음을 골라 주세요.");
+        text << reason << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
         logFile.replaceWithText (text);
         finish();
         return;

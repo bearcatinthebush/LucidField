@@ -19,7 +19,9 @@
 //          When webcam is locked: interactively waits in each zone and auto-fires sweeps after 0.8 s rock-still lock!
 //          When webcam is absent/off: falls back seamlessly to fixed voice-guided timer (~1m 50s).
 //       2) [빠른 정면]: 2 repeated front sweeps (~37s) for fast stationary calibration + clock drift removal.
-//       3) [폐루프 보정]: C0-preconvolved in-ear residual verification & 2nd-stage calibration (~42s).
+//     There was a third one until 2026-12-24, a closed-loop correction with the filter switched on. Room and ears are linear:
+//     it only measured the front once more. The five times the user recorded it, the corrected filter separated the ears by
+//     +0.1, -1.5, -2.3, +0.5 and -0.4 dB more than the one it started from (250-1000 Hz, on other recordings but for the third).
 //   - Saves exact sweep schedule + optical zone poses to LucidField-measure-poses.txt on BOTH standalone recorder
 //     playback ([측정음 재생]) and USB live capture ([USB로 바로 측정]), so [녹음 파일 분석] automatically pairs
 //     WAV files with webcam calibration data!
@@ -57,7 +59,7 @@ public:
     };
 
 private:
-    enum class Kind { play, analyze, live, closedLoop, liveVerifyPlay, liveVerifyUsb };
+    enum class Kind { play, analyze, live, liveVerifyPlay, liveVerifyUsb };
     enum class UiMode { tracking7, quickFront2, liveVerify };
     void setUiMode (UiMode m);
     void start (Kind, const juce::File& wav = {});
@@ -80,7 +82,7 @@ private:
     juce::Label progress;
     juce::TextButton modeTrack7Button, modeQuickButton, modeVerifyButton;
     juce::TextButton camToggleButton;
-    juce::TextButton playButton, analyzeButton, liveButton, closedLoopButton, stopButton;
+    juce::TextButton playButton, analyzeButton, liveButton, stopButton;
     juce::TextButton previewAbButton, useButton, closeButton, logButton;
     juce::TextEditor log;
     bool logShown = false;
