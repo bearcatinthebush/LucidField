@@ -226,7 +226,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
 
     int spatialPoses = 0;
     for (const auto& pf : r.poseBank)
-        if (pf.kind >= 1u && pf.kind <= 5u)
+        if (xtc::dyn::isOffSeatPose (pf.kind))
             ++spatialPoses;
     const int numPoseBins = active ? (1 + spatialPoses) : 1;
     activeFilterTaps = active ? (int) r.hd.size() : 0;

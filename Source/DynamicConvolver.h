@@ -23,7 +23,7 @@
 
 namespace xtc::dyn
 {
-constexpr int kMaxPoseBins = 7;
+constexpr int kMaxPoseBins = 7;   // the front and six more
 
 enum PoseKind : uint32_t
 {
@@ -33,8 +33,14 @@ enum PoseKind : uint32_t
     kPoseLeanFwd       = 3,
     kPoseShiftLeft     = 4,
     kPoseShiftRight    = 5,
-    kPoseCenterTracked = 6   // 120 Hz head-tracking locked center (6.0-9.0 kHz pinna band, 0.000 dB centre pure delay)
+    kPoseCenterTracked = 6,  // 120 Hz head-tracking locked center (6.0-9.0 kHz pinna band, 0.000 dB centre pure delay)
+    kPoseDesk          = 7   // sitting at the desk, 15 to 35 cm in front of the seat (measured since 2026-12-24)
 };
+
+inline bool isOffSeatPose (uint32_t kind) noexcept
+{
+    return (kind >= kPoseYawLeft && kind <= kPoseShiftRight) || kind == kPoseDesk;
+}
 
 struct PoseFilterTapSet
 {

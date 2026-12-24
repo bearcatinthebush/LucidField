@@ -875,15 +875,17 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     const std::string waitTxt = std::to_string ((int) std::lround (waitSeconds));
     if (protocol == Protocol::tracking7)
     {
+        const std::string howMany = std::to_string (positions);
         texts = {
-            { "start", waitTxt + "초 뒤에 7구역 정밀 측정을 시작합니다. 녹음을 켜고 평소 자리에 앉아 정면을 보세요." },
+            { "start", waitTxt + "초 뒤에 " + howMany + "구역 정밀 측정을 시작합니다. 녹음을 켜고 평소 자리에 앉아 정면을 보세요." },
             { "pos2",  "고개만 왼쪽으로 조금 돌리세요. 정면과 왼쪽 스피커 중간입니다." },
             { "pos3",  "고개만 오른쪽으로 조금 돌리세요. 정면과 오른쪽 스피커 중간입니다." },
             { "pos4",  "정면을 보고, 상체를 앞으로 살짝만 숙이세요." },
             { "pos5",  "다시 원래 정면 자세로 돌아오세요." },
             { "pos6",  "화면을 본 채로, 상체를 왼쪽으로 살짝만 옮기세요." },
             { "pos7",  "화면을 보고, 이번엔 가운데에서 오른쪽으로 살짝만 옮기세요." },
-            { "end",   "7구역 측정이 끝났습니다. 녹음을 멈추세요." }
+            { "pos8",  "이제 평소 책상에서 하듯, 앞으로 나와 앉아 화면을 보세요." },
+            { "end",   howMany + "구역 측정이 끝났습니다. 녹음을 멈추세요." }
         };
     }
     else if (protocol == Protocol::liveVerify)

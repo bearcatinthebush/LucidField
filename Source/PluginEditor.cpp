@@ -144,7 +144,7 @@ void ResponseView::paint (juce::Graphics& g)
         g.drawText (K ("내 귀 측정 파일이 없습니다"), c.withTrimmedBottom (c.getHeight() * 0.5f - 4.0f), juce::Justification::centredBottom);
         g.setColour (ui::sub());
         g.setFont (ui::font (13.2f));
-        g.drawText (K ("오른쪽 위의 [귀 측정]을 눌러 7구역 정밀 측정을 진행하거나 기록을 불러오세요"),
+        g.drawText (K ("오른쪽 위의 [귀 측정]을 눌러 8구역 정밀 측정을 진행하거나 기록을 불러오세요"),
                     c.withTrimmedTop (c.getHeight() * 0.5f + 4.0f), juce::Justification::centredTop);
         return;
     }
@@ -1547,7 +1547,7 @@ void ClearXtcEditor::updateEngineSpec (int positions, int sittings, int taps, do
     else
     {
         if (positions >= 7)
-            spec << K ("7구역 다점 · ");
+            spec << positions << K ("구역 다점 · ");
         if (sittings > 1)
             spec << K ("측정 ") << sittings << K ("회 합침 · ");
         const double useSr = sr >= 8000.0 ? sr : 48000.0;

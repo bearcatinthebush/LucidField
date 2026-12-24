@@ -1398,7 +1398,7 @@ int main()
                         vb->onClick();
                         snapshot ("panel_measure_verify.png");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("7구역 통합")))
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8구역 통합")))
                         t7->onClick();
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("다크")))
                     {
@@ -1720,7 +1720,7 @@ int main()
                 ce2->getResponseView().setTab (1);
                 snapTheme (*edReload, "theme_light_filter.png");
 
-                // Also capture new Head-Tracking Radar & Camera tabs + revamped 7-zone MeasurePanel in Light & Dark!
+                // Also capture new Head-Tracking Radar & Camera tabs + revamped MeasurePanel in Light & Dark!
                 auto& cpRef = dynamic_cast<ClearXtcProcessor&> (*p);
                 cpRef.setSimulatedHeadPose (true, 5.4f, 3.0f, -8.0f);
                 for (int k = 0; k < 40; ++k) run (*p, noise (480, false, 0.25f, 42 + k), 480);

@@ -1115,7 +1115,7 @@ int main (int argc, char** argv)
 
     // ---- 4e. 7-Zone Multi-Pose Measurement (XTPM) + DynamicConvolver & WavefrontTracker Benchmark ----
     {
-        std::printf ("\n[7-zone head-tracking XTPM & dynamic convolver]\n");
+        std::printf ("\n[head-tracking poses: XTPM & dynamic convolver]\n");
         const double fs = 48000.0;
         const auto dir = std::filesystem::temp_directory_path() / "clearxtc_ht_test";
         std::filesystem::remove_all (dir);
@@ -1168,7 +1168,7 @@ int main (int argc, char** argv)
             check (worstConvErr < 2.0e-5, "DynamicSideConvolver matches direct 4096-tap linear convolution across all block sizes");
         }
 
-        // 2) Synthesize a physical 3D spherical-head + room reflection 7-zone recording, run analyzeAutoOpenLoop -> XTPM -> Dynamic XTC score!
+        // 2) Synthesize a physical 3D spherical-head + room reflection recording of the eight poses, run analyzeAutoOpenLoop -> XTPM -> Dynamic XTC score!
         auto synthPosePlant = [&] (double xCm, double zCm, double yawRightDeg) -> FrontResponses
         {
             const int N = 8192;
@@ -1224,11 +1224,16 @@ int main (int argc, char** argv)
         };
 
         // As real people do it (the user's own measurement of 2026-12-24): beside the seat they go on looking at the screen
-        const double trueX[7]   = { 0.0,  -1.7,  +4.6,  1.3, 0.0, -11.2, +15.1 };
-        const double trueZ[7]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8 };
-        const double trueYaw[7] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6 };
+        // The last one is the desk, 26 cm in front of the seat
+        const double trueX[8]   = { 0.0,  -1.7,  +4.6,  1.3, 0.0, -11.2, +15.1,  2.0 };
+        const double trueZ[8]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8, 26.0 };
+        const double trueYaw[8] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6, -3.0 };
 
         const auto seq7 = meas::Sequence::makeTracking7 (0.5);
+        check (seq7.positions == 8 && std::abs (seq7.startL (7) - seq7.startL (6) - seq7.period() - 3.0) < 1.0e-9
+               && seq7.poseAt (seq7.startR (6)) == 6 && seq7.poseAt (seq7.cueAt (6)) == 7 && seq7.poseAt (seq7.length()) == 7
+               && std::abs (meas::Sequence::makeTracking7 (0.5, 7).length() - (0.5 + 1.8 + 7 * 11.35 + 1.5)) < 1.0e-9,
+               "eight poses, 3 s more to go to the desk; the seven of older recordings as they were");
         std::vector<float> spkL, spkR;
         meas::makeSequence (seq7, fs, spkL, spkR, nullptr, true);
         const size_t leadPad = (size_t) (0.8 * fs);
@@ -1248,7 +1253,7 @@ int main (int argc, char** argv)
                 rec7[(size_t) ch][startAt + i] += (float) A[i].real();
         };
 
-        for (int k = 0; k < 7; ++k)
+        for (int k = 0; k < 8; ++k)
         {
             const auto pl = synthPosePlant (trueX[k], trueZ[k], trueYaw[k]);
             const size_t sL = (size_t) std::lround (seq7.startL (k) * fs);
@@ -1260,14 +1265,33 @@ int main (int argc, char** argv)
         }
 
         const auto an7 = meas::analyzeAutoOpenLoop (rec7, fs, 6.0);
-        check (an7.error.empty() && an7.protocol == meas::Protocol::tracking7 && an7.pos.size() == 7,
-               "analyzeAutoOpenLoop auto-detects 7-zone tracking recording");
+        check (an7.error.empty() && an7.protocol == meas::Protocol::tracking7 && an7.pos.size() == 8 && an7.note.empty(),
+               "analyzeAutoOpenLoop auto-detects a recording of the eight poses");
+        {
+            // Recorded before 2026-12-24: seven poses and then only the room. And eight of which the last one dropped out
+            auto rec6 = rec7, recBad = rec7;
+            const auto from = [&] (double sec) { return leadPad + (size_t) std::lround (sec * fs); };
+            for (auto* r : { &rec6[0], &rec6[1] })
+                std::fill (r->begin() + (long) from (seq7.startL (7) - 1.0), r->end(), 0.0f);
+            const double low = seq7.sweepSec * std::log (40.0 / 20.0) / std::log (1000.0), high = seq7.sweepSec * std::log (1100.0 / 20.0) / std::log (1000.0);
+            for (auto* r : { &recBad[0], &recBad[1] })
+                std::fill (r->begin() + (long) from (seq7.startL (7) + low), r->begin() + (long) from (seq7.startL (7) + high), 0.0f);
+            const auto older = meas::analyzeAutoOpenLoop (rec6, fs, 6.0), broken = meas::analyzeAutoOpenLoop (recBad, fs, 6.0);
+            bool sameSeven = older.error.empty() && older.pos.size() == 7 && an7.pos.size() == 8 && older.note.empty();
+            for (size_t k = 0; sameSeven && k < 7; ++k)
+                sameSeven = std::abs (older.pos[k].estXCm - an7.pos[k].estXCm) < 0.01f && std::abs (older.pos[k].estZCm - an7.pos[k].estZCm) < 0.01f
+                            && std::abs (older.pos[k].estYawDeg - an7.pos[k].estYawDeg) < 0.01f;
+            check (sameSeven, "a recording of seven poses is still read as seven, with the same poses");
+            check (broken.error.empty() && broken.pos.size() == 7 && broken.note.find ("책상 자세") != std::string::npos
+                   && meas::report (broken).find ("책상 자세(8구역)는 쓰지 못했습니다") != std::string::npos,
+                   "if only the desk sweep dropped out the other seven poses are used, and the report says so");
+        }
 
-        if (an7.pos.size() == 7)
+        if (an7.pos.size() == 8)
         {
             double worstX = 0.0, worstZ = 0.0, worstYaw = 0.0;
             std::printf ("  Acoustic pose self-calibration (true pose):");
-            for (size_t k : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6 })
+            for (size_t k : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6, (size_t) 7 })
             {
                 const auto& q = an7.pos[k];
                 std::printf (" | %+.1f %+.1f cm %+.1f° (%+.1f %+.1f %+.1f)", q.estXCm, q.estZCm, q.estYawDeg, trueX[k], trueZ[k], trueYaw[k]);
@@ -1278,11 +1302,11 @@ int main (int argc, char** argv)
             std::printf (" | reflections=%zu\n", an7.reflections.size());
             std::fflush (stdout);
             check (worstX < 1.8 && worstZ < 2.0 && worstYaw < 3.5 && ! an7.reflections.empty(),
-                   "7-zone acoustic pose calibration recovers true lateral/depth cm, yaw deg, and room early reflections");
+                   "acoustic pose calibration recovers true lateral/depth cm, yaw deg, and room early reflections");
         }
 
         const auto f7 = (dir / "track7.xtch").u8string();
-        check (meas::writeXtch (f7, an7, 25.9), "writeXtch writes 7-zone XTCH+XTCL+XTCF+XTPM");
+        check (meas::writeXtch (f7, an7, 25.9), "writeXtch writes XTCH+XTCL+XTCF+XTPM of the eight poses");
 
         std::vector<char> blob;
         {
@@ -1290,13 +1314,13 @@ int main (int argc, char** argv)
             blob.assign ((std::istreambuf_iterator<char> (inF)), std::istreambuf_iterator<char>());
         }
         MeasuredSet ms7;
-        check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 5,
-               "loadMeasuredSet reads all 5 off-center XTPM pose spectra");
+        check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 6,
+               "loadMeasuredSet reads all 6 off-center XTPM pose spectra");
         {
-            static constexpr size_t zoneOf[6] = { 0, 1, 2, 3, 5, 6 };
-            bool whole = an7.pos.size() == 7;
+            static constexpr size_t zoneOf[8] = { 0, 1, 2, 3, 5, 6, 0, 7 };
+            bool whole = an7.pos.size() == 8;
             for (const auto& cp : ms7.cachedPoses)
-                if (whole && cp.kind >= 1u && cp.kind <= 5u)
+                if (whole && dyn::isOffSeatPose (cp.kind))
                 {
                     const auto& q = an7.pos[zoneOf[cp.kind]];
                     whole = cp.truePose && cp.xCm == q.estXCm && cp.zCm == q.estZCm && cp.yawDeg == q.estYawDeg;
@@ -1305,13 +1329,13 @@ int main (int argc, char** argv)
             // Files of older versions know one coordinate of each pose; they are read, copied and used as before
             meas::RawFile raw;
             const auto f1 = (dir / "track7_v1.xtch").u8string();
-            bool old = meas::readXtch (f7, raw) && raw.cachedPoses.size() == 5 && raw.cachedPoses[0].truePose;
+            bool old = meas::readXtch (f7, raw) && raw.cachedPoses.size() == 6 && raw.cachedPoses[0].truePose;
             for (auto& cp : raw.cachedPoses) cp.truePose = false;
             old = old && meas::writeXtch (f1, raw);
             std::ifstream in1 (meas::pathOf (f1), std::ios::binary);
             const std::vector<char> blob1 ((std::istreambuf_iterator<char> (in1)), std::istreambuf_iterator<char>());
             MeasuredSet ms1;
-            old = old && blob1.size() == blob.size() && loadMeasuredSet (blob1.data(), blob1.size(), ms1, true) && ms1.cachedPoses.size() == 5;
+            old = old && blob1.size() == blob.size() && loadMeasuredSet (blob1.data(), blob1.size(), ms1, true) && ms1.cachedPoses.size() == 6;
             for (const auto& cp : ms1.cachedPoses) old = old && ! cp.truePose;
             check (whole, "every pose filter keeps the whole pose it was measured at (XTPM v2)");
             check (old, "XTPM v1 files of older versions are still read as such");
@@ -1323,15 +1347,30 @@ int main (int argc, char** argv)
         dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
         dp.sideToneMatch = kSideToneMatch; dp.sideNaturalHz = kSideNaturalHz;   // as the plugin does
         const auto res7 = design (dp);
-        check (res7.poseBank.size() == 5, "design() builds all 5 off-center 4096-tap pose FIRs alongside center filter");
+        check (res7.poseBank.size() == 6, "design() builds all 6 off-center 4096-tap pose FIRs alongside center filter");
+        {
+            // The symmetric fits over all positions leave the desk out, and the filter of the seat does not know it either
+            auto seven = ms7;
+            const bool last = ! seven.subjects.empty() && seven.subjects.back().position == 8;
+            if (last) seven.subjects.pop_back();
+            seven.cachedPoses.erase (std::remove_if (seven.cachedPoses.begin(), seven.cachedPoses.end(),
+                                                     [] (const auto& cp) { return cp.kind == dyn::kPoseDesk; }), seven.cachedPoses.end());
+            Params q = dp; q.finePerEar = false; q.sideToneMatch = 0.0; q.sideNaturalHz = 0.0;
+            Params q7 = q, d7 = dp; q7.measured = d7.measured = &seven;
+            const auto a = design (q), b = design (q7), c = design (d7);
+            check (last && a.hd == b.hd && a.hdR == b.hdR && a.numPlants == b.numPlants && c.hd == res7.hd && c.hdR == res7.hdR
+                   && c.poseBank.size() == 5 && c.poseBank[4].hd == res7.poseBank[4].hd,
+                   "measuring the desk as well changes no other filter");
+        }
 
         // The pose bank as the plugin makes it; oldFile: as if it came from an XTPM v1 file (one coordinate per pose)
-        auto bankOf = [&] (bool oldFile)
+        auto bankOf = [&] (bool oldFile, bool desk = true)
         {
             std::vector<dyn::PoseFilterTapSet> bank;
             bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
             for (const auto& pf : res7.poseBank)
             {
+                if (pf.kind == dyn::kPoseDesk && (oldFile || ! desk)) continue;
                 bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.truePose });
                 if (! oldFile) continue;
                 auto& q = bank.back();
@@ -1347,10 +1386,10 @@ int main (int argc, char** argv)
         // rotation against itself; loudspeakers aligned below 1.1 kHz) for a head that really is at (x, z, yaw in the room)
         constexpr double kCamCm = 80.0;
         auto evalDynamicVsStaticDb = [&] (float testXCm, float testZCm, float testYawDeg, double fLo, double fHi,
-                                          double& outStaticDb, double& outTrackedDb)
+                                          double& outStaticDb, double& outTrackedDb, bool desk = true)
         {
             const auto plant = synthPosePlant (testXCm, testZCm, testYawDeg);
-            const auto bank = bankOf (false);
+            const auto bank = bankOf (false, desk);
             const float seenYawDeg = testYawDeg - (float) lookingAtCameraDeg (testXCm, testZCm, kCamCm);
 
             auto measureVirtualLeft = [&] (bool tracked)
@@ -1420,12 +1459,21 @@ int main (int argc, char** argv)
                                    { "left (measured)", (float) trueX[5], (float) trueZ[5], (float) trueYaw[5] },
                                    { "right (measured)", (float) trueX[6], (float) trueZ[6], (float) trueYaw[6] },
                                    { "6.5 cm right", 6.5f, 0.0f, (float) lookingAtCameraDeg (6.5, 0.0, kCamCm) },
-                                   { "turned by 10 deg", 0.0f, 0.0f, 10.0f } };
-            double st[8] = {}, tr[8] = {};
-            for (int i = 0; i < 8; ++i)
+                                   { "turned by 10 deg", 0.0f, 0.0f, 10.0f },
+                                   { "at the desk (measured)", (float) trueX[7], (float) trueZ[7], (float) trueYaw[7] },
+                                   { "32 cm in front", 0.0f, 32.0f, 0.0f } };
+            double st[10] = {}, tr[10] = {}, noDesk[10] = {};
+            for (int i = 0; i < 10; ++i)
             {
                 evalDynamicVsStaticDb (spots[i].x, spots[i].z, spots[i].yaw, 250.0, 1000.0, st[i], tr[i]);
-                std::printf ("  crosstalk 250-1000 Hz, %-27s no tracking %+.1f dB -> tracked %+.1f dB\n", spots[i].name, st[i], tr[i]);
+                std::printf ("  crosstalk 250-1000 Hz, %-27s no tracking %+.1f dB -> tracked %+.1f dB", spots[i].name, st[i], tr[i]);
+                if (i >= 8)
+                {
+                    double again = 0.0;
+                    evalDynamicVsStaticDb (spots[i].x, spots[i].z, spots[i].yaw, 250.0, 1000.0, again, noDesk[i], false);
+                    std::printf (" (without the desk pose %+.1f dB)", noDesk[i]);
+                }
+                std::printf ("\n");
             }
             check (std::abs (st[0] - tr[0]) < 0.05, "at the seat head tracking plays the front filter and nothing else");
             double worstMeasured = -99.0, leastGain = 99.0;
@@ -1437,6 +1485,7 @@ int main (int argc, char** argv)
             check (worstMeasured < -20.0 && leastGain > 5.0, "back in any measured pose the separation is over 20 dB, more than 5 dB better than without tracking");
             check (tr[4] < tr[0] + 1.0 && tr[5] < tr[0] + 1.0, "11 cm to the left and 15 cm to the right it is as deep as at the seat");
             check (tr[6] < st[6] - 10.0 && tr[7] < st[7] - 1.0, "between the measured poses head tracking helps as well");
+            check (tr[8] < -20.0 && tr[8] < noDesk[8] - 5.0 && tr[9] < noDesk[9] - 2.0, "at the desk the pose measured there separates more than the poses at the seat do");
         }
 
         // 3) Verify legacy 5-position turned-head yaw extraction sign (MyEars-2 = -12 deg left turn, MyEars-3 = +12 deg right turn)
@@ -1603,6 +1652,36 @@ int main (int argc, char** argv)
                     auto ev = tr.update (meas::Protocol::tracking7, 2, t, true, 0.4f, 0.0f, -11.5f);
                     if (ev.readyToFire) { z2Fired = true; z2Dur = t - 6.0; }
                 }
+                // Still, seen from 2 m: every new picture (30 per second) jumps by a few millimetres; and slowly moving is not still
+                meas::PoseAutoTriggerState calm;
+                calm.resetSession();
+                calm.setFrontBaseline (0.0f, 0.0f, 0.0f);
+                uint32_t dice = 7u;
+                auto jitter = [&] { dice = dice * 1664525u + 1013904223u; return (float) (dice >> 8) / 8388608.0f - 1.0f; };
+                float jx = 0.0f, jz = 0.0f, jy = 0.0f;
+                double leanFired = -1.0, deskFired = -1.0;
+                bool firedMoving = false;
+                calm.beginZone (3, 0.0);
+                for (int i = 0; i < 900 && leanFired < 0.0; ++i)
+                {
+                    const double t = 0.01 * i;
+                    if (i % 3 == 0) { jx = 0.10f * jitter(); jz = 0.40f * jitter(); jy = 0.5f * jitter(); }
+                    const float z = t < 2.0 ? 4.6f + 5.0f * (float) t : 14.6f;      // 5 cm/s through the target, then sitting
+                    const auto ev = calm.update (meas::Protocol::tracking7, 3, t, true, jx, z + jz, jy);
+                    if (ev.readyToFire) { leanFired = t; firedMoving = t < 2.0 || ev.timedOut; }
+                }
+                calm.beginZone (meas::Sequence::kDeskPose, 10.0);
+                for (int i = 0; i < 900 && deskFired < 0.0; ++i)
+                {
+                    const double t = 10.0 + 0.01 * i;
+                    if (i % 3 == 0) { jx = 0.10f * jitter(); jz = 0.40f * jitter(); jy = 0.5f * jitter(); }
+                    const auto ev = calm.update (meas::Protocol::tracking7, meas::Sequence::kDeskPose, t, true, 3.0f + jx, (t < 12.0 ? 9.0f : 27.0f) + jz, -5.0f + jy);
+                    if (ev.readyToFire) { deskFired = t; firedMoving = firedMoving || t < 12.0 || ev.timedOut; }
+                }
+                std::printf ("  held still 2 m from the webcam: fires %.2f s after the head stopped, at the desk %.2f s\n", leanFired - 2.0, deskFired - 12.0);
+                check (! firedMoving && leanFired > 2.7 && leanFired < 3.4 && deskFired > 12.7 && deskFired < 13.4,
+                       "a still head is recognised through the noise of a webcam 2 m away, a moving one is not, and 9 cm are not the desk");
+
                 // Zone 3 safety timeout fallback when listener stays at 0 cm
                 tr.beginZone (3, 9.0);
                 auto evTo = tr.update (meas::Protocol::tracking7, 3, 19.5, true, 0.4f, 0.0f, 0.5f);
@@ -1615,7 +1694,7 @@ int main (int argc, char** argv)
 
             // 6) Variable-schedule webcam-guided WAV analysis + inverted mirrorX & 1.25x scale acoustic-optical calibration + XTPM anchoring
             {
-                auto varSeq = meas::Sequence::makeTracking7 (0.5);
+                auto varSeq = meas::Sequence::makeTracking7 (0.5, 7);   // a session of an older version
                 const double gaps[7] = { 0.0, 4.2, 7.6, 5.1, 8.4, 4.5, 6.9 };
                 double cursor = 2.0;
                 for (int k = 0; k < 7; ++k)
@@ -1796,7 +1875,7 @@ int main (int argc, char** argv)
 
                 // A bank of an old file is mixed as before
                 const auto oldBank = bankOf (true);
-                blend.prepare (oldBank.data(), M);
+                blend.prepare (oldBank.data(), (int) oldBank.size());
                 check (blend.points == 0, "old files with one coordinate per pose keep their own weights");
             }
 

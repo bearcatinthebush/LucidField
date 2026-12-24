@@ -743,7 +743,7 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
         }
         refinedOut.longTaps = (uint32_t) targetLongTaps;
         refinedOut.longFront = std::move (rebuiltLong);
-        // Preserve any 7-zone XTPM multi-pose head-tracking bank from baseRaw across closed-loop front calibration!
+        // Preserve any XTPM multi-pose head-tracking bank from baseRaw across closed-loop front calibration!
         refinedOut.cachedPoses = baseRaw.cachedPoses;
     }
 

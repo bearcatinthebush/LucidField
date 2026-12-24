@@ -6,6 +6,7 @@
 #include "XtcDesign.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -29,7 +30,7 @@ inline std::filesystem::path pathOf (const std::string& utf8) { return std::file
 enum class Protocol : int
 {
     legacy5     = 0,   // Legacy 5-position cadence (3.0 s sweep / 1.5 s L-R gap / 7.0 s pause = 14.50 s period)
-    tracking7   = 1,   // Flagship 7-zone tracking cadence (2.4 s sweep / 1.15 s gap / 5.4 s pause = 11.35 s period)
+    tracking7   = 1,   // Head-tracking poses, 11.35 s each (2.4 s sweep / 1.15 s gap / 5.4 s pause): seven until 2026-12-24, eight since
     quickFront2 = 2,   // Fast 2-front stationary cadence (2.6 s sweep / 1.25 s gap / 4.2 s pause = 10.65 s period)
     liveVerify  = 3    // Read-only live active-XTC & head-tracking real-ear verification (2.2 s sweep / 8.0 s period)
 };
@@ -52,11 +53,19 @@ struct Sequence
     std::vector<double> customStartL;
     std::vector<double> customStartR;
 
-    static Sequence makeTracking7 (double waitSec = 15.0)
+    // The eighth pose: as the listener sits at the desk, 15 to 35 cm in front of the seat. A filter measured 8 cm in front
+    // of the seat leaves 7 dB of separation 17-26 cm in front of it, 5 dB farther on; one measured there 10 to 11 dB (model
+    // rooms, 250-1000 Hz; the ears of the user, another day: 9.5 against 7.5 dB). Going there takes longer than the small moves before.
+    static constexpr int kDeskPose = 7;   // 0-based
+    double deskPauseSec = 0.0;            // on top of the pause before it
+
+    // poses = 7: recordings made before 2026-12-24
+    static Sequence makeTracking7 (double waitSec = 15.0, int poses = 8)
     {
         Sequence s;
         s.protocol = Protocol::tracking7;
-        s.positions = 7;
+        s.positions = poses;
+        s.deskPauseSec = 3.0;
         s.wait      = waitSec;
         s.leadSec   = 1.8;
         s.sweepSec  = 2.4;
@@ -88,7 +97,7 @@ struct Sequence
     double startL (int k) const
     {
         if (hasCustomSchedule() && k >= 0 && k < positions) return customStartL[(size_t) k];
-        return wait + leadSec + k * period();
+        return wait + leadSec + k * period() + (k >= kDeskPose ? deskPauseSec : 0.0);
     }
     double startR (int k) const
     {
@@ -98,11 +107,18 @@ struct Sequence
     double length() const
     {
         if (hasCustomSchedule()) return customStartR.back() + sweepSec + tailSec;
-        return wait + leadSec + positions * period() + tailSec;
+        return wait + leadSec + positions * period() + (positions > kDeskPose ? deskPauseSec : 0.0) + tailSec;
     }
     // beeps / spoken prompt after position k: outside every analysis window (which ends 1 s after a
     // sweep and starts 0.3 s before one)
     double cueAt (int k) const { return startR (k) + sweepSec + 1.0; }
+    // the pose to take at time t: the next one from the moment the voice asks for it
+    int poseAt (double t) const
+    {
+        int k = 0;
+        while (k + 1 < positions && t >= cueAt (k)) ++k;
+        return k;
+    }
 };
 
 // Spoken prompts (mono WAV, any rate): start (during the wait), move[k] = before position k
@@ -416,6 +432,7 @@ struct Analysis
     bool matchedHintSchedule = false;
     double clockPpm = 0;   // recorder clock relative to the player, estimated from the repeated front position
     std::string error;
+    std::string note;      // for the report: what could not be used of a recording that is good otherwise
 };
 
 // Delay of b relative to a, in samples (fractional): cross-correlation, 8x upsampled, |lag| <= maxLag
@@ -919,7 +936,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
                 a.pos[k].estXCm    = (float) std::clamp (xCm, -45.0, 45.0);
-                a.pos[k].estZCm    = (float) std::clamp (zCm, -35.0, 35.0);
+                a.pos[k].estZCm    = (float) std::clamp (zCm, -60.0, 60.0);
                 a.pos[k].estYawDeg = (float) std::clamp (yawDeg, -35.0, 35.0);
                 (void) spanSec;
             }
@@ -997,7 +1014,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 }
 
 // Automatic protocol-detecting open-loop analyzer: seamlessly recognizes webcam-guided variable timing (via optional
-// hintSeq), fixed 7-zone tracking, legacy 5-position, and 2-front quick measurements.
+// hintSeq), the fixed cadence of the tracking poses (eight, or seven in older recordings), legacy 5-position, and 2-front quick measurements.
 inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec, double fs,
                                      double windowMs = 6.0, const std::atomic<bool>* cancel = nullptr,
                                      const Sequence* hintSeq = nullptr)
@@ -1017,21 +1034,29 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     }
 
     const Sequence candidates[] = {
-        Sequence::makeTracking7 (0.0),
+        Sequence::makeTracking7 (0.0, 8),   // before the seven: their sweeps are the first seven of the eight
+        Sequence::makeTracking7 (0.0, 7),
         Sequence {},
         Sequence::makeQuickFront2 (0.0)
     };
     Analysis lastErr;
+    std::string deskError;
     for (const auto& seqCand : candidates)
     {
         auto res = analyze (rec, fs, seqCand, windowMs, cancel);
         if (res.error.empty())
+        {
+            if (seqCand.protocol == Protocol::tracking7 && ! deskError.empty())
+                res.note = "주의: 책상 자세(8구역)는 쓰지 못했습니다. " + deskError;
             return res;
+        }
         if (cancel != nullptr && cancel->load())
             return res;
-        if (res.error.find ("끊겼습니다") != std::string::npos)
+        if (res.error.find ("끊겼습니다") != std::string::npos && seqCand.positions <= Sequence::kDeskPose)
             return res;
-        // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for 7-zone"
+        if (res.error.find ("끊겼습니다") != std::string::npos)
+            deskError = res.error;          // of eight: if only the eighth is broken, the seven before it are still good
+        // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for this many poses"
         if (lastErr.error.empty() || lastErr.error.find ("너무 짧습니다") != std::string::npos)
             lastErr = std::move (res);
     }
@@ -1177,7 +1202,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         if (! zones[k].camValid) continue;
         a.pos[k].hasCamPose   = true;
         a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
-        a.pos[k].camZCm       = std::clamp (zones[k].meanZCm - z0, -35.0f, 35.0f);
+        a.pos[k].camZCm       = std::clamp (zones[k].meanZCm - z0, -60.0f, 60.0f);
         a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
                                 + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, camDistAtCapture);
         a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;
@@ -1244,6 +1269,8 @@ inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
             // Asked for 10 cm the user moved 8 to 19 (13 on average); 8 leave the smallest gaps to the seat (see PoseBlend)
             case 5:  return { PoseAxis::shiftLeft,  -8.0f, -13.0f,  -5.0f, 99.0f, 8.5f };
             case 6:  return { PoseAxis::shiftRight, +8.0f,  +5.0f, +13.0f, 99.0f, 8.5f };
+            // Sequence::kDeskPose. Wide: it is wherever the listener really sits there, and the webcam reads that depth 5 to 12 cm off
+            case 7:  return { PoseAxis::leanFwd,   +25.0f, +13.0f, +42.0f, 12.0f, 12.0f };
             default: break;
         }
     }
@@ -1261,14 +1288,47 @@ struct PoseAutoTriggerState
     float  maxVelXCmPerSec     = 2.6f;
     float  maxVelZCmPerSec     = 3.0f;
     float  maxVelYawDegPerSec  = 5.5f;
+    // The speed is read over this long, not from one poll to the next (10 ms): with the webcam 2 m away its own noise of a few
+    // tenths of a millimetre per picture is already 3 cm/s. Half of the poses of a sitting user then waited for maxWaitSec
+    // (real readings of 2026-12-24); this way 1 in 100, and the median wait fell from 10 to 1.6 s.
+    static constexpr double kStillWindowSec = 0.35;
 
     int    activeZone    = -1;
     double zoneEnterSec  = 0.0;
     double holdStartSec  = -1.0;
     double oppStartSec   = -1.0;
-    double prevSampleSec = -1.0;
-    bool   hasPrevSample = false;
-    float  prevX = 0.0f, prevZ = 0.0f, prevYaw = 0.0f;
+
+    struct Reading { double t = 0.0; float v[3] = {}; };          // x, z, yaw
+    std::array<Reading, 64> recent {};
+    int    numRecent = 0, nextRecent = 0;
+    double newestSec = 0.0;
+
+    // Did the head stay where it is now for the last kStillWindowSec (or since this pose began)?
+    bool heldStill (double nowSec, float xCm, float zCm, float yawDeg) noexcept
+    {
+        const float now[3] = { xCm, zCm, yawDeg }, limit[3] = { maxVelXCmPerSec, maxVelZCmPerSec, maxVelYawDegPerSec };
+        bool any = false, still = true;
+        for (int c = 0; c < 3; ++c)
+        {
+            float lo = now[c], hi = now[c];
+            for (int i = 0; i < numRecent; ++i)
+                if (const auto& q = recent[(size_t) i]; q.t < nowSec && nowSec - q.t <= kStillWindowSec)
+                {
+                    any = true;
+                    lo = std::min (lo, q.v[c]);
+                    hi = std::max (hi, q.v[c]);
+                }
+            still = still && hi - lo <= limit[c] * (float) kStillWindowSec;
+        }
+        if (numRecent == 0 || nowSec - newestSec >= 0.007)       // 64 of them are always more than kStillWindowSec
+        {
+            recent[(size_t) nextRecent] = { nowSec, { xCm, zCm, yawDeg } };
+            nextRecent = (nextRecent + 1) % (int) recent.size();
+            numRecent  = std::min (numRecent + 1, (int) recent.size());
+            newestSec  = nowSec;
+        }
+        return any && still;
+    }
 
     bool   hasBaseZero   = false;
     float  baseX = 0.0f, baseZ = 0.0f, baseYaw = 0.0f;
@@ -1281,8 +1341,7 @@ struct PoseAutoTriggerState
         zoneEnterSec  = 0.0;
         holdStartSec  = -1.0;
         oppStartSec   = -1.0;
-        prevSampleSec = -1.0;
-        hasPrevSample = false;
+        numRecent     = nextRecent = 0;
         hasBaseZero   = false;
         baseX = baseZ = baseYaw = 0.0f;
         signLocked    = false;
@@ -1295,7 +1354,7 @@ struct PoseAutoTriggerState
         zoneEnterSec  = nowSec;
         holdStartSec  = -1.0;
         oppStartSec   = -1.0;
-        hasPrevSample = false;
+        numRecent     = nextRecent = 0;
     }
 
     void setFrontBaseline (float xCm, float zCm, float yawDeg) noexcept
@@ -1330,7 +1389,7 @@ struct PoseAutoTriggerState
         {
             holdStartSec  = -1.0;
             oppStartSec   = -1.0;
-            hasPrevSample = false;
+            numRecent     = nextRecent = 0;
             if (waited >= noCamFallbackSec)   // camera dropped/absent: fall back smoothly at protocol pause cadence
             {
                 r.readyToFire = true;
@@ -1346,18 +1405,7 @@ struct PoseAutoTriggerState
         r.relZCm    = rz;
         r.relYawDeg = ry;
 
-        bool still = false;
-        if (hasPrevSample && nowSec > prevSampleSec + 0.005)
-        {
-            const float dt = (float) (nowSec - prevSampleSec);
-            const float vx = std::abs (xCm - prevX) / dt;
-            const float vz = std::abs (zCm - prevZ) / dt;
-            const float vy = std::abs (yawDeg - prevYaw) / dt;
-            still = (vx <= maxVelXCmPerSec && vz <= maxVelZCmPerSec && vy <= maxVelYawDegPerSec);
-        }
-        prevX = xCm; prevZ = zCm; prevYaw = yawDeg;
-        prevSampleSec = nowSec;
-        hasPrevSample = true;
+        const bool still = heldStill (nowSec, xCm, zCm, yawDeg);
         r.isStill = still;
 
         const PoseTargetSpec spec = targetSpecForZone (proto, zoneIndex);
@@ -1527,7 +1575,7 @@ inline void appendLongAndCache (std::ostream& o, uint32_t longTaps,
         appendPosesTrailer (o, *offPoses);
 }
 
-// Precomputes full 150 ms delay-normalized off-center pose spectra (XTPM) from a 7-zone tracking measurement.
+// Precomputes full 150 ms delay-normalized off-center pose spectra (XTPM) from a tracking7 measurement.
 // Every zone keeps the pose the head really had there (moving to the left also turns and leans a little), and its filter
 // is fitted to what the engine makes of the loudspeakers in that pose: the near one delayed below 1.1 kHz (HeadAlign.h).
 inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis& a, double angle)
@@ -1536,15 +1584,16 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     if (a.protocol != Protocol::tracking7 || ! a.commonTime || a.longTaps <= 0 || a.pos.size() < 7 || angle == 0.0)
         return out;
 
-    // Zone indices in tracking7: 1=YawLeft(k=1), 2=YawRight(k=2), 3=LeanFwd(k=3), 4=ShiftLeft(k=5), 5=ShiftRight(k=6)
+    // Zone indices in tracking7: 1=YawLeft(k=1), 2=YawRight(k=2), 3=LeanFwd(k=3), 4=ShiftLeft(k=5), 5=ShiftRight(k=6), 7=Desk(k=7)
     struct ZoneMap { size_t posIdx; uint32_t kind; };
-    const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u } };
+    const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u }, { (size_t) Sequence::kDeskPose, 7u } };
 
     for (const auto& zm : zones)
     {
+        if (zm.posIdx >= a.pos.size()) continue;   // seven poses: recorded before 2026-12-24
         PositionResult pr = a.pos[zm.posIdx];
         const float xCm    = std::clamp (pr.hasCamPose ? pr.camXCm    : pr.estXCm,    -60.0f, 60.0f);
-        const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -45.0f, 45.0f);
+        const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 60.0f);
         const float yawDeg = std::clamp (pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg, -45.0f, 45.0f);
 
         const double lag = std::clamp (headDelaySeconds (xCm, zCm, 200.0, std::abs (angle)),
@@ -1593,7 +1642,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         // In quickFront2 mode (2 front sweeps), name the second front sweep "MyEars-5" so ownEarPerEarWeight (1 || 5),
-        // XTCL, XTCF, and mergeSittings work 100% identically across 2-front, 5-position, and 7-zone files!
+        // XTCL, XTCF, and mergeSittings work 100% identically across 2-front, 5-position, and tracking7 files!
         const size_t subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : (k + 1);
         const std::string name = "MyEars-" + std::to_string (subjNum);
         u32 ((uint32_t) name.size()); o.write (name.data(), (std::streamsize) name.size());
@@ -1894,7 +1943,7 @@ inline MergeResult mergeSittings (const std::string& newest, const std::string& 
                     a.longFront.push_back (lf);
 
         // If `newest` was a Quick-Front update (no off-center poses of its own) on the SAME speaker setup,
-        // preserve `current`'s 7-zone XTPM multi-pose tracking bank so head tracking keeps full 3D pose coverage!
+        // preserve `current`'s XTPM multi-pose tracking bank so head tracking keeps full 3D pose coverage!
         if (a.cachedPoses.empty() && ! b.cachedPoses.empty() && kept.size() > 1 && res.dropped == 0)
             a.cachedPoses = b.cachedPoses;
     }
@@ -1966,18 +2015,19 @@ inline std::string compareSeatingToExisting (const Analysis& a, const std::strin
 // good: false when re-measuring is advised.
 inline std::string report (const Analysis& a, bool* good = nullptr, const std::string& existingXtchPath = {})
 {
-    const char* modeName = a.protocol == Protocol::tracking7   ? "7구역 다점 트래킹 측정"
-                         : a.protocol == Protocol::quickFront2 ? "빠른 정면 2회 측정"
-                                                               : "기본 5위치 측정";
-    std::string t = format ("[%s] 측정 위치 %zu곳 (녹음 %.0f Hz)\n", modeName, a.pos.size(), a.fs);
+    const std::string modeName = a.protocol == Protocol::tracking7   ? std::to_string (a.pos.size()) + "구역 다점 트래킹 측정"
+                               : a.protocol == Protocol::quickFront2 ? std::string ("빠른 정면 2회 측정")
+                                                                     : std::string ("기본 5위치 측정");
+    std::string t = format ("[%s] 측정 위치 %zu곳 (녹음 %.0f Hz)\n", modeName.c_str(), a.pos.size(), a.fs);
     if (a.swapped) t += "왼쪽·오른쪽 녹음 채널이 바뀌어 있어서 바로잡았습니다.\n";
-    static const char* kTrack7Names[7] = {
-        "정면 기준 1", "고개 좌회전", "고개 우회전", "상체 앞숙임", "정면 기준 2", "상체 좌이동", "상체 우이동"
+    if (! a.note.empty()) t += a.note + "\n";
+    static const char* kTrack7Names[] = {
+        "정면 기준 1", "고개 좌회전", "고개 우회전", "상체 앞숙임", "정면 기준 2", "상체 좌이동", "상체 우이동", "책상 자세"
     };
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const auto& p = a.pos[k];
-        if (a.protocol == Protocol::tracking7 && k < 7)
+        if (a.protocol == Protocol::tracking7 && k < std::size (kTrack7Names))
         {
             t += format ("  구역 %zu (%s): 실측 위치 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f° | 시간차 %.0f/%.0f us, 신호대잡음 %.0f dB\n",
                          k + 1, kTrack7Names[k], p.estXCm, p.estZCm, p.estYawDeg, p.itdL, p.itdR, p.snr);

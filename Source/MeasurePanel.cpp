@@ -169,14 +169,15 @@ MeasuringFlagHub& measuringFlagHub()
 }
 
 struct ZoneInfo { const char* shortLabel; const char* guide; };
-const ZoneInfo kTrack7Zones[7] = {
+const ZoneInfo kTrack7Zones[] = {
     { "① 정면 1",      "평소 자리에 앉아 두 스피커 한가운데 응시" },
-    { "② 좌회전 12°",  "제자리에서 고개만 왼쪽 스피커 절반쯤 회전" },
-    { "③ 우회전 12°",  "제자리에서 고개만 오른쪽 스피커 절반쯤 회전" },
-    { "④ 앞숙임 8cm",  "정면을 본 채 상체만 앞으로 살짝 숙임" },
+    { "② 좌회전",      "제자리에서 고개만 왼쪽 스피커 절반쯤 회전 (12°)" },
+    { "③ 우회전",      "제자리에서 고개만 오른쪽 스피커 절반쯤 회전 (12°)" },
+    { "④ 앞숙임",      "정면을 본 채 상체만 앞으로 살짝 숙임 (8 cm)" },
     { "⑤ 정면 2",      "다시 처음 정면 중앙 자세로 정확히 복귀" },
-    { "⑥ 좌이동 8cm",  "화면을 본 채 상체를 왼쪽으로 살짝 이동" },
-    { "⑦ 우이동 8cm",  "화면을 본 채 가운데에서 오른쪽으로 살짝 이동" }
+    { "⑥ 좌이동",      "화면을 본 채 상체를 왼쪽으로 살짝 이동 (8 cm)" },
+    { "⑦ 우이동",      "화면을 본 채 가운데에서 오른쪽으로 살짝 이동 (8 cm)" },
+    { "⑧ 책상 자세",   "평소 책상에서 하듯 앞으로 나와 앉아 화면 보기" }
 };
 
 const ZoneInfo kQuick2Zones[2] = {
@@ -239,7 +240,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
                    : 15.0;
     seq = xtc::meas::Sequence::makeTracking7 (defaultWaitSec);
 
-    modeTrack7Button.setButtonText (K ("7구역 통합"));
+    modeTrack7Button.setButtonText (K ("8구역 통합"));
     modeQuickButton.setButtonText  (K ("빠른 정면"));
     modeVerifyButton.setButtonText (K ("실측 검증"));
     modeTrack7Button.setConnectedEdges (juce::Button::ConnectedOnRight);
@@ -416,7 +417,7 @@ int MeasurePanel::currentActiveZoneIndex() const
     const double waitSec = activeWaitLen.load() >= 0.0 ? activeWaitLen.load() : seq.wait;
     if (e < 0.0) return -1;
     if (e < waitSec) return 0;
-    return juce::jlimit (0, seq.positions - 1, (int) ((e - waitSec - seq.leadSec) / seq.period()));
+    return seq.poseAt (e - waitSec + seq.wait);
 }
 
 void MeasurePanel::timerCallback()
@@ -588,7 +589,7 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
 
     const bool isTrack7 = (selectedProtocol == xtc::meas::Protocol::tracking7);
     const bool isVerify = (uiMode == UiMode::liveVerify);
-    const int nZones    = isTrack7 ? 7 : 2;
+    const int nZones    = isTrack7 ? (int) std::size (kTrack7Zones) : 2;
     const auto* zones   = isTrack7 ? kTrack7Zones : (isVerify ? kLiveVerifyZones : kQuick2Zones);
     const int activeIdx = currentActiveZoneIndex();
     const bool guidedOn = worker.joinable() && guidedUsedWebcam.load() && activeIdx >= 0 && activeIdx < nZones;
@@ -600,9 +601,9 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
         : (activeIdx >= 0 && activeIdx < nZones
             ? (K ("목표 자세: ") + K (zones[activeIdx].shortLabel) + K (" — ") + K (zones[activeIdx].guide))
             : (camTrackingNow
-                ? (isTrack7 ? K ("웹캠 통합 7구역 모드 준비됨 · 자세 맞추고 0.8초 정지하면 자동 발사 · 영점/배율/좌우반전 자동 교정")
+                ? (isTrack7 ? K ("웹캠 통합 8구역 모드 준비됨 · 자세 맞추고 0.8초 정지하면 자동 발사 · 영점/배율/좌우반전 자동 교정")
                             : K ("웹캠 통합 정면 모드 준비됨 · 정면 정지 시 자동 발사 + 영점 자동 동기화"))
-                : (isTrack7 ? K ("7구역 통합 측정: 웹캠을 켜면 자세 유도·영점·배율까지 한 번에, 꺼두면 기존 타이머로 측정")
+                : (isTrack7 ? K ("8구역 통합 측정: 웹캠을 켜면 자세 유도·영점·배율까지 한 번에, 꺼두면 기존 타이머로 측정")
                             : K ("빠른 정면 측정 (약 37초): 정면 중앙 자세만 빠르게 2회 연속 측정"))));
 
     const float rightReadoutW = camTrackingNow ? 168.0f : 0.0f;
@@ -664,7 +665,7 @@ void MeasurePanel::drawPoseGuideStrip (juce::Graphics& g, juce::Rectangle<float>
             }
             else if (spec.axis == xtc::meas::PoseAxis::leanFwd)
             {
-                spanMin = -6.0f; spanMax = +18.0f; curVal = guidedRelZ.load(); unit = " cm";
+                spanMin = -6.0f; spanMax = activeIdx == xtc::meas::Sequence::kDeskPose ? 48.0f : 18.0f; curVal = guidedRelZ.load(); unit = " cm";
             }
 
             const float trackX = gaugeR.getX() + 10.0f;
@@ -793,7 +794,7 @@ void MeasurePanel::paint (juce::Graphics& g)
             ? K ("원하는 청취 자세(정면·옆 이동·회전) 유지\nXTC·트래킹 켠 채 약 19초 검증음 재생")
             : (selectedProtocol == xtc::meas::Protocol::tracking7
                 ? (camEnabledNow ? K ("외장 녹음기(15초 대기) 또는 USB 직결\n목표 자세 0.8초 정지 시 측정음 자동 발사")
-                                 : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n음성 안내대로 7구역 측정 (약 1분 36초)"))
+                                 : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n음성 안내대로 8구역 측정 (약 1분 50초)"))
                 : K ("시작 후 15초 내 녹음 켜기 · 음악 정지\n정면 자세 그대로 2회 측정 (약 37초)")),
         uiMode == UiMode::liveVerify
             ? K ("WAV 불러오면 대역별 실제 귀 분리도 표시\n읽기 전용 · 기존 귀 필터는 변경 안 함")
@@ -841,7 +842,7 @@ void MeasurePanel::resized()
     modeTrack7Button.setBounds (top.removeFromRight (92));
     r.removeFromTop (10);
 
-    // Unified top strip: Left 174px webcam preview + Right interactive pose target gauge & 7-zone pills
+    // Unified top strip: Left 174px webcam preview + Right interactive pose target gauge & zone pills
     auto topStrip = r.removeFromTop (98);
     camPreviewArea = topStrip.removeFromLeft (174);
     topStrip.removeFromLeft (10);
@@ -973,7 +974,7 @@ void MeasurePanel::start (Kind kind, const juce::File& wav)
     else
     {
         activeWaitLen = seq.wait;
-        const auto mName = selectedProtocol == xtc::meas::Protocol::tracking7 ? K ("7구역 통합 측정") : K ("빠른 정면 측정");
+        const auto mName = selectedProtocol == xtc::meas::Protocol::tracking7 ? K ("8구역 통합 측정") : K ("빠른 정면 측정");
         addLog (mName + K ("을 준비합니다. ") + juce::String ((int) seq.wait) + K ("초 뒤에 측정음이 나옵니다."));
         if (camEnabledNow && ! (camTrackerAlive && (livePose.status == xtc::ht::kStatusSearchingFace
                                                     || livePose.status == xtc::ht::kStatusTracking)))
@@ -1089,13 +1090,13 @@ void MeasurePanel::updateProgress()
             }
             else if (running == Kind::liveVerifyPlay || running == Kind::liveVerifyUsb)
             {
-                const int k = juce::jlimit (1, seq.positions, (int) ((e - waitSec - seq.leadSec) / seq.period()) + 1);
+                const int k = seq.poseAt (e - waitSec + seq.wait) + 1;
                 t = K ("실측 검증 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
                   + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
             }
             else
             {
-                const int k = juce::jlimit (1, seq.positions, (int) ((e - waitSec - seq.leadSec) / seq.period()) + 1);
+                const int k = seq.poseAt (e - waitSec + seq.wait) + 1;
                 t = (camFallbackNotice.load() ? K ("웹캠 미연결(타이머) · ") : juce::String())
                   + K ("측정 구역 ") + juce::String (k) + "/" + juce::String (seq.positions) + K (" · 남은 시간 ")
                   + juce::String (juce::jmax (0, (int) std::ceil (tot - e))) + K ("초");
@@ -1396,7 +1397,7 @@ void MeasurePanel::work (Kind kind, juce::File wav)
             if (inName.empty())
                 return fail (K ("USB로 연결된 녹음기(입력 장치)를 찾지 못했습니다. 녹음기를 USB 오디오 인터페이스로 연결하거나 [측정음 재생]을 사용하세요."));
         }
-        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t7"
+        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t8"
                                    : runSeq.protocol == Protocol::quickFront2 ? "clearxtc_voice_qf2"
                                                                               : "clearxtc_voice";
         const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (voiceFolderName);

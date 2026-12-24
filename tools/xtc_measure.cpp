@@ -697,12 +697,13 @@ int main (int, char**)
     const std::string mode = argc > 1 ? argv[1] : "";
     auto hasFlag = [&] (const char* f) { for (int i = 2; i < argc; ++i) if (std::string (argv[i]) == f) return true; return false; };
     const bool explicitPositions = hasFlag ("--positions");
-    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "7").c_str()), 1, 20);
+    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "8").c_str()), 1, 20);
     const double reqWait = std::clamp (std::atof (arg (argc, argv, "--wait", "0").c_str()), 0.0, 120.0);
-    Sequence s = reqPos == 7 ? Sequence::makeTracking7 (reqWait)
+    const bool tracking = reqPos == 7 || reqPos == 8;
+    Sequence s = tracking     ? Sequence::makeTracking7 (reqWait, reqPos)
                : reqPos == 2 ? Sequence::makeQuickFront2 (reqWait)
                : Sequence {};
-    if (reqPos != 7 && reqPos != 2) { s.positions = reqPos; s.wait = reqWait; }
+    if (! tracking && reqPos != 2) { s.positions = reqPos; s.wait = reqWait; }
     s.levelDb = std::clamp (std::atof (arg (argc, argv, "--level", "-15").c_str()), -40.0, -3.0);
     Prompts prompts;
     std::string promptDir = arg (argc, argv, "--prompts");

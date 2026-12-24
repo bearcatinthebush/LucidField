@@ -15,9 +15,9 @@
 //     acoustic-optical calibration (mirrorX polarity, speed-of-sound scale, Front-averaged optical zero,
 //     webcam-grounded XTPM pose anchors), and 1-click apply + tracking activation into a single screen.
 //   - Modes:
-//       1) [7구역 통합 (권장)]: Front-1, Yaw-L 12°, Yaw-R 12°, Lean-Fwd 8cm, Front-2, Shift-L 10cm, Shift-R 10cm.
+//       1) [8구역 통합 (권장)]: Front-1, Yaw-L 12°, Yaw-R 12°, Lean-Fwd 8cm, Front-2, Shift-L 8cm, Shift-R 8cm, Desk (about 25cm forward).
 //          When webcam is locked: interactively waits in each zone and auto-fires sweeps after 0.8 s rock-still lock!
-//          When webcam is absent/off: falls back seamlessly to fixed voice-guided timer (~1m 36s).
+//          When webcam is absent/off: falls back seamlessly to fixed voice-guided timer (~1m 50s).
 //       2) [빠른 정면]: 2 repeated front sweeps (~37s) for fast stationary calibration + clock drift removal.
 //       3) [폐루프 보정]: C0-preconvolved in-ear residual verification & 2nd-stage calibration (~42s).
 //   - Saves exact sweep schedule + optical zone poses to LucidField-measure-poses.txt on BOTH standalone recorder

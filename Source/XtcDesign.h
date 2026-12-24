@@ -284,7 +284,7 @@ struct MeasuredSubject
 struct FrontResponses { std::array<std::vector<float>, 4> h; };
 
 // Precomputed delay-normalized off-center pose inverse spectrum stored in the optional "XTPM" trailer
-// (built from 7-zone tracking ear measurements: Yaw-L, Yaw-R, Lean-Fwd, Shift-L, Shift-R).
+// (built from tracking ear measurements: Yaw-L, Yaw-R, Lean-Fwd, Shift-L, Shift-R, since 2026-12-24 also Desk).
 struct CachedPoseSpectrum
 {
     uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight
@@ -771,7 +771,8 @@ inline double octaveRamp (double f, double lo, double hi)        // smooth 0 -> 
 constexpr int kOwnEarsFitIterations = 0;
 
 // Weight of position n (1-based, the order the measurement panel asks for them): 1 front, 2 head
-// turned left, 3 turned right, 4 leaning forward, 5 front again, 6+ small posture changes. Normal
+// turned left, 3 turned right, 4 leaning forward, 5 front again, 6+ small posture changes (8, the desk, is left out
+// altogether: buildPlants). Normal
 // listening is near the front posture; the turns only keep the filter from depending on the exact spot.
 inline float ownEarPositionWeight (int n)
 {
@@ -941,7 +942,7 @@ struct Result
 {
     struct OffCenterPoseFir
     {
-        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight
+        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight, 7 = Desk (dyn::PoseKind)
         float    xCm    = 0.0f;
         float    zCm    = 0.0f;
         float    yawDeg = 0.0f;
@@ -1000,6 +1001,8 @@ inline std::vector<Plant> buildPlants (const Params& p)
     };
     auto addMeasured = [&] (const MeasuredSubject& s, double targetRadius, double prio, const char* tag)
     {
+        // The pose at the desk (15 to 35 cm in front of the seat) is there for its own head-tracking filter only
+        if (p.measured != nullptr && p.measured->ownEars && s.position == 8) return;
         // dummy heads (KEMAR/KU100) are less representative of real listeners than human subjects
         Plant pl; pl.measured = true; pl.subj = &s; pl.priority = prio * s.priority * (s.dummyHead ? 0.6 : 1.0);
         // BACCH style: fitted to the front posture alone (kExactSpotLambda)
@@ -2351,10 +2354,10 @@ inline Result design (const Params& p)
     auto matchPoseTone = [&] (const CachedPoseSpectrum& pose, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
     {
         const uint32_t kind = pose.kind;
-        static constexpr int zone[5] = { 2, 3, 4, 6, 7 };        // MyEars-<n> of kinds 1..5
+        static constexpr int zone[8] = { 0, 2, 3, 4, 6, 7, 0, 8 };   // MyEars-<n> of each kind
         const MeasuredSubject* s = nullptr;
         for (const auto& q : p.measured->subjects)
-            if (kind >= 1u && kind <= 5u && q.position == zone[kind - 1u] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
+            if (kind < 8u && zone[kind] > 0 && q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
         if (s == nullptr) return;
         double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
         if (pose.truePose)
@@ -2384,7 +2387,7 @@ inline Result design (const Params& p)
     };
 
     // Multi-pose head-tracking filter bank (delay-normalized to peak at D so convex interpolation is 100% comb-free):
-    //   1. Prefer full 150 ms precomputed XTPM pose spectra from 7-zone tracking measurements.
+    //   1. Prefer full 150 ms precomputed XTPM pose spectra from tracking measurements.
     //   2. Fall back seamlessly on legacy 5-position files by extracting turned-head (MyEars-2, MyEars-3) ear-shadow deltas.
     if (pooledMode && p.measured != nullptr)
     {
@@ -2427,7 +2430,7 @@ inline Result design (const Params& p)
         {
             for (const auto& cp : p.measured->cachedPoses)
             {
-                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 5)
+                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 6)
                     continue;
                 std::vector<cd> pHL, pHR;
                 resamplePoseSpec (cp.binHz, cp.hL, cp.hR, pHL, pHR);
