@@ -26,6 +26,13 @@ juce_add_plugin(ClearXTC
     VST3_CATEGORIES Fx Spatial
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
+# The window's typeface (tools/make_ui_fonts.py, SIL Open Font License: assets/OFL.txt)
+juce_add_binary_data(LucidFieldAssets HEADER_NAME "LucidFieldAssets.h" NAMESPACE assets SOURCES
+    assets/LucidFieldSans-Light.ttf
+    assets/LucidFieldSans-Regular.ttf
+    assets/LucidFieldSans-Medium.ttf)
+set_target_properties(LucidFieldAssets PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 target_sources(ClearXTC PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
@@ -42,7 +49,7 @@ target_compile_definitions(ClearXTC PUBLIC
     JUCE_DISPLAY_SPLASH_SCREEN=0)
 
 target_link_libraries(ClearXTC
-    PRIVATE juce::juce_audio_utils juce::juce_dsp
+    PRIVATE juce::juce_audio_utils juce::juce_dsp LucidFieldAssets
     PUBLIC juce::juce_recommended_config_flags
            juce::juce_recommended_lto_flags
            juce::juce_recommended_warning_flags)

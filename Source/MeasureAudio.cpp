@@ -129,13 +129,13 @@ struct Stream
     bool open (IMMDevice* dev, std::string& error, DWORD streamFlags = 0)
     {
         if (dev == nullptr || FAILED (dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**) &client)))
-        { error = "소리 장치를 열지 못했습니다."; return false; }
-        if (FAILED (client->GetMixFormat (&wf))) { error = "소리 장치 형식을 읽지 못했습니다."; return false; }
+        { error = "소리 장치를 열지 못했어요."; return false; }
+        if (FAILED (client->GetMixFormat (&wf))) { error = "소리 장치의 형식을 읽지 못했어요."; return false; }
         bool isFloat = wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
         if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) isFloat = ((WAVEFORMATEXTENSIBLE*) wf)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-        if (! isFloat || wf->wBitsPerSample != 32) { error = "지원하지 않는 소리 장치 형식입니다(32비트 실수가 아님)."; return false; }
+        if (! isFloat || wf->wBitsPerSample != 32) { error = "지원하지 않는 형식의 소리 장치예요(32비트 실수가 아님)."; return false; }
         if (FAILED (client->Initialize (AUDCLNT_SHAREMODE_SHARED, streamFlags, 2000000, 0, wf, nullptr)))
-        { error = "소리 장치를 시작하지 못했습니다(다른 프로그램이 독점하고 있을 수 있음)."; return false; }
+        { error = "소리 장치를 시작하지 못했어요. 다른 프로그램이 혼자 쓰고 있을 수 있어요."; return false; }
         client->GetBufferSize (&frames);
         return true;
     }
@@ -226,7 +226,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했습니다: " + outPart; return false; }
+    if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
     const double fsOut = out.wf->nSamplesPerSec;
@@ -235,7 +235,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     makeSequence (s, fsOut, L, R, prompts);
     applyKeepAliveOutsideSweeps (s, fsOut, L, R);
     Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했습니다."; return false; }
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     Stream in;
     Ptr<IMMDevice> inDev;
@@ -244,9 +244,9 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     if (rec != nullptr)
     {
         inDev.p = findDevice (eCapture, inPart);
-        if (! inDev) { error = "입력 장치를 찾지 못했습니다: " + inPart; return false; }
+        if (! inDev) { error = "녹음 장치를 찾지 못했어요: " + inPart; return false; }
         if (! in.open (inDev.p, error)) return false;
-        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "입력 장치를 열지 못했습니다."; return false; }
+        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         rec->assign ((size_t) std::max (chIn, 2), {});
@@ -259,11 +259,11 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     bool ok = true;
     while (GetTickCount64() - t0 < (ULONGLONG) (s.length() * 1000.0) + 1500)
     {
-        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄습니다."; ok = false; break; }
+        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)))
         {
-            error = "측정음 출력 장치가 중간에 끊겼습니다(TV나 스피커가 꺼졌거나 장치가 바뀌었을 수 있음). 다시 측정하세요.";
+            error = "재는 도중 출력 장치가 끊겼어요. TV나 스피커가 꺼졌는지 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
@@ -293,7 +293,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
             }
             if (FAILED (hr))
             {
-                error = "녹음 장치가 중간에 끊겼습니다(USB 연결을 확인하세요). 다시 측정하세요.";
+                error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
                 ok = false;
                 break;
             }
@@ -306,7 +306,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     if (cap) in.client->Stop();
     if (ok && written < L.size())
     {
-        error = "측정음을 끝까지 재생하지 못했습니다(소리 장치가 멈췄을 수 있음). 다시 측정하세요.";
+        error = "측정음을 끝까지 재생하지 못했어요. 다시 재 주세요.";
         ok = false;
     }
     if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
@@ -321,7 +321,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했습니다: " + outPart; return false; }
+    if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
     const double fsOut = out.wf->nSamplesPerSec;
@@ -330,15 +330,15 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     std::vector<std::vector<float>> chBufs;
     if (! buildAudio || ! buildAudio (fsOut, chOut, chBufs, error) || chBufs.empty() || chBufs[0].empty())
     {
-        if (error.empty()) error = "측정 신호를 생성하지 못했습니다.";
+        if (error.empty()) error = "측정음을 만들지 못했어요.";
         return false;
     }
     const size_t totalFrames = chBufs[0].size();
     for (const auto& b : chBufs)
-        if (b.size() != totalFrames) { error = "채널 버퍼 길이가 일치하지 않습니다."; return false; }
+        if (b.size() != totalFrames) { error = "채널마다 측정음의 길이가 달라요."; return false; }
 
     Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했습니다."; return false; }
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     Stream in;
     Ptr<IMMDevice> inDev;
@@ -347,9 +347,9 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     if (rec != nullptr)
     {
         inDev.p = findDevice (eCapture, inPart);
-        if (! inDev) { error = "입력 장치를 찾지 못했습니다: " + inPart; return false; }
+        if (! inDev) { error = "녹음 장치를 찾지 못했어요: " + inPart; return false; }
         if (! in.open (inDev.p, error)) return false;
-        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "입력 장치를 열지 못했습니다."; return false; }
+        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         rec->assign ((size_t) std::max (chIn, 2), {});
@@ -364,11 +364,11 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     bool ok = true;
     while (GetTickCount64() - t0 < (ULONGLONG) (durSec * 1000.0) + 1800)
     {
-        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄습니다."; ok = false; break; }
+        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)))
         {
-            error = "출력 장치가 중간에 끊겼습니다. 다시 시도하세요.";
+            error = "출력 장치가 끊겼어요. 다시 해 주세요.";
             ok = false;
             break;
         }
@@ -400,7 +400,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
             }
             if (FAILED (hr))
             {
-                error = "녹음 장치가 중간에 끊겼습니다(USB 연결 확인).";
+                error = "녹음기가 끊겼어요. USB 연결을 확인해 주세요.";
                 ok = false;
                 break;
             }
@@ -413,7 +413,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     if (cap) in.client->Stop();
     if (ok && written < totalFrames)
     {
-        error = "측정음을 끝까지 재생하지 못했습니다.";
+        error = "측정음을 끝까지 재생하지 못했어요.";
         ok = false;
     }
     if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
@@ -430,18 +430,18 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
                           const std::atomic<bool>* cancel)
 {
     outSchedule = GuidedScheduleOut {};
-    if (s.positions <= 0) { error = "잘못된 측정 구역 수입니다."; return false; }
+    if (s.positions <= 0) { error = "측정할 자세의 수가 잘못됐어요."; return false; }
 
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했습니다: " + outPart; return false; }
+    if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
     const double fsOut = out.wf->nSamplesPerSec;
     const int chOut = out.wf->nChannels;
     Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했습니다."; return false; }
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     Stream in;
     Ptr<IMMDevice> inDev;
@@ -450,9 +450,9 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     if (rec != nullptr)
     {
         inDev.p = findDevice (eCapture, inPart);
-        if (! inDev) { error = "입력 장치를 찾지 못했습니다: " + inPart; return false; }
+        if (! inDev) { error = "녹음 장치를 찾지 못했어요: " + inPart; return false; }
         if (! in.open (inDev.p, error)) return false;
-        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "입력 장치를 열지 못했습니다."; return false; }
+        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         rec->assign ((size_t) std::max (chIn, 2), {});
@@ -637,12 +637,12 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
 
     while (! done)
     {
-        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄습니다."; ok = false; break; }
+        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
 
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)))
         {
-            error = "측정음 출력 장치가 중간에 끊겼습니다(TV나 스피커가 꺼졌거나 장치가 바뀌었을 수 있음). 다시 측정하세요.";
+            error = "재는 도중 출력 장치가 끊겼어요. TV나 스피커가 꺼졌는지 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
@@ -816,7 +816,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
             }
             if (FAILED (hr))
             {
-                error = "녹음 장치가 중간에 끊겼습니다(USB 연결을 확인하세요). 다시 측정하세요.";
+                error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
                 ok = false;
                 break;
             }
@@ -860,13 +860,13 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
         || FAILED (cat->EnumTokens (L"Language=412", nullptr, &tokens))
         || tokens->Next (1, &token, &got) != S_OK || got != 1)
     {
-        error = "Windows 한국어 음성이 없어 삐 소리로만 안내합니다.";
+        error = "Windows 한국어 음성이 없어서 삐 소리로만 안내해요.";
         return 0;
     }
     Ptr<ISpVoice> voice;
     if (FAILED (CoCreateInstance (CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_PPV_ARGS (&voice))) || FAILED (voice->SetVoice (token.p)))
     {
-        error = "Windows 음성을 시작하지 못해 삐 소리로만 안내합니다.";
+        error = "Windows 음성을 시작하지 못해서 삐 소리로만 안내해요.";
         return 0;
     }
     voice->SetRate (1);
@@ -877,7 +877,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     {
         const std::string howMany = std::to_string (positions);
         texts = {
-            { "start", waitTxt + "초 뒤에 " + howMany + "구역 정밀 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
+            { "start", waitTxt + "초 뒤에 " + howMany + "자세 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
             { "pos2",  "고개만 왼쪽으로 조금 돌리세요. 정면과 왼쪽 스피커 중간입니다." },
             { "pos3",  "고개만 오른쪽으로 조금 돌리세요. 정면과 오른쪽 스피커 중간입니다." },
             { "pos4",  "정면을 보고, 상체를 앞으로 살짝만 숙이세요." },
@@ -885,22 +885,22 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
             { "pos6",  "화면을 본 채로, 상체를 왼쪽으로 살짝만 옮기세요." },
             { "pos7",  "화면을 보고, 이번엔 가운데에서 오른쪽으로 살짝만 옮기세요." },
             { "pos8",  "이제 평소 책상에서 하듯, 앞으로 나와 앉아 화면을 보세요." },
-            { "end",   howMany + "구역 측정이 끝났습니다. 녹음을 멈추세요." }
+            { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
         };
     }
     else if (protocol == Protocol::liveVerify)
     {
         texts = {
-            { "start", waitTxt + "초 뒤에 실시간 실측 검증을 시작합니다. 녹음을 켜고 검증하고 싶은 청취 자세를 그대로 유지하세요." },
-            { "pos2",  "움직이지 말고 같은 자세를 그대로 유지하세요." },
-            { "end",   "실측 검증이 끝났습니다. 녹음을 멈추세요." }
+            { "start", waitTxt + "초 뒤에 효과 확인을 시작합니다. 녹음을 켜고, 듣는 자세 그대로 가만히 계세요." },
+            { "pos2",  "움직이지 말고 그대로 계세요." },
+            { "end",   "효과 확인이 끝났습니다. 녹음을 멈추세요." }
         };
     }
     else if (protocol == Protocol::quickFront2)
     {
         texts = {
-            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 음악 들을 때처럼 앉아 두 스피커 한가운데를 보세요." },
-            { "pos2",  "그대로 움직이지 말고 정면을 유지하세요." },
+            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
+            { "pos2",  "그대로 정면을 보고 계세요." },
             { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
         };
     }
@@ -934,7 +934,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
         voice->SetOutput (nullptr, TRUE);
         stream->Close();
     }
-    if (count == 0) error = "목소리 안내를 만들지 못해 삐 소리로만 안내합니다.";
+    if (count == 0) error = "목소리 안내를 만들지 못해서 삐 소리로만 안내해요.";
     return count;
 }
 
@@ -1006,12 +1006,12 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했습니다."; return false; }
+    if (! outDev) { error = "출력 장치를 찾지 못했어요."; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
     const double fs = out.wf->nSamplesPerSec;
     const int chOut = out.wf->nChannels;
-    if (chOut < 2) { error = "스테레오 출력 장치가 아닙니다."; return false; }
+    if (chOut < 2) { error = "스테레오 출력 장치가 아니에요."; return false; }
 
     // Build one smooth cycle: Left (1.5 s) -> gap (0.15 s) -> Centre (1.2 s) -> gap (0.15 s) -> Right (1.5 s) -> gap (0.20 s)
     auto makeBurst = [fs] (double durSec, uint32_t seed)
@@ -1062,7 +1062,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     std::copy (bR.begin(), bR.end(), R.begin() + (long) rStart);
 
     Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 버퍼를 열지 못했습니다."; return false; }
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     const size_t totalSamples = cycleLen * 4;   // 4 cycles (~19 s max), user can stop anytime
     size_t written = 0;
@@ -1073,7 +1073,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     {
         if (cancel != nullptr && cancel->load()) break;
         UINT32 pad = 0;
-        if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼습니다."; break; }
+        if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼어요."; break; }
         const size_t played = written > pad ? written - pad : 0;
         const size_t inCycle = played % cycleLen;
         const int phase = inCycle < cStart ? 0 : (inCycle < rStart ? 1 : 2);
@@ -1119,14 +1119,14 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했습니다."; return false; }
+    if (! outDev) { error = "출력 장치를 찾지 못했어요."; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
     const double fs = out.wf->nSamplesPerSec;
     const int chOut = out.wf->nChannels;
-    if (chOut < 2) { error = "스테레오 출력 장치가 아닙니다."; return false; }
+    if (chOut < 2) { error = "스테레오 출력 장치가 아니에요."; return false; }
     Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 버퍼를 열지 못했습니다."; return false; }
+    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     const UINT32 queue = std::min<UINT32> (out.frames, (UINT32) std::lround (0.08 * fs));
     std::vector<float> L (queue), R (queue);
@@ -1135,7 +1135,7 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     while (! last)
     {
         UINT32 pad = 0;
-        if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼습니다."; ok = false; break; }
+        if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼어요."; ok = false; break; }
         const UINT32 n = pad < queue ? queue - pad : 0;
         if (n >= (UINT32) std::lround (0.01 * fs))
         {
@@ -1143,7 +1143,7 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
             BYTE* ptr = nullptr;
             if (last && cancel != nullptr && cancel->load())
                 fill (L.data(), R.data(), (int) n, fs);
-            if (FAILED (rr->GetBuffer (n, &ptr))) { error = "출력 장치가 끊겼습니다."; ok = false; break; }
+            if (FAILED (rr->GetBuffer (n, &ptr))) { error = "출력 장치가 끊겼어요."; ok = false; break; }
             float* f = (float*) ptr;
             for (UINT32 i = 0; i < n; ++i)
             {
@@ -1171,25 +1171,25 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     Com com;
     Ptr<IMMDevice> dev;
     dev.p = findDevice (eRender, outPart);
-    if (! dev) { report.summary = "출력 장치를 찾지 못했습니다."; return false; }
+    if (! dev) { report.summary = "출력 장치를 찾지 못했어요."; return false; }
     report.deviceName = nameOf (dev.p);
 
     Stream render, loop;
     std::string err;
     if (! render.open (dev.p, err, 0) || ! loop.open (dev.p, err, AUDCLNT_STREAMFLAGS_LOOPBACK))
     {
-        report.summary = err.empty() ? "출력 루프백 장치를 열지 못했습니다." : err;
+        report.summary = err.empty() ? "출력되는 소리를 읽지 못했어요." : err;
         return false;
     }
     const double fs = render.wf->nSamplesPerSec;
     const int ch = render.wf->nChannels;
-    if (ch < 2) { report.summary = "스테레오 출력 장치가 아닙니다."; return false; }
+    if (ch < 2) { report.summary = "스테레오 출력 장치가 아니에요."; return false; }
 
     Ptr<IAudioRenderClient> rr;
     Ptr<IAudioCaptureClient> cap;
     if (FAILED (render.client->GetService (IID_PPV_ARGS (&rr))) || FAILED (loop.client->GetService (IID_PPV_ARGS (&cap))))
     {
-        report.summary = "루프백 스트림을 시작하지 못했습니다.";
+        report.summary = "출력되는 소리를 읽지 못했어요.";
         return false;
     }
 
@@ -1250,7 +1250,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
         if (cancel != nullptr && cancel->load())
         {
             render.client->Stop(); loop.client->Stop();
-            report.summary = "점검을 취소했습니다.";
+            report.summary = "점검을 그만뒀어요.";
             return false;
         }
 
@@ -1281,7 +1281,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
             if (bgRms > 0.006)   // > -44.4 dBFS background audio playing
             {
                 render.client->Stop(); loop.client->Stop();
-                report.summary = "재생 중인 다른 소리(브라우저·음악 등)가 있어 점검을 멈췄습니다 — 재생을 잠시 멈추고 다시 눌러 주세요.";
+                report.summary = "다른 소리가 나고 있어서 점검하지 못했어요. 재생을 멈추고 다시 눌러 주세요.";
                 return false;
             }
             bgChecked = true;
@@ -1330,7 +1330,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
 
     if (! bgChecked || fullRecL.size() < burstBase + lead + blen + gap + blen)
     {
-        report.summary = "루프백 녹음 길이가 부족합니다(출력 장치 상태를 확인하고 다시 시도하세요).";
+        report.summary = "출력되는 소리를 끝까지 읽지 못했어요. 다시 눌러 주세요.";
         return false;
     }
 
@@ -1392,7 +1392,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     const double eCross = eng (hRL, pkL) + eng (hLR, pkR);
     if (eMain < 1e-5)
     {
-        report.summary = "출력 신호가 감지되지 않았습니다(음소거 또는 출력 장치를 확인하세요).";
+        report.summary = "PC에서 소리가 나가지 않아요. 음소거인지, 출력 장치가 맞는지 확인해 주세요.";
         return false;
     }
     report.crossDb = 10.0 * std::log10 ((eCross + 1e-30) / eMain);
@@ -1432,11 +1432,10 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
 
     char buf[256];
     if (report.xtcDetected)
-        std::snprintf (buf, sizeof (buf), "실제 PC 출력 검증 완료: 반대 채널 XTC 상쇄파 %.1f dB 정상 출력 · 센터 순수지연 잔차 %.0f dB",
+        std::snprintf (buf, sizeof (buf), "XTC가 걸린 소리가 제대로 나가고 있어요. 상쇄음 %.1f dB, 가운데 소리의 오차 %.0f dB.",
                        report.crossDb, report.centreErrDb);
     else
-        std::snprintf (buf, sizeof (buf), "PC 출력에서 XTC 상쇄파가 감지되지 않음(반대 채널 %.1f dB) — 비교 꺼짐 상태이거나 Equalizer APO 장치 연결을 확인하세요",
-                       report.crossDb);
+        std::snprintf (buf, sizeof (buf), "PC에서 나가는 소리에 XTC가 걸려 있지 않아요. XTC 스위치와 Equalizer APO를 확인해 주세요.");
     report.summary = buf;
     return true;
 }

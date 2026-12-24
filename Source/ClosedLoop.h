@@ -856,6 +856,7 @@ struct LiveVerifyReport
     std::array<double, 6> sep100Db {};
     std::array<double, 6> sep6Db   {};
     LiveVerifyPosture posture {};
+    bool weak = false;               // XTC was on, and yet much more is left than there should be
     std::string error;
     std::string summaryText;
 };
@@ -920,8 +921,8 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     LiveVerifyReport rep;
     rep.fs = fs;
     rep.posture = posture;
-    if (rec.size() < 2 || rec[0].empty()) { rep.error = "녹음이 스테레오(2채널)가 아닙니다."; return rep; }
-    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "검증 분석을 멈췄습니다."; return true; } return false; };
+    if (rec.size() < 2 || rec[0].empty()) { rep.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return rep; }
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
 
     const auto sweep = meas::makeSweep (fs, 1.0, LiveVerifySpec::sweep);
     const size_t sweepN = sweep.size();
@@ -938,7 +939,7 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
             env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
     }
     const double mx = *std::max_element (env.begin(), env.end());
-    if (! (mx > 1e-9)) { rep.error = "녹음에 소리가 거의 없습니다."; return rep; }
+    if (! (mx > 1e-9)) { rep.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요."; return rep; }
 
     std::vector<size_t> peaks;
     for (size_t i = 0; i < env.size(); ++i)
@@ -968,14 +969,14 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     }
     if (first == SIZE_MAX)
     {
-        rep.error = "실측 검증음 " + std::to_string (sched.size()) + "개를 녹음에서 찾지 못했습니다.";
+        rep.error = "녹음에서 측정음 " + std::to_string (sched.size()) + "개를 다 찾지 못했어요. 시작하기 전에 녹음을 켜고, 끝났다는 안내가 나온 뒤에 멈췄는지 확인해 주세요.";
         return rep;
     }
 
     size_t Ns = 1; while (Ns < sweepN + (size_t) (1.5 * fs)) Ns <<= 1;
     const auto Ss = meas::spectrum (sweep, Ns);
     const size_t lead = (size_t) (0.3 * fs);
-    if (first < lead + (size_t) (0.02 * fs)) { rep.error = "녹음이 검증음보다 먼저 시작되지 않았습니다."; return rep; }
+    if (first < lead + (size_t) (0.02 * fs)) { rep.error = "녹음이 첫 측정음과 거의 동시에 시작됐어요. 조금 더 일찍 녹음을 켜고 다시 재 주세요."; return rep; }
 
     const int preSmp  = (int) std::lround (meas::kPreMs * 1e-3 * fs);
     const int win6Smp = (int) std::lround (6.0e-3 * fs);
@@ -1099,7 +1100,7 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     ipsiLDb *= invP; ipsiRDb *= invP;
     if (std::abs (ipsiLDb - ipsiRDb) > 22.0)
     {
-        rep.error = "한쪽 귀 마이크 소리가 거의 녹음되지 않았습니다. 마이크 연결과 플러그인 파워를 확인하세요.";
+        rep.error = "한쪽 귀 마이크의 소리가 거의 녹음되지 않았어요. 마이크 플러그와 녹음기의 플러그인 파워를 확인하고 다시 재 주세요.";
         return rep;
     }
 
@@ -1114,21 +1115,21 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
 
     const bool knownBypass = posture.valid && ! posture.xtcActive;
     std::string txt = meas::format (knownBypass
-                                    ? "[잰 것 · XTC 꺼짐(바이패스 기준치) 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n"
-                                    : "[잰 것 · 실시간 활성 XTC 고막 실측 검증] (%.0f Hz, SNR %.0f dB, 피크 %.1f dBFS)\n",
+                                    ? "효과 확인, XTC를 끄고 잰 값: 녹음 %.0f Hz, 신호 대 잡음 %.0f dB, 최대 %.1f dBFS\n"
+                                    : "효과 확인, XTC를 켜고 잰 값: 녹음 %.0f Hz, 신호 대 잡음 %.0f dB, 최대 %.1f dBFS\n",
                                     fs, rep.snrDb, rep.peakDb);
     if (posture.valid)
     {
-        txt += meas::format ("  측정 상태: XTC %s%s · 헤드트래킹 %s%s · 가로 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f°\n",
-                             posture.xtcActive ? "켜짐" : "꺼짐(비교 바이패스)",
+        txt += meas::format ("잴 때의 상태: XTC %s%s, 헤드트래킹 %s%s, 가로 %+.1f cm, 앞뒤 %+.1f cm, 회전 %+.1f°\n",
+                             posture.xtcActive ? "켜짐" : "꺼짐",
                              (posture.xtcActive && posture.activeTaps > 0) ? (" (" + std::to_string (posture.activeTaps) + "탭)").c_str() : "",
                              posture.htOn ? "켜짐" : "꺼짐",
-                             posture.htOn ? (posture.htLocked ? " (추적 잠금)" : " (미잠금)") : "",
+                             posture.htOn ? (posture.htLocked ? " (추적 중)" : " (얼굴 못 찾음)") : "",
                              posture.xCm, posture.zCm, posture.yawDeg);
     }
     if (rep.swapped)
-        txt += "  (왼쪽·오른쪽 마이크 채널 반전을 자동 보정했습니다)\n";
-    txt += "  대역별 실제 귀 분리도 (낮을수록 우수, 1/6옥타브 중앙값):\n";
+        txt += "왼쪽과 오른쪽 녹음이 바뀌어 있어서 바로잡았어요.\n";
+    txt += "한쪽 스피커의 소리가 반대쪽 귀에 들리는 크기 (낮을수록 좋음):\n";
     txt += "    대역          0–100 ms(방 포함)    0–6 ms(직접음)\n";
     const char* bNames[6] = { "125–400 Hz ", "400–1k Hz  ", "1.0–1.6k Hz", "1.6–2.5k Hz", "2.5–3.5k Hz", "3.5–8.0k Hz" };
     for (int b = 0; b < 6; ++b)
@@ -1136,13 +1137,16 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     const double mid100 = (rep.sep100Db[1] + rep.sep100Db[2] + rep.sep100Db[3]) / 3.0;
     const double mid6   = (rep.sep6Db[1]   + rep.sep6Db[2]   + rep.sep6Db[3])   / 3.0;
     if (knownBypass)
-        txt += meas::format ("판정: 기준치 완료 · XTC 꺼짐 상태 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+        txt += meas::format ("판정: 기준값. XTC를 껐을 때 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
     else if (mid100 <= -10.0 || mid6 <= -13.0)
-        txt += meas::format ("판정: 양호 · 활성 XTC 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+        txt += meas::format ("판정: 좋음. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
     else if (mid100 <= -6.0 || mid6 <= -8.0)
-        txt += meas::format ("판정: 보통 · 활성 XTC 실측 중역(0.4–2.5k) %.1f dB (직접음 %.1f dB) · 기존 귀 필터 유지.\n", mid100, mid6);
+        txt += meas::format ("판정: 보통. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
     else
-        txt += meas::format ("판정: 확인 필요 · 실측 중역 분리도가 낮습니다(%.1f dB / 직접음 %.1f dB) — XTC 활성·자세·트래킹을 점검하세요.\n", mid100, mid6);
+    {
+        rep.weak = true;
+        txt += meas::format ("판정: 확인 필요. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", mid100, mid6);
+    }
     rep.summaryText = std::move (txt);
     return rep;
 }

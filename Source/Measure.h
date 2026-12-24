@@ -431,6 +431,7 @@ struct Analysis
     bool commonTime = false;
     bool matchedHintSchedule = false;
     double clockPpm = 0;   // recorder clock relative to the player, estimated from the repeated front position
+    bool dropout = false;  // the error is a loudspeaker that fell silent within a sweep
     std::string error;
     std::string note;      // for the report: what could not be used of a recording that is good otherwise
 };
@@ -499,7 +500,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     Analysis a;
     a.protocol = s.protocol;
     a.fs = fs;
-    if (rec.size() < 2) { a.error = "녹음이 스테레오(2채널)가 아닙니다. 녹음기가 스테레오로 녹음하는지 확인하세요."; return a; }
+    if (rec.size() < 2) { a.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return a; }
     {
         float maxRecPeak = 0.0f;
         for (size_t c = 0; c < 2; ++c)
@@ -507,13 +508,13 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 maxRecPeak = std::max (maxRecPeak, std::abs (v));
         if (! (maxRecPeak > 1.0e-7f))
         {
-            a.error = "녹음에 소리가 거의 없습니다. 마이크 플러그가 녹음기에 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인하세요.";
+            a.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요.";
             return a;
         }
     }
     if (rec[0].size() < (size_t) ((s.startR (s.positions - 1) + s.sweepSec + 1.0 - s.startL (0)) * fs))
-    { a.error = "녹음이 너무 짧습니다. 녹음을 측정음보다 먼저 켜고, \"끝났습니다\" 안내가 나온 뒤에 멈췄는지 확인하세요."; return a; }
-    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { a.error = "분석을 멈췄습니다."; return true; } return false; };
+    { a.error = "녹음이 너무 짧아요. 시작하기 전에 녹음을 켜고, 끝났다는 안내가 나온 뒤에 멈춰 주세요."; return a; }
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { a.error = "분석을 멈췄어요."; return true; } return false; };
     const auto sweep = makeSweep (fs, 1.0, s.sweepSec);
     const size_t sweepN = sweep.size();
 
@@ -530,7 +531,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     }
     const double mx = *std::max_element (env.begin(), env.end());
     if (! (mx > 1e-9))
-    { a.error = "녹음에 소리가 거의 없습니다. 마이크 플러그가 녹음기에 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인하세요."; return a; }
+    { a.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요."; return a; }
     std::vector<size_t> peaks;
     for (size_t i = 0; i < env.size(); ++i)
     {
@@ -554,8 +555,8 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     }
     if (first == SIZE_MAX)
     {
-        a.error = "녹음에서 측정음 " + std::to_string (sched.size()) + "개를 모두 찾지 못했습니다(찾은 소리 " + std::to_string (peaks.size())
-                + "개). 녹음이 측정 전에 시작해서 측정이 끝난 뒤에 멈췄는지, 측정 위치 수가 같은지 확인하세요.";
+        a.error = "녹음에서 측정음 " + std::to_string (sched.size()) + "개를 다 찾지 못했어요(찾은 소리 " + std::to_string (peaks.size())
+                + "개). 시작하기 전에 녹음을 켜고, 끝났다는 안내가 나온 뒤에 멈췄는지 확인해 주세요.";
         return a;
     }
 
@@ -568,7 +569,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     const auto Ss = spectrum (sweep, Ns);
     const size_t lead = (size_t) (0.3 * fs);
     if (first < lead + (size_t) (0.02 * fs))
-    { a.error = "녹음이 첫 측정음과 거의 동시에 시작했습니다. 녹음을 측정음보다 먼저 켜고 다시 측정하세요."; return a; }
+    { a.error = "녹음이 첫 측정음과 거의 동시에 시작됐어요. 조금 더 일찍 녹음을 켜고 다시 재 주세요."; return a; }
 
     struct Raw { std::vector<double> ear[2]; size_t peak[2]; double level = 0; size_t seg = 0; };   // seg: IR index 0 in the recording
     auto measure = [&] (double schedT) -> Raw
@@ -642,10 +643,10 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
     auto makeDropoutMsg = [] (int zoneIdx, int spkIdx, double fLo, double fHi) -> std::string
     {
-        return "스피커 출력이 측정 도중 잠깐 끊겼습니다(" + std::to_string (zoneIdx + 1) + "구역 "
-             + (spkIdx == 0 ? "좌" : "우") + ", 약 "
+        return "재는 도중 스피커 소리가 잠깐 끊겼어요(" + std::to_string (zoneIdx + 1) + "번째 자세, "
+             + (spkIdx == 0 ? "왼쪽" : "오른쪽") + " 스피커, "
              + std::to_string ((int) std::lround (fLo)) + "~" + std::to_string ((int) std::lround (fHi))
-             + " Hz 구간 무음). 출력 장치(HDMI/eARC/DAC) 연결을 확인한 뒤 다시 측정하세요.";
+             + " Hz). 출력 장치의 연결을 확인하고 다시 재 주세요.";
     };
 
     auto checkSweepContinuity = [&] (int zoneIdx, int spkIdx, const Raw& r,
@@ -800,6 +801,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         if (anyFail)
         {
             outErr = makeDropoutMsg (zoneIdx, spkIdx, failLo, failHi);
+            a.dropout = true;
             return false;
         }
         return true;
@@ -871,6 +873,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 if (anyDrop)
                 {
                     a.error = makeDropoutMsg (k, spk, failLo, failHi);
+                    a.dropout = true;
                     return a;
                 }
             }
@@ -999,14 +1002,14 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     {
         if (std::abs (p.ildL) > 30.0 || std::abs (p.ildR) > 30.0)
         {
-            a.error = "한쪽 귀 마이크 소리가 거의 녹음되지 않았습니다. 마이크 플러그가 녹음기에 끝까지 꽂혔는지, "
-                      "녹음기의 플러그인 파워가 켜졌는지, 녹음이 스테레오인지 확인하고 다시 측정하세요.";
+            a.error = "한쪽 귀 마이크의 소리가 거의 녹음되지 않았어요. 마이크 플러그가 끝까지 꽂혔는지, "
+                      "녹음기의 플러그인 파워가 켜졌는지 확인하고 다시 재 주세요.";
             break;
         }
         if (std::abs (p.ildL) < 0.5 && std::abs (p.ildR) < 0.5 && std::abs (p.itdL) < 30.0 && std::abs (p.itdR) < 30.0)
         {
-            a.error = "왼쪽과 오른쪽 녹음이 똑같습니다(모노). 녹음기가 스테레오로 녹음하는지, 마이크 플러그가 "
-                      "스테레오(링이 두 개인 플러그)인지 확인하고 다시 측정하세요.";
+            a.error = "왼쪽과 오른쪽 녹음이 똑같아요. 녹음기가 스테레오로 녹음하는지, 마이크 플러그가 "
+                      "스테레오(링이 두 개)인지 확인하고 다시 재 주세요.";
             break;
         }
     }
@@ -1029,7 +1032,7 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
         }
         if (cancel != nullptr && cancel->load())
             return res;
-        if (res.error.find ("끊겼습니다") != std::string::npos)
+        if (res.dropout)
             return res;
     }
 
@@ -1047,17 +1050,17 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
         if (res.error.empty())
         {
             if (seqCand.protocol == Protocol::tracking7 && ! deskError.empty())
-                res.note = "주의: 책상 자세(8구역)는 쓰지 못했습니다. " + deskError;
+                res.note = "주의: 책상 자세는 쓰지 못했어요. " + deskError;
             return res;
         }
         if (cancel != nullptr && cancel->load())
             return res;
-        if (res.error.find ("끊겼습니다") != std::string::npos && seqCand.positions <= Sequence::kDeskPose)
+        if (res.dropout && seqCand.positions <= Sequence::kDeskPose)
             return res;
-        if (res.error.find ("끊겼습니다") != std::string::npos)
+        if (res.dropout)
             deskError = res.error;          // of eight: if only the eighth is broken, the seven before it are still good
         // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for this many poses"
-        if (lastErr.error.empty() || lastErr.error.find ("너무 짧습니다") != std::string::npos)
+        if (lastErr.error.empty() || lastErr.error.find ("너무 짧아요") != std::string::npos)
             lastErr = std::move (res);
     }
     return lastErr;
@@ -1214,21 +1217,21 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     cal.applied = true;
     char buf[512];
     std::string& log = cal.summaryLog;
-    std::snprintf (buf, sizeof (buf), "[웹캠·음향 통합 교정] 유효 추적 구역 %d/%zu", cal.validZones, zones.size());
+    std::snprintf (buf, sizeof (buf), "웹캠이 자세를 본 측정: %d / %zu", cal.validZones, zones.size());
     log += buf;
     if (cal.hasZero)
-        log += " · 정면 영점 평균 정밀 동기화";
+        log += ", 정면을 영점으로";
     if (cal.mirrorFlipped)
-        log += " · 좌우 반전 방향 자동 수정";
+        log += ", 좌우 반전 바로잡음";
     if (cal.scaleCalibrated)
     {
-        std::snprintf (buf, sizeof (buf), " · 음속 거리 배율 %.2f -> %.2f (음향 폭 %.1f cm / 광학 %.1f cm)",
+        std::snprintf (buf, sizeof (buf), ", 거리 배율 %.2f -> %.2f (움직인 폭: 소리로 %.1f cm, 웹캠으로 %.1f cm)",
                        cal.oldScale, cal.newScale, cal.acousticSpanCm, cal.opticalSpanCm);
         log += buf;
     }
     if (cal.shakyZones > 0)
     {
-        std::snprintf (buf, sizeof (buf), "\n  주의: 측정음 재생 중 고개가 다소 움직인 구역 %d곳 (흔들림 > 1.5 cm 또는 3°)", cal.shakyZones);
+        std::snprintf (buf, sizeof (buf), "\n주의: 측정음이 나는 동안 움직인 자세가 %d개 있어요(1.5 cm나 3°보다 많이).", cal.shakyZones);
         log += buf;
     }
     log += "\n";
@@ -2007,34 +2010,34 @@ inline std::string compareSeatingToExisting (const Analysis& a, const std::strin
     const double deltaUs = curSpkLagUs - prevSpkLagUs;
     const double deltaCm = -(deltaUs * 1.0e-6 * kSpeedOfSound * 100.0) / (2.0 * std::sin (25.9 * kPi / 180.0));
     const double simPct  = sittingSimilarity (curFront, prevFront, a.fs) * 100.0;
-    return format ("기존 측정 대비 자리 비교: 좌우 도달차 %+.0f us (가로 약 %+.1f cm %s) · 배치 위상 유사도 %.0f%%\n",
-                   deltaUs, deltaCm, std::abs (deltaCm) < 0.25 ? "정확히 일치" : (deltaCm > 0 ? "오른쪽" : "왼쪽"), simPct);
+    return format ("지금 쓰는 측정과 견준 자리: 좌우 도달차 %+.0f us (가로 약 %+.1f cm, %s), 배치가 닮은 정도 %.0f%%\n",
+                   deltaUs, deltaCm, std::abs (deltaCm) < 0.25 ? "같은 자리" : (deltaCm > 0 ? "오른쪽" : "왼쪽"), simPct);
 }
 
 // the per-position values, warnings and a verdict (Korean text, one item per line).
 // good: false when re-measuring is advised.
 inline std::string report (const Analysis& a, bool* good = nullptr, const std::string& existingXtchPath = {})
 {
-    const std::string modeName = a.protocol == Protocol::tracking7   ? std::to_string (a.pos.size()) + "구역 다점 트래킹 측정"
-                               : a.protocol == Protocol::quickFront2 ? std::string ("빠른 정면 2회 측정")
-                                                                     : std::string ("기본 5위치 측정");
-    std::string t = format ("[%s] 측정 위치 %zu곳 (녹음 %.0f Hz)\n", modeName.c_str(), a.pos.size(), a.fs);
-    if (a.swapped) t += "왼쪽·오른쪽 녹음 채널이 바뀌어 있어서 바로잡았습니다.\n";
+    const std::string modeName = a.protocol == Protocol::tracking7   ? std::to_string (a.pos.size()) + "자세 측정"
+                               : a.protocol == Protocol::quickFront2 ? std::string ("빠른 정면 측정")
+                                                                     : std::string ("기본 5자세 측정");
+    std::string t = format ("%s: 자세 %zu개, 녹음 %.0f Hz\n", modeName.c_str(), a.pos.size(), a.fs);
+    if (a.swapped) t += "왼쪽과 오른쪽 녹음이 바뀌어 있어서 바로잡았어요.\n";
     if (! a.note.empty()) t += a.note + "\n";
     static const char* kTrack7Names[] = {
-        "정면 기준 1", "고개 좌회전", "고개 우회전", "상체 앞숙임", "정면 기준 2", "상체 좌이동", "상체 우이동", "책상 자세"
+        "정면", "왼쪽 보기", "오른쪽 보기", "앞으로", "정면", "왼쪽으로", "오른쪽으로", "책상"
     };
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const auto& p = a.pos[k];
         if (a.protocol == Protocol::tracking7 && k < std::size (kTrack7Names))
         {
-            t += format ("  구역 %zu (%s): 실측 위치 %+.1f cm · 앞뒤 %+.1f cm · 회전 %+.1f° | 시간차 %.0f/%.0f us, 신호대잡음 %.0f dB\n",
+            t += format ("  %zu. %s: 가로 %+.1f cm, 앞뒤 %+.1f cm, 회전 %+.1f°, 귀 사이 시간차 %.0f / %.0f us, 신호 대 잡음 %.0f dB\n",
                          k + 1, kTrack7Names[k], p.estXCm, p.estZCm, p.estYawDeg, p.itdL, p.itdR, p.snr);
         }
         else
         {
-            t += format ("  위치 %zu: 귀 사이 시간차 %.0f / %.0f us, 음량차 %+.1f / %+.1f dB, 신호 대 잡음 %.0f dB\n",
+            t += format ("  %zu. 귀 사이 시간차 %.0f / %.0f us, 음량차 %+.1f / %+.1f dB, 신호 대 잡음 %.0f dB\n",
                          k + 1, p.itdL, p.itdR, p.ildL, p.ildR, p.snr);
         }
     }
@@ -2063,32 +2066,32 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
         double lag = 0;
         for (size_t k = 0; k < a.pos.size(); ++k) if (isFrontPoseIndex (k)) lag += a.pos[k].spkLagUs;
         lag /= front;
-        t += format ("두 스피커 소리가 귀에 닿는 시간 차(정면 평균): 오른쪽이 %.0f us %s (거리 약 %.1f cm) · 시계 보정 %+.0f ppm\n",
-                     std::abs (lag), lag >= 0 ? "늦음" : "빠름", std::abs (lag) * 1e-6 * kSpeedOfSound * 100.0, a.clockPpm);
+        t += format ("정면에서 오른쪽 스피커의 소리가 %.0f us %s 닿음(거리로 약 %.1f cm), 녹음기 시계의 차이 %+.0f ppm\n",
+                     std::abs (lag), lag >= 0 ? "늦게" : "먼저", std::abs (lag) * 1e-6 * kSpeedOfSound * 100.0, a.clockPpm);
     }
     const auto seatCmp = compareSeatingToExisting (a, existingXtchPath);
     if (! seatCmp.empty())
         t += seatCmp;
     if (! a.reflections.empty())
     {
-        t += "방 초기 반사 거리권 진단 (직접음 대비 상위 반사파 — 흡음 위치 거울 확인용):\n";
+        t += "일찍 오는 반사음 (직접음에 견준 크기):\n";
         for (size_t r = 0; r < a.reflections.size(); ++r)
         {
             const auto& rf = a.reflections[r];
-            const char* zone = rf.extraCm < 58.0 ? "근접 책상·모니터 반사권"
-                             : rf.extraCm < 120.0 ? "책상·바닥·천장 근거리 반사권"
-                                                  : "옆벽·천장·바닥 1차 반사권";
-            t += format ("  반사 %zu (%s): +%.1f ms (+%.0f cm, %s) · 직접음 대비 %.1f dB\n",
-                         r + 1, rf.isContra ? "반대쪽 귀 누화 경로" : "같은쪽 귀 경로", rf.delayMs, rf.extraCm, zone, rf.relDb);
+            const char* zone = rf.extraCm < 58.0 ? "책상이나 모니터"
+                             : rf.extraCm < 120.0 ? "책상, 바닥이나 천장"
+                                                  : "옆벽, 천장이나 바닥";
+            t += format ("  %zu. %s 귀, +%.1f ms (+%.0f cm, %s), %.1f dB\n",
+                         r + 1, rf.isContra ? "반대쪽" : "같은 쪽", rf.delayMs, rf.extraCm, zone, rf.relDb);
         }
     }
-    t += format ("측정음이 나올 때 녹음 크기: 최대 %.1f dBFS\n", peak);
-    if (peak > -1.0) { ++warnings; t += format ("주의: 측정음 녹음이 거의 꽉 찼습니다(최대 %.1f dBFS). 스피커 소리를 줄이고 다시 측정하세요.\n", peak); }
-    if (snr < 30.0) { ++warnings; t += format ("주의: 신호 대 잡음비가 낮습니다(%.0f dB). 스피커 소리를 키우거나 주변을 조용히 하고 다시 측정하세요.\n", snr); }
+    t += format ("녹음 크기: 최대 %.1f dBFS\n", peak);
+    if (peak > -1.0) { ++warnings; t += format ("주의: 녹음이 너무 커요(최대 %.1f dBFS). 스피커 소리를 줄이고 다시 재 주세요.\n", peak); }
+    if (snr < 30.0) { ++warnings; t += format ("주의: 주변 소리에 견줘 측정음이 작아요(%.0f dB). 스피커 소리를 키우거나 조용할 때 다시 재 주세요.\n", snr); }
     // 100 us: the head turned about 6 degrees (or sitting well off the middle)
     if (asym > 100.0)
-    { ++warnings; t += format ("주의: 정면을 보는 위치(1, 4, 5)에서 왼쪽·오른쪽 스피커의 귀 사이 시간차가 평균 %.0f us 다릅니다. "
-                               "두 스피커 가운데에 앉았는지, 두 스피커 한가운데를 봤는지, 마이크를 양쪽 귀에 같은 깊이로 끼웠는지 확인하세요.\n", asym); }
+    { ++warnings; t += format ("주의: 정면 자세가 한쪽으로 치우쳤어요(귀 사이 시간차 %.0f us). "
+                               "두 스피커 가운데에 앉아 정면을 봤는지, 마이크를 양쪽에 같은 깊이로 끼웠는지 확인해 주세요.\n", asym); }
     // The prompts ask for 1 cm at the nose tip: about 5 degrees, a left/right difference near 100 us
     // (about 10 us per degree per side). Above 180 us it is a note, never a reason to measure again: the
     // turned positions 2 and 3 have a small weight in the symmetric fit and none in the per-ear one
@@ -2096,15 +2099,15 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     // turned 326 us, then a "re-measure" warning) leaving position 2 out moved the front-position
     // crosstalk by at most 0.5 dB (+-0.2 dB at 0.4-2.5 kHz).
     if (turnMax > 300.0)
-        t += format ("참고: 위치 %zu에서 고개를 안내보다 많이 돌렸습니다(왼쪽·오른쪽 차이 %.0f us). 고개 돌린 위치는 필터에 조금만 쓰여서 "
-                     "다시 측정할 필요는 없습니다. 다음에는 코끝 1 cm만 움직이세요.\n", turnAt + 1, turnMax);
+        t += format ("참고: %zu번째 자세에서 고개를 안내보다 많이 돌렸어요(왼쪽과 오른쪽의 차이 %.0f us). 필터에 조금만 쓰여서 "
+                     "다시 잴 필요는 없어요. 다음에는 코끝을 1 cm만 움직여 주세요.\n", turnAt + 1, turnMax);
     else if (turnMax > 180.0)
-        t += format ("참고: 위치 %zu에서 고개를 안내(코끝 1 cm)보다 조금 더 돌렸습니다(왼쪽·오른쪽 차이 %.0f us). 측정값은 그대로 써도 됩니다.\n", turnAt + 1, turnMax);
+        t += format ("참고: %zu번째 자세에서 고개를 안내보다 조금 더 돌렸어요(왼쪽과 오른쪽의 차이 %.0f us). 그대로 써도 돼요.\n", turnAt + 1, turnMax);
     // 25 degrees: about 200 us (small head) to 350 us (very large head)
     if (itdMin < 100.0 || itdMax > 600.0)
-    { ++warnings; t += format ("주의: 귀 사이 시간차(위치별 두 스피커 평균 %.0f~%.0f us)가 보통 범위(100~600 us) 밖입니다. 마이크가 귀에 제대로 끼워졌는지 확인하세요.\n", itdMin, itdMax); }
-    if (warnings == 0) t += "판정: 좋음. 이 측정값을 그대로 쓰면 됩니다.\n";
-    else t += format ("판정: 주의 %d개. 측정값은 저장했지만, 위 내용을 고치고 다시 측정하는 게 좋습니다.\n", warnings);
+    { ++warnings; t += format ("주의: 귀 사이 시간차가 보통 범위를 벗어났어요(%.0f~%.0f us). 마이크가 귀에 제대로 끼워졌는지 확인해 주세요.\n", itdMin, itdMax); }
+    if (warnings == 0) t += "판정: 좋음. 이대로 쓰면 돼요.\n";
+    else t += format ("판정: 주의 %d개. 측정값은 저장했지만, 위 내용을 고치고 다시 재는 게 좋아요.\n", warnings);
     if (good != nullptr) *good = warnings == 0;
     return t;
 }

@@ -511,8 +511,9 @@ void ClearXtcProcessor::triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat)
     pcfg.recenterToken = ctrl.recenterToken;
     const auto seat = xtc::ht::loadSeatZero (sigFolder);
     xtc::ht::PoseBlock pose {};
-    const float faceWNow = headTrackCtrlShm.readPose (pose) && pose.status == xtc::ht::kStatusTracking ? pose.rawFaceW : pcfg.zeroFaceW;
-    if (thisIsTheMeasuredSeat || ! seat.valid || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, faceWNow, pcfg.cameraDistCm))
+    const bool seen = headTrackCtrlShm.readPose (pose) && pose.status == xtc::ht::kStatusTracking;
+    if (thisIsTheMeasuredSeat || ! seat.valid || seat.earsId != earsFileId()
+        || xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW, seen ? pose.rawCy : pcfg.zeroCy, pcfg.cameraDistCm))
     {
         seatPendingToken   = ctrl.recenterToken;
         seatPendingSinceMs = ctrl.updatedMs;
@@ -588,7 +589,7 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
     seatState = SeatZeroState {};
     seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
     if (seat.valid && cfg.hasZero && seatPendingToken == 0 && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
-        && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.cameraDistCm))
+        && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.cameraDistCm))
     {
         seatState.known = true;
         xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.cameraDistCm, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
@@ -605,7 +606,7 @@ bool ClearXtcProcessor::restoreSeatZero()
     const auto folder = getSignalFolder().getFullPathName().toStdString();
     const auto seat = xtc::ht::loadSeatZero (folder);
     const auto cfg = xtc::ht::loadPersistedConfig (folder);
-    if (! seat.valid || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.cameraDistCm))
+    if (! seat.valid || seat.earsId != earsFileId() || xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.cameraDistCm))
         return false;
     // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
     std::vector<float> tpl (48 * 36);

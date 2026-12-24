@@ -1283,7 +1283,7 @@ int main (int argc, char** argv)
                             && std::abs (older.pos[k].estYawDeg - an7.pos[k].estYawDeg) < 0.01f;
             check (sameSeven, "a recording of seven poses is still read as seven, with the same poses");
             check (broken.error.empty() && broken.pos.size() == 7 && broken.note.find ("책상 자세") != std::string::npos
-                   && meas::report (broken).find ("책상 자세(8구역)는 쓰지 못했습니다") != std::string::npos,
+                   && meas::report (broken).find ("책상 자세는 쓰지 못했어요") != std::string::npos,
                    "if only the desk sweep dropped out the other seven poses are used, and the report says so");
         }
 
@@ -1812,16 +1812,16 @@ int main (int argc, char** argv)
                              detLv ? "yes" : "NO", detBump ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
                              lvRep.sep100Db[1], lvRep.sep6Db[1],
                              lvSwapRep.swapped ? "yes" : "NO",
-                             lvBypRep.summaryText.find ("판정: 기준치 완료") != std::string::npos ? "yes" : "NO",
+                             lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos ? "yes" : "NO",
                              lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos ? "yes" : "NO");
                 check (detLv && detBump && ! detCl && lvRep.ok
                        && std::abs (lvRep.sep100Db[1] + 18.0) < 0.8
                        && std::abs (lvRep.sep6Db[1]   + 18.0) < 0.8
                        && lvRep.summaryText.find ("+4.1 cm") != std::string::npos
-                       && lvRep.summaryText.find ("판정: 양호") != std::string::npos
+                       && lvRep.summaryText.find ("판정: 좋음") != std::string::npos
                        && lvSwapRep.ok && lvSwapRep.swapped && std::abs (lvSwapRep.sep100Db[1] + 18.0) < 0.8
-                       && lvBypRep.ok && lvBypRep.summaryText.find ("바이패스 기준치") != std::string::npos
-                       && lvBypRep.summaryText.find ("판정: 기준치 완료") != std::string::npos
+                       && lvBypRep.ok && lvBypRep.summaryText.find ("XTC를 끄고 잰 값") != std::string::npos
+                       && lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos && ! lvRep.weak && lvPoorRep.weak
                        && lvPoorRep.ok && lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos,
                        "Live Active-XTC verification resists REC clicks, detects swapped mics, and reports honest XTC-on/bypass/poor verdicts");
             }

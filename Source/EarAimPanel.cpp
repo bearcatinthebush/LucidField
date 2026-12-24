@@ -28,16 +28,17 @@ struct Webcam
 
 EarAimPanel::EarAimPanel (ClearXtcProcessor& p) : proc (p)
 {
-    firstButton.setButtonText (K ("① 더 떨림"));
-    sameButton.setButtonText (K ("비슷함"));
-    secondButton.setButtonText (K ("② 더 떨림"));
+    sameButton.setButtonText (K ("비슷해요"));
+    againButton.setButtonText (K ("다시 하기"));
+    ui::style (closeButton, ui::Kind::text);
+    closeButton.getProperties().set ("subdued", true);
     firstButton.onClick  = [this] { answer (0); };
     sameButton.onClick   = [this] { answer (2); };
     secondButton.onClick = [this] { answer (1); };
     closeButton.onClick  = [this] { stop(); setVisible (false); if (onClose) onClose(); };
-    for (auto* b : { &firstButton, &sameButton, &secondButton, &closeButton })
+    againButton.onClick  = [this] { if (onAgain) onAgain(); };
+    for (auto* b : { (juce::TextButton*) &firstButton, &sameButton, (juce::TextButton*) &secondButton, &closeButton, &againButton })
         addAndMakeVisible (*b);
-    applyTheme();
     updateButtons();
 }
 
@@ -45,15 +46,6 @@ EarAimPanel::~EarAimPanel()
 {
     stopTimer();
     stop();
-}
-
-void EarAimPanel::applyTheme()
-{
-    ui::primary (firstButton);
-    ui::plain (sameButton);
-    ui::primary (secondButton);
-    ui::plain (closeButton);
-    repaint();
 }
 
 void EarAimPanel::start (const juce::String& outputDevice)
@@ -112,7 +104,7 @@ void EarAimPanel::work (std::string device)
     using namespace xtc::aim;
     const auto probe = proc.makeAimProbe();
     if (! probe.valid())
-        return finish (Phase::failed, K ("귀 측정값이 없습니다.\n[귀 측정]을 먼저 해 주세요."));
+        return finish (Phase::failed, K ("먼저 귀를 재 주세요."));
 
     // where the head is now: one second of steady pictures
     Webcam cam { proc };
@@ -135,7 +127,7 @@ void EarAimPanel::work (std::string device)
                 seen.clear();
             if (seen.size() >= 8 && now - from >= 1000) break;
             if (now - t0 > 40000)
-                return finish (Phase::failed, K ("웹캠에서 얼굴을 찾지 못했습니다.\n카메라 선택과 조명을 확인해 주세요."));
+                return finish (Phase::failed, K ("웹캠에서 얼굴을 찾지 못했어요. 카메라와 조명을 확인해 주세요."));
             juce::Thread::sleep (8);
         }
         ref = { 0.0, 0.0, 0.0, 0.0 };
@@ -168,9 +160,9 @@ void EarAimPanel::work (std::string device)
     if (cancel) return finish (Phase::failed, {});
     if (! played) return finish (Phase::failed, juce::String::fromUTF8 (error.c_str()));
     if (std::abs (est.mean()) > kMaxOffsetUs)
-        return finish (Phase::failed, K ("한가운데에서 많이 벗어난 자리 같습니다.\n두 스피커 가운데에 앉아 다시 해 주세요."));
+        return finish (Phase::failed, K ("한가운데에서 많이 벗어난 자리 같아요. 두 스피커 가운데에 앉아 다시 해 주세요."));
     if (! est.usable())
-        return finish (Phase::failed, K ("답이 서로 엇갈려 영점을 바꾸지 않았습니다.\n조용할 때 다시 해 보세요."));
+        return finish (Phase::failed, K ("답이 서로 엇갈렸어요. 조용할 때 다시 해 보세요."));
 
     {
         const std::lock_guard<std::mutex> l (resultLock);
@@ -179,9 +171,9 @@ void EarAimPanel::work (std::string device)
         scale = ctrl.acousticScaleFactor;
     }
     const double cm = lateralCmFor (est.mean());
-    finish (Phase::done, (std::abs (cm) < 0.3 ? K ("지금 자리가 거의 정확했습니다.")
-                                             : (cm > 0.0 ? K ("오른쪽으로 ") : K ("왼쪽으로 ")) + juce::String (std::abs (cm), 1) + K (" cm 어긋나 있었습니다."))
-                         + K ("\n이제 웹캠이 알아서 맞춥니다."));
+    finish (Phase::done, (std::abs (cm) < 0.3 ? K ("지금 자리가 거의 정확했어요.")
+                                             : (cm > 0.0 ? K ("오른쪽으로 ") : K ("왼쪽으로 ")) + juce::String (std::abs (cm), 1) + K (" cm 어긋나 있었어요."))
+                         + K (" 이제 웹캠이 알아서 맞춰요."));
 }
 
 void EarAimPanel::pollRun()
@@ -225,80 +217,85 @@ void EarAimPanel::showState (Phase p, int answersSoFar, int nowPlaying, const ju
 void EarAimPanel::updateButtons()
 {
     const auto p = (Phase) phase.load();
-    for (auto* b : { &firstButton, &sameButton, &secondButton })
+    const bool running = p == Phase::waiting || p == Phase::listening;
+    for (auto* b : { (juce::TextButton*) &firstButton, &sameButton, (juce::TextButton*) &secondButton })
     {
-        b->setVisible (p == Phase::waiting || p == Phase::listening);
+        b->setVisible (running);
         b->setEnabled (ask);
     }
-    closeButton.setButtonText (p == Phase::waiting || p == Phase::listening ? K ("그만두기") : K ("닫기"));
+    for (auto* b : { &firstButton, &secondButton })
+        if (const bool now = playing == b->number - 1; now != b->sounding)
+        {
+            b->sounding = now;
+            b->repaint();
+        }
+    againButton.setVisible (p == Phase::failed && onAgain != nullptr);
+    if (const auto text = running ? K ("그만두기") : K ("닫기"); text != closeButton.getButtonText())
+    {
+        closeButton.setButtonText (text);
+        resized();
+    }
 }
 
 void EarAimPanel::resized()
 {
-    auto r = getLocalBounds();
-    closeButton.setBounds (r.removeFromBottom (32));
-    r.removeFromBottom (8);
-    auto row = r.removeFromBottom (36);
-    const int w = (row.getWidth() - 12) / 3;
-    firstButton.setBounds (row.removeFromLeft (w));
-    row.removeFromLeft (6);
-    secondButton.setBounds (row.removeFromRight (w));
-    row.removeFromRight (6);
-    sameButton.setBounds (row);
-    r.removeFromBottom (6);
-    progressArea = r.removeFromBottom (18);
-    textArea = r.removeFromTop (72);
-    soundArea = r;
+    left = 14;
+    right = getWidth() - ui::kReach;
+    const int width = right - left, bottom = getHeight();
+    ui::placeWords (closeButton, right, 19, true);
+
+    // From below: the progress line, the third answer, the two circles in what is left under the question
+    sameButton.setBounds (left, bottom - 86, width, 32);
+    const int top = juce::jmin (128, bottom - 86 - 118), room = bottom - 86 - 14 - top;
+    firstButton.setBounds (left, top, width / 2 - 4, room);
+    secondButton.setBounds (left + width / 2 + 4, top, width / 2 - 4, room);
+    againButton.setBounds (left, 150, 110, 32);
+}
+
+void EarAimPanel::Answer::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    const auto r = getLocalBounds().toFloat();
+    const float d = juce::jmin (r.getHeight() - 30.0f, r.getWidth() - 24.0f, 104.0f);
+    const auto c = juce::Rectangle<float> (d, d).withCentre ({ r.getCentreX(), r.getY() + 0.5f * juce::jmin (r.getHeight() - 30.0f, 128.0f) });
+    if (sounding)
+    {
+        g.setColour (ui::ink());
+        g.fillEllipse (c);
+    }
+    else
+    {
+        g.setColour (isEnabled() && (over || down) ? ui::fill() : ui::bg());
+        g.fillEllipse (c);
+        g.setColour (ui::off());
+        g.drawEllipse (c.reduced (0.5f), 1.0f);
+    }
+    ui::say (g, ui::font (26.0f), sounding ? ui::bg() : ui::sub(), juce::String (number), c.getCentreX(), c.getCentreY() + 9.6f, 0.5f);
+    ui::say (g, ui::font (12.5f), isEnabled() ? ui::ink() : ui::off(), getButtonText(), c.getCentreX(), c.getBottom() + 24.0f, 0.5f);
 }
 
 void EarAimPanel::paint (juce::Graphics& g)
 {
-    g.fillAll (ui::card());
+    g.fillAll (ui::bg());
     const auto p = (Phase) phase.load();
-    auto t = textArea;
-    g.setColour (ui::text());
-    g.setFont (ui::font (15.0f, true));
-    g.drawText (K ("귀로 영점 맞추기"), t.removeFromTop (28), juce::Justification::centredLeft, true);
+    const float x = (float) left, w = (float) (right - left);
+    ui::say (g, ui::font (12.5f, ui::Weight::medium), ui::ink(), K ("귀로 영점 맞추기"), x, 23.75f);
 
-    juce::String line = shownText;
-    ui::Tone tone = p == Phase::done ? ui::Tone::good : p == Phase::failed ? ui::Tone::warn : ui::Tone::sub;
-    if (p == Phase::waiting)   line = K ("늘 듣는 자리에 편하게 앉으세요.\n웹캠에서 얼굴을 찾고 있습니다.");
-    if (p == Phase::listening) line = faceLost.load() ? K ("얼굴이 웹캠에 보이지 않습니다.\n화면 쪽을 봐 주세요.") : K ("편하게 앉아 들으세요.\n둘 중 어느 소리가 더 떨리나요?");
-    if (p == Phase::listening && faceLost.load()) tone = ui::Tone::warn;
-    g.setFont (ui::font (12.6f));
-    if (p == Phase::waiting || p == Phase::listening)
-    {
-        g.setColour (ui::fgOf (tone));
-        g.drawFittedText (line, t, juce::Justification::topLeft, 2);
+    const bool lost = p == Phase::listening && faceLost.load();
+    const auto head = p == Phase::waiting ? K ("늘 듣는 자리에 편하게 앉으세요") : lost ? K ("얼굴이 보이지 않아요") : p == Phase::listening ? K ("어느 소리가 더 떨리나요?")
+                    : p == Phase::done ? K ("영점을 맞췄어요") : p == Phase::failed && shownText.isNotEmpty() ? K ("영점을 바꾸지 않았어요") : juce::String();
+    const auto more = p == Phase::waiting ? K ("웹캠에서 얼굴을 찾고 있어요") : lost ? K ("화면 쪽을 봐 주세요") : p == Phase::listening ? K ("둘 다 들은 뒤에 골라 주세요") : shownText;
+    if (lost || (p == Phase::failed && head.isNotEmpty()))
+        ui::warnDot (g, x - 13.0f, 72.0f, 17.0f);
+    ui::sayIn (g, ui::font (17.0f), ui::ink(), head, x, 72.0f, w);
+    ui::sayBlock (g, 12.5f, ui::sub(), more, { x, 84.0f, w, 60.0f });
 
-        const float d = (float) juce::jmin (soundArea.getHeight() - 8, soundArea.getWidth() / 2 - 24, 84);
-        for (int k = 0; k < 2; ++k)
-        {
-            const float cx = (float) soundArea.getX() + (float) soundArea.getWidth() * (k == 0 ? 0.28f : 0.72f), cy = (float) soundArea.getCentreY();
-            const juce::Rectangle<float> c (cx - 0.5f * d, cy - 0.5f * d, d, d);
-            const bool on = playing == k;
-            g.setColour (on ? ui::accent() : ui::cardTint());
-            g.fillEllipse (c);
-            g.setColour (on ? ui::accent() : ui::line());
-            g.drawEllipse (c, 1.2f);
-            g.setColour (on ? ui::card() : ui::sub());
-            g.setFont (ui::font (juce::jmax (16.0f, 0.36f * d), true));
-            g.drawText (k == 0 ? "1" : "2", c, juce::Justification::centred);
-        }
-        if (p == Phase::listening)
-        {
-            g.setColour (ui::sub());
-            g.setFont (ui::font (11.6f));
-            g.drawText (juce::String (answers + 1) + K ("번째 · 보통 16번, 1분 남짓이면 끝납니다"), progressArea, juce::Justification::centred, true);
-        }
-    }
-    else if (line.isNotEmpty())
+    if (p == Phase::listening)
     {
-        const auto box = textArea.withTrimmedTop (34).withHeight (64).toFloat();
-        g.setColour (ui::bgOf (tone));
-        g.fillRoundedRectangle (box, 9.0f);
-        g.setColour (ui::fgOf (tone));
-        g.setFont (ui::font (12.8f, true));
-        g.drawFittedText (line, box.reduced (12.0f, 6.0f).toNearestInt(), juce::Justification::centredLeft, 3);
+        const float y = (float) getHeight() - 34.0f;
+        g.setColour (ui::line());
+        g.fillRect (x, y, w, 2.0f);
+        g.setColour (ui::accent());
+        g.fillRect (x, y, w * juce::jmin (1.0f, (float) answers / 16.0f), 2.0f);
+        ui::say (g, ui::font (11.5f), ui::sub(), juce::String (answers + 1) + K ("번째, 보통 16번이면 끝나요"), x, y + 21.0f);
     }
 }

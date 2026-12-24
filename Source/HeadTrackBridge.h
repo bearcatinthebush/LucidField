@@ -287,6 +287,12 @@ inline int64_t nowEpochMs() noexcept { return 0; }
 inline std::string defaultSignalFolderUtf8() { return "/tmp/LucidField"; }
 #endif
 
+// The tracker gets pictures from a camera. Otherwise (unplugged, in use elsewhere, tracker gone) the last one is not to be shown
+inline bool cameraDelivers (const PoseBlock& p) noexcept
+{
+    return (p.status == kStatusTracking || p.status == kStatusSearchingFace) && nowEpochMs() - p.heartbeatMs < 2000;
+}
+
 inline std::string sharedMapFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
     return (std::filesystem::u8path (folder) / "LucidField-headtrack-v1.bin").u8string();
@@ -904,11 +910,15 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
     return s;
 }
 
-// The webcam has been moved since the seat was remembered: its position in the picture says nothing about the seat any more
-inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cameraDistCm) noexcept
+// The webcam has been moved since the seat was remembered: its position in the picture says nothing about the seat any more.
+// Who sits up or sinks down in the same seat does so by less than 10 cm. A webcam tilted by 4.3 degrees lifts a head two metres
+// away by 15 cm (on 2026-12-24 it was 35 cm between two zeros of one day, and the old seat went on being offered).
+constexpr float kTiltedCm = 15.0f;
+inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cyNow, float cameraDistCm) noexcept
 {
     const float ratio = seat.camDistCm > 0.0f ? cameraDistCm / seat.camDistCm : 1.0f;
-    return ratio > 1.15f || ratio < 1.0f / 1.15f || std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm;
+    return ratio > 1.15f || ratio < 1.0f / 1.15f || std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm
+        || std::abs (computeHeightCm (cyNow, faceWNow, seat.cy, seat.faceW, cameraDistCm, 1.0f)) > kTiltedCm;
 }
 
 // Where the present zero lies, seen from the measured seat: + = right, + = forward (cm)
@@ -1162,6 +1172,23 @@ public:
        #else
         (void) src;
         return false;
+       #endif
+    }
+
+    // Nobody is looking any more: the last picture does not stay in the shared file
+    void clearPreview() noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable || ! hasPreview || lp->preview.width == 0) return;
+       #ifdef _WIN32
+        volatile uint64_t* seqPtr = &lp->preview.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        lp->preview.width = lp->preview.height = 0;
+        std::memset (lp->preview.luma, 0, (size_t) kPreviewBytes);
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
        #endif
     }
 

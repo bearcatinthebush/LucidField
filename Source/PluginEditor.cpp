@@ -1,1138 +1,969 @@
 #include "PluginEditor.h"
 
 using ui::K;
+using ui::Kind;
+using ui::Weight;
 
 namespace
 {
-constexpr const char* kEngineName = "실측 방 반사 상쇄";
+constexpr int kEdge    = 32;      // from the window's sides to the text
+constexpr int kTop     = 72;      // where both columns begin
+constexpr int kHeader  = 30;      // the middle of the header's line
+constexpr int kFooter  = 80;      // the strip with the switches
+constexpr int kGap     = 48;      // between the columns
+constexpr int kDotRoom = 14;      // a warning's dot stands left of the text
 
-float textWidth (const juce::Font& f, const juce::String& s)
+juce::String frequency (float hz)
 {
-    return juce::GlyphArrangement::getStringWidth (f, s);
-}
-
-juce::String fmtSignedDb (float v, int dec = 1)
-{
-    if (std::abs (v) < 0.05f)
-        v = 0.0f;
-    auto s = juce::String (v, dec);
-    if (v > 0.04f) s = "+" + s;
-    return s.replace ("-", K ("−")) + " dB";
-}
-
-juce::String fmtSignedVal (float v, int dec, const char* unit)
-{
-    const float eps = dec <= 0 ? 0.45f : 0.05f;
-    if (std::abs (v) < eps) v = 0.0f;
-    if (dec <= 0)
-    {
-        const int iv = (int) std::lround (v);
-        auto s = juce::String (iv);
-        if (iv > 0) s = "+" + s;
-        return s.replace ("-", K ("−")) + K (unit);
-    }
-    auto s = juce::String (v, dec);
-    if (v > eps * 0.9f) s = "+" + s;
-    return s.replace ("-", K ("−")) + K (unit);
+    return hz < 1000.0f ? juce::String ((int) std::lround (hz)) + " Hz" : juce::String (hz / 1000.0f, hz < 9950.0f ? 1 : 0) + " kHz";
 }
 } // namespace
 
 //==============================================================================
 ResponseView::ResponseView()
 {
-    tabSepButton.setButtonText (K ("분리도 예측"));
-    tabFilterButton.setButtonText (K ("스피커 필터"));
-    tabSepButton.setConnectedEdges (juce::Button::ConnectedOnRight);
-    tabFilterButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
-    tabSepButton.onClick    = [this] { setTab (0); };
-    tabFilterButton.onClick = [this] { setTab (1); };
-    addChildComponent (tabSepButton);
-    addChildComponent (tabFilterButton);
+    separationTab.setButtonText (K ("분리도"));
+    filterTab.setButtonText (K ("필터"));
+    separationTab.onClick = [this] { setTab (0); };
+    filterTab.onClick     = [this] { setTab (1); };
+    ui::style (separationTab, Kind::tab);
+    ui::style (filterTab, Kind::tab);
 
-    detailButton.setButtonText (K ("상세"));
-    detailButton.onClick = [this]
-    {
-        detail = ! detail;
-        detailButton.setButtonText (detail ? K ("기본") : K ("상세"));
-        repaint();
-    };
-    addChildComponent (detailButton);
-    applyTheme();
+    detailButton.getProperties().set ("px", 11.5);
+    detailButton.getProperties().set ("subdued", true);
+    ui::style (detailButton, Kind::text);
+    detailButton.onClick = [this] { setDetail (! detail); };
+
+    measureButton.setButtonText (K ("귀 재기 시작"));
+    ui::style (measureButton, Kind::filled);
+    measureButton.onClick = [this] { if (onMeasure) onMeasure(); };
+
+    for (auto* b : { &separationTab, &filterTab, &detailButton, &measureButton })
+        addChildComponent (*b);
+    measureButton.setVisible (true);
     setTab (0);
-}
-
-void ResponseView::applyTheme()
-{
-    ui::plain (tabSepButton);
-    ui::plain (tabFilterButton);
-    ui::plain (detailButton);
-    repaint();
 }
 
 void ResponseView::setTab (int t)
 {
     tab = juce::jlimit (0, 1, t);
-    tabSepButton.setToggleState (tab == 0, juce::dontSendNotification);
-    tabFilterButton.setToggleState (tab == 1, juce::dontSendNotification);
+    pointed = -1;
+    separationTab.setToggleState (tab == 0, juce::dontSendNotification);
+    filterTab.setToggleState (tab == 1, juce::dontSendNotification);
     detailButton.setVisible (hasFile && tab == 0);
+    detailButton.setButtonText (detail ? K ("간단히") : K ("상세"));
+    fitRange();
+    resized();
     repaint();
+}
+
+void ResponseView::setDetail (bool on)
+{
+    detail = on;
+    setTab (tab);
 }
 
 void ResponseView::setHasFile (bool b)
 {
-    if (b != hasFile)
-    {
-        hasFile = b;
-        tabSepButton.setVisible (b);
-        tabFilterButton.setVisible (b);
-        detailButton.setVisible (b && tab == 0);
-        repaint();
-    }
+    if (b == hasFile) return;
+    hasFile = b;
+    separationTab.setVisible (b);
+    filterTab.setVisible (b);
+    measureButton.setVisible (! b);
+    setTab (tab);
 }
 
 void ResponseView::setCurves (ClearXtcProcessor::Curves c)
 {
     curves = std::move (c);
-    updateBandSummaries();
+    pointed = -1;
+    const float edges[] = { 125.0f, 400.0f, 1600.0f, 3500.0f };
+    for (int b = 0; b < 3; ++b)
+    {
+        std::vector<float> v;
+        for (size_t i = 0; i < curves.f.size() && i < curves.sep.size(); ++i)
+            if (curves.f[i] >= edges[b] && curves.f[i] < edges[b + 1])
+                v.push_back (curves.sep[i]);
+        band[b] = 0.0f;
+        if (v.empty()) continue;
+        const auto mid = v.begin() + (ptrdiff_t) (v.size() / 2);
+        std::nth_element (v.begin(), mid, v.end());
+        band[b] = (v.size() & 1u) != 0u ? *mid : 0.5f * (*std::max_element (v.begin(), mid) + *mid);
+    }
+
+    // How far the filter may go: 6 dB either way, 12 dB between 100 and 300 Hz, nothing above 6 kHz
+    limitHigh.clear();
+    limitLow.clear();
+    for (const float f : curves.f)
+    {
+        auto ramp = [f] (float a, float b) { return juce::jlimit (0.0f, 1.0f, std::log (juce::jmax (f, 1.0f) / a) / std::log (b / a)); };
+        float e = 6.0f + 6.0f * juce::jmin (ramp (50.0f, 100.0f), 1.0f - ramp (300.0f, 600.0f));
+        e *= 0.5f * (1.0f + std::cos (juce::MathConstants<float>::pi * ramp (3500.0f, 6000.0f)));
+        limitHigh.push_back (e);
+        limitLow.push_back (-e);
+    }
+    fitRange();
     repaint();
 }
 
-void ResponseView::updateBandSummaries()
+void ResponseView::fitRange()
 {
-    auto bandMed = [&] (float fLo, float fHi)
+    topDb    = tab == 1 ? 15.0f : detail ? 10.0f : 6.0f;
+    bottomDb = tab == 1 ? -15.0f : -30.0f;
+    if (tab == 1) return;
+    float low = 0.0f, high = 0.0f;
+    for (const auto& l : linesShown())
+        for (const float v : *l.v)
+            if (std::isfinite (v)) { low = juce::jmin (low, v); high = juce::jmax (high, v); }
+    while (low < bottomDb - 0.5f && bottomDb > -60.0f) bottomDb -= 10.0f;
+    while (high > topDb + 0.5f && topDb < 30.0f) topDb += 5.0f;
+}
+
+std::vector<ResponseView::Line> ResponseView::linesShown() const
+{
+    if (tab == 1)
     {
-        std::vector<float> vals;
-        for (size_t i = 0; i < curves.f.size() && i < curves.sep.size(); ++i)
-            if (curves.f[i] >= fLo && curves.f[i] < fHi)
-                vals.push_back (curves.sep[i]);
-        if (vals.empty()) return 0.0f;
-        const auto mid = vals.begin() + (ptrdiff_t) (vals.size() / 2);
-        std::nth_element (vals.begin(), mid, vals.end());
-        if ((vals.size() & 1u) != 0u)
-            return *mid;
-        return 0.5f * (*std::max_element (vals.begin(), mid) + *mid);
-    };
-    bandLowDb  = bandMed (125.0f, 400.0f);
-    bandMidDb  = bandMed (400.0f, 1600.0f);
-    bandHighDb = bandMed (1600.0f, 3500.0f);
+        const bool both = curves.spkDR.empty();
+        std::vector<Line> l { { both ? K ("두 스피커") : K ("왼쪽 스피커"), &curves.spkD, ui::ink(), 2.0f, false } };
+        if (! both) l.push_back ({ K ("오른쪽 스피커"), &curves.spkDR, ui::accent(), 2.0f, false });
+        l.push_back ({ K ("한도"), &limitHigh, ui::sub(), 1.2f, true });
+        return l;
+    }
+    std::vector<Line> l { { K ("켬"), &curves.sep, ui::ink(), 2.0f, false }, { K ("끔"), &curves.ref, ui::off(), 1.5f, false } };
+    if (detail)
+    {
+        l.push_back ({ K ("나쁜 자세"), &curves.sepWorst, ui::sub(), 1.0f, false });
+        l.push_back ({ K ("옆 소리"), &curves.match, ui::accent(), 1.5f, false });
+    }
+    return l;
+}
+
+juce::Rectangle<float> ResponseView::plotArea() const
+{
+    return { (float) ui::kReach + 26.0f, 102.0f, (float) getWidth() - 2.0f * (float) ui::kReach - 26.0f, (float) getHeight() - 124.0f };
+}
+
+float ResponseView::xOf (float hz) const
+{
+    const auto p = plotArea();
+    return p.getX() + p.getWidth() * std::log10 (juce::jlimit (20.0f, 20000.0f, hz) / 20.0f) / 3.0f;
+}
+
+float ResponseView::yOf (float db) const
+{
+    const auto p = plotArea();
+    return p.getY() + (topDb - juce::jlimit (bottomDb - 3.0f, topDb + 3.0f, db)) / (topDb - bottomDb) * p.getHeight();
 }
 
 void ResponseView::resized()
 {
-    const int pad = 16;
-    tabSepButton.setBounds (pad, 12, 90, 28);
-    tabFilterButton.setBounds (pad + 90, 12, 90, 28);
-    detailButton.setBounds (getWidth() - pad - 54, 12, 54, 28);
+    const int right = getWidth() - ui::kReach;
+    const int left  = ui::placeWords (separationTab, ui::placeWords (filterTab, right, 19, true) - 20, 19, true);
+    column = juce::jmin (132, (left - 24 - ui::kReach) / 3);
+    ui::placeWords (detailButton, right, 82, true);
+    measureButton.setBounds (ui::kReach, 152, 132, 36);
+}
+
+void ResponseView::mouseMove (const juce::MouseEvent& e)
+{
+    int now = -1;
+    if (hasFile && curves.f.size() > 1 && plotArea().expanded (4.0f).contains (e.position))
+    {
+        const float hz = 20.0f * std::pow (1000.0f, (e.position.x - plotArea().getX()) / plotArea().getWidth());
+        now = (int) (std::lower_bound (curves.f.begin(), curves.f.end(), hz) - curves.f.begin());
+        now = juce::jlimit (0, (int) curves.f.size() - 1, now);
+    }
+    if (now != pointed)
+    {
+        pointed = now;
+        repaint();
+    }
+}
+
+void ResponseView::mouseExit (const juce::MouseEvent&)
+{
+    pointed = -1;
+    repaint();
+}
+
+juce::String ResponseView::getTooltip()
+{
+    const auto at = getMouseXYRelative();
+    if (! hasFile || at.y > 94) return {};
+    if (at.y > 68)
+        return tab == 1 ? K ("옆에서 나는 소리에만 거는 필터예요. 가운데 소리는 두 스피커에서 그대로 나와요.")
+             : detail   ? K ("나쁜 자세는 잰 자세 가운데 가장 많이 새는 자세예요. 옆 소리는 한쪽에서 난 소리가 가운데 소리에 견줘 얼마나 크게 들리는지예요.") : juce::String();
+    const char* range[] = { "125–400 Hz", "400–1600 Hz", "1.6–3.5 kHz" };
+    const int b = (at.x - ui::kReach) / juce::jmax (1, column);
+    if (at.x < ui::kReach || b > 2) return {};
+    return K ("한쪽 스피커의 소리가 반대쪽 귀에 얼마나 작게 들리는지예요. 귀를 잰 값으로 계산했고, ") + K (range[b]) + K ("의 가운데값이에요.");
 }
 
 void ResponseView::paint (juce::Graphics& g)
 {
-    auto r = getLocalBounds().toFloat();
-    g.setColour (ui::card());
-    g.fillRoundedRectangle (r.reduced (0.5f), 12.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, 1.0f);
-
+    const float x0 = (float) ui::kReach, x1 = (float) (getWidth() - ui::kReach);
     if (! hasFile)
     {
-        g.setColour (ui::text());
-        g.setFont (ui::font (15.0f, true));
-        g.drawText (K ("음향 분석"), juce::Rectangle<float> (18.0f, 12.0f, 140.0f, 28.0f), juce::Justification::centredLeft);
-
-        auto c = r.reduced (24.0f).withTrimmedTop (28.0f);
-        g.setFont (ui::font (16.5f, true));
-        g.drawText (K ("내 귀 측정 파일이 없습니다"), c.withTrimmedBottom (c.getHeight() * 0.5f - 4.0f), juce::Justification::centredBottom);
-        g.setColour (ui::sub());
-        g.setFont (ui::font (13.2f));
-        g.drawText (K ("오른쪽 위의 [귀 측정]을 눌러 8구역 정밀 측정을 진행하거나 기록을 불러오세요"),
-                    c.withTrimmedTop (c.getHeight() * 0.5f + 4.0f), juce::Justification::centredTop);
+        ui::say (g, ui::font (24.0f), ui::ink(), K ("먼저 귀를 재 주세요"), x0, 82.0f);
+        ui::sayBlock (g, 13.0f, ui::sub(), K ("귀에 끼우는 마이크로 2분쯤 재면 그 값으로 소리를 맞춰요."), { x0, 102.0f, x1 - x0, 40.0f });
         return;
     }
 
-    // Header summary chips to the right of the tab buttons
-    const float chipRight = (tab == 0 ? (float) detailButton.getX() - 10.0f : r.getWidth() - 16.0f);
-    const float chipLeft  = (float) tabFilterButton.getRight() + 12.0f;
-    if (chipRight > chipLeft + 80.0f)
+    const char* names[] = { "저음", "중음", "중고음" };
+    for (int b = 0; b < 3; ++b)
     {
-        g.setFont (ui::font (12.0f, true));
-        juce::String summary;
-        if (tab == 0 && ! curves.sep.empty())
-        {
-            const bool compact = (chipRight - chipLeft) < 255.0f;
-            auto numOnly = [] (float v)
-            {
-                if (std::abs (v) < 0.05f) v = 0.0f;
-                auto s = juce::String (v, 1);
-                if (v > 0.04f) s = "+" + s;
-                return s.replace ("-", K ("−"));
-            };
-            summary = compact
-                ? (K ("저역 ") + numOnly (bandLowDb) + K (" · 중역 ") + numOnly (bandMidDb) + K (" · 중고역 ") + fmtSignedDb (bandHighDb))
-                : (K ("저역 ") + fmtSignedDb (bandLowDb) + K ("  ·  중역 ") + fmtSignedDb (bandMidDb) + K ("  ·  중고역 ") + fmtSignedDb (bandHighDb));
-        }
-        else if (tab == 1)
-            summary = K ("센터(L+R) 0.0 dB 순수 지연  ·  사이드 한도 ±6 dB (저음 ±12 dB)");
-        g.setColour (ui::sub());
-        g.drawText (summary, juce::Rectangle<float> (chipLeft, 12.0f, chipRight - chipLeft, 28.0f), juce::Justification::centredRight, true);
+        const float x = x0 + (float) (b * column);
+        ui::say (g, ui::font (12.0f), ui::sub(), K (names[b]), x, 23.0f);
+        if (curves.sep.empty()) continue;                      // the filter is still being computed
+        const float w = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (band[b], 1), x, 59.0f);
+        ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + w + 4.0f, 59.0f);
     }
 
-    struct Item { const char* name; juce::Colour c; };
-    std::vector<Item> items;
-    const bool perEar = ! curves.spkDR.empty();
-    if (tab == 0)
+    // What the lines are. Under the mouse also what they are worth there
+    const auto shown = linesShown();
+    const auto tiny = ui::font (11.5f);
+    const bool pointing = pointed >= 0 && pointed < (int) curves.f.size();
+    const float y = 86.0f, legendRight = detailButton.isVisible() ? (float) (detailButton.getX() + ui::kReach) - 18.0f : x1;
+    const float value = pointing ? 33.0f : 0.0f;
+    float need = 0.0f;
+    for (const auto& l : shown) need += 22.0f + ui::textWidth (tiny, l.name) + value + 16.0f;
+    const bool tight = need - 16.0f > legendRight - x0;
+    float x = legendRight;
+    for (size_t k = shown.size(); k-- > 0;)
     {
-        items.push_back ({ "일반 스테레오(끔)", ui::offCurve() });
-        items.push_back ({ "현재 XTC(측정 자세)", ui::accent() });
-        if (detail)
-        {
-            items.push_back ({ "가장 불리한 자세", ui::worstCurve() });
-            items.push_back ({ "귀 옆/센터 비율", ui::matchCurve() });
-        }
+        const auto& l = shown[k];
+        if (pointing && pointed < (int) l.v->size())
+            ui::say (g, tiny, ui::ink(), ui::number ((*l.v)[(size_t) pointed], 1), x, y, 1.0f);
+        x -= value;
+        x -= ui::say (g, tiny, ui::sub(), l.name, x, y, 1.0f) + 6.0f;
+        const float mark = tight ? 10.0f : 16.0f;
+        g.setColour (l.colour);
+        if (l.dashed)
+            for (float d = 0.0f; d < mark; d += 6.0f) g.fillRect (x - mark + d, y - 4.0f - 0.5f * l.width, juce::jmin (4.0f, mark - d), l.width);
+        else
+            g.fillRect (x - mark, y - 4.0f - 0.5f * l.width, mark, l.width);
+        x -= mark + (tight ? 10.0f : 16.0f);
     }
-    else
-    {
-        items.push_back ({ perEar ? "왼쪽 스피커 사이드(hL)" : "사이드 필터", ui::spkLCurve() });
-        if (perEar) items.push_back ({ "오른쪽 스피커 사이드(hR)", ui::spkRCurve() });
-        items.push_back ({ "센터 통과 기준(0 dB)", ui::offCurve() });
-    }
+    const auto caption = pointing ? frequency (curves.f[(size_t) pointed]) : tab == 1 ? K ("옆 소리에 거는 필터, 가운데 소리는 그대로예요") : K ("반대쪽 귀로 새는 소리, 낮을수록 좋아요");
+    if (ui::textWidth (tiny, caption) < x - x0)
+        ui::say (g, tiny, pointing ? ui::ink() : ui::sub(), caption, x0, y);
 
-    const auto lf = ui::font (11.8f);
-    g.setFont (lf);
-    float lx = 18.0f;
-    const float ly = 44.0f;
-    for (const auto& it : items)
-    {
-        const auto nm = K (it.name);
-        const float w = 18.0f + textWidth (lf, nm) + 16.0f;
-        g.setColour (it.c);
-        g.fillRoundedRectangle (lx, ly + 8.5f, 13.0f, 3.0f, 1.5f);
-        g.setColour (ui::sub());
-        g.drawText (nm, juce::Rectangle<float> (lx + 17.0f, ly, w - 17.0f, 20.0f), juce::Justification::centredLeft);
-        lx += w;
-    }
-
-    const auto plot = r.withTrimmedLeft (50.0f).withTrimmedRight (18.0f).withTrimmedTop (70.0f).withTrimmedBottom (28.0f);
+    const auto plot = plotArea();
     if (plot.getWidth() < 40.0f || plot.getHeight() < 40.0f)
         return;
-
-    const float dbTop  = tab == 1 ? 15.0f : (detail ? 18.0f : 6.0f);
-    const float dbBot  = tab == 1 ? -15.0f : (detail ? -42.0f : -36.0f);
-    const float dbStep = tab == 1 ? 3.0f : 6.0f;
-    auto xOf = [&] (float f) { return plot.getX() + plot.getWidth() * std::log10 (juce::jlimit (20.0f, 20000.0f, f) / 20.0f) / 3.0f; };
-    auto yOf = [&] (float d) { d = juce::jlimit (dbBot, dbTop, d); return plot.getY() + (dbTop - d) / (dbTop - dbBot) * plot.getHeight(); };
-
-    g.setFont (ui::font (11.0f));
-    const float freqs[] = { 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
-    const char* fl[]    = { "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k" };
-    for (int i = 0; i < 10; ++i)
+    const auto axis = ui::font (10.5f);
+    for (float d = tab == 1 ? 12.0f : 10.0f * std::floor (topDb / 10.0f); d >= bottomDb; d -= tab == 1 ? 6.0f : 10.0f)
     {
-        const float fx = xOf (freqs[i]);
-        g.setColour (ui::grid());
-        g.drawVerticalLine ((int) fx, plot.getY(), plot.getBottom());
-        g.setColour (ui::muted());
-        g.drawText (fl[i], juce::Rectangle<float> (fx - 18.0f, plot.getBottom() + 5.0f, 36.0f, 14.0f), juce::Justification::centred);
+        const int line = (int) yOf (d);
+        g.setColour (std::abs (d) < 0.1f ? ui::off() : ui::grid());
+        g.fillRect (plot.getX(), (float) line, plot.getWidth(), 1.0f);
+        ui::say (g, axis, ui::mute(), ui::number (d, 0), plot.getX() - 10.0f, (float) line + 4.3f, 1.0f);
     }
-    for (float d = dbBot; d <= dbTop + 0.01f; d += dbStep)
+    const float hz[] = { 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
+    const char* hzText[] = { "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k Hz" };
+    float limit = 1.0e6f;
+    for (const int i : { 9, 0, 8, 7, 6, 5, 4, 3, 2, 1 })       // from the right; one without room is left out
     {
-        const float fy = yOf (d);
-        const bool zero = std::abs (d) < 0.01f;
-        g.setColour (zero ? ui::zeroLine() : ui::grid());
-        g.drawHorizontalLine ((int) fy, plot.getX(), plot.getRight());
-        const float labelMod = tab == 1 ? 6.0f : 12.0f;
-        if (zero || std::fmod (std::abs (d), labelMod) < 0.01f)
-        {
-            g.setColour (ui::muted());
-            g.drawText (zero ? juce::String ("0 dB") : juce::String ((int) std::lround (d)).replace ("-", K ("−")),
-                        juce::Rectangle<float> (2.0f, fy - 7.0f, plot.getX() - 8.0f, 14.0f), juce::Justification::centredRight);
-        }
+        const float wide = ui::textWidth (axis, hzText[i]), at = i == 0 ? 0.0f : i == 9 ? 1.0f : 0.5f, from = xOf (hz[i]) - at * wide;
+        if (i != 0 && (from + wide > limit - 6.0f || (i != 9 && from < plot.getX() + ui::textWidth (axis, "20") + 6.0f))) continue;
+        ui::say (g, axis, ui::mute(), hzText[i], xOf (hz[i]), plot.getBottom() + 18.0f, at);
+        if (i != 0) limit = from;
     }
 
+    if (curves.sep.empty())
+    {
+        ui::say (g, ui::font (12.5f), ui::sub(), K ("필터를 계산하고 있어요"), plot.getCentreX(), plot.getCentreY(), 0.5f);
+        return;
+    }
     auto pathOf = [&] (const std::vector<float>& v)
     {
         juce::Path p;
         for (size_t i = 0; i < v.size() && i < curves.f.size(); ++i)
         {
-            const float px = xOf (curves.f[i]), py = yOf (v[i]);
-            if (i == 0) p.startNewSubPath (px, py); else p.lineTo (px, py);
+            const juce::Point<float> at (xOf (curves.f[i]), yOf (v[i]));
+            if (i == 0) p.startNewSubPath (at); else p.lineTo (at);
         }
         return p;
     };
-    auto drawCurve = [&] (const std::vector<float>& v, juce::Colour c, float thickness)
+    auto draw = [&] (const std::vector<float>& v, const Line& l)
     {
         if (v.empty() || v.size() != curves.f.size()) return;
-        g.setColour (c);
-        g.strokePath (pathOf (v), juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    };
-
-    g.saveState();
-    g.reduceClipRegion (plot.toNearestInt());
-
-    if (tab == 0)
-    {
-        if (! curves.sep.empty() && curves.sep.size() == curves.f.size() && curves.ref.size() == curves.f.size())
-        {
-            auto area = pathOf (curves.sep);
-            for (size_t i = curves.ref.size(); i-- > 0;)
-                area.lineTo (xOf (curves.f[i]), yOf (curves.ref[i]));
-            area.closeSubPath();
-            g.setColour (ui::accent().withAlpha (ui::isDark() ? 0.16f : 0.09f));
-            g.fillPath (area);
-        }
-        drawCurve (curves.ref, ui::offCurve(), 1.9f);
-        if (detail)
-        {
-            drawCurve (curves.sepWorst, ui::worstCurve().withAlpha (0.82f), 1.4f);
-            drawCurve (curves.match, ui::matchCurve(), 1.8f);
-        }
-        drawCurve (curves.sep, ui::accent(), 2.6f);
-    }
-    else
-    {
-        const float baseEnv = 6.0f;
-        const float bassEnv = 12.0f;
-        juce::Path envHi, envLo;
-        for (size_t i = 0; i < curves.f.size(); ++i)
-        {
-            const float f = curves.f[i];
-            auto ramp = [f] (float a, float b)
-            {
-                return juce::jlimit (0.0f, 1.0f, (std::log (juce::jmax (f, 1.0f)) - std::log (a)) / (std::log (b) - std::log (a)));
-            };
-            float e = baseEnv + juce::jmin (ramp (50.0f, 100.0f), 1.0f - ramp (300.0f, 600.0f)) * (bassEnv - baseEnv);
-            if (f >= 6000.0f) e = 0.0f;
-            else if (f > 3500.0f) e *= 0.5f * (1.0f + std::cos (juce::MathConstants<float>::pi * ramp (3500.0f, 6000.0f)));
-            const float px = xOf (f);
-            if (i == 0) { envHi.startNewSubPath (px, yOf (e)); envLo.startNewSubPath (px, yOf (-e)); }
-            else        { envHi.lineTo (px, yOf (e));          envLo.lineTo (px, yOf (-e)); }
-        }
+        const juce::PathStrokeType stroke (l.width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+        g.setColour (l.colour);
+        if (! l.dashed) { g.strokePath (pathOf (v), stroke); return; }
         const float dashes[] = { 4.0f, 4.0f };
-        juce::Path dashedHi, dashedLo;
-        juce::PathStrokeType (1.2f).createDashedStroke (dashedHi, envHi, dashes, 2);
-        juce::PathStrokeType (1.2f).createDashedStroke (dashedLo, envLo, dashes, 2);
-        g.setColour (ui::warn().withAlpha (ui::isDark() ? 0.55f : 0.45f));
-        g.fillPath (dashedHi);
-        g.fillPath (dashedLo);
-
-        drawCurve (curves.spkD, ui::spkLCurve(), 2.3f);
-        if (perEar)
-            drawCurve (curves.spkDR, ui::spkRCurve(), 2.1f);
+        juce::Path d;
+        juce::PathStrokeType (l.width).createDashedStroke (d, pathOf (v), dashes, 2);
+        g.fillPath (d);
+    };
+    {
+        juce::Graphics::ScopedSaveState state (g);
+        g.reduceClipRegion (plot.expanded (0.0f, 1.0f).getSmallestIntegerContainer());
+        if (tab == 0 && ! curves.sep.empty() && curves.sep.size() == curves.f.size() && curves.ref.size() == curves.f.size())
+        {
+            auto between = pathOf (curves.sep);
+            for (size_t i = curves.ref.size(); i-- > 0;)
+                between.lineTo (xOf (curves.f[i]), yOf (curves.ref[i]));
+            between.closeSubPath();
+            g.setColour (ui::wash());
+            g.fillPath (between);
+        }
+        for (size_t k = shown.size(); k-- > 0;)            // the first one last: on top
+            draw (*shown[k].v, shown[k]);
+        if (tab == 1)
+            draw (limitLow, shown.back());
+        if (pointing)
+        {
+            const float px = xOf (curves.f[(size_t) pointed]);
+            g.setColour (ui::mute());
+            g.fillRect (px - 0.5f, plot.getY(), 1.0f, plot.getHeight());
+            for (size_t k = shown.size(); k-- > 0;)
+                if (! shown[k].dashed && pointed < (int) shown[k].v->size())
+                {
+                    const float py = yOf ((*shown[k].v)[(size_t) pointed]);
+                    g.setColour (ui::bg());
+                    g.fillEllipse (px - 5.0f, py - 5.0f, 10.0f, 10.0f);
+                    g.setColour (shown[k].colour);
+                    g.fillEllipse (px - 3.5f, py - 3.5f, 7.0f, 7.0f);
+                }
+        }
     }
-
-    g.restoreState();
 }
 
 //==============================================================================
-EngineMonitorCard::EngineMonitorCard (ClearXtcProcessor& processor)
+SidePanel::SidePanel (ClearXtcProcessor& processor)
     : proc (processor), aimPanel (processor)
 {
-    tabMonitorButton.setButtonText (K ("신호 모니터"));
-    tabTrackButton.setButtonText   (K ("헤드트래킹"));
-    tabMonitorButton.setConnectedEdges (juce::Button::ConnectedOnRight);
-    tabTrackButton.setConnectedEdges   (juce::Button::ConnectedOnLeft);
-    tabMonitorButton.onClick = [this] { setTab (0); };
-    tabTrackButton.onClick   = [this] { setTab (1); };
-    addAndMakeVisible (tabMonitorButton);
-    addAndMakeVisible (tabTrackButton);
+    const char* names[] = { "위치", "신호 모니터", "카메라" };
+    for (int i = 0; i < 3; ++i)
+    {
+        tabs[i].setButtonText (K (names[i]));
+        ui::style (tabs[i], Kind::tab);
+        tabs[i].onClick = [this, i] { setTab ((Tab) i); };
+        addAndMakeVisible (tabs[i]);
+    }
 
-    stageModeButton.setButtonText (K ("카메라 화면"));
-    stageModeButton.onClick = [this] { setShowCameraPreview (! showCameraFeed); };
-    addChildComponent (stageModeButton);
+    checkButton.setButtonText (K ("출력 점검"));
+    checkButton.onClick = [this] { if (onCheckOutput) onCheckOutput(); };
 
-    cameraCombo.setTextWhenNothingSelected (K ("자동 (실물 USB 웹캠 우선)"));
+    // While the zero lies away from the measured seat the two buttons offer the two ways out (updateChildren)
+    zeroButton.onClick = [this]
+    {
+        if (seat.off && zeroCountdown() == 0) proc.restoreSeatZero();
+        else startZeroCountdown();
+    };
+    aimButton.onClick = [this]
+    {
+        if (seat.off || (zeroIsSeat && zeroCountdown() > 0)) startZeroCountdown (true);
+        else startAim();
+    };
+    aimPanel.onClose = [this] { updateChildren(); repaint(); };
+    aimPanel.onAgain = [this] { startAim(); };
+
+    cameraCombo.setTextWhenNothingSelected (K ("자동"));
     cameraCombo.onChange = [this]
     {
-        if (updatingCombo) return;
+        if (fillingCombo) return;
         const int id = cameraCombo.getSelectedId();
         if (id <= 1)
             proc.setHeadTrackPreferredCamera ({});
-        else if (id - 2 < knownCameraItems.size())
-            proc.setHeadTrackPreferredCamera (knownCameraItems[id - 2]);
+        else if (id - 2 < cameras.size())
+            proc.setHeadTrackPreferredCamera (cameras[id - 2]);
     };
-    addChildComponent (cameraCombo);
-
-    distMinusButton.setConnectedEdges (juce::Button::ConnectedOnRight);
-    distPlusButton.setConnectedEdges  (juce::Button::ConnectedOnLeft);
-    distMinusButton.setRepeatSpeed (400, 120);
-    distPlusButton.setRepeatSpeed  (400, 120);
-    distMinusButton.onClick = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm - 5.0f); };
-    distPlusButton.onClick  = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm + 5.0f); };
-    addChildComponent (distMinusButton);
-    addChildComponent (distPlusButton);
-
-    mirrorButton.setButtonText (K ("좌우 반전: 끔"));
-    mirrorButton.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
-    addChildComponent (mirrorButton);
-
-    // While the zero lies away from the measured seat the two buttons offer the two ways out (updateSeatButtons)
-    recenterBigButton.onClick = [this] { if (seat.off && zeroCountdown() == 0) proc.restoreSeatZero(); else startZeroCountdown(); };
-    addChildComponent (recenterBigButton);
-
-    aimButton.onClick = [this]
+    for (auto* b : { &nearer, &farther })
     {
-        if (seat.off || (zeroIsSeat && zeroCountdown() > 0)) { startZeroCountdown (true); return; }
-        zeroAtMs = 0.0;
-        const auto device = beforeAim ? beforeAim() : juce::String();
-        aimPanel.setVisible (true);
-        updateChildVisibility();
-        aimPanel.start (device);
-    };
-    addChildComponent (aimButton);
-    aimPanel.onClose = [this] { updateChildVisibility(); repaint(); };
-    addChildComponent (aimPanel);
+        ui::style (*b, Kind::text);
+        b->getProperties().set ("px", 17.0);
+        b->setRepeatSpeed (400, 120);
+    }
+    nearer.onClick  = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm - 5.0f); };
+    farther.onClick = [this] { proc.setHeadTrackCameraDistCm (ctrl.cameraDistCm + 5.0f); };
+    mirrorSwitch.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
 
-    applyTheme();
-    setTab (0);
+    for (juce::Component* c : { (juce::Component*) &checkButton, (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
+                                (juce::Component*) &nearer, (juce::Component*) &farther, (juce::Component*) &mirrorSwitch, (juce::Component*) &aimPanel })
+        addChildComponent (c);
+    setTab (Tab::position);
 }
 
-void EngineMonitorCard::applyTheme()
+void SidePanel::setTab (Tab t)
 {
-    ui::plain (tabMonitorButton);
-    ui::plain (tabTrackButton);
-    tabMonitorButton.setToggleState (tab == 0, juce::dontSendNotification);
-    tabTrackButton.setToggleState   (tab == 1, juce::dontSendNotification);
-
-    ui::plain (stageModeButton);
-    ui::plain (distMinusButton);
-    ui::plain (distPlusButton);
-    if (ctrl.mirrorX != 0)
-        ui::tinted (mirrorButton, ui::accentSoft(), ui::accent());
-    else
-        ui::plain (mirrorButton);
-    updateSeatButtons();
-    aimPanel.applyTheme();
-
-    cameraCombo.setColour (juce::ComboBox::backgroundColourId, ui::isDark() ? ui::cardTint() : ui::card());
-    cameraCombo.setColour (juce::ComboBox::textColourId, ui::text());
-    cameraCombo.setColour (juce::ComboBox::outlineColourId, ui::line());
-    cameraCombo.setColour (juce::ComboBox::arrowColourId, ui::sub());
+    tab = t;
+    if (tab != Tab::camera)
+        cameraView.clear();                                    // not the old picture when it is opened again
+    stopAim();
+    for (int i = 0; i < 3; ++i)
+        tabs[i].setToggleState (i == (int) tab, juce::dontSendNotification);
+    resized();
+    drawn.clear();
     repaint();
 }
 
-void EngineMonitorCard::setTab (int t)
+void SidePanel::startAim()
 {
-    tab = juce::jlimit (0, 1, t);
-    if (tab != 1)
-        stopAim();
-    tabMonitorButton.setToggleState (tab == 0, juce::dontSendNotification);
-    tabTrackButton.setToggleState   (tab == 1, juce::dontSendNotification);
-    updateChildVisibility();
-    repaint();
+    zeroAtMs = 0.0;
+    if (tab != Tab::position)
+        setTab (Tab::position);
+    const auto device = beforeAim ? beforeAim() : juce::String();
+    aimPanel.setVisible (true);
+    updateChildren();
+    aimPanel.start (device);
 }
 
-void EngineMonitorCard::setShowCameraPreview (bool showCam)
-{
-    showCameraFeed = showCam;
-    stageModeButton.setButtonText (showCameraFeed ? K ("레이더 보기") : K ("카메라 화면"));
-    repaint();
-}
-
-void EngineMonitorCard::stopAim()
+void SidePanel::stopAim()
 {
     if (! aimPanel.isVisible())
         return;
     aimPanel.stop();
     aimPanel.setVisible (false);
-    updateChildVisibility();
+    updateChildren();
 }
 
-void EngineMonitorCard::updateSeatButtons()
-{
-    recenterBigButton.setButtonText (seat.off ? K ("잰 자리로 되돌리기") : K ("지금 자세로 영점"));
-    aimButton.setButtonText         (seat.off ? K ("여기가 잰 자리")     : K ("귀로 영점 맞추기"));
-    const int left = zeroCountdown();
-    if (left > 0)
-        (zeroIsSeat ? aimButton : recenterBigButton).setButtonText (K ("정면을 봐 주세요 ") + juce::String (left));
-    if (left > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach) { ui::primary (recenterBigButton); ui::plain (aimButton); }
-    else                                                      { ui::plain (recenterBigButton);   ui::primary (aimButton); }
-}
-
-int EngineMonitorCard::zeroCountdown() const noexcept
+int SidePanel::zeroCountdown() const noexcept
 {
     return zeroAtMs <= 0.0 ? 0 : juce::jmax (1, (int) std::ceil ((zeroAtMs - juce::Time::getMillisecondCounterHiRes()) / 1000.0));
 }
 
-void EngineMonitorCard::startZeroCountdown (bool thisIsTheMeasuredSeat)
+void SidePanel::startZeroCountdown (bool thisIsTheMeasuredSeat)
 {
     zeroAtMs   = zeroAtMs > 0.0 ? 0.0 : juce::Time::getMillisecondCounterHiRes() + 3000.0;
     zeroIsSeat = thisIsTheMeasuredSeat;
-    zeroFailedAtMs = 0.0;
-    zeroShown  = zeroLook();
-    updateSeatButtons();
+    zeroFailedAtMs = zeroTakenAtMs = 0.0;
+    updateChildren();
     repaint();
 }
 
-void EngineMonitorCard::updateChildVisibility()
+void SidePanel::updateChildren()
 {
-    const bool ht = (tab == 1) && ! aimPanel.isVisible();
-    aimButton.setVisible (ht);
-    stageModeButton.setVisible (ht);
-    cameraCombo.setVisible (ht);
-    distMinusButton.setVisible (ht);
-    distPlusButton.setVisible (ht);
-    mirrorButton.setVisible (ht);
-    recenterBigButton.setVisible (ht);
+    const bool aiming = aimPanel.isVisible();
+    for (auto& b : tabs) b.setVisible (! aiming);
+    checkButton.setVisible (tab == Tab::signal);
+    for (auto* b : { &zeroButton, &aimButton }) b->setVisible (tab == Tab::position && ! aiming);
+    for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &nearer, (juce::Component*) &farther, (juce::Component*) &mirrorSwitch })
+        c->setVisible (tab == Tab::camera);
+
+    const int count = zeroCountdown();
+    const auto counting = K ("정면을 봐 주세요 ") + juce::String (count);
+    zeroButton.setButtonText (count > 0 && ! zeroIsSeat ? counting : seat.off ? K ("잰 자리로 되돌리기") : K ("여기를 영점으로"));
+    aimButton.setButtonText  (count > 0 && zeroIsSeat   ? counting : seat.off ? K ("여기가 잰 자리")     : K ("귀로 맞추기"));
+    ui::style (zeroButton, (count > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach) ? Kind::filled : Kind::quiet);
+    ui::style (aimButton, count > 0 && zeroIsSeat ? Kind::filled : Kind::quiet);
+    zeroButton.setEnabled (trackingOn);
+    mirrorSwitch.setOn (ctrl.mirrorX != 0);
 }
 
-void EngineMonitorCard::resized()
+void SidePanel::resized()
 {
-    const int pad = 16;
-    tabMonitorButton.setBounds (pad, 12, 82, 28);
-    tabTrackButton.setBounds   (pad + 82, 12, 82, 28);
+    left = kDotRoom;
+    right = getWidth() - ui::kReach;
+    bottom = getHeight();
+    const int width = right - left;
 
-    auto body = getLocalBounds().reduced (pad, 12).withTrimmedTop (36);
-    actionRowArea = body.removeFromBottom (32);
-    body.removeFromBottom (7);
-    distRowArea   = body.removeFromBottom (30);
-    body.removeFromBottom (7);
-    camRowArea    = body.removeFromBottom (30);
-    body.removeFromBottom (8);
-    stageArea     = body;
+    int x = left;
+    for (auto& b : tabs) x = ui::placeWords (b, x, 19) + 20;
 
-    stageModeButton.setBounds (stageArea.getRight() - 80, stageArea.getY() + 7, 73, 24);
-    cameraCombo.setBounds (camRowArea.withTrimmedLeft (52));
+    const juce::Rectangle<int> buttons (left, bottom - 32, width, 32);
+    checkButton.setBounds (buttons);
+    zeroButton.setBounds (buttons.withWidth ((width - 8) / 2));
+    aimButton.setBounds (buttons.withTrimmedLeft ((width - 8) / 2 + 8));
+    aimPanel.setBounds (getLocalBounds());
 
-    auto dr = distRowArea;
-    mirrorButton.setBounds (dr.removeFromRight (96));
-    dr.removeFromRight (8);
-    distBoxArea = dr.withTrimmedLeft (44);
-    auto dbx = distBoxArea;
-    distMinusButton.setBounds (dbx.removeFromLeft (28));
-    distPlusButton.setBounds  (dbx.removeFromRight (28));
+    // Signal monitor: four meters, a gap, five lines, a note, all in the proportions of the usual window
+    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 330.0f);
+    meterHeight = 38.0f * scale;
 
-    auto ar = actionRowArea;
-    recenterBigButton.setBounds (ar.removeFromLeft ((ar.getWidth() - 8) * 9 / 20));
-    ar.removeFromLeft (8);
-    aimButton.setBounds (ar);
-    aimPanel.setBounds (getLocalBounds().reduced (pad, 12).withTrimmedTop (36));
-    updateChildVisibility();
+    // Webcam: the picture in the shape of the webcam's own, and three lines
+    if (tab == Tab::camera)
+    {
+        const float h = juce::jmin ((float) width * 9.0f / 16.0f, (float) (bottom - 40 - 31 - 90));
+        pictureArea = { (float) left, 40.0f, h * 16.0f / 9.0f, h };
+        rowTop = pictureArea.getBottom() + 31.0f;
+        rowHeight = juce::jlimit (28.0f, 42.0f, ((float) bottom - rowTop) / 3.0f);
+        auto middle = [&] (int row) { return (int) std::lround (rowTop + ((float) row + 0.5f) * rowHeight); };
+        cameraCombo.setBounds (left + 56, middle (0) - 13, width - 56, 26);
+        farther.setBounds (right - 20, middle (1) - 14, 28, 28);
+        nearer.setBounds (right - 116, middle (1) - 14, 28, 28);
+        mirrorSwitch.setBounds (right - 34, middle (2) - 12, 34, 24);
+    }
+    else
+    {
+        rowTop = 40.0f + 4.0f * meterHeight + 14.0f * scale;
+        rowHeight = 28.0f * scale;
+    }
+    updateChildren();
 }
 
-void EngineMonitorCard::syncCameraList (const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose)
+bool SidePanel::cameraRuns() const noexcept { return ctrl.enabled != 0 && cameraView.hasPicture(); }
+
+void SidePanel::syncCameraList()
 {
     juce::StringArray fresh;
-    for (uint32_t i = 0; i < htPose.cameraCount && i < xtc::ht::kMaxCameras; ++i)
-        if (htPose.cameras[i][0] != '\0')
-            fresh.add (juce::String::fromUTF8 (htPose.cameras[i]));
+    for (uint32_t i = 0; i < pose.cameraCount && i < xtc::ht::kMaxCameras; ++i)
+        if (pose.cameras[i][0] != '\0')
+            fresh.add (juce::String::fromUTF8 (pose.cameras[i]));
 
    #if JUCE_WINDOWS
-    // Even while ClearXtcTracker.exe is OFF, list connected cameras in the dropdown (zero-LED COM moniker query)
-    if (fresh.isEmpty() && tab == 1 && isVisible())
+    // The tracker is off: ask Windows for the names, which does not switch a webcam on
+    if (fresh.isEmpty() && tab == Tab::camera && isShowing())
     {
         const int64_t now = juce::Time::currentTimeMillis();
-        if (localProbedCameras.isEmpty() || (now - lastLocalCamProbeMs) > 3500)
+        if (now - lastProbeMs > 3500)
         {
-            lastLocalCamProbeMs = now;
-            localProbedCameras.clear();
-            for (const auto& nm : xtc::ht::listSystemVideoCameraNames())
-                localProbedCameras.add (juce::String::fromUTF8 (nm.c_str()));
+            lastProbeMs = now;
+            probedCameras.clear();
+            for (const auto& name : xtc::ht::listSystemVideoCameraNames())
+                probedCameras.add (juce::String::fromUTF8 (name.c_str()));
         }
-        fresh = localProbedCameras;
+        fresh = probedCameras;
     }
    #endif
 
-    const juce::String pref = juce::String::fromUTF8 (htCtrl.preferredCamera);
-    if (pref.isNotEmpty() && ! fresh.contains (pref))
-        fresh.add (pref);
+    const juce::String chosen = juce::String::fromUTF8 (ctrl.preferredCamera);
+    if (chosen.isNotEmpty() && ! fresh.contains (chosen))
+        fresh.add (chosen);
 
-    if (fresh != knownCameraItems || cameraCombo.getNumItems() == 0)
+    const juce::ScopedValueSetter<bool> filling (fillingCombo, true);
+    if (fresh != cameras || cameraCombo.getNumItems() == 0)
     {
-        updatingCombo = true;
-        knownCameraItems = fresh;
+        cameras = fresh;
         cameraCombo.clear (juce::dontSendNotification);
-        cameraCombo.addItem (K ("자동 (실물 USB 웹캠 우선)"), 1);
-        for (int i = 0; i < knownCameraItems.size(); ++i)
-            cameraCombo.addItem (knownCameraItems[i], i + 2);
-        updatingCombo = false;
+        cameraCombo.addItem (K ("자동"), 1);
+        for (int i = 0; i < cameras.size(); ++i)
+            cameraCombo.addItem (cameras[i], i + 2);
     }
-
-    const int wantId = pref.isEmpty() ? 1 : (knownCameraItems.indexOf (pref) >= 0 ? knownCameraItems.indexOf (pref) + 2 : 1);
-    if (cameraCombo.getSelectedId() != wantId && ! cameraCombo.isPopupActive())
-    {
-        updatingCombo = true;
-        cameraCombo.setSelectedId (wantId, juce::dontSendNotification);
-        updatingCombo = false;
-    }
+    const int want = chosen.isEmpty() ? 1 : cameras.indexOf (chosen) + 2;
+    if (cameraCombo.getSelectedId() != want && ! cameraCombo.isPopupActive())
+        cameraCombo.setSelectedId (want, juce::dontSendNotification);
 }
 
-void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
-                                const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose)
+void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
+                        const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose)
 {
-    tel          = t;
-    fromEngine   = externalEngine;
-    compareOffUi = localCompareOff;
-    const bool prevMirror = (ctrl.mirrorX != 0);
-    ctrl         = htCtrl;
-    pose         = htPose;
+    using namespace xtc::bridge;
+    tel = t;
+    fromEngine = externalEngine;
+    compareIsOff = localCompareOff;
+    ctrl = htCtrl;
+    pose = htPose;
+    syncCameraList();
 
-    if ((ctrl.mirrorX != 0) != prevMirror)
+    auto glide = [] (float& now, float target) { now += (target > now ? 0.55f : 0.28f) * (target - now); };
+    glide (midDb,     t.midRmsDb);
+    glide (sideDb,    t.sideInRmsDb);
+    glide (cancelDb,  t.xtcDeltaRmsDb);
+    glide (limiterDb, t.limiterGrDb);
+
+    const int64_t now = xtc::ht::nowEpochMs();
+    const bool face = ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && now - pose.frameMs < 700;
+    const bool engineFollows = (t.flags & kFlagHeadTrackLocked) != 0;
+    trackingOn     = ctrl.enabled != 0 || (t.flags & kFlagHeadTrackOn) != 0;
+    trackerAlive   = pose.heartbeatMs > 0 && now - pose.heartbeatMs < 2000;
+    zeroOutOfReach = face && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
+    const bool fresh = face && ! zeroOutOfReach;
+    headSeen = face ? fresh : engineFollows;
+
+    const float x = fresh ? pose.xCm : engineFollows ? t.trackXCm : 0.0f;
+    const float z = fresh ? pose.zCm : engineFollows ? t.trackZCm : 0.0f;
+    // The camera sees how far the head is turned away from itself; shown is the turn in the room, as the engine uses it
+    const float yaw = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
+                    + (float) xtc::lookingAtCameraDeg (x, z, juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm));
+    xCm    += 0.45f * (x - xCm);
+    zCm    += 0.45f * (z - zCm);
+    yawDeg += 0.45f * (yaw - yawDeg);
+    radarWide = std::hypot (xCm, zCm) > (radarWide ? 0.75f * kNearCm : kNearCm);
+    radarCm  += 0.25f * ((radarWide ? kWideCm : kNearCm) - radarCm);
+
+    const double ms = juce::Time::getMillisecondCounterHiRes();
+    if (! trackingOn)
+        zeroAtMs = zeroAskedAtMs = 0.0;
+    if (zeroAskedAtMs > 0.0 && pose.appliedRecenterTok == ctrl.recenterToken)
     {
-        mirrorButton.setButtonText (ctrl.mirrorX != 0 ? K ("좌우 반전: 켬") : K ("좌우 반전: 끔"));
-        if (ctrl.mirrorX != 0) ui::tinted (mirrorButton, ui::accentSoft(), ui::accent());
-        else                   ui::plain (mirrorButton);
+        zeroAskedAtMs = 0.0;
+        zeroTakenAtMs = ms;
     }
-
-    syncCameraList (ctrl, pose);
-
-    auto glide = [] (float cur, float target)
+    else if (zeroAskedAtMs > 0.0 && ms > zeroAskedAtMs + 4000.0)   // the face went away just then: the tracker gives up after 2.5 s
     {
-        return target > cur ? cur + 0.55f * (target - cur) : cur + 0.28f * (target - cur);
-    };
-    smoothMid   = glide (smoothMid,   t.midRmsDb);
-    smoothSide  = glide (smoothSide,  t.sideInRmsDb);
-    smoothDelta = glide (smoothDelta, t.xtcDeltaRmsDb);
-    smoothGr    = glide (smoothGr,    t.limiterGrDb);
-
-    const int64_t nowEpoch = xtc::ht::nowEpochMs();
-    const bool faceSeen     = (ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700);
-    zeroOutOfReach          = faceSeen && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
-    const bool trackerFresh = faceSeen && ! zeroOutOfReach;
-    const float targetX   = trackerFresh ? pose.xCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackXCm    : 0.0f);
-    const float targetZ   = trackerFresh ? pose.zCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackZCm    : 0.0f);
-    // The camera sees how far the head is turned away from itself; the radar shows the turn in the room, as the engine uses it
-    const float seenYaw   = trackerFresh ? pose.yawDeg : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackYawDeg : 0.0f);
-    const float targetYaw = seenYaw + (float) xtc::lookingAtCameraDeg (targetX, targetZ, juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm));
-    smoothXCm    += 0.45f * (targetX   - smoothXCm);
-    smoothZCm    += 0.45f * (targetZ   - smoothZCm);
-    smoothYawDeg += 0.45f * (targetYaw - smoothYawDeg);
-    const float farCm = std::hypot (smoothXCm, smoothZCm);
-    radarWide = farCm > (radarWide ? 0.75f * kRadarNearCm : kRadarNearCm);
-    radarCm  += 0.25f * ((radarWide ? kRadarWideCm : kRadarNearCm) - radarCm);
-
-    const bool htOn = (ctrl.enabled != 0) || ((t.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
-    recenterBigButton.setEnabled (htOn);
-    if (! htOn)
-        zeroAtMs = 0.0;
-    if (const double nowHiRes = juce::Time::getMillisecondCounterHiRes(); zeroAtMs > 0.0 && nowHiRes >= zeroAtMs)
+        zeroAskedAtMs = 0.0;
+        zeroFailedAtMs = ms;
+    }
+    if (zeroAtMs > 0.0 && ms >= zeroAtMs)
     {
-        if (faceSeen)
+        if (face)
         {
             zeroAtMs = 0.0;
+            zeroAskedAtMs = ms;
             proc.triggerHeadTrackRecenter (zeroIsSeat);
         }
-        else if (nowHiRes >= zeroAtMs + 1500.0)   // lost only for a moment: wait for it, but not longer
+        else if (ms >= zeroAtMs + 1500.0)   // lost only for a moment: wait for it, but not longer
         {
             zeroAtMs = 0.0;
-            zeroFailedAtMs = nowHiRes;
+            zeroFailedAtMs = ms;
         }
     }
 
-    auto seatNow = proc.getSeatZeroState();
-    seatNow.off = seatNow.off && htOn;
-    seat = seatNow;
-    const float targetUp = trackerFresh && seat.hasZero
-                             ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW,
-                                                         ctrl.cameraDistCm, ctrl.acousticScaleFactor)
-                             : 0.0f;
-    smoothUpCm += 0.45f * (targetUp - smoothUpCm);
-    if (trackerFresh)
+    seat = proc.getSeatZeroState();
+    seat.off = seat.off && trackingOn;
+    const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, ctrl.cameraDistCm, ctrl.acousticScaleFactor) : 0.0f;
+    upCm += 0.45f * (up - upCm);
+    if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
-    if (zeroLook() != zeroShown)
-    {
-        zeroShown = zeroLook();
-        updateSeatButtons();
-    }
+    updateChildren();
 
-    if (tab == 1 && showCameraFeed && ctrl.enabled != 0)
+    bool newPicture = false;
+    if (ctrl.enabled == 0 || ! xtc::ht::cameraDelivers (pose))
+        cameraView.clear();
+    else if (tab == Tab::camera && isVisible())
     {
         proc.renewHeadTrackPreviewLease (2000);
-        cameraView.update ([this] (xtc::ht::PreviewBlock& picture, uint64_t& seq) { return proc.readHeadTrackPreview (picture, seq); },
-                           ctrl.mirrorX == 0);   // natural mirror view for unmirrored UVC stream
-    }
-    else if (ctrl.enabled == 0)
-    {
-        cameraView.clear();
+        newPicture = cameraView.update ([this] (xtc::ht::PreviewBlock& picture, uint64_t& seq) { return proc.readHeadTrackPreview (picture, seq); },
+                                        ctrl.mirrorX == 0);   // like a mirror
     }
 
-    repaint();
-}
-
-void EngineMonitorCard::paint (juce::Graphics& g)
-{
-    const auto r = getLocalBounds().toFloat();
-    g.setColour (ui::card());
-    g.fillRoundedRectangle (r.reduced (0.5f), 12.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (r.reduced (0.5f), 12.0f, 1.0f);
-
-    const float pad = 16.0f;
-
-    // Top-right badge (shows live engine status on Tab 0, or live FPS/camera state on Tab 1)
-    juce::String badgeText;
-    ui::Tone badgeTone = ui::Tone::sub;
-    const int64_t nowEpoch = xtc::ht::nowEpochMs();
-    const bool htOn          = (ctrl.enabled != 0) || ((tel.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
-    const bool trackerAlive  = (pose.heartbeatMs > 0 && (nowEpoch - pose.heartbeatMs) < 2000);
-    const bool trackerLocked = (htOn && trackerAlive && pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700)
-                            || ((tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0);
-    const float shownFps     = pose.fps > 1.0f ? pose.fps : (tel.trackFps > 1.0f ? tel.trackFps : 60.0f);
-
-    if (tab == 0)
+    // A new picture only when something in it is different
+    juce::String look;
+    auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
+    look << (int) trackingOn << (int) headSeen << (int) seat.off << ' ';
+    if (tab == Tab::signal)
     {
-        badgeText = fromEngine ? K ("오디오 엔진 직결") : K ("내부 처리");
-        badgeTone = fromEngine ? ui::Tone::good : ui::Tone::sub;
+        for (const float v : { midDb, sideDb, cancelDb, limiterDb }) add (v, 0.1f);
+        look << monitorRows().getAllValues().joinIntoString ("|") << monitorNote();
+    }
+    else if (tab == Tab::position)
+    {
+        const auto m = positionMessage();
+        add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
+        look << m.text << m.more << (int) m.warn;
     }
     else
+        look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' ' << (int) std::lround (ctrl.cameraDistCm)
+             << (int) xtc::ht::cameraSeesNothing (pose) << (int) trackerAlive << (int) pose.status;
+    if (look != drawn || newPicture)
     {
-        if (! htOn)
-        {
-            badgeText = K ("트래킹 꺼짐");
-            badgeTone = ui::Tone::sub;
-        }
-        else if (zeroOutOfReach)
-        {
-            badgeText = K ("영점 필요");
-            badgeTone = ui::Tone::warn;
-        }
-        else if (trackerLocked)
-        {
-            badgeText = juce::String ((int) std::lround (shownFps)) + K (" fps 추적 중");
-            badgeTone = ui::Tone::good;
-        }
-        else if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
-        {
-            badgeText = xtc::ht::cameraSeesNothing (pose) ? K ("렌즈 덮개 확인") : K ("얼굴 탐색 중");
-            badgeTone = ui::Tone::warn;
-        }
-        else if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
-        {
-            badgeText = K ("카메라 점유됨");
-            badgeTone = ui::Tone::bad;
-        }
-        else
-        {
-            badgeText = K ("웹캠 대기 중");
-            badgeTone = ui::Tone::warn;
-        }
+        drawn = look;
+        repaint();
     }
-
-    const auto sf = ui::font (11.2f, true);
-    const float sw = textWidth (sf, badgeText) + 16.0f;
-    const float maxBadgeW = juce::jmax (54.0f, r.getWidth() - (float) tabTrackButton.getRight() - pad - 8.0f);
-    const float bw = juce::jmin (sw, maxBadgeW);
-    const juce::Rectangle<float> badge (r.getWidth() - pad - bw, 15.0f, bw, 22.0f);
-    g.setColour (ui::bgOf (badgeTone));
-    g.fillRoundedRectangle (badge, 11.0f);
-    g.setColour (ui::fgOf (badgeTone));
-    g.setFont (sf);
-    g.drawText (badgeText, badge.reduced (5.0f, 0.0f), juce::Justification::centred, true);
-
-    if (tab == 0)
-        drawMonitorTab (g, r);
-    else if (! aimPanel.isVisible())
-        drawHeadTrackTab (g, r);
-}
-
-void EngineMonitorCard::drawMonitorTab (juce::Graphics& g, juce::Rectangle<float> r)
-{
-    const float pad = 16.0f;
-    const bool cmpOff = compareOffUi || (tel.flags & xtc::bridge::kFlagCompareOff) != 0;
-    const bool meas   = (tel.flags & xtc::bridge::kFlagMeasuring) != 0;
-    const bool engOff = (tel.flags & (xtc::bridge::kFlagEngineNotRunning | xtc::bridge::kFlagHostBypassed)) != 0;
-    const bool hasEars = tel.earsPositions > 0;
-    const bool xtcActive = hasEars && ! cmpOff && ! meas && ! engOff && tel.activeTaps > 0;
-
-    const float topY = 48.0f;
-    const float boxH = 74.0f;
-    const float availH = juce::jmax (116.0f, r.getHeight() - topY - boxH - 22.0f);
-    const float rowH = availH / 4.0f;
-
-    auto drawMeter = [&] (int idx, const char* title, const juce::String& valText, float norm01, juce::Colour barCol)
-    {
-        const float y = topY + (float) idx * rowH;
-        g.setColour (ui::text());
-        g.setFont (ui::font (12.3f, true));
-        g.drawText (K (title), juce::Rectangle<float> (pad, y, r.getWidth() * 0.54f, 18.0f), juce::Justification::centredLeft);
-
-        g.setColour (ui::sub());
-        g.setFont (ui::font (11.9f));
-        g.drawText (valText, juce::Rectangle<float> (pad, y, r.getWidth() - 2.0f * pad, 18.0f), juce::Justification::centredRight);
-
-        const juce::Rectangle<float> track (pad, y + 20.5f, r.getWidth() - 2.0f * pad, 8.2f);
-        g.setColour (ui::grid());
-        g.fillRoundedRectangle (track, 4.1f);
-        const float fillW = track.getWidth() * juce::jlimit (0.0f, 1.0f, norm01);
-        if (fillW > 2.0f)
-        {
-            g.setColour (barCol);
-            g.fillRoundedRectangle (track.withWidth (fillW), 4.1f);
-        }
-    };
-
-    auto dbText = [] (float d)
-    {
-        return d <= -72.0f ? K ("무음") : juce::String (d, 1).replace ("-", K ("−")) + " dBFS";
-    };
-    auto dbNorm = [] (float d) { return juce::jlimit (0.0f, 1.0f, (d + 60.0f) / 60.0f); };
-
-    const auto centreBarCol = ui::isDark() ? ui::offCurve().brighter (0.20f) : ui::offCurve().darker (0.15f);
-    drawMeter (0, "센터 (L+R · 순수 지연)", dbText (smoothMid),  dbNorm (smoothMid),  centreBarCol);
-    drawMeter (1, "입력 사이드 (L−R 원본)", dbText (smoothSide), dbNorm (smoothSide), ui::accent());
-    drawMeter (2, "XTC 상쇄파 (주입 출력)",
-               ! xtcActive ? K ("꺼짐") : dbText (smoothDelta),
-               ! xtcActive ? 0.0f : dbNorm (smoothDelta),
-               ui::teal());
-
-    const float grAbs = juce::jmax (0.0f, -smoothGr);
-    const juce::String grTxt = grAbs < 0.05f ? K ("대기 (0.0 dB)") : K ("−") + juce::String (grAbs, 1) + K (" dB 보호");
-    drawMeter (3, "리미터 (−0.3 dBFS)", grTxt, juce::jlimit (0.0f, 1.0f, grAbs / 9.0f), ui::warn());
-
-    // Bottom diagnostic box
-    const juce::Rectangle<float> box (pad, r.getHeight() - boxH - 12.0f, r.getWidth() - 2.0f * pad, boxH);
-    g.setColour (ui::cardTint());
-    g.fillRoundedRectangle (box, 9.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (box, 9.0f, 1.0f);
-
-    const int taps = (int) tel.activeTaps;
-    const double sr = tel.sampleRate > 0 ? (double) tel.sampleRate : 48000.0;
-    juce::String line1 = K ("엔진: ") + K (kEngineName);
-    if (taps > 0)
-    {
-        line1 << " · " << taps << K ("탭");
-        if (tel.poseBins > 1)
-            line1 << " (" << (int) tel.poseBins << K ("자세 보간)");
-        else
-            line1 << " (" << juce::String ((int) std::lround (1000.0 * (double) taps / sr)) << " ms)";
-    }
-    else
-    {
-        line1 << K (" · 바이패스 지연");
-    }
-
-    juce::String line2;
-    juce::Colour c2 = ui::sub();
-    if ((tel.flags & xtc::bridge::kFlagFileReadError) != 0)
-    {
-        line2 = K ("오디오 엔진이 측정 파일을 읽지 못했습니다(권한 확인)");
-        c2 = ui::bad();
-    }
-    else if (! hasEars)
-    {
-        line2 = K ("측정 파일이 없어 XTC 없이 지연만 통과합니다");
-        c2 = ui::warn();
-    }
-    else if (engOff)
-    {
-        line2 = K ("Equalizer APO에서 LucidField 전원이 꺼져 있거나 오디오가 멈춰 있습니다");
-        c2 = ui::warn();
-    }
-    else if (meas)
-    {
-        line2 = K ("측정 중이라 XTC가 자동으로 일시 해제되었습니다");
-        c2 = ui::warn();
-    }
-    else if (cmpOff)
-    {
-        line2 = K ("동일 음량·지연 비교 꺼짐 상태 (창 닫으면 자동 복귀)");
-        c2 = ui::warn();
-    }
-    else if (ctrl.enabled != 0)
-    {
-        const int64_t nowEpoch = xtc::ht::nowEpochMs();
-        const bool locked = (pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700)
-                         || ((tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0);
-        if (zeroOutOfReach)
-        {
-            line2 = K ("웹캠을 옮겼나요? 듣는 자리에서 영점을 다시 잡아 주세요");
-            c2 = ui::warn();
-        }
-        else if (locked)
-        {
-            line2 = K ("트래킹 보정 중: 가로 ") + fmtSignedVal (smoothXCm, 1, " cm")
-                  + K (" · 회전 ") + fmtSignedVal (smoothYawDeg, 0, "°")
-                  + K (" (파면 ") + fmtSignedVal (tel.trackDelayUs, 0, " μs") + ")";
-            c2 = ui::teal();
-        }
-        else
-        {
-            line2 = K ("트래킹 대기 중: 웹캠 연결 시 실시간 위치·각도 보정이 자동 작동합니다");
-            c2 = ui::sub();
-        }
-    }
-    else if (smoothMid > -52.0f && (smoothMid - smoothSide) > 18.0f && (smoothMid - smoothDelta) > 18.0f)
-    {
-        line2 = K ("재생 소리가 거의 모노(센터)라 켜고 꺼도 차이가 작습니다");
-        c2 = ui::warn();
-    }
-    else if (smoothDelta > -58.0f)
-    {
-        line2 = K ("좌우 크로스토크 상쇄파가 정상 출력되고 있습니다");
-        c2 = ui::good();
-    }
-    else
-    {
-        line2 = K ("재생 대기 중 · 위 [좌·우 체감음]으로 바로 확인하세요");
-        c2 = ui::sub();
-    }
-
-    g.setColour (ui::text());
-    g.setFont (ui::font (12.1f, true));
-    g.drawText (line1, juce::Rectangle<float> (box.getX() + 12.0f, box.getY() + 9.0f, box.getWidth() - 24.0f, 20.0f),
-                juce::Justification::centredLeft, true);
-
-    g.setColour (c2);
-    g.setFont (ui::font (11.7f));
-    g.drawFittedText (line2, juce::Rectangle<float> (box.getX() + 12.0f, box.getY() + 31.0f, box.getWidth() - 24.0f, 34.0f).toNearestInt(),
-                      juce::Justification::topLeft, 2, 0.92f);
-}
-
-// "영점이 오른쪽 5 · 앞 6 cm 벗어남": where the zero lies, seen from the measured seat
-static juce::String seatOffText (const ClearXtcProcessor::SeatZeroState& s)
-{
-    const int x = (int) std::lround (std::abs (s.xCm)), z = (int) std::lround (std::abs (s.zCm));
-    juce::StringArray parts;
-    if (x > 0) parts.add ((s.xCm > 0.0f ? K ("오른쪽 ") : K ("왼쪽 ")) + juce::String (x));
-    if (z > 0) parts.add ((s.zCm > 0.0f ? K ("앞 ") : K ("뒤 ")) + juce::String (z));
-    return K ("영점이 ") + parts.joinIntoString (K (" · ")) + K (" cm 벗어남");
-}
-
-void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<float>)
-{
-    const auto st = stageArea.toFloat();
-    g.setColour (ui::isDark() ? juce::Colour (0xff101620) : ui::cardTint());
-    g.fillRoundedRectangle (st, 10.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (st, 10.0f, 1.0f);
-
-    const int64_t nowEpoch = xtc::ht::nowEpochMs();
-    const bool htOn          = (ctrl.enabled != 0) || ((tel.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
-    const bool trackerAlive  = (pose.heartbeatMs > 0 && (nowEpoch - pose.heartbeatMs) < 2000);
-    const bool trackerLocked = (htOn && trackerAlive && pose.status == xtc::ht::kStatusTracking && (nowEpoch - pose.frameMs) < 700)
-                            || ((tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0);
-
-    if (showCameraFeed)
-    {
-        // Live camera picture
-        const auto viewRect = st.reduced (8.0f).withTrimmedTop (26.0f).withTrimmedBottom (22.0f);
-        g.setColour (juce::Colour (0xff0b0f16));
-        g.fillRoundedRectangle (viewRect, 7.0f);
-
-        if (ctrl.enabled != 0 && cameraView.hasPicture())
-        {
-            const juce::Point<float> zero (seat.zeroCx, seat.zeroCy);
-            cameraView.draw (g, viewRect, seat.hasZero && ! zeroOutOfReach ? &zero : nullptr, trackerLocked ? pose.faceBox : nullptr, 1.8f);
-        }
-        else
-        {
-            g.setColour (juce::Colour (0xff94a3b8));
-            g.setFont (ui::font (12.0f));
-            const bool hasPrefCam = (ctrl.preferredCamera[0] != '\0');
-            const juce::String msg = ! htOn
-                ? K ("아래 [트래킹 켬]을 누르면 카메라가 켜집니다\n(끄면 카메라 전원·LED가 즉시 해제됨)")
-                : (trackerAlive && pose.status == xtc::ht::kStatusCameraError
-                       ? K ("선택한 카메라를 열 수 없습니다\n(다른 앱 점유 여부를 확인하세요)")
-                       : (hasPrefCam
-                              ? K ("선택한 웹캠이 연결되어 있지 않습니다\n(USB 케이블·허브 연결을 확인하세요)")
-                              : K ("실물 USB 웹캠 연결 대기 중\n(연결하면 자동으로 보입니다)")));
-            g.drawFittedText (msg, viewRect.reduced (12.0f).toNearestInt(), juce::Justification::centred, 2);
-        }
-
-        // Top-left camera info caption
-        juce::String camCap;
-        if (ctrl.enabled != 0 && trackerAlive && pose.frameWidth > 0)
-        {
-            camCap << (int) pose.frameWidth << "x" << (int) pose.frameHeight << " · "
-                   << (int) std::lround (pose.fps) << " fps";
-            if (pose.meanLuma > 0.5f)
-                camCap << (xtc::ht::cameraSeesNothing (pose) ? K (" · 깜깜함")
-                         : pose.meanLuma < 32.0f ? K (" · 조명 어두움") : K (" · 밝기 양호"));
-            if (cameraView.isMagnified())
-                camCap << K (" · 확대");
-        }
-        else
-        {
-            camCap = K ("카메라 미리보기");
-        }
-        g.setColour (ui::sub());
-        g.setFont (ui::font (11.4f, true));
-        g.drawText (camCap, juce::Rectangle<float> (st.getX() + 12.0f, st.getY() + 8.0f, st.getWidth() - 102.0f, 20.0f),
-                    juce::Justification::centredLeft, true);
-    }
-    else
-    {
-        // Crisp Top-Down Acoustic Sweet-Spot Radar
-        g.setColour (ui::sub());
-        g.setFont (ui::font (11.5f, true));
-        const juce::String radarTitle = tel.poseBins > 1
-            ? (K ("스윗스팟 레이더 · ") + juce::String ((int) tel.poseBins) + K ("구역 다점 보간"))
-            : K ("스윗스팟 레이더 · 연속 파면 추적");
-        if (seat.off && htOn)
-            g.setColour (ui::warn());
-        g.drawText (seat.off && htOn ? seatOffText (seat) : radarTitle,
-                    juce::Rectangle<float> (st.getX() + 12.0f, st.getY() + 8.0f, st.getWidth() - 102.0f, 20.0f),
-                    juce::Justification::centredLeft, true);
-
-        const auto radar = st.withTrimmedTop (32.0f).withTrimmedBottom (24.0f).reduced (14.0f, 2.0f);
-        const float cx = radar.getCentreX();
-        const float cy = radar.getY() + radar.getHeight() * 0.62f;
-        const float rad = juce::jmin (radar.getWidth() * 0.36f, radar.getHeight() * 0.44f);
-
-        // Speaker icons at +-25.9 deg near top of radar
-        const float spkY = radar.getY() + 8.0f;
-        const float spkSpread = juce::jmin (radar.getWidth() * 0.34f, rad * 1.35f);
-        for (int side : { -1, 1 })
-        {
-            const float sx = cx + (float) side * spkSpread;
-            g.setColour (ui::grid());
-            g.drawLine (sx, spkY + 8.0f, cx, cy, 1.0f);
-            const juce::Rectangle<float> sb (sx - 13.0f, spkY, 26.0f, 15.0f);
-            g.setColour (side < 0 ? ui::spkLCurve().withAlpha (0.18f) : ui::spkRCurve().withAlpha (0.18f));
-            g.fillRoundedRectangle (sb, 4.0f);
-            g.setColour (side < 0 ? ui::spkLCurve() : ui::spkRCurve());
-            g.drawRoundedRectangle (sb, 4.0f, 1.2f);
-            g.setFont (ui::font (10.5f, true));
-            g.drawText (side < 0 ? "L" : "R", sb, juce::Justification::centred);
-        }
-
-        // All of it is to scale and seen at the same slant: a centimetre forward is as long as one to the side
-        constexpr float kSlant = 0.72f;
-        const float perCm = rad / radarCm;
-        auto at = [&] (float xCm, float zCm)
-        {
-            return juce::Point<float> (cx + perCm * juce::jlimit (-1.1f * radarCm, 1.1f * radarCm, xCm),
-                                       cy - perCm * kSlant * juce::jlimit (-radarCm, radarCm, zCm));
-        };
-        // Range rings (10 and 25 cm, 60 cm while the listener is farther away) & crosshairs
-        for (const float cm : { 10.0f, kRadarNearCm, kRadarWideCm })
-            if (const float r = perCm * cm; r < 1.05f * rad)
-            {
-                const bool outer = r > 0.9f * rad;
-                g.setColour (outer ? ui::line() : ui::grid());
-                g.drawEllipse (cx - r, cy - kSlant * r, 2.0f * r, 2.0f * kSlant * r, 1.0f);
-                if (outer)
-                {
-                    g.setColour (ui::muted());
-                    g.setFont (ui::font (9.5f));
-                    g.drawText (juce::String ((int) cm) + " cm", juce::Rectangle<float> (cx + 0.72f * r, cy + kSlant * 0.72f * r, 40.0f, 12.0f),
-                                juce::Justification::centredLeft);
-                }
-            }
-        g.setColour (ui::grid());
-        g.drawHorizontalLine ((int) cy, cx - rad - 8.0f, cx + rad + 8.0f);
-        g.drawVerticalLine ((int) cx, cy - rad * 0.75f, cy + rad * 0.75f);
-
-        // Measured zone anchor dots (+-8 cm lateral, +8 cm forward)
-        if (tel.poseBins >= 5)
-        {
-            g.setColour (ui::teal().withAlpha (0.45f));
-            for (const auto& p : { at (-8.0f, 0.0f), at (8.0f, 0.0f), at (0.0f, 8.0f) })
-                g.fillEllipse (p.x - 3.0f, p.y - 3.0f, 6.0f, 6.0f);
-        }
-
-        // The measured seat, when the zero (centre of the radar) lies away from it
-        if (seat.off && htOn)
-        {
-            const auto s = at (-seat.xCm, -seat.zCm);
-            g.setColour (ui::warn());
-            g.drawEllipse (s.x - 8.0f, s.y - 8.0f, 16.0f, 16.0f, 2.0f);
-        }
-
-        // Live tracked listener head position & nose heading vector
-        const auto head = at (smoothXCm, smoothZCm);
-        const float yawRad = smoothYawDeg * (juce::MathConstants<float>::pi / 180.0f);
-        const juce::Colour headCol = (! htOn || zeroOutOfReach) ? ui::muted() : (trackerLocked ? ui::teal() : ui::accent());
-
-        // Heading arrow (0 deg = straight up toward center between L & R speakers; +yaw = turned right)
-        const juce::Point<float> ahead (std::sin (yawRad), -kSlant * std::cos (yawRad));
-        g.setColour (headCol);
-        g.drawArrow ({ head, head + ahead * 40.0f }, 3.0f, 11.0f, 10.0f);
-        g.fillEllipse (head.x - 9.0f, head.y - 9.0f, 18.0f, 18.0f);
-        g.setColour (ui::card());
-        g.fillEllipse (head.x - 4.0f, head.y - 4.0f, 8.0f, 8.0f);
-    }
-
-    // Bottom readout strip inside stageArea
-    juce::String poseLine;
-    juce::Colour poseCol = ui::sub();
-    if (! htOn)
-    {
-        poseLine = K ("정면 고정 · 켜면 로그인 시 자동 실행 (끄면 해제)");
-    }
-    else if (zeroCountdown() > 0)
-    {
-        poseLine = K ("음악을 듣는 자세로 정면을 봐 주세요 · ") + juce::String (zeroCountdown()) + K ("초 뒤에 영점을 잡습니다");
-        poseCol = ui::accent();
-    }
-    else if (zeroFailed())
-    {
-        poseLine = K ("얼굴이 안 보여서 영점을 못 잡았어요");
-        poseCol = ui::warn();
-    }
-    else if (zeroOutOfReach)
-    {
-        poseLine = K ("웹캠을 옮겼나요? 듣는 자리에서 영점을 다시 잡아 주세요");
-        poseCol = ui::warn();
-    }
-    else if (trackerLocked)
-    {
-        poseLine = K ("가로 ") + fmtSignedVal (smoothXCm, 1, "")
-                 + K (" · 앞뒤 ") + fmtSignedVal (smoothZCm, 1, "")
-                 + (seat.hasZero ? K (" · 위아래 ") + fmtSignedVal (smoothUpCm, 1, " cm") : juce::String (" cm"))
-                 + K (" · 회전 ") + fmtSignedVal (smoothYawDeg, 0, "°")
-                 + K (" · 보정 ") + fmtSignedVal (tel.trackDelayUs, 0, " μs");
-        poseCol = ui::teal();
-    }
-    else if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
-    {
-        poseLine = xtc::ht::cameraSeesNothing (pose) ? K ("화면이 깜깜해요 · 웹캠의 렌즈 덮개를 확인해 주세요")
-                 : lastFaceCut < 0 ? K ("얼굴이 화면 위로 벗어났어요 · 웹캠을 조금 위로 향하게 해 주세요")
-                 : lastFaceCut > 0 ? K ("얼굴이 화면 아래로 벗어났어요 · 웹캠을 조금 아래로 향하게 해 주세요")
-                                   : K ("카메라 연결됨 · 정면에 얼굴이 보이도록 앉아 주세요");
-        poseCol = ui::warn();
-    }
-    else if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
-    {
-        poseLine = K ("선택한 카메라를 열 수 없습니다 · 다른 앱 점유를 확인하세요");
-        poseCol = ui::bad();
-    }
-    else if (ctrl.preferredCamera[0] != '\0')
-    {
-        poseLine = K ("선택한 웹캠 연결 안 됨 · USB 연결을 확인하세요");
-        poseCol = ui::warn();
-    }
-    else
-    {
-        poseLine = K ("USB 웹캠 연결 대기 중 · 연결 시 자동 추적 시작");
-    }
-    g.setColour (poseCol);
-    g.setFont (ui::font (11.4f, true));
-    g.drawText (poseLine, juce::Rectangle<float> (st.getX() + 8.0f, st.getBottom() - 22.0f, st.getWidth() - 16.0f, 18.0f),
-                juce::Justification::centred, true);
-
-    // Row labels for Camera & Distance controls
-    g.setColour (ui::sub());
-    g.setFont (ui::font (11.8f, true));
-    g.drawText (K ("카메라"), camRowArea.withWidth (48), juce::Justification::centredLeft);
-    g.drawText (K ("거리"),   distRowArea.withWidth (40), juce::Justification::centredLeft);
-
-    // Custom distance stepper value box between distMinusButton and distPlusButton
-    const auto dbf = distBoxArea.toFloat().reduced (0.5f);
-    g.setColour (ui::cardTint());
-    g.fillRoundedRectangle (dbf, 8.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (dbf, 8.0f, 1.0f);
-    g.setColour (ui::text());
-    g.setFont (ui::font (12.4f, true));
-    const auto valArea = distBoxArea.withTrimmedLeft (28).withTrimmedRight (28);
-    g.drawText (juce::String ((int) std::lround (ctrl.cameraDistCm > 10.0f ? ctrl.cameraDistCm : 90.0f)) + " cm",
-                valArea, juce::Justification::centred, true);
 }
 
 //==============================================================================
-NumberField::NumberField (juce::RangedAudioParameter& p, juce::String unitText, int decimalsIn, float buttonStep)
-    : param (p), unit (std::move (unitText)), decimals (decimalsIn), step (buttonStep)
+SidePanel::Engine SidePanel::engineState() const
+{
+    using namespace xtc::bridge;
+    const auto f = tel.flags;
+    if (proc.isMeasureBypassed() || (f & kFlagMeasuring) != 0) return Engine::measuring;
+    if ((f & kFlagFileReadError) != 0)                         return Engine::fileError;
+    if ((f & kFlagHostBypassed) != 0)                          return Engine::switchedOff;
+    if ((f & kFlagEngineNotRunning) != 0)                      return Engine::idle;
+    if (tel.earsPositions == 0)                                return Engine::noEars;
+    if (compareIsOff || (f & kFlagCompareOff) != 0)            return Engine::compareOff;
+    if ((f & kFlagCandidateAbOn) != 0)                         return Engine::candidate;
+    const bool sounding = tel.lastAudioMs > 0 && juce::Time::currentTimeMillis() - tel.lastAudioMs <= 450;
+    return fromEngine && ! sounding ? Engine::waiting : Engine::working;
+}
+
+juce::String SidePanel::engineTrouble() const
+{
+    switch (engineState())
+    {
+        case Engine::fileError:   return K ("소리 엔진이 귀 측정 파일을 읽지 못했어요. 파일의 권한을 확인해 주세요.");
+        case Engine::switchedOff: return K ("Equalizer APO에서 LucidField가 꺼져 있어요.");
+        default:                  return {};
+    }
+}
+
+juce::String SidePanel::monitorNote() const
+{
+    switch (engineState())
+    {
+        case Engine::idle:       return K ("소리가 멈췄거나 Equalizer APO에서 꺼져 있어요");
+        case Engine::noEars:     return K ("귀를 재기 전이라 소리를 그대로 내보내요");
+        case Engine::measuring:  return K ("측정이 끝나면 저절로 다시 켜져요");
+        case Engine::compareOff: return K ("창을 닫으면 XTC가 다시 켜져요");
+        case Engine::working:    return midDb > -52.0f && midDb - sideDb > 18.0f && midDb - cancelDb > 18.0f ? K ("거의 모노인 소리라 켜고 꺼도 차이가 작아요") : juce::String();
+        default:                 return {};
+    }
+}
+
+juce::StringPairArray SidePanel::monitorRows() const
+{
+    juce::StringPairArray rows;
+    const auto state = engineState();
+    const char* engine = state == Engine::working ? "작동 중" : state == Engine::waiting ? "소리 기다리는 중" : state == Engine::idle ? "쉬는 중"
+                       : state == Engine::switchedOff ? "꺼져 있음" : state == Engine::fileError ? "파일을 못 읽음" : state == Engine::noEars ? "귀 측정 필요"
+                       : state == Engine::measuring ? "측정하느라 멈춤" : state == Engine::candidate ? "새 측정 미리 듣는 중"
+                       : fromEngine && (tel.flags & xtc::bridge::kFlagCompareOff) == 0 && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0 ? "끄는 중" : "XTC 꺼짐";
+    rows.set (K ("엔진"), K (engine));
+
+    const int poses = (int) tel.earsPositions, sittings = (int) tel.sittingsMerged, taps = (int) tel.activeTaps;
+    const double fs = tel.sampleRate >= 8000 ? (double) tel.sampleRate : 48000.0;
+    rows.set (K ("측정"), poses <= 0 ? K ("없음") : (sittings > 0 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세"));
+    rows.set (K ("필터"), poses <= 0 || taps <= 0 ? K ("없음") : juce::String (taps) + K ("탭, ") + juce::String ((int) std::lround (1000.0 * taps / fs)) + " ms");
+    if (trackingOn)
+        rows.set (K ("보정"), headSeen ? ui::number (tel.trackDelayUs, 0, true) + K (" μs") : K ("기다리는 중"));
+    const double khz = 0.001 * fs, delay = 1000.0 * (tel.latencySamples > 0 ? (double) tel.latencySamples : (double) proc.getLatencySamples()) / fs;
+    rows.set (K ("형식"), juce::String (khz, std::abs (khz - std::round (khz)) < 0.001 ? 0 : 1) + K (" kHz, 지연 ") + juce::String (delay, 1) + " ms");
+    return rows;
+}
+
+juce::String SidePanel::trackingState (bool& trouble) const
+{
+    trouble = false;
+    if (! trackingOn)        return {};
+    if (zeroCountdown() > 0) return K ("정면을 봐 주세요");
+    trouble = true;
+    if (zeroOutOfReach)      return K ("영점이 필요해요");
+    if (headSeen && seat.off) return K ("영점이 벗어났어요");
+    if (! headSeen && trackerAlive && pose.status == xtc::ht::kStatusCameraError) return K ("카메라를 열 수 없어요");
+    if (! headSeen && trackerAlive && xtc::ht::cameraSeesNothing (pose))          return K ("렌즈 덮개를 봐 주세요");
+    trouble = false;
+    if (headSeen)            return K ("추적 중");
+    return trackerAlive && pose.status == xtc::ht::kStatusSearchingFace ? K ("얼굴 찾는 중") : K ("웹캠 기다리는 중");
+}
+
+// "오른쪽 5 cm, 앞 6 cm": where the zero lies, seen from the measured seat
+static juce::String awayFromSeat (const ClearXtcProcessor::SeatZeroState& s)
+{
+    const int x = (int) std::lround (std::abs (s.xCm)), z = (int) std::lround (std::abs (s.zCm));
+    juce::StringArray parts;
+    if (x > 0) parts.add ((s.xCm > 0.0f ? K ("오른쪽 ") : K ("왼쪽 ")) + juce::String (x) + " cm");
+    if (z > 0) parts.add ((s.zCm > 0.0f ? K ("앞 ") : K ("뒤 ")) + juce::String (z) + " cm");
+    return parts.joinIntoString (", ");
+}
+
+SidePanel::Message SidePanel::positionMessage() const
+{
+    if (! trackingOn)
+        return { K ("헤드트래킹이 꺼져 있어요"), K ("켜 두면 PC를 켤 때마다 저절로 시작해요") };
+    if (const int n = zeroCountdown(); n > 0)
+        return { K ("음악 들을 때처럼 정면을 봐 주세요"), juce::String (n) + K ("초 뒤에 이 자리를 영점으로 잡아요") };
+    if (zeroFailed())
+        return { K ("얼굴이 안 보여서 영점을 못 잡았어요"), K ("화면 쪽을 보고 다시 눌러 주세요"), true };
+    if (zeroOutOfReach)
+        return { K ("웹캠을 옮겼나요?"), K ("듣는 자리에서 영점을 다시 잡아 주세요"), true };
+    if (headSeen)
+        return seat.off    ? Message { K ("영점이 잰 자리에서 벗어났어요"), awayFromSeat (seat), true }
+             : zeroTaken() ? Message { K ("영점을 잡았어요"), K ("웹캠을 옮기지 않으면 다시 누르지 않아도 돼요") } : Message {};
+    if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
+        return xtc::ht::cameraSeesNothing (pose) ? Message { K ("화면이 깜깜해요"), K ("웹캠의 렌즈 덮개를 확인해 주세요"), true }
+             : lastFaceCut < 0 ? Message { K ("얼굴이 화면 위로 벗어났어요"), K ("웹캠을 조금 위로 향하게 해 주세요"), true }
+             : lastFaceCut > 0 ? Message { K ("얼굴이 화면 아래로 벗어났어요"), K ("웹캠을 조금 아래로 향하게 해 주세요"), true }
+                               : Message { K ("얼굴을 찾고 있어요"), K ("웹캠에 얼굴이 보이게 앉아 주세요") };
+    if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
+        return { K ("카메라를 열 수 없어요"), K ("다른 앱이 쓰고 있는지 확인해 주세요"), true };
+    if (ctrl.preferredCamera[0] != '\0')
+        return { K ("고른 웹캠이 연결되어 있지 않아요"), K ("USB 연결을 확인해 주세요"), true };
+    return { K ("웹캠을 기다리고 있어요"), K ("USB 웹캠을 연결하면 저절로 시작해요") };
+}
+
+juce::String SidePanel::getTooltip()
+{
+    const auto at = getMouseXYRelative();
+    if (tab != Tab::signal || aimPanel.isVisible() || at.y < 40) return {};
+    switch ((int) (((float) at.y - 40.0f) / meterHeight))
+    {
+        case 0:  return K ("두 스피커에서 똑같이 나는 소리예요. XTC가 건드리지 않아요.");
+        case 1:  return K ("왼쪽과 오른쪽이 서로 다른 소리예요. 이 소리만 XTC를 거쳐요.");
+        case 2:  return K ("반대쪽 귀로 새는 소리를 지우려고 XTC가 더하는 소리예요.");
+        case 3:  return K ("소리가 넘칠 때만 잠깐 줄여요. 0이면 쉬고 있는 거예요.");
+        default: return {};
+    }
+}
+
+//==============================================================================
+void SidePanel::paint (juce::Graphics& g)
+{
+    if (aimPanel.isVisible())
+        return;
+    if (tab == Tab::signal)        paintSignal (g);
+    else if (tab == Tab::position) paintPosition (g);
+    else                           paintCamera (g);
+}
+
+void SidePanel::paintMessage (juce::Graphics& g, const Message& m, float baseline)
+{
+    if (m.warn)
+        ui::warnDot (g, (float) left - 13.0f, baseline, 12.5f);
+    ui::sayIn (g, ui::font (12.5f), ui::ink(), m.text, (float) left, baseline, (float) (right - left));
+    ui::sayIn (g, ui::font (12.5f), ui::sub(), m.more, (float) left, baseline + 21.0f, (float) (right - left));
+}
+
+void SidePanel::paintSignal (juce::Graphics& g)
+{
+    const float x0 = (float) left, x1 = (float) right;
+    const auto f = ui::font (12.5f);
+    auto meter = [&] (int i, const char* name, const juce::String& value, const char* unit, float share, juce::Colour c)
+    {
+        const float y = 40.0f + (float) i * meterHeight, base = y + 11.5f, bar = y + juce::jmin (20.0f, meterHeight - 8.0f);
+        ui::say (g, f, ui::sub(), K (name), x0, base);
+        ui::say (g, f, ui::ink(), value, x1 - (*unit != 0 ? ui::say (g, f, ui::sub(), unit, x1, base, 1.0f) + 4.0f : 0.0f), base, 1.0f);
+        g.setColour (ui::line());
+        g.fillRect (x0, bar, x1 - x0, 3.0f);
+        g.setColour (c);
+        g.fillRect (x0, bar, (x1 - x0) * juce::jlimit (0.0f, 1.0f, share), 3.0f);
+    };
+    auto level = [&] (int i, const char* name, float db, juce::Colour c)
+    {
+        const bool silent = db <= -72.0f;
+        meter (i, name, silent ? K ("무음") : ui::number (db, 1), silent ? "" : "dB", (db + 60.0f) / 60.0f, c);
+    };
+    level (0, "센터", midDb, ui::ink());
+    level (1, "사이드", sideDb, ui::ink());
+    const auto state = engineState();
+    if (tel.activeTaps > 0 && (state == Engine::working || state == Engine::waiting || state == Engine::candidate))
+        level (2, "상쇄음", cancelDb, ui::accent());
+    else
+        meter (2, "상쇄음", K ("꺼짐"), "", 0.0f, ui::accent());
+    meter (3, "리미터", ui::number (juce::jmin (0.0f, limiterDb), 1), "dB", -limiterDb / 9.0f, ui::ink());
+
+    const auto rows = monitorRows();
+    for (int i = 0; i < rows.size(); ++i)
+    {
+        const float y = rowTop + (float) i * rowHeight, base = y + 0.5f * rowHeight + 4.75f;
+        if (i > 0)
+        {
+            g.setColour (ui::line());
+            g.fillRect (x0, y, x1 - x0, 1.0f);
+        }
+        ui::say (g, f, ui::sub(), rows.getAllKeys()[i], x0, base);
+        ui::say (g, f, ui::ink(), rows.getAllValues()[i], x1, base, 1.0f);
+    }
+    ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 45.0f, x1 - x0);
+}
+
+void SidePanel::paintPosition (juce::Graphics& g)
+{
+    // From above and to scale: the zero in the middle, 10 and 25 cm around it (60 cm while the listener is farther away)
+    const float top = 40.0f, height = (float) bottom - 116.0f - top, width = (float) (right - left);
+    const float r = juce::jmin (0.28f * width, (height - 10.0f) / 2.42f, 120.0f);
+    const juce::Point<float> c ((float) left + 0.5f * width, top + 0.6f * (height - 2.42f * r - 10.0f) + 10.0f + 1.42f * r);
+    const float perCm = r / radarCm;
+    for (const float cm : { 10.0f, kNearCm, kWideCm })
+        if (const float ring = perCm * cm; ring < 1.05f * r)
+        {
+            g.setColour (ui::line());
+            g.drawEllipse (c.x - ring, c.y - ring, 2.0f * ring, 2.0f * ring, 1.0f);
+            if (ring > 0.9f * r)
+                ui::say (g, ui::font (10.5f), ui::mute(), juce::String ((int) cm) + " cm", c.x + 0.74f * ring + 4.0f, c.y + 0.74f * ring + 6.0f);
+        }
+    g.setColour (ui::line());
+    g.fillRect (c.x - 4.0f, c.y - 0.5f, 8.0f, 1.0f);
+    g.fillRect (c.x - 0.5f, c.y - 4.0f, 1.0f, 8.0f);
+    const auto speaker = trackingOn ? ui::ink() : ui::mute();
+    for (const float s : { -1.0f, 1.0f })
+    {
+        juce::Path box, front;
+        box.addRoundedRectangle (-11.0f, -6.0f, 22.0f, 12.0f, 1.5f);
+        front.addRectangle (-6.0f, 4.7f, 12.0f, 2.6f);
+        const auto turned = juce::AffineTransform::rotation (juce::degreesToRadians (26.0f * s)).translated (c.x + 0.78f * r * s, c.y - 1.42f * r);
+        g.setColour (speaker);
+        g.strokePath (box, juce::PathStrokeType (1.3f), turned);
+        g.fillPath (front, turned);
+    }
+
+    auto at = [&] (float x, float z)
+    {
+        juce::Point<float> p (perCm * x, -perCm * z);
+        if (const float d = p.getDistanceFromOrigin(); d > 1.12f * r) p *= 1.12f * r / d;
+        return c + p;
+    };
+    if (seat.off)          // the measured seat, seen from the zero in the middle
+    {
+        const auto p = at (-seat.xCm, -seat.zCm);
+        juce::Path ring, dashed;
+        ring.addEllipse (p.x - 9.0f, p.y - 9.0f, 18.0f, 18.0f);
+        const float dashes[] = { 3.0f, 3.0f };
+        juce::PathStrokeType (1.4f).createDashedStroke (dashed, ring, dashes, 2);
+        g.setColour (ui::ink());
+        g.fillPath (dashed);
+    }
+    if (trackingOn)
+    {
+        juce::Path head;
+        head.addEllipse (-11.0f, -11.0f, 22.0f, 22.0f);
+        head.addTriangle (-4.8f, -9.8f, 0.0f, -19.0f, 4.8f, -9.8f);
+        head.setUsingNonZeroWinding (true);
+        const auto p = at (xCm, zCm);
+        g.setColour (headSeen ? ui::accent() : ui::off());
+        g.fillPath (head, juce::AffineTransform::rotation (juce::degreesToRadians (yawDeg)).translated (p.x, p.y));
+    }
+
+    const auto message = positionMessage();
+    if (message.text.isNotEmpty())
+    {
+        paintMessage (g, message, (float) bottom - 72.0f);
+        return;
+    }
+    struct Value { const char* name; float v; int decimals; const char* unit; };
+    std::vector<Value> values { { "가로", xCm, 1, "cm" }, { "앞뒤", zCm, 1, "cm" } };
+    if (seat.hasZero) values.push_back ({ "위아래", upCm, 1, "cm" });
+    values.push_back ({ "회전", yawDeg, 0, "" });
+    const float step = juce::jmin (104.0f, (width - 48.0f) / (float) (values.size() - 1));
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        const float x = (float) left + (float) i * step;
+        ui::say (g, ui::font (11.5f), ui::sub(), K (values[i].name), x, (float) bottom - 75.0f);
+        const float w = ui::say (g, ui::font (16.0f), ui::ink(), ui::number (values[i].v, values[i].decimals, true) + (*values[i].unit == 0 ? K ("°") : juce::String()), x, (float) bottom - 53.0f);
+        ui::say (g, ui::font (11.5f), ui::sub(), values[i].unit, x + w + 3.0f, (float) bottom - 53.0f);
+    }
+}
+
+void SidePanel::paintCamera (juce::Graphics& g)
+{
+    const float x0 = (float) left, x1 = (float) right;
+    const juce::Point<float> zero (seat.zeroCx, seat.zeroCy);
+    cameraView.paint (g, pictureArea, seat.hasZero && ! zeroOutOfReach ? &zero : nullptr, headSeen || zeroOutOfReach ? pose.faceBox : nullptr);
+    const auto tiny = ui::font (11.5f);
+    if (! cameraRuns())
+    {
+        const auto m = trackingOn ? positionMessage() : Message { K ("헤드트래킹을 켜면 여기에 보여요"), {} };
+        const bool opening = trackingOn && (m.text.isEmpty() || xtc::ht::cameraDelivers (pose));
+        ui::say (g, ui::font (12.5f), ui::sub(), opening ? K ("카메라를 여는 중이에요") : m.text, pictureArea.getCentreX(), pictureArea.getCentreY() - (m.more.isEmpty() || opening ? -4.0f : 6.0f), 0.5f);
+        if (! opening)
+            ui::say (g, tiny, ui::mute(), m.more, pictureArea.getCentreX(), pictureArea.getCentreY() + 14.0f, 0.5f);
+    }
+    else if (trackerAlive && pose.frameWidth > 0)
+    {
+        const float base = pictureArea.getBottom() + 20.0f;
+        ui::say (g, tiny, ui::sub(), juce::String ((int) pose.frameWidth) + K ("×") + juce::String ((int) pose.frameHeight) + ", " + juce::String ((int) std::lround (pose.fps)) + " fps"
+                                      + (cameraView.isMagnified() ? K (", 얼굴 쪽 확대") : juce::String()), x0, base);
+        if (pose.meanLuma > 0.5f)
+        {
+            const bool blind = xtc::ht::cameraSeesNothing (pose), dim = pose.meanLuma < 32.0f;
+            const float w = ui::say (g, tiny, ui::sub(), blind ? K ("깜깜해요") : dim ? K ("조명이 어두워요") : K ("밝기 좋음"), x1, base, 1.0f);
+            if (blind || dim) ui::warnDot (g, x1 - w - 12.0f, base, 11.5f);
+        }
+    }
+
+    const auto f = ui::font (12.5f);
+    const char* names[] = { "카메라", "거리", "좌우 반전" };
+    for (int i = 0; i < 3; ++i)
+    {
+        const float y = rowTop + (float) i * rowHeight, base = y + 0.5f * rowHeight + 4.75f;
+        if (i > 0)
+        {
+            g.setColour (ui::line());
+            g.fillRect (x0, y, x1 - x0, 1.0f);
+        }
+        ui::say (g, f, ui::sub(), K (names[i]), x0, base);
+        if (i == 1)
+            ui::say (g, f, ui::ink(), juce::String ((int) std::lround (ctrl.cameraDistCm > 10.0f ? ctrl.cameraDistCm : 90.0f)) + " cm", x1 - 54.0f, base, 0.5f);
+    }
+}
+
+//==============================================================================
+NumberField::NumberField (juce::RangedAudioParameter& p, juce::String nameText, juce::String unitText, int decimalsIn, float buttonStep)
+    : param (p), name (std::move (nameText)), unit (std::move (unitText)), decimals (decimalsIn), step (buttonStep)
 {
     box.setEditable (true, true, false);
-    box.setJustificationType (juce::Justification::centred);
-    box.setFont (ui::font (15.4f, true));
-    box.setColour (juce::Label::backgroundColourId, juce::Colours::transparentBlack);
-    box.setColour (juce::Label::outlineColourId, juce::Colours::transparentBlack);
+    box.setJustificationType (juce::Justification::centredRight);
+    box.setFont (ui::font (18.0f));
+    box.setBorderSize ({});
+    box.setMinimumHorizontalScale (1.0f);
     box.setMouseCursor (juce::MouseCursor::IBeamCursor);
     box.onEditorShow = [this]
     {
         if (auto* ed = box.getCurrentTextEditor())
         {
-            ed->setJustification (juce::Justification::centred);
+            ed->setJustification (juce::Justification::centredRight);
             ed->setInputRestrictions (8, "0123456789.,-+");
             ed->setText (juce::String (current(), decimals), false);
             ed->selectAll();
@@ -1140,8 +971,7 @@ NumberField::NumberField (juce::RangedAudioParameter& p, juce::String unitText, 
     };
     box.onTextChange = [this]
     {
-        const auto t = box.getText().replace (juce::String::fromUTF8 ("\xe2\x88\x92"), "-").replaceCharacter (',', '.')
-                                    .retainCharacters ("0123456789.-+");
+        const auto t = box.getText().replace (K ("−"), "-").replaceCharacter (',', '.').retainCharacters ("0123456789.-+");
         if (t.containsAnyOf ("0123456789"))
             set (t.getFloatValue());
         else
@@ -1151,52 +981,39 @@ NumberField::NumberField (juce::RangedAudioParameter& p, juce::String unitText, 
 
     for (auto* b : { &minus, &plus })
     {
-        b->setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+        ui::style (*b, Kind::text);
+        b->getProperties().set ("px", 19.0);
         b->setRepeatSpeed (420, 130);
         addAndMakeVisible (*b);
     }
-    minus.setConnectedEdges (juce::Button::ConnectedOnRight);
-    plus.setConnectedEdges (juce::Button::ConnectedOnLeft);
     minus.onClick = [this] { set (current() - step); };
     plus.onClick  = [this] { set (current() + step); };
 
-    applyTheme();
     attachment = std::make_unique<juce::ParameterAttachment> (param, [this] (float v) { show (v); });
     attachment->sendInitialUpdate();
 }
 
 void NumberField::applyTheme()
 {
-    box.setColour (juce::Label::textColourId, ui::text());
-    box.setColour (juce::Label::textWhenEditingColourId, ui::text());
-    box.setColour (juce::Label::backgroundWhenEditingColourId, ui::card());
-    box.setColour (juce::Label::outlineWhenEditingColourId, ui::accent());
-    for (auto* b : { &minus, &plus })
-    {
-        b->setColour (juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
-        b->setColour (juce::TextButton::textColourOffId, ui::text());
-    }
+    box.repaint();
     repaint();
 }
 
 void NumberField::paint (juce::Graphics& g)
 {
-    const auto r = getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (ui::cardTint());
-    g.fillRoundedRectangle (r, 8.0f);
-    g.setColour (ui::line());
-    g.drawRoundedRectangle (r, 8.0f, 1.0f);
-    g.drawVerticalLine (minus.getRight(), r.getY() + 1.0f, r.getBottom() - 1.0f);
-    g.drawVerticalLine (plus.getX(), r.getY() + 1.0f, r.getBottom() - 1.0f);
+    const float base = 0.5f * (float) getHeight() + 6.0f;
+    ui::say (g, ui::font (12.5f), ui::sub(), name, 0.0f, base - 0.8f);
+    ui::say (g, ui::font (12.5f), ui::sub(), unit, (float) box.getRight() + 4.0f, base);
 }
 
 void NumberField::resized()
 {
     auto r = getLocalBounds();
-    const int bw = juce::jmin (36, r.getWidth() / 4);
-    minus.setBounds (r.removeFromLeft (bw));
-    plus.setBounds (r.removeFromRight (bw));
-    box.setBounds (r.reduced (2, 1));
+    plus.setBounds (r.removeFromRight (28).withSizeKeepingCentre (28, 28));
+    r.removeFromRight (28);                                    // the unit
+    box.setBounds (r.removeFromRight (52).withSizeKeepingCentre (52, 28));
+    r.removeFromRight (4);
+    minus.setBounds (r.removeFromRight (28).withSizeKeepingCentre (28, 28));
 }
 
 void NumberField::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)
@@ -1217,9 +1034,7 @@ void NumberField::set (float v)
 
 void NumberField::show (float v)
 {
-    if (std::abs (v) < 0.05f)
-        v = 0.0f;
-    box.setText (juce::String (v, decimals).replace ("-", juce::String::fromUTF8 ("\xe2\x88\x92")) + unit, juce::dontSendNotification);
+    box.setText (ui::number (v, decimals), juce::dontSendNotification);
 }
 
 //==============================================================================
@@ -1258,26 +1073,7 @@ void ClearXtcEditor::setDarkTheme (bool dark, bool persist)
 void ClearXtcEditor::applyTheme()
 {
     look.syncTheme();
-    const bool dark = ui::isDark();
-    ui::plain (lightThemeButton);
-    ui::plain (darkThemeButton);
-    lightThemeButton.setToggleState (! dark, juce::dontSendNotification);
-    darkThemeButton.setToggleState  (dark,   juce::dontSendNotification);
-
-    ui::plain (checkOutButton);
-    if (activeHelper == HelperTask::audition)
-        ui::primary (auditionButton);
-    else
-        ui::plain (auditionButton);
-
-    if (hasFileNow) ui::plain (measureButton); else ui::primary (measureButton);
-    ui::plain (bannerCloseButton);
-    updateCompareButton();
-    updateHeadTrackButtons();
-
-    engineSpecLabel.setColour (juce::Label::textColourId, ui::sub());
-    view.applyTheme();
-    monitorCard.applyTheme();
+    themeButton.setButtonText (ui::isDark() ? K ("밝게") : K ("어둡게"));
     if (output != nullptr)
         output->applyTheme();
     measurePanel.applyTheme();
@@ -1285,116 +1081,89 @@ void ClearXtcEditor::applyTheme()
     repaint();
 }
 
+static juce::File windowFile() { return ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-window.txt"); }
+
+juce::Point<int> ClearXtcEditor::savedSize()
+{
+    const auto size = juce::StringArray::fromTokens (windowFile().loadFileAsString(), false);
+    juce::Point<int> s (980, 610);
+    if (size.size() >= 2 && size[0].getIntValue() > 0 && size[1].getIntValue() > 0)
+        s = { size[0].getIntValue(), size[1].getIntValue() };
+    if (const auto* screen = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())     // it may be another one now
+        s = { juce::jmin (s.x, screen->userArea.getWidth() - 20), juce::jmin (s.y, screen->userArea.getHeight() - 60) };
+    return s;
+}
+
 ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), monitorCard (p), measurePanel (p)
+    : AudioProcessorEditor (&p), proc (p), side (p), measurePanel (p)
 {
     proc.editorOpened();
     ui::setDark (loadSavedDarkTheme());
-    look.syncTheme();
     juce::LookAndFeel::getDefaultLookAndFeel().setDefaultSansSerifTypefaceName ("Malgun Gothic");
     setLookAndFeel (&look);
 
     addAndMakeVisible (view);
-    addAndMakeVisible (monitorCard);
-
-    lightThemeButton.setConnectedEdges (juce::Button::ConnectedOnRight);
-    darkThemeButton.setConnectedEdges  (juce::Button::ConnectedOnLeft);
-    lightThemeButton.onClick = [this] { setDarkTheme (false); };
-    darkThemeButton.onClick  = [this] { setDarkTheme (true); };
-    addAndMakeVisible (lightThemeButton);
-    addAndMakeVisible (darkThemeButton);
-
-    checkOutButton.setButtonText (K ("출력 점검"));
-    checkOutButton.onClick = [this] { runLoopbackVerify(); };
-    addAndMakeVisible (checkOutButton);
+    addAndMakeVisible (side);
+    view.onMeasure = [this] { showMeasurement (true); };
 
     auditionButton.setButtonText (K ("좌·우 체감음"));
     auditionButton.onClick = [this] { toggleAudition(); };
-    addAndMakeVisible (auditionButton);
-
     measureButton.setButtonText (K ("귀 측정"));
-    measureButton.onClick = [this]
-    {
-        if (measurePanel.isVisible())
-        {
-            if (! measurePanel.isBusy())
-                measurePanel.setVisible (false);
-        }
-        else
-        {
-            monitorCard.stopAim();
-            stopAudioHelperThread();
-            measurePanel.setVisible (true);
-        }
-        resized();
-    };
+    measureButton.onClick = [this] { showMeasurement (! measurePanel.isVisible()); };
+    themeButton.onClick = [this] { setDarkTheme (! ui::isDark()); };
+    for (auto* b : { &auditionButton, &measureButton }) ui::style (*b, Kind::text);
+    addAndMakeVisible (auditionButton);
     addAndMakeVisible (measureButton);
-    measurePanel.onVisibilityChange = [this] { updateOverlayVisibility(); repaint(); };
-    measurePanel.onClose = [this] { measurePanel.setVisible (false); resized(); };
+    addAndMakeVisible (themeButton);
 
-    bannerCloseButton.setButtonText (K ("닫기"));
-    bannerCloseButton.onClick = [this]
+    noticeCloseButton.onClick = [this] { stopHelper(); tell ({}); };
+    addChildComponent (noticeCloseButton);
+
+    side.onCheckOutput = [this] { runLoopbackVerify(); };
+    side.beforeAim = [this]
     {
-        stopAudioHelperThread();
-        showBanner = false;
-        bannerCloseButton.setVisible (false);
-        resized();
-        repaint();
+        stopHelper();
+        tell ({});
+        return MeasurePanel::outputDevice();
     };
-    addChildComponent (bannerCloseButton);
 
     compareOffState = proc.isCompareOff();
-    compareButton.onClick = [this] { setCompareOff (! compareOffState); };
-    addAndMakeVisible (compareButton);
-
-    htEnabledUi = proc.isHeadTrackingEnabled();
-    trackToggleButton.onClick = [this]
+    compareSwitch.onClick = [this] { setCompareOff (! compareOffState); };
+    trackingSwitch.onClick = [this]
     {
-        const bool next = ! htEnabledUi;
-        htEnabledUi = next;
-        if (! next)
-            monitorCard.stopAim();
-        proc.setHeadTrackingEnabled (next);
-        if (next)
-            monitorCard.setTab (1);   // automatically reveal Sweet-Spot Radar when enabled
-        updateHeadTrackButtons();
-        repaint();
+        const bool on = ! trackingShown;
+        if (! on)
+            side.stopAim();
+        proc.setHeadTrackingEnabled (on);
+        if (on)
+            side.setTab (SidePanel::Tab::position);
+        trackingShown = on;
+        trackingSwitchedAt = juce::Time::currentTimeMillis();
+        updateSwitches();
     };
-    trackZeroButton.setButtonText (K ("영점"));
-    trackZeroButton.onClick = [this]
-    {
-        if (monitorCard.isZeroOffSeat() && monitorCard.zeroCountdown() == 0) proc.restoreSeatZero();
-        else monitorCard.startZeroCountdown();
-        updateHeadTrackButtons();
-    };
-    addAndMakeVisible (trackToggleButton);
-    addAndMakeVisible (trackZeroButton);
-    monitorCard.beforeAim = [this]
-    {
-        stopAudioHelperThread();
-        showBanner = false;
-        bannerCloseButton.setVisible (false);
-        resized();
-        return targetOutputDevice();
-    };
+    addAndMakeVisible (compareSwitch);
+    addAndMakeVisible (trackingSwitch);
 
-    engineSpecLabel.setFont (ui::font (12.0f));
-    engineSpecLabel.setJustificationType (juce::Justification::centredLeft);
-    engineSpecLabel.setMinimumHorizontalScale (0.68f);
-    engineSpecLabel.setBorderSize ({});
-    addAndMakeVisible (engineSpecLabel);
-    updateEngineSpec (proc.getMyEarsPositions(), proc.getMyEarsSittings(), proc.getActiveTaps(), 48000.0);
-
-    output = std::make_unique<NumberField> (*p.apvts.getParameter ("output"), " dB", 1, 0.5f);
+    output = std::make_unique<NumberField> (*p.apvts.getParameter ("output"), K ("출력"), "dB", 1, 0.5f);
     addAndMakeVisible (*output);
 
+    measurePanel.onVisibilityChange = [this] { resized(); repaint(); };
+    measurePanel.onDone = [this] { showMeasurement (false); };
+    measurePanel.onZeroHere = [this]
+    {
+        showMeasurement (false);
+        side.setTab (SidePanel::Tab::position);
+        side.startZeroCountdown (true);
+    };
     addChildComponent (measurePanel);
     applyTheme();
-    updateOverlayVisibility();
+    updateSwitches();
 
     setResizable (true, true);
     setResizeLimits (820, 510, 1800, 1120);
-    setSize (980, 610);
+    const auto size = savedSize();
+    setSize (juce::jlimit (820, 1800, size.x), juce::jlimit (510, 1120, size.y));
+    sizeAtStart = { getWidth(), getHeight() };
     startTimerHz (24);
     timerCallback();
 }
@@ -1402,32 +1171,52 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
 ClearXtcEditor::~ClearXtcEditor()
 {
     stopTimer();
-    stopAudioHelperThread();
+    stopHelper();
     if (compareOffState) setCompareOff (false);
+    if (sizeAtStart != juce::Point<int> (getWidth(), getHeight()))
+        ClearXtcProcessor::writeSignalFile (windowFile(), juce::String (getWidth()) + " " + juce::String (getHeight()));
     proc.editorClosed();
     setLookAndFeel (nullptr);
 }
 
-juce::String ClearXtcEditor::targetOutputDevice() const
+void ClearXtcEditor::showMeasurement (bool open)
 {
-    const auto e = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_MEASURE_OUT", {});
-    if (e.isNotEmpty()) return e;
-    const auto cfg = ClearXtcProcessor::getMyEarsFile().getSiblingFile ("config.txt");
-    if (! cfg.existsAsFile()) return {};
-    juce::String device;
-    for (const auto& l : juce::StringArray::fromLines (cfg.loadFileAsString()))
+    if (measurePanel.isVisible() == open || measurePanel.isBusy())
+        return;
+    if (open)
     {
-        const auto t = l.trim();
-        if (t.startsWithIgnoreCase ("Device:"))
-            device = t.fromFirstOccurrenceOf (":", false, false).upToFirstOccurrenceOf (";", false, false).trim();
-        else if (t.startsWithIgnoreCase ("VSTPlugin:")
-                 && (t.containsIgnoreCase ("LucidField") || t.containsIgnoreCase ("ClearXTC")))
-            return device.equalsIgnoreCase ("all") ? juce::String() : device;
+        side.stopAim();
+        stopHelper();
+        tell ({});
     }
-    return {};
+    measurePanel.setVisible (open);
 }
 
-void ClearXtcEditor::stopAudioHelperThread()
+//==============================================================================
+void ClearXtcEditor::showNotice (const juce::String& text, bool warn) { tell (text, warn); }
+
+void ClearXtcEditor::tell (const juce::String& text, bool warn)
+{
+    helperText = text;
+    helperWarns = warn;
+    updateNotice();
+}
+
+void ClearXtcEditor::updateNotice()
+{
+    const auto trouble = side.engineTrouble();
+    const auto want = measurePanel.isVisible() ? juce::String() : helperText.isNotEmpty() ? helperText : trouble;
+    const bool warn = helperText.isNotEmpty() ? helperWarns : true, closable = want.isNotEmpty() && helperText.isNotEmpty();
+    if (want == noticeText && warn == noticeWarns && closable == noticeCloseButton.isVisible())
+        return;
+    noticeText = want;
+    noticeWarns = warn;
+    noticeCloseButton.setVisible (closable);
+    resized();
+    repaint (0, 0, getWidth(), 2 * kHeader);
+}
+
+void ClearXtcEditor::stopHelper()
 {
     helperCancel = true;
     if (helperThread.joinable())
@@ -1435,135 +1224,69 @@ void ClearXtcEditor::stopAudioHelperThread()
     activeHelper = HelperTask::none;
     helperDone = false;
     auditionPhase = -1;
+    helperResult = {};
     auditionButton.setButtonText (K ("좌·우 체감음"));
-    ui::plain (auditionButton);
-    checkOutButton.setEnabled (true);
+    resized();
 }
 
 void ClearXtcEditor::toggleAudition()
 {
     if (measurePanel.isBusy())
         return;
-    if (activeHelper == HelperTask::audition)
-    {
-        stopAudioHelperThread();
-        showBanner = false;
-        bannerCloseButton.setVisible (false);
-        resized();
-        repaint();
+    const bool wasPlaying = activeHelper == HelperTask::audition;
+    stopHelper();
+    tell ({});
+    if (wasPlaying)
         return;
-    }
-    if (measurePanel.isVisible())
-        measurePanel.setVisible (false);
-    monitorCard.stopAim();
-    stopAudioHelperThread();
+    side.stopAim();
     helperCancel = false;
-    helperDone = false;
     auditionPhase = 0;
     activeHelper = HelperTask::audition;
-    auditionButton.setButtonText (K ("체감음 정지"));
-    ui::primary (auditionButton);
-
-    bannerText = K ("◀ 왼쪽 스피커 재생 중 — 아래 [XTC 켜짐 / 꺼짐]을 눌러 공간 확장을 바로 비교해 보세요");
-    bannerTone = ui::Tone::accent;
-    showBanner = true;
-    bannerCloseButton.setVisible (true);
+    auditionButton.setButtonText (K ("멈추기"));
     resized();
-    repaint();
 
-    const auto dev = targetOutputDevice().toStdString();
-    helperThread = std::thread ([this, dev]
+    helperThread = std::thread ([this, device = MeasurePanel::outputDevice().toStdString()]
     {
-        std::string err;
-        const bool ok = xtc::meas::playStereoAudition (dev, &helperCancel,
-                                                       [this] (int ph) { auditionPhase = ph; }, err);
+        std::string error;
+        const bool ok = xtc::meas::playStereoAudition (device, &helperCancel, [this] (int phase) { auditionPhase = phase; }, error);
         if (! ok && ! helperCancel.load())
         {
-            const std::lock_guard<std::mutex> l (bannerLock);
-            pendingBannerText = juce::String::fromUTF8 (err.c_str());
-            pendingBannerTone = ui::Tone::bad;
+            const std::lock_guard<std::mutex> l (resultLock);
+            helperResult = juce::String::fromUTF8 (error.c_str());
+            helperResultWarns = true;
         }
         helperDone = true;
     });
+    timerCallback();
 }
 
 void ClearXtcEditor::runLoopbackVerify()
 {
     if (measurePanel.isBusy())
         return;
-    if (measurePanel.isVisible())
-        measurePanel.setVisible (false);
-    if (activeHelper != HelperTask::none)
-        stopAudioHelperThread();
-    monitorCard.stopAim();
-
+    stopHelper();
+    side.stopAim();
     helperCancel = false;
-    helperDone = false;
     activeHelper = HelperTask::verify;
-    checkOutButton.setEnabled (false);
-    bannerText = K ("PC 디지털 출력 루프백 점검 중... (약 2초 동안 작은 확인 신호를 측정합니다)");
-    bannerTone = ui::Tone::accent;
-    showBanner = true;
-    bannerCloseButton.setVisible (true);
-    resized();
-    repaint();
+    tell (K ("작은 소리를 2초쯤 내면서 PC의 출력을 확인하고 있어요."));
 
-    const auto dev = targetOutputDevice().toStdString();
-    helperThread = std::thread ([this, dev]
+    helperThread = std::thread ([this, device = MeasurePanel::outputDevice().toStdString()]
     {
-        xtc::meas::LoopbackReport rep;
-        xtc::meas::verifySystemLoopback (dev, rep, &helperCancel);
+        xtc::meas::LoopbackReport report;
+        xtc::meas::verifySystemLoopback (device, report, &helperCancel);
         {
-            const std::lock_guard<std::mutex> l (bannerLock);
-            pendingBannerText = juce::String::fromUTF8 (rep.summary.c_str());
-            pendingBannerTone = rep.xtcDetected ? ui::Tone::good : (rep.ok ? ui::Tone::warn : ui::Tone::bad);
+            const std::lock_guard<std::mutex> l (resultLock);
+            helperResult = juce::String::fromUTF8 (report.summary.c_str());
+            helperResultWarns = ! report.xtcDetected;
         }
         helperDone = true;
     });
 }
 
-void ClearXtcEditor::updateOverlayVisibility()
-{
-    const bool mp = measurePanel.isVisible();
-    if (mp)
-        monitorCard.stopAim();
-    view.setVisible (! mp);
-    monitorCard.setVisible (! mp);
-    compareButton.setVisible (! mp);
-    trackToggleButton.setVisible (! mp);
-    trackZeroButton.setVisible (! mp);
-    engineSpecLabel.setVisible (! mp);
-    if (output != nullptr)
-        output->setVisible (! mp);
-}
-
-void ClearXtcEditor::updateEngineSpec (int positions, int sittings, int taps, double sr)
-{
-    juce::String spec;
-    if (positions <= 0 || taps <= 0)
-    {
-        spec = K ("측정 파일 대기 중 · 순수 지연 통과");
-    }
-    else
-    {
-        if (positions >= 7)
-            spec << positions << K ("구역 다점 · ");
-        if (sittings > 1)
-            spec << K ("측정 ") << sittings << K ("회 합침 · ");
-        const double useSr = sr >= 8000.0 ? sr : 48000.0;
-        const int tailMs = (int) std::lround (1000.0 * (double) taps / useSr);
-        if (tailMs >= 40)
-            spec << K ("좌·우 2×2 · ") << tailMs << K (" ms 방 반사·정재파 제어 (") << taps << K ("탭)");
-        else
-            spec << K ("내 귀 실측 크로스토크 제어 (") << taps << K ("탭)");
-    }
-    engineSpecLabel.setText (spec, juce::dontSendNotification);
-}
-
+//==============================================================================
 void ClearXtcEditor::setCompareOff (bool off)
 {
     compareOffState = off;
-    engineFollowed = false;
     compareSwitchedAt = juce::Time::currentTimeMillis();
     proc.setCompareOff (off);
     compareFlagWritten = 0;
@@ -1576,8 +1299,7 @@ void ClearXtcEditor::setCompareOff (bool off)
         ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getCompareFlagFile(), "0");
         ClearXtcProcessor::getCompareFlagFile().deleteFile();
     }
-    updateCompareButton();
-    repaint();
+    updateSwitches();
 }
 
 void ClearXtcEditor::renewCompareFlag()
@@ -1589,403 +1311,148 @@ void ClearXtcEditor::renewCompareFlag()
         compareFlagWritten = now - 1500;
 }
 
-void ClearXtcEditor::updateCompareButton()
+void ClearXtcEditor::updateSwitches()
 {
-    const bool off = compareOffState || ! hasFileNow;
-    compareButton.setButtonText (off ? K ("XTC 꺼짐") : K ("XTC 켜짐"));
-    compareButton.setEnabled (hasFileNow || compareOffState);
-    if (off)
-        ui::tinted (compareButton, ui::warnSoft(), ui::warn());
-    else
-        ui::primary (compareButton);
-}
-
-void ClearXtcEditor::updateHeadTrackButtons()
-{
-    if (htEnabledUi)
-    {
-        trackToggleButton.setButtonText (htLockedUi ? K ("트래킹 추적중") : K ("트래킹 켜짐"));
-        ui::tinted (trackToggleButton, htLockedUi ? ui::tealSoft() : ui::accentSoft(), htLockedUi ? ui::teal() : ui::accent());
-    }
-    else
-    {
-        trackToggleButton.setButtonText (K ("트래킹 꺼짐"));
-        ui::plain (trackToggleButton);
-    }
-    trackZeroButton.setEnabled (htEnabledUi);
-    // Pressed away from the measured seat, the same button puts the zero back
-    const int left = monitorCard.zeroCountdown();
-    trackZeroButton.setButtonText (left > 0 ? K ("정면 ") + juce::String (left) : monitorCard.zeroFailed() ? K ("안 보임")
-                                   : monitorCard.isZeroOffSeat() ? K ("되돌림") : K ("영점"));
-    if (left > 0)
-        ui::primary (trackZeroButton);
-    else if (monitorCard.isZeroOffSeat() || monitorCard.needsNewZero() || monitorCard.zeroFailed())
-        ui::tinted (trackZeroButton, ui::warnSoft(), ui::warn());
-    else
-        ui::plain (trackZeroButton);
+    compareSwitch.setOn (hasFileNow && ! compareOffState);
+    compareSwitch.setEnabled (hasFileNow || compareOffState);
+    trackingSwitch.setOn (trackingShown);
 }
 
 void ClearXtcEditor::timerCallback()
 {
     if (activeHelper == HelperTask::audition && ! helperDone.load())
     {
-        const int ph = auditionPhase.load();
-        const juce::String want = ph == 0 ? K ("◀ 왼쪽 스피커 재생 중 — [XTC 켜짐 / 꺼짐]으로 음장 확장을 비교해 보세요")
-                                : ph == 1 ? K ("● 가운데(센터) 재생 중 — 켜고 꺼도 보컬·센터 음색은 완전히 같습니다")
-                                          : K ("▶ 오른쪽 스피커 재생 중 — [XTC 켜짐 / 꺼짐]으로 음장 확장을 비교해 보세요");
-        if (want != bannerText) { bannerText = want; repaint (bannerArea); }
+        const int phase = auditionPhase.load();
+        tell ((phase == 1 ? K ("가운데에서 나는 소리예요.") : (phase == 0 ? K ("왼쪽") : K ("오른쪽")) + K (" 스피커에서만 나는 소리예요."))
+              + (! hasFileNow ? juce::String() : phase == 1 ? K (" 켜고 꺼도 음색이 같아요.") : K (" 아래에서 XTC를 껐다 켜며 비교해 보세요.")));
     }
     if (helperDone.load())
     {
-        const auto finishedKind = activeHelper;
-        stopAudioHelperThread();
-        if (finishedKind == HelperTask::verify)
+        juce::String result;
         {
-            const std::lock_guard<std::mutex> l (bannerLock);
-            if (pendingBannerText.isNotEmpty())
-            {
-                bannerText = pendingBannerText;
-                bannerTone = pendingBannerTone;
-                pendingBannerText.clear();
-                showBanner = true;
-                bannerCloseButton.setVisible (true);
-            }
+            const std::lock_guard<std::mutex> l (resultLock);
+            result = helperResult;
         }
-        else if (finishedKind == HelperTask::audition)
-        {
-            const std::lock_guard<std::mutex> l (bannerLock);
-            if (pendingBannerText.isNotEmpty())
-            {
-                bannerText = pendingBannerText;
-                bannerTone = pendingBannerTone;
-                pendingBannerText.clear();
-                showBanner = true;
-                bannerCloseButton.setVisible (true);
-            }
-            else
-            {
-                showBanner = false;
-                bannerCloseButton.setVisible (false);
-            }
-        }
-        resized();
-        repaint();
+        const bool warns = helperResultWarns;
+        stopHelper();
+        tell (result, warns);
     }
 
     if (compareOffState)
     {
-        const auto now = juce::Time::currentTimeMillis();
-        if (now - compareFlagWritten > 2000)
+        if (juce::Time::currentTimeMillis() - compareFlagWritten > 2000)
             renewCompareFlag();
-        if (! engineFollowed && now - lastStatusRead > 250)
-        {
-            lastStatusRead = now;
-            juce::StringPairArray kv;
-            for (auto& line : juce::StringArray::fromLines (ClearXtcProcessor::getEngineStatusFile().loadFileAsString()))
-                kv.set (line.upToFirstOccurrenceOf ("=", false, false).trim(), line.fromFirstOccurrenceOf ("=", false, false).trim());
-            engineFollowed = kv["compare_off"] == "1" && kv["host"].isNotEmpty()
-                          && kv["time"].getLargeIntValue() >= compareSwitchedAt - 50;
-        }
     }
-    else if (compareSwitchedAt > 0 && (juce::Time::currentTimeMillis() - compareSwitchedAt) < 3000)
+    else if (compareSwitchedAt > 0 && juce::Time::currentTimeMillis() - compareSwitchedAt < 3000)
     {
         const auto f = ClearXtcProcessor::getCompareFlagFile();
         if (f.existsAsFile())
             f.deleteFile();
     }
 
-    const bool measBusy = measurePanel.isBusy();
-    checkOutButton.setEnabled (! measBusy && activeHelper != HelperTask::verify);
-    auditionButton.setEnabled (! measBusy);
+    const bool busy = measurePanel.isBusy();
+    side.setCheckEnabled (activeHelper != HelperTask::verify);
+    measureButton.setEnabled (! busy);
 
-    bool fromExternalEngine = false;
-    const auto tel = proc.getLiveTelemetry (fromExternalEngine);
-    if (compareOffState && fromExternalEngine && (tel.flags & xtc::bridge::kFlagCompareOff) != 0)
-        engineFollowed = true;
+    bool fromEngine = false;
+    auto tel = proc.getLiveTelemetry (fromEngine);
+    xtc::ht::ControlBlock control {};
+    xtc::ht::PoseBlock pose {};
+    proc.getHeadTrackState (control, pose);
+    if (control.enabled == 0 && juce::Time::currentTimeMillis() - trackingSwitchedAt < 1000)     // just switched off: the engine
+        tel.flags &= ~(uint32_t) (xtc::bridge::kFlagHeadTrackOn | xtc::bridge::kFlagHeadTrackLocked);   // says so a moment later
+    side.update (tel, fromEngine, compareOffState, control, pose);
 
-    xtc::ht::ControlBlock htCtrl {};
-    xtc::ht::PoseBlock htPose {};
-    proc.getHeadTrackState (htCtrl, htPose);
-    const int64_t nowEpoch = xtc::ht::nowEpochMs();
-    const bool newHtOn     = (htCtrl.enabled != 0) || ((tel.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
-    const bool htFace      = htCtrl.enabled != 0 && htPose.status == xtc::ht::kStatusTracking && (nowEpoch - htPose.frameMs) < 700;
-    const bool newHtLocked = htFace ? htPose.zeroCalibrated != xtc::ht::kZeroOutOfReach : (tel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0;
-    if (newHtOn != htEnabledUi || newHtLocked != htLockedUi)
+    bool trouble = false;
+    const auto state = side.trackingState (trouble);
+    const bool tracking = control.enabled != 0 || (tel.flags & xtc::bridge::kFlagHeadTrackOn) != 0;
+    if (tracking != trackingShown || state != trackingText || trouble != trackingTrouble)
     {
-        htEnabledUi = newHtOn;
-        htLockedUi  = newHtLocked;
-        updateHeadTrackButtons();
+        trackingShown = tracking;
+        trackingText = state;
+        trackingTrouble = trouble;
+        updateSwitches();
+        repaint (0, getHeight() - kFooter, getWidth(), kFooter);
     }
-
-    monitorCard.update (tel, fromExternalEngine, compareOffState, htCtrl, htPose);
-    if (monitorCard.zeroLook() != zeroShown)
-    {
-        zeroShown = monitorCard.zeroLook();
-        updateHeadTrackButtons();
-    }
+    updateNotice();
 
     const int positions = proc.getMyEarsPositions();
-    const int sittings  = proc.getMyEarsSittings();
-    const int taps      = proc.getActiveTaps();
-    const bool hasFile  = positions > 0;
     if (positions != lastMyEars)
     {
         lastMyEars = positions;
-        view.setHasFile (hasFile);
-        hasFileNow = hasFile;
-        updateCompareButton();
-        if (hasFile) ui::plain (measureButton); else ui::primary (measureButton);
-        measureButton.repaint();
+        hasFileNow = positions > 0;
+        view.setHasFile (hasFileNow);
+        updateSwitches();
+        resized();
     }
 
-    const bool engineReadErr  = (tel.flags & xtc::bridge::kFlagFileReadError) != 0;
-    const bool engineInactive = (tel.flags & (xtc::bridge::kFlagEngineNotRunning | xtc::bridge::kFlagHostBypassed)) != 0;
-    if (fromExternalEngine && ! engineInactive && tel.sampleRate >= 8000)
+    const bool engineRests = (tel.flags & (xtc::bridge::kFlagEngineNotRunning | xtc::bridge::kFlagHostBypassed)) != 0;
+    if (fromEngine && ! engineRests && tel.sampleRate >= 8000)
         proc.syncDisplaySampleRate ((double) tel.sampleRate);
-
-    const int v = proc.getCurveVersion();
-    if (v != lastVersion)
+    if (const int v = proc.getCurveVersion(); v != lastVersion)
     {
         lastVersion = v;
-        auto c = proc.getCurves();
-        sampleRate = c.sampleRate;
-        perEar = ! c.spkDR.empty();
-        view.setCurves (std::move (c));
-    }
-
-    const int specPos  = (fromExternalEngine && ! engineInactive) ? (int) tel.earsPositions : positions;
-    const int specSits = (fromExternalEngine && ! engineInactive && tel.sittingsMerged > 0) ? (int) tel.sittingsMerged : sittings;
-    const int specTaps = (fromExternalEngine && ! engineInactive) ? (int) tel.activeTaps : taps;
-    const double specSr = (fromExternalEngine && tel.sampleRate > 0) ? (double) tel.sampleRate : (sampleRate > 0.0 ? sampleRate : 48000.0);
-    const int specSrInt = (int) std::lround (specSr);
-    if (specPos != lastSpecPos || specSits != lastSittings || specTaps != lastTaps || specSrInt != lastSpecSr)
-    {
-        lastSpecPos  = specPos;
-        lastSittings = specSits;
-        lastTaps     = specTaps;
-        lastSpecSr   = specSrInt;
-        updateEngineSpec (specPos, specSits, specTaps, specSr);
-    }
-
-    const bool engineHasEars = fromExternalEngine ? (tel.earsPositions > 0) : hasFile;
-    const bool measuring     = proc.isMeasureBypassed() || (tel.flags & xtc::bridge::kFlagMeasuring) != 0;
-    const bool audioActive   = tel.lastAudioMs > 0 && (juce::Time::currentTimeMillis() - tel.lastAudioMs) <= 450;
-
-    if (engineInactive != engineInactiveNow || measuring != measuringNow)
-    {
-        engineInactiveNow = engineInactive;
-        measuringNow = measuring;
-        repaint (dockCardArea);
-    }
-
-    juce::String newStatus;
-    ui::Tone newTone = ui::Tone::good;
-    if (measuring)
-    {
-        newStatus = K ("측정 진행 중");
-        newTone = ui::Tone::warn;
-    }
-    else if (engineReadErr)
-    {
-        newStatus = K ("측정 파일 읽기 오류");
-        newTone = ui::Tone::bad;
-    }
-    else if (engineInactive)
-    {
-        newStatus = K ("엔진 비활성 · 전원 확인");
-        newTone = ui::Tone::warn;
-    }
-    else if (! engineHasEars)
-    {
-        newStatus = K ("측정 파일 필요");
-        newTone = ui::Tone::warn;
-    }
-    else if (compareOffState || (tel.flags & xtc::bridge::kFlagCompareOff) != 0)
-    {
-        newStatus = (fromExternalEngine && engineFollowed) ? K ("비교 꺼짐 · 엔진 반영됨") : K ("비교 꺼짐");
-        newTone = ui::Tone::warn;
-    }
-    else if ((tel.flags & xtc::bridge::kFlagCandidateAbOn) != 0)
-    {
-        newStatus = K ("새 측정 미리듣기 중");
-        newTone = ui::Tone::accent;
-    }
-    else if (fromExternalEngine && ! audioActive)
-    {
-        newStatus = K ("엔진 연결됨 · 대기 중");
-        newTone = ui::Tone::good;
-    }
-    else
-    {
-        newStatus = fromExternalEngine ? K ("엔진 작동 중") : K ("XTC 작동 중");
-        newTone = ui::Tone::good;
-    }
-
-    const double sr = tel.sampleRate > 0 ? (double) tel.sampleRate : sampleRate;
-    const int lat = tel.latencySamples > 0 ? (int) tel.latencySamples : proc.getLatencySamples();
-    juce::String newInfo;
-    if (sr > 0.0)
-        newInfo << (std::abs (std::fmod (sr, 1000.0)) < 1.0 ? juce::String ((int) std::lround (sr / 1000.0)) : juce::String (sr / 1000.0, 1))
-                << " kHz · " << K ("지연 ") << juce::String (1000.0 * (double) lat / sr, 1) << " ms";
-    const int sits = fromExternalEngine && tel.sittingsMerged > 0 ? (int) tel.sittingsMerged : proc.getMyEarsSittings();
-    if (sits > 0)
-        newInfo << K (" · 측정 ") << sits << K ("회");
-    if (htEnabledUi)
-        newInfo << (htLockedUi ? K (" · 트래킹 활성") : K (" · 웹캠 대기"));
-    else if (hasFile && ! perEar)
-        newInfo << K (" · 구형 대칭 파일");
-
-    if (newStatus != status || newInfo != info || newTone != statusTone)
-    {
-        status = newStatus;
-        info = newInfo;
-        statusTone = newTone;
-        repaint (topArea);
+        view.setCurves (proc.getCurves());
     }
 }
 
 void ClearXtcEditor::paint (juce::Graphics& g)
 {
     g.fillAll (ui::bg());
+    ui::say (g, ui::font (15.0f, Weight::medium), ui::ink(), "LucidField", (float) kEdge, (float) kHeader + 5.7f);
 
-    auto top = topArea.toFloat();
-    g.setColour (ui::text());
-    g.setFont (ui::font (20.5f, true));
-    g.drawText ("LucidField", top.removeFromLeft (112.0f), juce::Justification::centredLeft);
-
-    const auto sf = ui::font (12.4f, true);
-    const float pw = textWidth (sf, status) + 30.0f;
-    const auto pill = top.removeFromLeft (pw).withSizeKeepingCentre (pw, 26.0f);
-    g.setColour (ui::bgOf (statusTone));
-    g.fillRoundedRectangle (pill, 13.0f);
-    g.setColour (ui::fgOf (statusTone));
-    g.fillEllipse (pill.getX() + 10.0f, pill.getCentreY() - 3.5f, 7.0f, 7.0f);
-    g.setFont (sf);
-    g.drawText (status, pill.withTrimmedLeft (21.5f), juce::Justification::centredLeft);
-
-    top.removeFromLeft (8.0f);
-    g.setColour (ui::sub());
-    g.setFont (ui::font (12.0f));
-    g.drawText (info, top, juce::Justification::centredLeft, true);
-
-    if (showBanner && ! bannerArea.isEmpty())
+    if (noticeText.isNotEmpty())
     {
-        const auto br = bannerArea.toFloat();
-        const auto bCol = ui::fgOf (bannerTone);
-        const auto bBg  = ui::bgOf (bannerTone);
-        g.setColour (bBg);
-        g.fillRoundedRectangle (br, 8.0f);
-        g.setColour (bCol.withAlpha (0.35f));
-        g.drawRoundedRectangle (br, 8.0f, 1.0f);
-        g.setColour (bCol);
-        g.setFont (ui::font (12.4f, true));
-        g.drawText (bannerText, br.withTrimmedLeft (14.0f).withTrimmedRight (68.0f), juce::Justification::centredLeft, true);
+        const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.5f);
+        const float top = (float) kHeader - 0.5f * l.getHeight();
+        l.draw (g, noticeArea.toFloat().withY (top).withHeight (l.getHeight() + 2.0f));
+        if (noticeWarns)
+            ui::warnDot (g, (float) noticeArea.getX() - 13.0f, top + 12.5f, 12.5f);
     }
 
-    if (! measurePanel.isVisible() && ! dockCardArea.isEmpty())
+    g.setColour (ui::line());
+    g.fillRect (0, getHeight() - kFooter, getWidth(), 1);
+    if (! measurePanel.isVisible() && trackingText.isNotEmpty())
     {
-        const auto dc = dockCardArea.toFloat().reduced (0.5f);
-        g.setColour (ui::card());
-        g.fillRoundedRectangle (dc, 12.0f);
-        g.setColour (ui::line());
-        g.drawRoundedRectangle (dc, 12.0f, 1.0f);
-
-        g.setColour (ui::sub());
-        g.setFont (ui::font (11.8f, true));
-        g.drawText (K ("동일 음량 비교"), xtcArea.withHeight (18), juce::Justification::centredLeft);
-        g.drawText (K ("헤드트래킹"),     trackArea.withHeight (18), juce::Justification::centredLeft);
-        g.drawText (K ("적용 엔진"),      engineArea.withHeight (18), juce::Justification::centredLeft);
-        g.drawText (K ("출력 음량"),      outputArea.withHeight (18), juce::Justification::centredLeft);
-
-        if (! engineBoxArea.isEmpty())
-        {
-            const auto eb = engineBoxArea.toFloat().reduced (0.5f);
-            g.setColour (ui::cardTint());
-            g.fillRoundedRectangle (eb, 8.0f);
-            g.setColour (ui::line());
-            g.drawRoundedRectangle (eb, 8.0f, 1.0f);
-
-            const bool engOn = hasFileNow && ! compareOffState && ! engineInactiveNow && ! measuringNow;
-            g.setColour (engOn ? ui::teal() : ui::muted());
-            g.fillEllipse (eb.getX() + 10.5f, eb.getCentreY() - 3.5f, 7.0f, 7.0f);
-
-            const auto nf = ui::font (12.6f, true);
-            const auto nm = K (kEngineName);
-            const float nw = textWidth (nf, nm);
-            g.setColour (ui::text());
-            g.setFont (nf);
-            g.drawText (nm, juce::Rectangle<float> (eb.getX() + 21.5f, eb.getY(), nw + 4.0f, eb.getHeight()),
-                        juce::Justification::centredLeft);
-
-            const float divX = eb.getX() + 21.5f + nw + 9.5f;
-            g.setColour (ui::line());
-            g.drawVerticalLine ((int) std::lround (divX), eb.getY() + 8.0f, eb.getBottom() - 8.0f);
-        }
+        const float base = (float) (getHeight() - kFooter / 2) + 5.0f, x = (float) trackingSwitch.getRight() + (trackingTrouble ? 27.0f : 14.0f);
+        if (trackingTrouble)
+            ui::warnDot (g, x - 13.0f, base, 12.5f);
+        ui::sayIn (g, ui::font (12.5f), ui::sub(), trackingText, x, base, (float) output->getX() - x - 16.0f);
     }
 }
 
 void ClearXtcEditor::resized()
 {
-    auto area = getLocalBounds().reduced (18, 14);
-    auto top = area.removeFromTop (36);
-    measureButton.setBounds (top.removeFromRight (80).withSizeKeepingCentre (80, 32));
-    top.removeFromRight (6);
-    auditionButton.setBounds (top.removeFromRight (104).withSizeKeepingCentre (104, 32));
-    top.removeFromRight (6);
-    checkOutButton.setBounds (top.removeFromRight (84).withSizeKeepingCentre (84, 32));
-    top.removeFromRight (8);
-    auto themeSeg = top.removeFromRight (108).withSizeKeepingCentre (108, 32);
-    lightThemeButton.setBounds (themeSeg.removeFromLeft (57));
-    darkThemeButton.setBounds  (themeSeg);
-    top.removeFromRight (8);
-    topArea = top;
+    if (output == nullptr)
+        return;
+    const bool measuring = measurePanel.isVisible();
+    const int w = getWidth(), h = getHeight();
 
-    area.removeFromTop (10);
-
-    if (showBanner)
+    themeButton.setBounds (w - kEdge - 21, kHeader - 15, 28, 28);
+    measureButton.setButtonText (measuring ? K ("닫기") : K ("귀 측정"));
+    auditionButton.setVisible (! measuring);
+    int x = ui::placeWords (measureButton, w - kEdge - 40, kHeader, true);
+    if (! measuring)
+        x = ui::placeWords (auditionButton, x - 26, kHeader, true);
+    noticeArea = { 164, 0, juce::jmax (80, x - 26 - 28 - 164), 2 * kHeader };
+    if (noticeCloseButton.isVisible())
     {
-        bannerArea = area.removeFromTop (32);
-        bannerCloseButton.setBounds (bannerArea.getRight() - 58, bannerArea.getY() + 4, 52, 24);
-        area.removeFromTop (10);
-    }
-    else
-    {
-        bannerArea = {};
+        const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.5f);
+        noticeCloseButton.setBounds (noticeArea.getX() + (int) std::ceil (l.getWidth()) + 6, kHeader - 14, 28, 28);
     }
 
-    const auto fullBelowTop = area;
-    measurePanel.setBounds (fullBelowTop);
+    // Two columns, the right one of nearly fixed width, over the strip with the switches
+    const int below = h - 120, column = juce::jlimit (300, 360, juce::roundToInt (0.306f * (float) w));
+    const int split = w - kEdge - column;
+    view.setBounds (kEdge - ui::kReach, kTop, split - kGap - kEdge + 2 * ui::kReach, below + 6 - kTop);
+    side.setBounds (split - kDotRoom, kTop, column + kDotRoom + ui::kReach, below - kTop);
 
-    dockCardArea = area.removeFromBottom (82);
-    area.removeFromBottom (12);
+    const int middle = h - kFooter / 2;
+    compareSwitch.setBounds (kEdge, middle - 14, compareSwitch.idealWidth(), 28);
+    trackingSwitch.setBounds (kEdge + view.columnWidth(), middle - 14, trackingSwitch.idealWidth(), 28);
+    output->setBounds (w - kEdge - 196 + 9, middle - 15, 196, 30);
 
-    // Split workspace: Left Acoustic Graph (65%) + Right Live Engine & Head-Tracking Card (35%)
-    const int rightW = juce::jlimit (282, 376, (int) std::lround (area.getWidth() * 0.35f));
-    auto rightArea = area.removeFromRight (rightW);
-    area.removeFromRight (12);
-    view.setBounds (area);
-    monitorCard.setBounds (rightArea);
-
-    auto dock = dockCardArea.reduced (14, 10);
-    xtcArea = dock.removeFromLeft (118);
-    dock.removeFromLeft (10);
-    trackArea = dock.removeFromLeft (168);
-    dock.removeFromLeft (10);
-    outputArea = dock.removeFromRight (152);
-    dock.removeFromRight (10);
-    engineArea = dock;
-    engineBoxArea = engineArea.withTrimmedTop (22).withHeight (38);
-
-    const float nw = textWidth (ui::font (12.6f, true), K (kEngineName));
-    const int specLeft = (int) std::lround (21.5f + nw + 17.5f);
-
-    compareButton.setBounds (xtcArea.withTrimmedTop (22).withHeight (38));
-    auto trRow = trackArea.withTrimmedTop (22).withHeight (38);
-    trackZeroButton.setBounds (trRow.removeFromRight (52));
-    trRow.removeFromRight (4);
-    trackToggleButton.setBounds (trRow);
-
-    engineSpecLabel.setBounds (engineBoxArea.withTrimmedLeft (specLeft).withTrimmedRight (8));
-    output->setBounds (outputArea.withTrimmedTop (22).withHeight (38));
-    updateOverlayVisibility();
+    measurePanel.setBounds (0, 2 * kHeader, w, h - 2 * kHeader);
+    for (juce::Component* c : { (juce::Component*) &view, (juce::Component*) &side, (juce::Component*) &compareSwitch, (juce::Component*) &trackingSwitch, (juce::Component*) output.get() })
+        c->setVisible (! measuring);
 }

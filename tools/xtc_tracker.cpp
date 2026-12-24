@@ -2513,6 +2513,9 @@ int runTrackerDaemon()
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
         }
 
+        if (ctrl.enabled == 0 || ! (ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs))
+            shm.clearPreview();
+
         if (ctrl.enabled == 0)
         {
             // Release camera immediately so webcam LED turns OFF right away!
@@ -2766,6 +2769,7 @@ int runTrackerDaemon()
     }
 
     cam.close();
+    shm.clearPreview();
     shm.close();
     // Release singleton BEFORE MFShutdown so a freshly spawned tracker process never collides with shutdown teardown!
     ReleaseMutex (singleton);

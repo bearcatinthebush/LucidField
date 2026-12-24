@@ -8,9 +8,9 @@
 #include <mutex>
 #include <thread>
 
-// "귀로 영점 맞추기": the listener sits as usual and answers which of two sounds wobbles more. That tells how far the
-// head is from the spot the filter was measured at, and the webcam zero moves there (see EarAim.h). Covers the
-// head-tracking tab while open. Sound only ever starts from start(); the old zero stays until a result is good.
+// "귀로 맞추기": the listener sits as usual and answers which of two sounds wobbles more. That tells how far the head is from
+// the spot the filter was measured at, and the webcam zero moves there (see EarAim.h). Covers the right column while open.
+// Sound only ever starts from start(); the old zero stays until a result is good.
 class EarAimPanel : public juce::Component, private juce::Timer
 {
 public:
@@ -22,10 +22,9 @@ public:
     void start (const juce::String& outputDevice);
     void stop();
     bool isRunning() const { return worker.joinable(); }
-    void applyTheme();
     void paint (juce::Graphics&) override;
     void resized() override;
-    std::function<void()> onClose;
+    std::function<void()> onClose, onAgain;
 
     // tests: what plays instead of the output device, and the timer's work on demand
     using Fill = std::function<bool (float*, float*, int, double)>;
@@ -44,9 +43,19 @@ private:
     void updateButtons();
     void answer (int which);
 
+    // The two sounds are the two answers: a circle, filled while its sound plays, with what pressing it says below
+    struct Answer : juce::TextButton
+    {
+        explicit Answer (int n) : juce::TextButton (juce::String (n) + juce::String::fromUTF8 (n == 1 ? "이 더 떨려요" : "가 더 떨려요")), number (n) {}
+        void paintButton (juce::Graphics&, bool over, bool down) override;
+        const int number;
+        bool sounding = false;
+    };
+
     ClearXtcProcessor& proc;
-    juce::TextButton firstButton, sameButton, secondButton, closeButton;
-    juce::Rectangle<int> textArea, soundArea, progressArea;
+    Answer firstButton { 1 }, secondButton { 2 };
+    juce::TextButton sameButton, closeButton, againButton;
+    int left = 0, right = 0;
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false }, faceLost { false };

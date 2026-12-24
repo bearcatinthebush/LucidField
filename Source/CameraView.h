@@ -1,7 +1,6 @@
 #pragma once
 // The webcam picture as the tracker hands it over: the whole scene, or the part around the zero while the face is small.
-// Fetched, turned like a mirror and drawn with the face and the zero point in it. Used by the tracking card and by the
-// measurement panel.
+// Fetched, turned like a mirror and drawn with the face and the zero point in it. For the right column and the measurement.
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "HeadTrackBridge.h"
@@ -61,8 +60,21 @@ public:
         return { frame.getX() + (mirrored ? 1.0f - u : u) * frame.getWidth(), frame.getY() + v * frame.getHeight() };
     }
 
+    // The picture in its frame with slightly round corners, a grey field while there is none
+    void paint (juce::Graphics& g, juce::Rectangle<float> area, const juce::Point<float>* zero, const float* face) const
+    {
+        juce::Graphics::ScopedSaveState state (g);
+        juce::Path frame;
+        frame.addRoundedRectangle (area, 3.0f);
+        g.reduceClipRegion (frame);
+        g.setColour (shown ? juce::Colours::black : fill());
+        g.fillRect (area);
+        if (shown)
+            draw (g, area, zero, face);
+    }
+
     // zero: the zero point in the camera's picture, nullptr without one. face: x, y, w, h, nullptr while none is followed
-    void draw (juce::Graphics& g, juce::Rectangle<float> area, const juce::Point<float>* zero, const float* face, float stroke) const
+    void draw (juce::Graphics& g, juce::Rectangle<float> area, const juce::Point<float>* zero, const float* face) const
     {
         const auto frame = frameIn (area);
         juce::Graphics::ScopedSaveState state (g);
@@ -72,15 +84,15 @@ public:
         if (zero != nullptr)
         {
             const auto p = onScreen (frame, zero->x, zero->y);
-            g.setColour (juce::Colours::white.withAlpha (0.34f));
-            g.drawVerticalLine   ((int) p.x, frame.getY() + 4.0f, frame.getBottom() - 4.0f);
-            g.drawHorizontalLine ((int) p.y, frame.getX() + 4.0f, frame.getRight() - 4.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.36f));
+            g.fillRect (std::round (p.x - 0.5f), frame.getY(), 1.0f, frame.getHeight());
+            g.fillRect (frame.getX(), std::round (p.y - 0.5f), frame.getWidth(), 1.0f);
         }
         if (face != nullptr && face[2] > 0.0f && face[3] > 0.0f)
         {
             const auto a = onScreen (frame, face[0], face[1]), b = onScreen (frame, face[0] + face[2], face[1] + face[3]);
-            g.setColour (ui::good());
-            g.drawRoundedRectangle (juce::Rectangle<float> (a, b), 4.0f, stroke);
+            g.setColour (juce::Colours::white);
+            g.drawRoundedRectangle (juce::Rectangle<float> (a, b), 3.0f, 1.5f);
         }
     }
 

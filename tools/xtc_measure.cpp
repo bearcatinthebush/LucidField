@@ -306,8 +306,8 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
             auto outDropOne = out;
             muteSliceToRoomNoise (outDropOne, s.startR (s.positions - 1), t40, t1060, 0.007, 1111u);
             const auto aDropOne = analyze (outDropOne, fs, s, 6.0);
-            const bool caughtOne = (aDropOne.error.find ("끊겼습니다") != std::string::npos
-                                    && aDropOne.error.find ("5구역 우") != std::string::npos);
+            const bool caughtOne = (aDropOne.dropout
+                                    && aDropOne.error.find ("5번째 자세, 오른쪽") != std::string::npos);
             std::printf ("[중도 끊김 1개] %s -> %s\n", caughtOne ? "검출 성공" : "놓침", aDropOne.error.c_str());
             check (caughtOne, "스윕 1개 중저역(40-1060 Hz) 중도 끊김 검출");
 
@@ -319,7 +319,7 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
                 muteSliceToRoomNoise (outDropAll, s.startR (kk), t40, t1060, 0.007, 2001u + (unsigned) kk * 2u);
             }
             const auto aDropAll = analyze (outDropAll, fs, s, 6.0);
-            const bool caughtAll = (aDropAll.error.find ("끊겼습니다") != std::string::npos);
+            const bool caughtAll = (aDropAll.dropout && ! aDropAll.error.empty());
             std::printf ("[중도 끊김 전체] %s -> %s\n", caughtAll ? "검출 성공" : "놓침", aDropAll.error.c_str());
             check (caughtAll, "전 스윕 중저역(40-1060 Hz) 중도 끊김 검출");
 
@@ -329,8 +329,8 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
             const size_t z1 = std::min (recZero[0].size(), lead + (size_t) std::lround ((s.startL (2) + t1000) * fs));
             for (size_t i = z0; i < z1; ++i) { recZero[0][i] = 0.0f; recZero[1][i] = 0.0f; }
             const auto aDropZero = analyze (recZero, fs, s, 6.0);
-            const bool caughtZero = (aDropZero.error.find ("끊겼습니다") != std::string::npos
-                                     && aDropZero.error.find ("3구역 좌") != std::string::npos);
+            const bool caughtZero = (aDropZero.dropout
+                                     && aDropZero.error.find ("3번째 자세, 왼쪽") != std::string::npos);
             std::printf ("[무잡음 0.0f 끊김] %s -> %s\n", caughtZero ? "검출 성공" : "놓침", aDropZero.error.c_str());
             check (caughtZero, "무잡음 450-1000 Hz 완전 무음 중도 끊김 검출");
         }

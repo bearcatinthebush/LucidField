@@ -164,6 +164,13 @@ juce::TextButton* findButton (juce::Component& root, const juce::String& text, b
     return nullptr;
 }
 
+void pressOwn (juce::Component& root, const char* text)    // a button of `root` itself: panels have some of the same name
+{
+    for (auto* c : root.getChildren())
+        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->isVisible() && b->getButtonText() == juce::String::fromUTF8 (text) && b->onClick)
+            return b->onClick();
+}
+
 void setParam (juce::AudioProcessor& p, const char* id, float value)
 {
     for (auto* prm : p.getParameters())
@@ -286,6 +293,7 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
     const auto probe = proc.makeAimProbe();
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f };
+    std::atomic<int> pictures { 0 };
     std::thread tracker ([&]
     {
         xtc::ht::HeadTrackSharedMap shm;
@@ -297,26 +305,36 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
             p.status = xtc::ht::kStatusTracking;
             p.rawCx = headCx; p.rawCy = 0.45f; p.rawFaceW = 0.2f; p.rawYawDeg = 1.0f;
             shm.writePose (p);
+            ++pictures;
             juce::Thread::sleep (4);
         }
     });
 
     EarAimPanel panel (proc);
     panel.setSize (300, 380);
-    std::mutex lock;
+    // The pretend listener. Sound runs about ten times too fast here, so the player stands still while a button is pressed and
+    // the head moves: on a busy computer the press would otherwise land in the next pair of sounds.
     std::vector<float> L, R;
-    bool waitForPause = false;
+    std::atomic<int> wanted { -1 };                             // the answer waiting for its button
+    std::function<int()> judge;
     panel.silentPlayer = [&] (const std::atomic<bool>& cancel, const EarAimPanel::Fill& fill)
     {
         std::vector<float> l (480), r (480);
+        bool afterPress = false;
+        L.clear(); R.clear();
         for (bool more = true; more && ! cancel;)
         {
             more = fill (l.data(), r.data(), 480, 48000.0);
+            const bool quiet = std::all_of (l.begin(), l.end(), [] (float v) { return v == 0.0f; });
+            if (afterPress && quiet) { afterPress = false; L.clear(); R.clear(); }
+            if (! afterPress && ! (quiet && L.empty())) { L.insert (L.end(), l.begin(), l.end()); R.insert (R.end(), r.begin(), r.end()); }
+            size_t start = 0;
+            while (start < L.size() && L[start] == 0.0f) ++start;
+            if (! afterPress && L.size() >= start + 60000 + 4800 + 48000)
             {
-                const std::lock_guard<std::mutex> g (lock);
-                const bool quiet = std::all_of (l.begin(), l.end(), [] (float v) { return v == 0.0f; });
-                if (waitForPause && quiet) { waitForPause = false; L.clear(); R.clear(); }
-                if (! waitForPause && ! (quiet && L.empty())) { L.insert (L.end(), l.begin(), l.end()); R.insert (R.end(), r.begin(), r.end()); }
+                wanted = judge();
+                while (wanted >= 0 && ! cancel) juce::Thread::sleep (1);
+                afterPress = true;
             }
             juce::Thread::sleep (1);
         }
@@ -342,29 +360,30 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
     const float dist = 90.0f;
     auto run = [&] (double needUs, bool hears)
     {
-        headCx = 0.5f; waitForPause = false; L.clear(); R.clear();
+        headCx = 0.5f; wanted = -1;
+        judge = [&, needUs, hears]
+        {
+            size_t start = 0;
+            while (start < L.size() && L[start] == 0.0f) ++start;
+            const double need = needUs + xtc::aim::delayUsAt (-(headCx - 0.5) * xtc::ht::kDefaultTanHalfHfov2 * dist);
+            const double a = std::abs (delayOf (start + 4800) - need), b = std::abs (delayOf (start + 60000 + 4800) - need);
+            return ! hears || std::abs (a - b) < 8.0 ? 2 : a > b ? 0 : 1;
+        };
         panel.start ({});
         int pressed = 0;
         for (const auto t0 = juce::Time::getMillisecondCounter(); juce::Time::getMillisecondCounter() - t0 < 60000;)
         {
             panel.refreshNow();
             if (panel.getPhase() == Phase::done || panel.getPhase() == Phase::failed) break;
-            auto* same = button ("비슷함");
-            juce::TextButton* press = nullptr;
-            if (same != nullptr && same->isEnabled())
-            {
-                const std::lock_guard<std::mutex> g (lock);
-                size_t start = 0;
-                while (start < L.size() && L[start] == 0.0f) ++start;
-                if (! waitForPause && L.size() >= start + 60000 + 4800 + 48000)
+            if (const int which = wanted; which >= 0)
+                if (auto* press = button (which == 2 ? "비슷해요" : which == 0 ? "1이 더 떨려요" : "2가 더 떨려요"); press != nullptr && press->isEnabled())
                 {
-                    const double need = needUs + xtc::aim::delayUsAt (-(headCx - 0.5) * xtc::ht::kDefaultTanHalfHfov2 * dist);
-                    const double a = std::abs (delayOf (start + 4800) - need), b = std::abs (delayOf (start + 60000 + 4800) - need);
-                    press = ! hears || std::abs (a - b) < 8.0 ? same : a > b ? button ("① 더 떨림") : button ("② 더 떨림");
-                    waitForPause = true;
+                    press->onClick();
+                    ++pressed;
+                    headCx = 0.5f + (pressed % 2 ? 0.006f : -0.006f);
+                    for (const int seen = pictures; pictures < seen + 2;) juce::Thread::sleep (1);
+                    wanted = -1;
                 }
-            }
-            if (press != nullptr) { press->onClick(); ++pressed; headCx = 0.5f + (pressed % 2 ? 0.006f : -0.006f); }
             juce::Thread::sleep (2);
         }
         return pressed;
@@ -412,7 +431,7 @@ static void earAimPanelTest (ClearXtcProcessor& proc, const std::string& folder)
                  refused ? "yes" : "NO", n1, (int) stopMs, stopped ? "yes" : "NO", got[0], presses[0], got[1], presses[1], on ? "yes" : "NO", flagGone ? "yes" : "NO");
     check (refused && stopped, "ear-aim: a useless or interrupted run leaves zero and tracking as they were");
     // The panel draws its trials at random and the pretend listener calls two sounds alike when they differ by less than 0.3 cm:
-    // thirteen runs ended within 0.6 cm. ear_aim_test checks the accuracy itself; here it is the way from the button to the saved zero.
+    // twenty runs ended within 0.6 cm. ear_aim_test checks the accuracy itself; here it is the way from the button to the saved zero.
     check (on && flagGone && std::abs (got[0] - 1.6f) < 0.9f && std::abs (got[1] + 2.0f) < 0.9f, "ear-aim: buttons lead to the right zero on the right side");
 }
 
@@ -437,7 +456,7 @@ static void cameraViewTest (const std::string& folder)
         juce::Graphics g (shot);
         const juce::Point<float> zero (0.375f, 0.325f);
         const float face[4] = { 0.5f, 0.45f, 0.1f, 0.2f };
-        view.draw (g, { 10.0f, 20.0f, 640.0f, 400.0f }, &zero, face, 2.0f);
+        view.draw (g, { 10.0f, 20.0f, 640.0f, 400.0f }, &zero, face);
     }
     const auto right = shot.getPixelAt (640, 300), left = shot.getPixelAt (20, 300), cross = shot.getPixelAt (490, 300), outside = shot.getPixelAt (300, 30);
     std::printf ("[camera picture] frame %s, corner %s, middle %s, right %d left %d zero line %d\n", frame.toString().toRawUTF8(),
@@ -457,7 +476,7 @@ static void cameraViewTest (const std::string& folder)
     const auto path = file.getFullPathName().toStdString();
     auto picture = std::make_unique<xtc::ht::PreviewBlock>();
     uint64_t seq = 0;
-    bool readsOld = false, kept = false, passes = false;
+    bool readsOld = false, kept = false, passes = false, wiped = false;
     {
         xtc::ht::HeadTrackSharedMap reader, writer;
         xtc::ht::ControlBlock c {}; xtc::ht::PoseBlock p {};
@@ -472,9 +491,16 @@ static void cameraViewTest (const std::string& folder)
         picture->region[0] = 0.0f; picture->luma[640 * 360 - 1] = 0;
         passes = wrote && newReader.open (path, false) && newReader.readPreview (*picture, seq) && picture->region[0] == 0.4f
               && picture->luma[640 * 360 - 1] == 123 && ! newReader.readPreview (*picture, seq);
+        writer.clearPreview();
+        juce::MemoryBlock stored;
+        file.loadFileAsData (stored);
+        const auto* last = reinterpret_cast<const xtc::ht::PreviewBlock*> (static_cast<const char*> (stored.getData()) + xtc::ht::kPreviewAt);
+        wiped = stored.getSize() >= xtc::ht::kPreviewAt + sizeof (xtc::ht::PreviewBlock) && last->width == 0
+             && std::all_of (last->luma, last->luma + xtc::ht::kPreviewBytes, [] (uint8_t v) { return v == 0; }) && ! newReader.readPreview (*picture, seq);
     }
     file.deleteFile();
     check (readsOld && kept && passes, "shared file: an older, shorter one is lengthened and keeps control and pose");
+    check (wiped, "shared file: the webcam picture is wiped when nobody looks at it any more");
 }
 
 // The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.
@@ -483,7 +509,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 {
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
-    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, withPicture { false };
+    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, withPicture { false }, unplugged { false };
     std::thread tracker ([&]
     {
         auto picture = std::make_unique<xtc::ht::PreviewBlock>();
@@ -517,11 +543,12 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             p.faceBox[0] = headCx - 0.5f * headW; p.faceBox[1] = faceAtTop ? 0.0f : 0.25f; p.faceBox[2] = headW; p.faceBox[3] = 0.3f;
             if (faceLost) { p.status = xtc::ht::kStatusSearchingFace; p.rawCx = p.rawCy = 0.5f; p.faceBox[2] = p.faceBox[3] = 0.0f; }
             if (covered) { p.confidence = -1.0f; p.meanLuma = 20.0f; p.frameWidth = 1280; p.frameHeight = 720; p.fps = 60.0f; }
+            if (unplugged) { p.status = xtc::ht::kStatusWaitingCamera; p.frameMs = 0; }
             p.appliedRecenterTok = recenter;
             p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
             p.xCm = 6.0f;
             shm.writePose (p);
-            if (withPicture)                      // a third of the scene around the face, as for a face two metres away
+            if (withPicture && ! unplugged)       // a third of the scene around the face, as for a face two metres away
             {
                 picture->width = 640; picture->height = 360;
                 picture->region[0] = headCx - 0.17f; picture->region[1] = 0.23f; picture->region[2] = picture->region[3] = 1.0f / 3.0f;
@@ -563,7 +590,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     headTo (5.4f, 6.2f); proc.triggerHeadTrackRecenter();
     const auto faraway = settle();    line ("zero pressed 5.4 / 6.2 cm away", faraway);
     // The panel says so and offers the way back on the button people press by habit
-    bool did = false, wired = false, countdownOk = false, movedOk = false;
+    bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false;
     xtc::ht::PersistedConfig restored;
     {
         headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (80.0f - 6.2f));     // sits up by 3 cm: shown, nothing else
@@ -571,26 +598,26 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
         if (auto* ce = dynamic_cast<ClearXtcEditor*> (ed.get()))
         {
-            ce->getMonitorCard().setTab (1);
+            opensOnPosition = ce->getSidePanel().getTab() == SidePanel::Tab::position;
             ce->refreshUiNow();
             const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
             if (shots.isNotEmpty())
             {
-                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
                 juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_zero_off_seat.png"));
                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
             }
             auto* restore = findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기"));
             wired = restore != nullptr && findButton (*ed, juce::String::fromUTF8 ("여기가 잰 자리")) != nullptr
-                 && findButton (*ed, juce::String::fromUTF8 ("되돌림")) != nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 영점 맞추기")) == nullptr;
+                 && findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로")) == nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 맞추기")) == nullptr;
             if (restore != nullptr) { restore->onClick(); did = true; }
             settle();
             restored = xtc::ht::loadPersistedConfig (folder);
             ce->refreshUiNow();
-            wired = wired && findButton (*ed, juce::String::fromUTF8 ("지금 자세로 영점")) != nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 영점 맞추기")) != nullptr
-                 && findButton (*ed, juce::String::fromUTF8 ("되돌림")) == nullptr;
+            wired = wired && findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로")) != nullptr && findButton (*ed, juce::String::fromUTF8 ("귀로 맞추기")) != nullptr
+                 && findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기")) == nullptr && findButton (*ed, juce::String::fromUTF8 ("여기가 잰 자리")) == nullptr;
 
-            // [영점]: the pose 3 s after the click counts, not the one at the click (looking at this window, reaching for the
+            // [여기를 영점으로]: the pose 3 s after the click counts, not the one at the click (looking at this window, reaching for the
             // mouse). A second click cancels.
             auto zeroCx = [&] { return xtc::ht::loadPersistedConfig (folder).zeroCx; };
             auto runFor = [&] (int ms, juce::String& seen)
@@ -599,13 +626,12 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
                 {
                     ce->refreshUiNow();
                     for (int n = 3; n >= 1; --n)
-                        if (findButton (*ed, juce::String::fromUTF8 ("정면 ") + juce::String (n)) != nullptr
-                            && findButton (*ed, juce::String::fromUTF8 ("정면을 봐 주세요 ") + juce::String (n)) != nullptr && ! seen.containsChar ((juce::juce_wchar) ('0' + n)))
+                        if (findButton (*ed, juce::String::fromUTF8 ("정면을 봐 주세요 ") + juce::String (n)) != nullptr && ce->getSidePanel().zeroCountdown() == n && ! seen.containsChar ((juce::juce_wchar) ('0' + n)))
                         {
                             seen << n;
                             if (n == 2 && shots.isNotEmpty())
                             {
-                                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
                                 juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_zero_countdown.png"));
                                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
                             }
@@ -616,23 +642,23 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             juce::String counted, cancelled;
             const float before = zeroCx();
             headTo (3.0f, 0.0f);
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
             runFor (1500, counted);
             const bool waited = zeroCx() == before;
             headTo (-1.0f, 0.0f);                                                 // back in the listening pose
             runFor (2000, counted);
             const float taken = zeroCx(), meant = headCx;
             headTo (2.0f, 0.0f);
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
             runFor (700, cancelled);
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("정면 3"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("정면을 봐 주세요 3"))) z->onClick();
             runFor (3300, cancelled);
             countdownOk = counted == "321" && waited && std::abs (taken - meant) < 1.0e-4f && zeroCx() == taken
-                       && findButton (*ed, juce::String::fromUTF8 ("영점")) != nullptr;
+                       && findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로")) != nullptr;
             std::printf ("  countdown: shown %s, waited=%s, zero at %.4f (listening pose %.4f), cancelled click left it at %.4f\n",
                          counted.toRawUTF8(), waited ? "yes" : "NO", taken, meant, zeroCx());
             headTo (0.0f, 0.0f);
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
             runFor (3300, cancelled);
 
             // The face touches the upper edge of the picture and is lost as the listener leans in: the panel says what to do
@@ -644,7 +670,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             ce->refreshUiNow();
             if (shots.isNotEmpty())
             {
-                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
                 juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_face_cut_off.png"));
                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
             }
@@ -655,7 +681,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             ce->refreshUiNow();
             if (shots.isNotEmpty())
             {
-                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
                 juce::FileOutputStream out (juce::File (shots).getChildFile ("headtrack_lens_covered.png"));
                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
             }
@@ -684,34 +710,71 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             const float oldZero = zeroCx();
             proc.setHeadTrackCameraDistCm (200.0f);
             headW = 0.056f; headCx = 0.48f; outOfReach = true; withPicture = true;
-            ce->getMonitorCard().setShowCameraPreview (true);
+            ce->getSidePanel().setTab (SidePanel::Tab::camera);
             const auto moved = settle();
             runFor (150, ignored);
             save ("headtrack_webcam_moved.png");
+            ce->getSidePanel().setTab (SidePanel::Tab::position);
+            ce->refreshUiNow();
+            save ("headtrack_webcam_moved_position.png");
             const bool silent = ! engineFollows();
             const bool asks = ! moved.known && ! moved.off && ! proc.restoreSeatZero()
-                           && findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기")) == nullptr && findButton (*ed, juce::String::fromUTF8 ("지금 자세로 영점")) != nullptr;
+                           && findButton (*ed, juce::String::fromUTF8 ("잰 자리로 되돌리기")) == nullptr && findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로")) != nullptr;
             faceLost = true;
             juce::Thread::sleep (750);
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("영점"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
             runFor (4700, ignored);
-            const bool saysSo = findButton (*ed, juce::String::fromUTF8 ("안 보임")) != nullptr;
+            const bool saysSo = ce->getSidePanel().zeroFailed();
+            save ("headtrack_zero_failed.png");
             faceLost = false;
             runFor (400, ignored);
             const bool noZero = zeroCx() == oldZero;
-            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("안 보임"))) z->onClick();
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
             runFor (3200, ignored);
             outOfReach = false;
             const auto newSeat = settle();
             runFor (150, ignored);
+            ce->getSidePanel().setTab (SidePanel::Tab::camera);
+            for (int i = 0; i < 4; ++i) { ce->refreshUiNow(); juce::Thread::sleep (30); }
             save ("headtrack_webcam_far.png");
+            const bool pictureBefore = ce->getSidePanel().showsPicture();
+            unplugged = true;
+            juce::Thread::sleep (60);
+            for (int i = 0; i < 3; ++i) { ce->refreshUiNow(); juce::Thread::sleep (30); }
+            unpluggedOk = pictureBefore && ! ce->getSidePanel().showsPicture();
+            save ("headtrack_webcam_unplugged.png");
+            unplugged = false;
+            juce::Thread::sleep (60);
+            ce->refreshUiNow();
             const auto file = xtc::ht::loadSeatZero (folder);
             movedOk = followedBefore && silent && asks && saysSo && noZero && newSeat.known && ! newSeat.off && engineFollows()
                    && std::abs (zeroCx() - 0.48f) < 1.0e-4f && file.camDistCm == 200.0f && std::abs (file.faceW - 0.056f) < 1.0e-4f;
             std::printf ("  webcam moved to 2 m: followed before=%d, sound left alone=%d, asks for a new zero=%d, no face: says so=%d and keeps the zero=%d, new seat known=%d at %.4f / %.0f cm\n",
                          followedBefore, silent, asks, saysSo, noZero, newSeat.known, zeroCx(), file.camDistCm);
+            // Tilted on its stand, the webcam sees the same seat 17 cm higher up: the next zero is a new seat, not one that is off
+            headCy = headCy - 0.1f; headCx = 0.52f;
+            juce::Thread::sleep (60);
+            if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
+            runFor (3200, ignored);
+            const bool saysTaken = ce->getSidePanel().zeroTaken();
+            const auto tilted = settle();
+            ce->getSidePanel().setTab (SidePanel::Tab::position);
+            ce->refreshUiNow();
+            save ("headtrack_zero_taken.png");
+            tiltOk = saysTaken && tilted.known && ! tilted.off && std::abs (tilted.xCm) < 0.1f && std::abs (xtc::ht::loadSeatZero (folder).cx - 0.52f) < 1.0e-4f;
+            std::printf ("  webcam tilted: zero confirmed=%d, new seat known=%d off=%d at %+.1f / %+.1f cm\n", saysTaken, tilted.known, tilted.off, tilted.xCm, tilted.zCm);
+
+            // Switched off: the switch stays where it was put although the engine still reports the tracking for a moment
             withPicture = false;
-            ce->getMonitorCard().setShowCameraPreview (false);
+            engineFollows();
+            ce->refreshUiNow();
+            auto* sw = findButton (*ed, juce::String::fromUTF8 ("헤드트래킹 켜짐"));
+            if (sw != nullptr) sw->onClick();
+            bool external = false;
+            const bool stillReported = (proc.getLiveTelemetry (external).flags & xtc::bridge::kFlagHeadTrackOn) != 0;
+            ce->refreshUiNow();
+            switchOk = sw != nullptr && stillReported && findButton (*ed, juce::String::fromUTF8 ("헤드트래킹 꺼짐")) != nullptr;
+            proc.setHeadTrackingEnabled (true);
             proc.setHeadTrackCameraDistCm (80.0f);
             headTo (0.0f, 0.0f);
             juce::Thread::sleep (60);
@@ -747,8 +810,12 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (faraway.known && faraway.off && std::abs (faraway.xCm - 5.4f) < 0.2f && std::abs (faraway.zCm - 6.2f) < 0.2f, "seat zero: a zero pressed elsewhere is noticed with its distance");
     check (did && back.known && ! back.off && std::abs (restored.zeroCx - 0.5f) < 0.001f && std::abs (restored.zeroFaceW - 0.14f) < 0.001f, "seat zero: put back while the head is elsewhere");
     check (wired, "seat zero: the panel's buttons change with it and change back");
+    check (opensOnPosition, "the window opens with the position of the head");
     check (countdownOk, "seat zero: [zero] counts down from 3, takes the pose of that moment, and a second click cancels it");
     check (movedOk, "seat zero: after the webcam was moved the old zero is not used, and a new one is asked for and taken");
+    check (unpluggedOk, "camera picture: goes away when the webcam is unplugged");
+    check (switchOk, "head-tracking switch: does not jump back while the engine still reports the tracking");
+    check (tiltOk, "seat zero: after the webcam was tilted the next zero is the seat, and the panel says that it was taken");
     {
         const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };
         const float a = xtc::ht::computeHeightCm (up (3.0f, 80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                       // up, same distance
@@ -767,7 +834,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 // may run at the same time (each with its own TEMP folder); without it one process runs them all.
 static bool mine (bool theEnd = false)
 {
-    static const int seconds[] = { 11, 12, 12, 28, 25, 2, 1, 4, 0, 5, 3, 5, 0, 1, 6, 53 };   // about, block by block: only to share the work out evenly
+    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34 };   // about, block by block: only to share the work out evenly
     constexpr int blocks = (int) std::size (seconds);
     static int part = 1, owner[blocks] = {}, block = 0;
     static double lastStart = 0.0;
@@ -790,6 +857,9 @@ static bool mine (bool theEnd = false)
             owner[b] = 1 + (int) (least - load);
             *least += seconds[b];
         }
+        // CLEARXTC_TEST_ONLY=5: nothing but the fifth block, to look at one of them more closely
+        if (const int only = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_TEST_ONLY", {}).getIntValue(); only > 0)
+            for (int b = 0; b < blocks; ++b) owner[b] = b == only - 1 ? part : 0;
     }
     const double now = juce::Time::getMillisecondCounterHiRes() / 1000.0;
     if (block > 0 && owner[block - 1] == part) std::printf ("[time] block %d: %.1f s\n", block, now - lastStart);
@@ -1373,7 +1443,7 @@ int main()
                 xtc::meas::writeWav (silent.getFullPathName().toStdString(), 48000.0, std::vector<std::vector<float>> (2, std::vector<float> (48000 * 75, 0.0f)));
                 runJob (silent);
                 const bool clear = ! panel->hasResultToUse() && ! ears.existsAsFile()
-                                && panel->getLogText().contains (juce::String::fromUTF8 ("소리가 거의 없습니다"));
+                                && panel->getLogText().contains (juce::String::fromUTF8 ("소리가 거의 없어요"));
                 std::printf ("[panel] silent recording: %s\n", clear ? "refused with a clear message, nothing written" : "NOT handled");
                 check (clear, "panel: silent recording");
 
@@ -1382,7 +1452,7 @@ int main()
                 auto snapshot = [&] (const char* name)
                 {
                     if (shots.isEmpty()) return;
-                    const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+                    const auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.5f);
                     juce::FileOutputStream out (juce::File (shots).getChildFile (name));
                     if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
                 };
@@ -1393,19 +1463,42 @@ int main()
                     snapshot ("panel_closed.png");
                     panel->setVisible (true);
                     snapshot ("panel_measure.png");
-                    if (auto* vb = findButton (*panel, juce::String::fromUTF8 ("실측 검증")))
+                    if (auto* vb = findButton (*panel, juce::String::fromUTF8 ("효과 확인")))
                     {
                         vb->onClick();
                         snapshot ("panel_measure_verify.png");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8구역 통합")))
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세")))
                         t7->onClick();
-                    if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("다크")))
+                    {
+                        // a running measurement, which a test has neither ears nor a webcam for
+                        const auto u = [] (const char* t) { return juce::String::fromUTF8 (t); };
+                        MeasurePanel::Scene s;
+                        s.head = u ("고개만 왼쪽으로 조금 돌리세요");
+                        s.notes = { { u ("정면과 왼쪽 스피커의 중간쯤이에요.") }, { u ("조금 더 돌리세요.") } };
+                        s.pose = 1; s.poseDone = 0.1f;
+                        s.gauge = true; s.low = -26.0f; s.high = 26.0f; s.from = -16.0f; s.to = -5.0f; s.value = -2.0f;
+                        s.lowEnd = u ("왼쪽"); s.highEnd = u ("오른쪽");
+                        panel->showScene (s); snapshot ("measure_guiding.png");
+                        s.notes[1].text = u ("좋아요. 그대로 멈춰 주세요.");
+                        s.value = -9.0f; s.held = 0.6f; s.poseDone = 0.12f; s.onTarget = true;
+                        panel->showScene (s); snapshot ("measure_holding.png");
+                        s = {};
+                        s.head = u ("움직이지 마세요"); s.notes = { { u ("측정음이 나오고 있어요.") } }; s.pose = 3; s.poseDone = 0.6f;
+                        panel->showScene (s); snapshot ("measure_sounding.png");
+                        s = {};
+                        s.head = u ("잘 되고 있어요"); s.poses = s.pose = 2; s.numbers = true;
+                        s.number[0] = -15.2f; s.number[1] = -17.9f; s.number[2] = -6.4f;
+                        s.notes = { { u ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요.") } };
+                        panel->showScene (s); snapshot ("measure_checked.png");
+                        if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
+                    }
+                    if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("어둡게")))
                     {
                         dk->onClick();
                         snapshot ("panel_measure_dark.png");
                     }
-                    if (auto* lt = findButton (*ed, juce::String::fromUTF8 ("라이트")))
+                    if (auto* lt = findButton (*ed, juce::String::fromUTF8 ("밝게")))
                         lt->onClick();
                     // the smallest window: nothing may overlap or be cut off
                     const auto full = ed->getBounds();
@@ -1430,13 +1523,18 @@ int main()
                     auto waitPositions = [&] { int n = 0; for (int i = 0; i < 60 && n == 0; ++i) { juce::Thread::sleep (50); n = cp.getMyEarsPositions(); } return n; };
 
                     // the analysis alone changes nothing in use; [이 측정값 쓰기] puts it in place
+                    panel->setVisible (true);
                     runJob (juce::File (recPath));
+                    snapshot ("measure_result.png");
                     const bool ready = panel->hasResultToUse() && useButton() != nullptr && useButton()->isVisible();
                     const bool untouched = ! ears.existsAsFile();
                     if (useButton() != nullptr) useButton()->onClick();
                     const int positions = waitPositions();
                     const bool appliedOk = ears.existsAsFile() && positions == 5
                                         && ! panel->hasResultToUse() && ! useButton()->isVisible();
+                    snapshot ("measure_in_use.png");
+                    panel->setVisible (false);
+                    if (auto* e = dynamic_cast<ClearXtcEditor*> (ed.get())) e->refreshUiNow();
                     snapshot ("panel_result.png");
 
                     // a second analysis while "my ears" is in use: the file in use stays as it is until the
@@ -1478,16 +1576,20 @@ int main()
                         for (int i = 0; i < 60 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
                         juce::Thread::sleep (600);
 
-                        juce::String engineSpec;
+                        juce::String engineSpec, tapSpec;
                         {
                             std::unique_ptr<juce::AudioProcessorEditor> ed4 (p->createEditor());
-                            for (auto* c : ed4->getChildren())
-                                if (auto* l = dynamic_cast<juce::Label*> (c); l != nullptr && l->getText().contains (juce::String::fromUTF8 ("85 ms")))
-                                    engineSpec = l->getText();
+                            if (auto* e4 = dynamic_cast<ClearXtcEditor*> (ed4.get()))
+                            {
+                                e4->refreshUiNow();
+                                engineSpec = e4->getSidePanel().monitorRows()[juce::String::fromUTF8 ("측정")];
+                                tapSpec    = e4->getSidePanel().monitorRows()[juce::String::fromUTF8 ("필터")];
+                                e4->getSidePanel().setTab (SidePanel::Tab::signal);
+                            }
                             auto shot = [&] (const char* name)
                             {
                                 if (shots.isEmpty()) return;
-                                const auto img = ed4->createComponentSnapshot (ed4->getLocalBounds(), true, 1.0f);
+                                const auto img = ed4->createComponentSnapshot (ed4->getLocalBounds(), true, 1.5f);
                                 juce::FileOutputStream out (juce::File (shots).getChildFile (name));
                                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
                             };
@@ -1497,28 +1599,28 @@ int main()
                                 d->onClick();
                                 shot ("panel_detail.png");
                             }
-                            if (auto* ft = findButton (*ed4, juce::String::fromUTF8 ("스피커 필터")))
+                            if (auto* ft = findButton (*ed4, juce::String::fromUTF8 ("필터")))
                             {
                                 ft->onClick();
                                 shot ("panel_filter_tab.png");
                             }
                             if (auto* c = ed4->getConstrainer())
                                 ed4->setSize (c->getMinimumWidth(), c->getMinimumHeight());
-                            if (auto* st = findButton (*ed4, juce::String::fromUTF8 ("분리도 예측")))
+                            if (auto* st = findButton (*ed4, juce::String::fromUTF8 ("분리도")))
                                 st->onClick();
                             shot ("small_closed.png");
                         }
-                        std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); spec \"%s\"\n",
-                                     sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8());
+                        std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); shown \"%s\", \"%s\"\n",
+                                     sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8(), tapSpec.toRawUTF8());
                         check (sittingsBefore == 1 && cp.getMyEarsSittings() == 3 && cp.getMyEarsPositions() == 5
-                               && engineSpec == juce::String::fromUTF8 ("측정 3회 합침 · 좌·우 2×2 · 85 ms 방 반사·정재파 제어 (4096탭)"),
+                               && engineSpec == juce::String::fromUTF8 ("3회, 5자세") && tapSpec == juce::String::fromUTF8 ("4096탭, 85 ms"),
                                "panel: 3 merged sittings reflected in single-engine summary");
                     }
                 }
                 else
                     std::printf ("[panel] (real-looking recording skipped: set CLEARXTC_TEST_RECORDING)\n");
 
-                // opt-in (about 1.5 minutes): the "USB로 바로 측정" button through a loopback cable
+                // opt-in (about 1.5 minutes): the "USB 마이크로 시작" button through a loopback cable
                 // (CLEARXTC_MEASURE_OUT / _IN name the cable, CLEARXTC_MEASURE_WAIT shortens the wait).
                 // A cable has no ears: the analysis must refuse it (one "ear" silent), and ClearXTC must
                 // have been bypassed while it played and be back afterwards.
@@ -1526,7 +1628,7 @@ int main()
                 {
                     juce::TextButton* live = nullptr;
                     for (auto* c : panel->getChildren())
-                        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == juce::String::fromUTF8 ("USB로 바로 측정"))
+                        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == juce::String::fromUTF8 ("USB 마이크로 시작"))
                             live = b;
                     bool sawBypass = false;
                     if (live != nullptr && live->onClick)
@@ -1643,8 +1745,8 @@ int main()
         std::printf ("[host changes] without a real change: %d sent (want 0); output +0.5 dB: %d sent (want 1)\n", none, one);
         check (none == 0 && one == 1, "no parameter change sent to the host when nothing changes");
 
-        // Light / Dark theme toggle: default is Light, clicking [다크] switches to Dark & persists without
-        // sending any host parameter gesture, and clicking [라이트] restores Light.
+        // Light / Dark theme toggle: default is Light, one button switches to Dark & persists without
+        // sending any host parameter gesture, and the same one restores Light.
         {
             const auto sigTmp = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_theme_test");
             sigTmp.deleteRecursively();
@@ -1653,23 +1755,20 @@ int main()
 
             std::unique_ptr<juce::AudioProcessorEditor> edTheme (p->createEditor());
             auto* ce = dynamic_cast<ClearXtcEditor*> (edTheme.get());
-            auto* btnLight = findButton (*edTheme, juce::String::fromUTF8 ("라이트"));
-            auto* btnDark  = findButton (*edTheme, juce::String::fromUTF8 ("다크"));
-            const bool defLight = ce != nullptr && ! ce->isDarkTheme()
-                               && btnLight != nullptr && btnDark != nullptr
-                               && btnLight->getToggleState() && ! btnDark->getToggleState();
+            auto* btnDark = findButton (*edTheme, juce::String::fromUTF8 ("어둡게"));
+            const bool defLight = ce != nullptr && ! ce->isDarkTheme() && btnDark != nullptr;
 
             for (auto* prm : p->getParameters()) prm->addListener (&gestures);
             const int gBefore = gestures.n;
             if (btnDark != nullptr && btnDark->onClick) btnDark->onClick();
             const bool switchedDark = ce != nullptr && ce->isDarkTheme()
-                                   && ! btnLight->getToggleState() && btnDark->getToggleState();
+                                   && btnDark != nullptr && btnDark->getButtonText() == juce::String::fromUTF8 ("밝게");
 
             const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
             auto snapTheme = [&] (juce::AudioProcessorEditor& e, const char* name)
             {
                 if (shots.isEmpty()) return;
-                const auto img = e.createComponentSnapshot (e.getLocalBounds(), true, 1.0f);
+                const auto img = e.createComponentSnapshot (e.getLocalBounds(), true, 1.5f);
                 juce::FileOutputStream out (juce::File (shots).getChildFile (name));
                 if (out.openedOk()) { out.setPosition (0); out.truncate(); juce::PNGImageFormat().writeImageToStream (img, out); }
             };
@@ -1684,8 +1783,7 @@ int main()
                 if (auto* mb = findButton (*edTheme, juce::String::fromUTF8 ("귀 측정")))
                     if (mb->onClick) mb->onClick();
                 snapTheme (*edTheme, "theme_dark_measure.png");
-                if (auto* mb = findButton (*edTheme, juce::String::fromUTF8 ("귀 측정")))
-                    if (mb->onClick) mb->onClick();
+                pressOwn (*edTheme, "닫기");
                 ce->getResponseView().setTab (0);
             }
 
@@ -1699,7 +1797,7 @@ int main()
                 for (size_t i = 0; i < probe.hz.size(); ++i) { level += std::norm (probe.a[0][i]) + std::norm (probe.a[1][i]); side += std::norm (probe.a[1][i]); }
                 std::printf ("[aim] probe lines=%d, other speaker carries %.0f %% of a left-only sound, made in %.0f ms\n", (int) probe.hz.size(), 100.0 * side / (level + 1e-30), ms);
                 check (probe.hz.size() == 101 && side > 0.002 * level && side < 0.5 * level, "ear-aim probe goes through the XTC filter");
-                auto& aim = ce->getMonitorCard().getAimPanel();
+                auto& aim = ce->getSidePanel().getAimPanel();
                 check (! aim.isVisible() && ! aim.isRunning(), "ear-aim is closed until asked for");
             }
 
@@ -1708,7 +1806,7 @@ int main()
             std::unique_ptr<juce::AudioProcessorEditor> edReload (p->createEditor());
             auto* ce2 = dynamic_cast<ClearXtcEditor*> (edReload.get());
             const bool persistedDark = ce2 != nullptr && ce2->isDarkTheme();
-            if (auto* bL2 = findButton (*edReload, juce::String::fromUTF8 ("라이트")))
+            if (auto* bL2 = findButton (*edReload, juce::String::fromUTF8 ("밝게")))
                 if (bL2->onClick) bL2->onClick();
             const bool backToLight = ce2 != nullptr && ! ce2->isDarkTheme();
             if (ce2 != nullptr && shots.isNotEmpty())
@@ -1725,8 +1823,7 @@ int main()
                 cpRef.setSimulatedHeadPose (true, 5.4f, 3.0f, -8.0f);
                 for (int k = 0; k < 40; ++k) run (*p, noise (480, false, 0.25f, 42 + k), 480);
                 ce2->getResponseView().setTab (0);
-                ce2->getMonitorCard().setTab (1);
-                ce2->getMonitorCard().setShowCameraPreview (false);
+                ce2->getSidePanel().setTab (SidePanel::Tab::position);
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_light_headtrack_radar.png");
                 // Turned, and leaning farther forward than the near radar reaches
@@ -1736,43 +1833,94 @@ int main()
                 cpRef.setSimulatedHeadPose (true, 5.4f, 3.0f, -8.0f);
                 for (int k = 0; k < 40; ++k) { run (*p, noise (480, false, 0.25f, 42 + k), 480); ce2->refreshUiNow(); }
 
-                auto& aim = ce2->getMonitorCard().getAimPanel();
+                auto& aim = ce2->getSidePanel().getAimPanel();
                 using AimPhase = EarAimPanel::Phase;
                 aim.setVisible (true);
-                ce2->getMonitorCard().resized();
+                ce2->getSidePanel().resized();
+                ce2->refreshUiNow();
                 aim.showState (AimPhase::waiting, 0, -1);
                 snapTheme (*edReload, "aim_waiting.png");
                 aim.showState (AimPhase::listening, 6, 1);
                 snapTheme (*edReload, "aim_listening.png");
-                aim.showState (AimPhase::done, 14, -1, juce::String::fromUTF8 ("오른쪽으로 1.2 cm 어긋나 있었습니다.\n이제 웹캠이 알아서 맞춥니다."));
+                aim.showState (AimPhase::done, 14, -1, juce::String::fromUTF8 ("오른쪽으로 1.2 cm 어긋나 있었어요. 이제 웹캠이 알아서 맞춰요."));
                 snapTheme (*edReload, "aim_done.png");
-                aim.showState (AimPhase::failed, 20, -1, juce::String::fromUTF8 ("답이 서로 엇갈려 영점을 바꾸지 않았습니다.\n조용할 때 다시 해 보세요."));
+                aim.showState (AimPhase::failed, 20, -1, juce::String::fromUTF8 ("답이 서로 엇갈렸어요. 조용할 때 다시 해 보세요."));
                 snapTheme (*edReload, "aim_failed.png");
-                ce2->getMonitorCard().stopAim();
+                ce2->getSidePanel().stopAim();
 
-                ce2->getMonitorCard().setShowCameraPreview (true);
+                ce2->getSidePanel().setTab (SidePanel::Tab::camera);
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_light_headtrack_cam.png");
-                ce2->getMonitorCard().setShowCameraPreview (false);
+                ce2->getSidePanel().setTab (SidePanel::Tab::position);
 
                 if (auto* mb = findButton (*edReload, juce::String::fromUTF8 ("귀 측정")))
                     if (mb->onClick) mb->onClick();
                 snapTheme (*edReload, "theme_light_measure_7zone.png");
-                if (auto* mb = findButton (*edReload, juce::String::fromUTF8 ("귀 측정")))
-                    if (mb->onClick) mb->onClick();
+                pressOwn (*edReload, "닫기");
 
-                if (auto* bD2 = findButton (*edReload, juce::String::fromUTF8 ("다크")))
+                if (auto* bD2 = findButton (*edReload, juce::String::fromUTF8 ("어둡게")))
                     if (bD2->onClick) bD2->onClick();
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_dark_headtrack_radar.png");
-                if (auto* bL3 = findButton (*edReload, juce::String::fromUTF8 ("라이트")))
+                if (auto* bL3 = findButton (*edReload, juce::String::fromUTF8 ("밝게")))
                     if (bL3->onClick) bL3->onClick();
-                ce2->getMonitorCard().setTab (0);
+                ce2->getSidePanel().setTab (SidePanel::Tab::signal);
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "theme_light_signal.png");
+
+                // a long message, and the smallest window with each tab
+                const auto longText = juce::String::fromUTF8 ("다른 소리가 나고 있어서 점검하지 못했어요. 재생을 멈추고 다시 눌러 주세요.");
+                ce2->showNotice (longText, true);
+                snapTheme (*edReload, "notice.png");
+                if (auto* c = edReload->getConstrainer())
+                    edReload->setSize (c->getMinimumWidth(), c->getMinimumHeight());
+                snapTheme (*edReload, "small_notice.png");
+                ce2->showNotice ({}, false);
+                ce2->getSidePanel().setTab (SidePanel::Tab::position);
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "small_position.png");
+                ce2->getSidePanel().setTab (SidePanel::Tab::camera);
+                ce2->refreshUiNow();
+                snapTheme (*edReload, "small_camera.png");
+                aim.setVisible (true);
+                ce2->getSidePanel().resized();
+                aim.showState (AimPhase::listening, 6, 1);
+                snapTheme (*edReload, "small_aim.png");
+                ce2->getSidePanel().stopAim();
                 cpRef.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
             }
             const int themeGestures = gestures.n - gBefore;
             for (auto* prm : p->getParameters()) prm->removeListener (&gestures);
             edReload.reset();
+
+            // The window comes back in the size it was left in. How long one picture takes on a screen at 300 %
+            bool sizeKept = false;
+            {
+                std::unique_ptr<juce::AudioProcessorEditor> a (p->createEditor());
+                a->setSize (1000, 560);
+                a.reset();
+                a.reset (p->createEditor());
+                sizeKept = a->getWidth() == 1000 && a->getHeight() == 560;
+                auto timeOf = [] (juce::Component& c, bool all)     // all: into memory at 300 %; otherwise a single pixel, which leaves the work before drawing
+                {
+                    juce::Image image (juce::Image::ARGB, all ? 3 * c.getWidth() : 1, all ? 3 * c.getHeight() : 1, true, juce::SoftwareImageType());
+                    double best = 1.0e9;
+                    for (int i = 0; i < 6; ++i)
+                    {
+                        juce::Graphics g (image);
+                        if (all) g.addTransform (juce::AffineTransform::scale (3.0f));
+                        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                        c.paintEntireComponent (g, true);
+                        best = juce::jmin (best, juce::Time::getMillisecondCounterHiRes() - t0);
+                    }
+                    return best;
+                };
+                auto* c3 = dynamic_cast<ClearXtcEditor*> (a.get());
+                std::printf ("[window] size kept=%s; one picture at 300 %%, all (before drawing): window %.1f (%.1f) ms, graph %.1f (%.1f) ms, right column %.1f (%.1f) ms\n",
+                             sizeKept ? "yes" : "NO", timeOf (*a, true), timeOf (*a, false), timeOf (c3->getResponseView(), true), timeOf (c3->getResponseView(), false),
+                             timeOf (c3->getSidePanel(), true), timeOf (c3->getSidePanel(), false));
+            }
+            check (sizeKept, "the window comes back in the size it was left in");
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             sigTmp.deleteRecursively();
 
@@ -2242,9 +2390,6 @@ int main()
             }
 
             shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
-            earAimPanelTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
-            cameraViewTest (htDirUtf8);
-            seatZeroTest (dynamic_cast<ClearXtcProcessor&> (*p2), htDirUtf8);
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();
@@ -2265,6 +2410,24 @@ int main()
                && shmCtrlOk,
                "real-time 3D head-tracking sweep is click-free, <1.5 ms/block zero-overrun, 16 kHz centre timbre-flat (<=0.03 dB), mono-meter-clean, and writable");
     }
+
+    auto withFolder = [] (const char* name, auto&& test)       // a processor with a signal folder of its own
+    {
+        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (name);
+        folder.deleteRecursively();
+        folder.createDirectory();
+        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.getFullPathName().toRawUTF8());
+        {
+            auto p = make (48000.0, 128);
+            test (dynamic_cast<ClearXtcProcessor&> (*p), folder.getFullPathName().toStdString());
+        }
+        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+        folder.deleteRecursively();
+    };
+    if (mine())
+        withFolder ("clearxtc_aim_test", [] (ClearXtcProcessor& p, const std::string& folder) { earAimPanelTest (p, folder); cameraViewTest (folder); });
+    if (mine())
+        withFolder ("clearxtc_seat_test", [] (ClearXtcProcessor& p, const std::string& folder) { seatZeroTest (p, folder); });
 
     mine (true);
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);

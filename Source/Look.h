@@ -1,104 +1,35 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <atomic>
-#include <cmath>
+#include "LucidFieldAssets.h"
 
-// ClearXTC v4 Studio Dual Theme (Light & Dark):
-//   - Studio Light: crisp alabaster canvas, elevated white cards, cobalt & teal telemetry
-//   - Studio Dark:  deep obsidian slate canvas, elevated charcoal cards, luminous sky & mint telemetry
+#include <atomic>
+
+// What everything in the window is drawn with.
+//   No cards, boxes, pills or badges: white space and hairlines divide the window.
+//   Ink, greys and one accent. The accent marks what moves with the listener (the head, the pose being taken) and the second
+//   curve of a pair; a warning is a red dot in front of plain text. Whatever is as it should be stays black and grey.
+//   Sizes are the em in pixels, as in a page's CSS.
 namespace ui
 {
 struct Palette
 {
-    juce::Colour bg;
-    juce::Colour card;
-    juce::Colour cardTint;
-    juce::Colour line;
-    juce::Colour grid;
-    juce::Colour zeroLine;
-    juce::Colour text;
-    juce::Colour sub;
-    juce::Colour muted;
-    juce::Colour accent;
-    juce::Colour accentSoft;
-    juce::Colour teal;
-    juce::Colour tealSoft;
-    juce::Colour good;
-    juce::Colour goodSoft;
-    juce::Colour warn;
-    juce::Colour warnSoft;
-    juce::Colour bad;
-    juce::Colour badSoft;
-    juce::Colour offCurve;
-    juce::Colour worstCurve;
-    juce::Colour matchCurve;
-    juce::Colour spkLCurve;
-    juce::Colour spkRCurve;
-    juce::Colour scrollThumb;
+    juce::Colour bg, fill, line, grid, ink, sub, mute, accent, warn, off;
 };
 
 inline const Palette& lightPalette() noexcept
 {
-    static const Palette p {
-        juce::Colour (0xfff3f5f8),   // bg
-        juce::Colour (0xffffffff),   // card
-        juce::Colour (0xfff8fafc),   // cardTint
-        juce::Colour (0xffdce1e9),   // line
-        juce::Colour (0xffedf0f5),   // grid
-        juce::Colour (0xffb8c1cf),   // zeroLine
-        juce::Colour (0xff111827),   // text
-        juce::Colour (0xff525d6f),   // sub
-        juce::Colour (0xff8490a3),   // muted
-        juce::Colour (0xff1d4ed8),   // accent
-        juce::Colour (0xffe8f0fe),   // accentSoft
-        juce::Colour (0xff0d9488),   // teal
-        juce::Colour (0xffe6f7f5),   // tealSoft
-        juce::Colour (0xff059669),   // good
-        juce::Colour (0xffe8faf2),   // goodSoft
-        juce::Colour (0xffd97706),   // warn
-        juce::Colour (0xfffef5e7),   // warnSoft
-        juce::Colour (0xffdc2626),   // bad
-        juce::Colour (0xfffdecec),   // badSoft
-        juce::Colour (0xff94a0b2),   // offCurve
-        juce::Colour (0xff7c3aed),   // worstCurve
-        juce::Colour (0xff16a34a),   // matchCurve
-        juce::Colour (0xff1d4ed8),   // spkLCurve
-        juce::Colour (0xff0d9488),   // spkRCurve
-        juce::Colour (0xffc3cad5)    // scrollThumb
-    };
+    static const Palette p { juce::Colour (0xffffffff), juce::Colour (0xfff4f4f3), juce::Colour (0xffe3e3e1), juce::Colour (0xffefefed),
+                             juce::Colour (0xff141414), juce::Colour (0xff6a6a67), juce::Colour (0xff93938f), juce::Colour (0xff007f8c),
+                             juce::Colour (0xffcf2233), juce::Colour (0xffb9b9b5) };
     return p;
 }
 
 inline const Palette& darkPalette() noexcept
 {
-    static const Palette p {
-        juce::Colour (0xff0d1117),   // bg
-        juce::Colour (0xff161c26),   // card
-        juce::Colour (0xff1e2634),   // cardTint
-        juce::Colour (0xff2c374b),   // line
-        juce::Colour (0xff202938),   // grid
-        juce::Colour (0xff3e4d66),   // zeroLine
-        juce::Colour (0xfff1f5f9),   // text
-        juce::Colour (0xff9fb0c7),   // sub
-        juce::Colour (0xff6e7f96),   // muted
-        juce::Colour (0xff3b82f6),   // accent
-        juce::Colour (0xff172a4a),   // accentSoft
-        juce::Colour (0xff2dd4bf),   // teal
-        juce::Colour (0xff112e2d),   // tealSoft
-        juce::Colour (0xff34d399),   // good
-        juce::Colour (0xff112c24),   // goodSoft
-        juce::Colour (0xfffbbf24),   // warn
-        juce::Colour (0xff312511),   // warnSoft
-        juce::Colour (0xfff87171),   // bad
-        juce::Colour (0xff36181b),   // badSoft
-        juce::Colour (0xff64748b),   // offCurve
-        juce::Colour (0xffa78bfa),   // worstCurve
-        juce::Colour (0xff4ade80),   // matchCurve
-        juce::Colour (0xff60a5fa),   // spkLCurve
-        juce::Colour (0xff2dd4bf),   // spkRCurve
-        juce::Colour (0xff3b475c)    // scrollThumb
-    };
+    static const Palette p { juce::Colour (0xff111112), juce::Colour (0xff1d1d1f), juce::Colour (0xff2e2e30), juce::Colour (0xff202022),
+                             juce::Colour (0xfff3f3f1), juce::Colour (0xffa0a09d), juce::Colour (0xff747472), juce::Colour (0xff3fc3c6),
+                             juce::Colour (0xffff646c), juce::Colour (0xff5d5d5b) };
     return p;
 }
 
@@ -112,268 +43,369 @@ inline bool isDark() noexcept { return darkFlag().load (std::memory_order_relaxe
 inline void setDark (bool d) noexcept { darkFlag().store (d, std::memory_order_relaxed); }
 inline const Palette& pal() noexcept { return isDark() ? darkPalette() : lightPalette(); }
 
-inline juce::Colour bg() noexcept         { return pal().bg; }
-inline juce::Colour card() noexcept       { return pal().card; }
-inline juce::Colour cardTint() noexcept   { return pal().cardTint; }
-inline juce::Colour line() noexcept       { return pal().line; }
-inline juce::Colour grid() noexcept       { return pal().grid; }
-inline juce::Colour zeroLine() noexcept   { return pal().zeroLine; }
-inline juce::Colour text() noexcept       { return pal().text; }
-inline juce::Colour sub() noexcept        { return pal().sub; }
-inline juce::Colour muted() noexcept      { return pal().muted; }
-inline juce::Colour accent() noexcept     { return pal().accent; }
-inline juce::Colour accentSoft() noexcept { return pal().accentSoft; }
-inline juce::Colour teal() noexcept       { return pal().teal; }
-inline juce::Colour tealSoft() noexcept   { return pal().tealSoft; }
-inline juce::Colour good() noexcept       { return pal().good; }
-inline juce::Colour goodSoft() noexcept   { return pal().goodSoft; }
-inline juce::Colour warn() noexcept       { return pal().warn; }
-inline juce::Colour warnSoft() noexcept   { return pal().warnSoft; }
-inline juce::Colour bad() noexcept        { return pal().bad; }
-inline juce::Colour badSoft() noexcept    { return pal().badSoft; }
-inline juce::Colour offCurve() noexcept   { return pal().offCurve; }
-inline juce::Colour worstCurve() noexcept { return pal().worstCurve; }
-inline juce::Colour matchCurve() noexcept { return pal().matchCurve; }
-inline juce::Colour spkLCurve() noexcept  { return pal().spkLCurve; }
-inline juce::Colour spkRCurve() noexcept  { return pal().spkRCurve; }
-
-enum class Tone { sub, accent, good, warn, bad };
-
-inline juce::Colour fgOf (Tone t) noexcept
-{
-    const auto& p = pal();
-    switch (t)
-    {
-        case Tone::accent: return p.accent;
-        case Tone::good:   return p.good;
-        case Tone::warn:   return p.warn;
-        case Tone::bad:    return p.bad;
-        case Tone::sub:
-        default:           return p.sub;
-    }
-}
-
-inline juce::Colour bgOf (Tone t) noexcept
-{
-    const auto& p = pal();
-    switch (t)
-    {
-        case Tone::accent: return p.accentSoft;
-        case Tone::good:   return p.goodSoft;
-        case Tone::warn:   return p.warnSoft;
-        case Tone::bad:    return p.badSoft;
-        case Tone::sub:
-        default:           return p.cardTint;
-    }
-}
+inline juce::Colour bg() noexcept     { return pal().bg; }        // the window, and text on ink
+inline juce::Colour fill() noexcept   { return pal().fill; }      // a quiet button
+inline juce::Colour line() noexcept   { return pal().line; }      // hairlines, empty bars
+inline juce::Colour grid() noexcept   { return pal().grid; }      // the lines behind a curve
+inline juce::Colour ink() noexcept    { return pal().ink; }
+inline juce::Colour sub() noexcept    { return pal().sub; }       // names of values, explanations
+inline juce::Colour mute() noexcept   { return pal().mute; }      // axis numbers, tabs not chosen
+inline juce::Colour accent() noexcept { return pal().accent; }
+inline juce::Colour warn() noexcept   { return pal().warn; }
+inline juce::Colour off() noexcept    { return pal().off; }       // the curve that is not playing, an empty switch
+inline juce::Colour wash() noexcept   { return pal().ink.withAlpha (isDark() ? 0.07f : 0.055f); }
 
 inline juce::String K (const char* s) { return juce::String::fromUTF8 (s); }
 
-inline juce::Font font (float size, bool bold = false)
+enum class Weight { light, regular, medium };
+
+// Noto Sans KR in three fixed weights, made by tools/make_ui_fonts.py. Light has digits and Latin letters only. Characters none of
+// them has (a camera's Japanese name) come from the system's fonts.
+struct Typefaces
 {
-    return juce::Font (juce::FontOptions (size, bold ? juce::Font::bold : juce::Font::plain));
+    juce::Typeface::Ptr light   = juce::Typeface::createSystemTypefaceFor (assets::LucidFieldSansLight_ttf,   (size_t) assets::LucidFieldSansLight_ttfSize);
+    juce::Typeface::Ptr regular = juce::Typeface::createSystemTypefaceFor (assets::LucidFieldSansRegular_ttf, (size_t) assets::LucidFieldSansRegular_ttfSize);
+    juce::Typeface::Ptr medium  = juce::Typeface::createSystemTypefaceFor (assets::LucidFieldSansMedium_ttf,  (size_t) assets::LucidFieldSansMedium_ttfSize);
+};
+using TypefacesInUse = juce::SharedResourcePointer<Typefaces>;    // whoever draws keeps one, or each font() loads them anew
+
+inline juce::Font font (float px, Weight w = Weight::regular)
+{
+    const TypefacesInUse t;
+    const auto& face = w == Weight::light ? t->light : w == Weight::medium ? t->medium : t->regular;
+    if (face == nullptr)
+        return juce::Font (juce::FontOptions ("Malgun Gothic", 1.33f * px, w == Weight::medium ? juce::Font::bold : juce::Font::plain));
+    return juce::Font (juce::FontOptions (face).withPointHeight (px));
 }
 
-inline void primary (juce::TextButton& b)
+inline float textWidth (const juce::Font& f, const juce::String& s) { return juce::GlyphArrangement::getStringWidth (f, s); }
+
+// One line of text by its baseline, so that two sizes can stand side by side. anchor: 0 = x is the left end, 0.5 the middle, 1 the
+// right end. Returns the width
+inline float say (juce::Graphics& g, const juce::Font& f, juce::Colour c, const juce::String& s, float x, float baseline, float anchor = 0.0f)
 {
-    const auto& p = pal();
-    b.setColour (juce::TextButton::buttonColourId, p.accent);
-    b.setColour (juce::TextButton::buttonOnColourId, p.accent);
-    b.setColour (juce::TextButton::textColourOffId, juce::Colours::white);
-    b.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
+    const float w = textWidth (f, s);
+    juce::GlyphArrangement a;
+    a.addLineOfText (f, s, x - anchor * w, baseline);
+    g.setColour (c);
+    a.draw (g);
+    return w;
 }
 
-inline void plain (juce::TextButton& b)
+// The same, cut off with dots where it would be wider than maxWidth
+inline float sayIn (juce::Graphics& g, const juce::Font& f, juce::Colour c, const juce::String& s, float x, float baseline, float maxWidth, float anchor = 0.0f)
 {
-    const auto& p = pal();
-    b.setColour (juce::TextButton::buttonColourId, isDark() ? p.cardTint : p.card);
-    b.setColour (juce::TextButton::buttonOnColourId, p.accent);
-    b.setColour (juce::TextButton::textColourOffId, p.text);
-    b.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
+    if (textWidth (f, s) <= maxWidth)
+        return say (g, f, c, s, x, baseline, anchor);
+    juce::GlyphArrangement a;
+    a.addCurtailedLineOfText (f, s, x - anchor * maxWidth, baseline, maxWidth, true);
+    g.setColour (c);
+    a.draw (g);
+    return maxWidth;
 }
 
-inline void tinted (juce::TextButton& b, juce::Colour fill, juce::Colour fg)
+// Several lines, wrapped between words; between sentences where that takes no more lines
+inline juce::TextLayout lines (const juce::Font& f, float px, juce::Colour c, const juce::String& s, float width, float lineHeight = 1.7f)
 {
-    b.setColour (juce::TextButton::buttonColourId, fill);
-    b.setColour (juce::TextButton::buttonOnColourId, fill);
-    b.setColour (juce::TextButton::textColourOffId, fg);
-    b.setColour (juce::TextButton::textColourOnId, fg);
+    auto wrapped = [&] (const juce::String& text)
+    {
+        juce::AttributedString t;
+        t.setText (text);
+        t.setFont (f);
+        t.setColour (c);
+        t.setJustification (juce::Justification::topLeft);
+        t.setWordWrap (juce::AttributedString::byWord);
+        t.setLineSpacing (juce::jmax (0.0f, (lineHeight - 1.24f) * px));
+        juce::TextLayout l;
+        l.createLayout (t, width);
+        return l;
+    };
+    auto l = wrapped (s);
+    if (l.getNumLines() > 1 && s.contains (". ") && ! s.containsChar ('\n'))
+    {
+        juce::StringArray rows;
+        for (auto rest = s; rest.isNotEmpty();)
+        {
+            const int end = rest.indexOf (". ");
+            const auto one = end < 0 ? rest : rest.substring (0, end + 1);
+            if (const auto together = rows.isEmpty() ? one : rows[rows.size() - 1] + " " + one; rows.isEmpty() || textWidth (f, together) > width) rows.add (one);
+            else rows.set (rows.size() - 1, together);
+            rest = end < 0 ? juce::String() : rest.substring (end + 2);
+        }
+        if (auto whole = wrapped (rows.joinIntoString ("\n")); whole.getNumLines() <= l.getNumLines())
+            return whole;
+    }
+    return l;
 }
 
-// Segmented Light / Dark mode button with crisp vector Sun or Crescent Moon icon + Korean label.
-class ThemeSegButton : public juce::TextButton
+// The same, drawn from the top left corner of r. Returns the height
+inline float sayBlock (juce::Graphics& g, float px, juce::Colour c, const juce::String& s, juce::Rectangle<float> r, float lineHeight = 1.7f)
+{
+    const auto l = lines (font (px), px, c, s, r.getWidth(), lineHeight);
+    l.draw (g, r.withHeight (juce::jmax (r.getHeight(), l.getHeight())));
+    return l.getHeight();
+}
+
+// "−16.2": a real minus sign, no "−0.0"
+inline juce::String number (float v, int decimals, bool plusSign = false)
+{
+    if (std::abs (v) < 0.5f * std::pow (0.1f, (float) decimals)) v = 0.0f;
+    const auto s = decimals <= 0 ? juce::String ((int) std::lround (v)) : juce::String (v, decimals);
+    return (plusSign && v > 0.0f ? "+" : "") + s.replace ("-", K ("−"));
+}
+
+//==============================================================================
+enum class Kind { quiet, filled, text, tab };     // grey, ink (at most one on a screen), bare words, words of which one is chosen
+
+inline void style (juce::Button& b, Kind k)
+{
+    if (b.getProperties().contains ("kind") && (int) b.getProperties()["kind"] == (int) k) return;
+    b.getProperties().set ("kind", (int) k);
+    b.repaint();
+}
+
+inline Kind kindOf (const juce::Button& b) { return (Kind) (int) b.getProperties().getWithDefault ("kind", (int) Kind::quiet); }
+
+inline juce::Font buttonFont (const juce::Button& b)
+{
+    const auto k = kindOf (b);
+    return font ((float) (double) b.getProperties().getWithDefault ("px", 12.5), k == Kind::filled || (k == Kind::tab && b.getToggleState()) ? Weight::medium : Weight::regular);
+}
+
+// Puts a button of bare words so that the words themselves end at x, with room around them to click. Returns the other end
+constexpr int kReach = 9;
+inline int placeWords (juce::Button& b, int x, int middleY, bool xIsRightEnd = false)
+{
+    const int w = (int) std::ceil (textWidth (font ((float) (double) b.getProperties().getWithDefault ("px", 12.5), kindOf (b) == Kind::tab ? Weight::medium : Weight::regular), b.getButtonText()));
+    b.setBounds ((xIsRightEnd ? x - w : x) - kReach, middleY - 14, w + 2 * kReach, 28);
+    return xIsRightEnd ? x - w : x + w;
+}
+
+// On or off, with its name beside it. The button's text also says which ("XTC 켜짐"): for screen readers
+class Switch : public juce::TextButton
 {
 public:
-    explicit ThemeSegButton (bool darkSegment)
-        : juce::TextButton (K (darkSegment ? "다크" : "라이트")), isDarkSeg (darkSegment) {}
+    explicit Switch (juce::String nameToUse, bool showName = true) : name (std::move (nameToUse)), named (showName) { setOn (false); }
 
-    void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+    void setOn (bool on)
     {
-        auto& lf = getLookAndFeel();
-        const auto base = findColour (getToggleState() ? juce::TextButton::buttonOnColourId
-                                                       : juce::TextButton::buttonColourId);
-        lf.drawButtonBackground (g, *this, base, highlighted, down);
+        setToggleState (on, juce::dontSendNotification);
+        setButtonText (name + (on ? K (" 켜짐") : K (" 꺼짐")));
+    }
+    int idealWidth() const { return named ? 48 + (int) std::ceil (textWidth (font (13.5f, Weight::medium), name)) : 34; }
 
-        const auto fg = getToggleState() ? juce::Colours::white : (highlighted ? ui::text() : ui::sub());
-        g.setColour (fg);
-
+    void paintButton (juce::Graphics& g, bool over, bool) override
+    {
         const auto r = getLocalBounds().toFloat();
-        const auto f = font (11.8f, getToggleState());
-        const float tw = juce::GlyphArrangement::getStringWidth (f, getButtonText());
-        const float iconSpan = 12.5f;
-        const float gap = 4.5f;
-        const float totalW = iconSpan + gap + tw;
-        const float startX = r.getCentreX() - 0.5f * totalW;
-        const float cx = startX + 0.5f * iconSpan;
-        const float cy = r.getCentreY();
-
-        if (! isDarkSeg)
+        const float a = isEnabled() ? 1.0f : 0.4f;
+        const juce::Rectangle<float> pill (named ? r.getX() : r.getRight() - 34.0f, r.getCentreY() - 10.0f, 34.0f, 20.0f);
+        if (getToggleState())
         {
-            // Vector Sun: crisp core + 8 radial rays
-            g.fillEllipse (cx - 2.3f, cy - 2.3f, 4.6f, 4.6f);
-            for (int i = 0; i < 8; ++i)
-            {
-                const float a = (float) i * juce::MathConstants<float>::pi * 0.25f;
-                const float ca = std::cos (a), sa = std::sin (a);
-                g.drawLine (cx + ca * 3.6f, cy + sa * 3.6f, cx + ca * 5.2f, cy + sa * 5.2f, 1.25f);
-            }
+            g.setColour (ink().withMultipliedAlpha (a * (over ? 0.86f : 1.0f)));
+            g.fillRoundedRectangle (pill, 10.0f);
+            g.setColour (bg());
+            g.fillEllipse (pill.getRight() - 17.0f, pill.getY() + 3.0f, 14.0f, 14.0f);
         }
         else
         {
-            // Vector Crescent Moon: exact 2-circle intersection path (R1=4.7 at (0,0), R2=4.1 at (+2.4,-1.8), d=3.0)
-            constexpr float r1 = 4.65f, r2 = 4.05f, dx = 2.38f, dy = -1.78f;
-            constexpr float th0 = -0.6435011f;   // atan2(-1.8, 2.4)
-            constexpr float a1  = 1.0398f;
-            constexpr float b1  = 1.7226f;       // pi - acos(...)
-            juce::Path moon;
-            constexpr int nOut = 24, nIn = 20;
-            for (int i = 0; i <= nOut; ++i)
-            {
-                const float ang = (th0 + a1) + (2.0f * (juce::MathConstants<float>::pi - a1)) * ((float) i / (float) nOut);
-                const float px = cx + r1 * std::cos (ang), py = cy + r1 * std::sin (ang);
-                if (i == 0) moon.startNewSubPath (px, py); else moon.lineTo (px, py);
-            }
-            const float inStart = th0 + juce::MathConstants<float>::pi + b1;
-            const float inEnd   = th0 + juce::MathConstants<float>::pi - b1;
-            for (int i = 1; i < nIn; ++i)
-            {
-                const float ang = inStart + (inEnd - inStart) * ((float) i / (float) nIn);
-                moon.lineTo (cx + dx + r2 * std::cos (ang), cy + dy + r2 * std::sin (ang));
-            }
-            moon.closeSubPath();
-            g.fillPath (moon);
+            g.setColour ((over ? sub() : off()).withMultipliedAlpha (a));
+            g.drawRoundedRectangle (pill.reduced (0.75f), 9.25f, 1.5f);
+            g.fillEllipse (pill.getX() + 4.0f, pill.getY() + 4.0f, 12.0f, 12.0f);
         }
-
-        g.setFont (f);
-        g.drawText (getButtonText(),
-                    juce::Rectangle<float> (startX + iconSpan + gap, r.getY(), tw + 4.0f, r.getHeight()),
-                    juce::Justification::centredLeft, false);
+        if (named)
+            say (g, font (13.5f, Weight::medium), ink().withMultipliedAlpha (a), name, pill.getRight() + 12.0f, r.getCentreY() + 0.38f * 13.5f);
     }
 
 private:
-    bool isDarkSeg = false;
+    juce::String name;
+    bool named;
 };
 
+// Light or dark: a circle, half of it filled
+class ThemeButton : public juce::TextButton
+{
+public:
+    void paintButton (juce::Graphics& g, bool over, bool) override
+    {
+        const auto c = getLocalBounds().toFloat().getCentre();
+        const juce::Rectangle<float> r (c.x - 6.5f, c.y - 6.5f, 13.0f, 13.0f);
+        g.setColour (over ? sub() : ink());
+        g.drawEllipse (r, 1.3f);
+        juce::Path half;
+        half.addPieSegment (r, 0.0f, juce::MathConstants<float>::pi, 0.0f);
+        g.fillPath (half);
+    }
+};
+
+// A small cross that puts a message away
+class CloseButton : public juce::TextButton
+{
+public:
+    CloseButton() : juce::TextButton (K ("닫기")) {}
+    void paintButton (juce::Graphics& g, bool over, bool) override
+    {
+        const auto c = getLocalBounds().toFloat().getCentre();
+        g.setColour (over ? ink() : mute());
+        g.drawLine (c.x - 4.0f, c.y - 4.0f, c.x + 4.0f, c.y + 4.0f, 1.3f);
+        g.drawLine (c.x - 4.0f, c.y + 4.0f, c.x + 4.0f, c.y - 4.0f, 1.3f);
+    }
+};
+
+// Text to be warned by: a red dot in front, the words themselves plain
+inline void warnDot (juce::Graphics& g, float x, float baseline, float px)
+{
+    g.setColour (warn());
+    g.fillEllipse (x, baseline - 0.36f * px - 3.0f, 6.0f, 6.0f);
+}
+
+//==============================================================================
 class StudioLook : public juce::LookAndFeel_V4
 {
 public:
-    StudioLook() : juce::LookAndFeel_V4 (juce::LookAndFeel_V4::getLightColourScheme())
-    {
-        setDefaultSansSerifTypefaceName ("Malgun Gothic");
-        syncTheme();
-    }
+    StudioLook() { syncTheme(); }
 
     void syncTheme()
     {
         const auto& p = pal();
-        setColourScheme (isDark() ? juce::LookAndFeel_V4::getDarkColourScheme()
-                                  : juce::LookAndFeel_V4::getLightColourScheme());
+        setColourScheme (isDark() ? juce::LookAndFeel_V4::getDarkColourScheme() : juce::LookAndFeel_V4::getLightColourScheme());
         setColour (juce::ResizableWindow::backgroundColourId, p.bg);
-        setColour (juce::TextButton::buttonColourId, isDark() ? p.cardTint : p.card);
-        setColour (juce::TextButton::buttonOnColourId, p.accent);
-        setColour (juce::TextButton::textColourOffId, p.text);
-        setColour (juce::TextButton::textColourOnId, juce::Colours::white);
-        setColour (juce::ComboBox::backgroundColourId, isDark() ? p.cardTint : p.card);
-        setColour (juce::ComboBox::textColourId, p.text);
-        setColour (juce::ComboBox::arrowColourId, p.sub);
-        setColour (juce::ComboBox::outlineColourId, p.line);
-        setColour (juce::Label::textColourId, p.text);
-        setColour (juce::Label::backgroundWhenEditingColourId, p.card);
-        setColour (juce::Label::outlineWhenEditingColourId, p.accent);
-        setColour (juce::Label::textWhenEditingColourId, p.text);
-        setColour (juce::TextEditor::backgroundColourId, p.cardTint);
-        setColour (juce::TextEditor::textColourId, p.text);
-        setColour (juce::TextEditor::outlineColourId, p.line);
-        setColour (juce::TextEditor::focusedOutlineColourId, p.accent);
-        setColour (juce::TextEditor::highlightColourId, p.accentSoft);
-        setColour (juce::TextEditor::highlightedTextColourId, p.text);
+        setColour (juce::ComboBox::textColourId, p.ink);
+        setColour (juce::Label::textColourId, p.ink);
+        setColour (juce::Label::textWhenEditingColourId, p.ink);
+        setColour (juce::Label::backgroundWhenEditingColourId, p.bg);
+        setColour (juce::Label::outlineWhenEditingColourId, juce::Colours::transparentBlack);
+        setColour (juce::TextEditor::backgroundColourId, p.bg);
+        setColour (juce::TextEditor::textColourId, p.ink);
+        setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+        setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+        setColour (juce::TextEditor::highlightColourId, p.line);
+        setColour (juce::TextEditor::highlightedTextColourId, p.ink);
         setColour (juce::CaretComponent::caretColourId, p.accent);
-        setColour (juce::ScrollBar::thumbColourId, p.scrollThumb);
-        setColour (juce::PopupMenu::backgroundColourId, p.card);
-        setColour (juce::PopupMenu::textColourId, p.text);
-        setColour (juce::PopupMenu::highlightedBackgroundColourId, p.accentSoft);
-        setColour (juce::PopupMenu::highlightedTextColourId, p.text);
+        setColour (juce::ScrollBar::thumbColourId, p.off);
+        setColour (juce::PopupMenu::backgroundColourId, p.bg);
+        setColour (juce::PopupMenu::textColourId, p.ink);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, p.fill);
+        setColour (juce::PopupMenu::highlightedTextColourId, p.ink);
+        setColour (juce::TooltipWindow::textColourId, p.bg);
     }
 
-    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& base,
-                               bool highlighted, bool down) override
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
     {
-        const auto& p = pal();
-        auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-        const float cs = 8.0f;
-        const bool fl = b.isConnectedOnLeft(), fr = b.isConnectedOnRight();
-        const bool ft = b.isConnectedOnTop(),  fb = b.isConnectedOnBottom();
-        juce::Path path;
-        path.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), cs, cs,
-                                  ! (fl || ft), ! (fr || ft), ! (fl || fb), ! (fr || fb));
+        const auto k = kindOf (b);
+        if (k == Kind::text || k == Kind::tab) return;
+        auto c = k == Kind::filled ? ink() : fill();
+        if (b.isEnabled() && (over || down))
+            c = k == Kind::filled ? c.interpolatedWith (bg(), down ? 0.26f : 0.14f) : c.interpolatedWith (ink(), down ? 0.11f : 0.05f);
+        g.setColour (c.withMultipliedAlpha (b.isEnabled() ? 1.0f : k == Kind::filled ? 0.3f : 0.6f));
+        g.fillRoundedRectangle (b.getLocalBounds().toFloat(), 4.0f);
+    }
 
-        if (base.getAlpha() == 0)
+    void drawButtonText (juce::Graphics& g, juce::TextButton& b, bool over, bool) override
+    {
+        const auto k = kindOf (b);
+        const auto f = buttonFont (b);
+        const auto r = b.getLocalBounds().toFloat();
+        auto c = k == Kind::filled ? bg() : k == Kind::tab && ! b.getToggleState() ? (over && b.isEnabled() ? sub() : mute())
+               : (bool) b.getProperties().getWithDefault ("subdued", false) ? (over && b.isEnabled() ? ink() : sub()) : (k == Kind::text && over && b.isEnabled() ? sub() : ink());
+        if (! b.isEnabled()) c = c.withMultipliedAlpha (k == Kind::filled ? 0.8f : 0.38f);
+        sayIn (g, f, c, b.getButtonText(), r.getCentreX(), r.getCentreY() + 0.38f * f.getHeight() / 1.24f, r.getWidth() - 4.0f, 0.5f);
+    }
+
+    // A list to choose from: its words at the right end of the row, a small arrow behind them
+    void drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox& box) override
+    {
+        juce::Path v;
+        const float x = (float) w - 8.0f, y = 0.5f * (float) h;
+        v.startNewSubPath (x, y - 2.0f);
+        v.lineTo (x + 3.5f, y + 1.7f);
+        v.lineTo (x + 7.0f, y - 2.0f);
+        g.setColour (box.isMouseOver (true) ? ink() : mute());
+        g.strokePath (v, juce::PathStrokeType (1.3f));
+    }
+    juce::Font getComboBoxFont (juce::ComboBox&) override { return font (12.5f); }
+    void positionComboBoxText (juce::ComboBox& box, juce::Label& label) override
+    {
+        label.setBounds (0, 0, box.getWidth() - 14, box.getHeight());
+        label.setFont (font (12.5f));
+        label.setBorderSize ({});
+        label.setJustificationType (juce::Justification::centredRight);
+        label.setMinimumHorizontalScale (1.0f);
+    }
+
+    juce::Font getPopupMenuFont() override { return font (12.5f); }
+    int getPopupMenuBorderSizeWithOptions (const juce::PopupMenu::Options&) override { return 6; }
+    void getIdealPopupMenuItemSizeWithOptions (const juce::String& text, bool isSeparator, int, int& w, int& h, const juce::PopupMenu::Options&) override
+    {
+        h = isSeparator ? 9 : 30;
+        w = (int) std::ceil (textWidth (font (12.5f), text)) + 44;
+    }
+    void drawPopupMenuBackgroundWithOptions (juce::Graphics& g, int w, int h, const juce::PopupMenu::Options&) override
+    {
+        g.fillAll (bg());
+        g.setColour (line());
+        g.drawRect (0, 0, w, h);
+    }
+    void drawPopupMenuItemWithOptions (juce::Graphics& g, const juce::Rectangle<int>& area, bool over, const juce::PopupMenu::Item& item, const juce::PopupMenu::Options&) override
+    {
+        const auto r = area.toFloat();
+        if (item.isSeparator)
         {
-            if (b.isEnabled() && (highlighted || down))
-            {
-                g.setColour (down ? p.line : p.grid);
-                g.fillPath (path);
-            }
+            g.setColour (line());
+            g.fillRect (r.withSizeKeepingCentre (r.getWidth() - 24.0f, 1.0f));
             return;
         }
-
-        const bool plainSurface = (base == p.card || base == p.cardTint);
-        const bool lightSurface = base.getPerceivedBrightness() > 0.72f;
-        auto c = base;
-        if (down)
-            c = lightSurface ? c.darker (0.07f) : (isDark() && plainSurface ? c.brighter (0.14f) : c.darker (0.14f));
-        else if (highlighted)
-            c = lightSurface ? c.darker (0.03f) : c.brighter (0.09f);
-        if (! b.isEnabled())
-            c = c.withMultipliedAlpha (0.45f);
-
-        g.setColour (c);
-        g.fillPath (path);
-        if (plainSurface || lightSurface)
+        if (over && item.isEnabled)
         {
-            g.setColour (p.line.withMultipliedAlpha (b.isEnabled() ? 1.0f : 0.6f));
-            g.strokePath (path, juce::PathStrokeType (1.0f));
+            g.setColour (fill());
+            g.fillRect (r);
         }
-        else if (isDark() && base != p.accent)
+        if (item.isTicked)
         {
-            // Subtle outline for dark tinted buttons (e.g. warnSoft compare-off button)
-            g.setColour (p.warn.withAlpha (0.32f));
-            g.strokePath (path, juce::PathStrokeType (1.0f));
+            g.setColour (ink());
+            g.fillEllipse (r.getX() + 11.0f, r.getCentreY() - 2.5f, 5.0f, 5.0f);
         }
+        sayIn (g, font (12.5f, item.isTicked ? Weight::medium : Weight::regular), item.isEnabled ? ink() : mute(), item.text, r.getX() + 24.0f, r.getCentreY() + 0.38f * 12.5f, r.getWidth() - 34.0f);
     }
 
-    juce::Font getTextButtonFont (juce::TextButton& b, int height) override
+    juce::Rectangle<int> getTooltipBounds (const juce::String& text, juce::Point<int> at, juce::Rectangle<int> parent) override
     {
-        return font (juce::jmin (13.8f, (float) height * 0.44f), b.getToggleState());
+        const auto l = tooltip (text, {});
+        const int w = (int) std::ceil (l.getWidth()) + 20, h = (int) std::ceil (l.getHeight()) + 14;
+        return juce::Rectangle<int> (at.x > parent.getCentreX() ? at.x - w - 8 : at.x + 14, at.y > parent.getCentreY() ? at.y - h - 8 : at.y + 18, w, h).constrainedWithin (parent);
+    }
+    void drawTooltip (juce::Graphics& g, const juce::String& text, int w, int h) override
+    {
+        g.fillAll (ink());
+        tooltip (text, bg()).draw (g, juce::Rectangle<int> (w, h).toFloat().reduced (10.0f, 7.0f));
+    }
+
+    int getDefaultScrollbarWidth() override { return 7; }
+    void drawScrollbar (juce::Graphics& g, juce::ScrollBar&, int x, int y, int w, int h, bool vertical, int at, int size, bool over, bool down) override
+    {
+        const auto r = vertical ? juce::Rectangle<int> (x + 2, at, w - 3, size) : juce::Rectangle<int> (at, y + 2, size, h - 3);
+        g.setColour (over || down ? mute() : off());
+        g.fillRoundedRectangle (r.toFloat(), 2.0f);
     }
 
     void drawCornerResizer (juce::Graphics& g, int w, int h, bool, bool) override
     {
-        g.setColour (muted().withAlpha (0.45f));
-        for (float i = 0.3f; i < 1.0f; i += 0.3f)
-            g.drawLine ((float) w * i, (float) h, (float) w, (float) h * i, 1.2f);
+        g.setColour (off());
+        for (float i = 0.45f; i < 0.9f; i += 0.3f)
+            g.drawLine ((float) w * i, (float) h - 2.0f, (float) w - 2.0f, (float) h * i, 1.0f);
     }
-};
 
-using LightLook = StudioLook;
+private:
+    static juce::TextLayout tooltip (const juce::String& text, juce::Colour c)
+    {
+        juce::AttributedString t;
+        t.append (text, font (11.5f), c);
+        t.setWordWrap (juce::AttributedString::byWord);
+        t.setLineSpacing (4.0f);
+        juce::TextLayout l;
+        l.createLayoutWithBalancedLineLengths (t, 270.0f);
+        return l;
+    }
+
+    TypefacesInUse typefaces;
+};
 } // namespace ui

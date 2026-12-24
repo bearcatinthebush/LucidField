@@ -10,21 +10,17 @@
 #include <mutex>
 #include <thread>
 
-// Unified Head-Tracking + In-Ear Measurement Workspace:
-//   - Brings webcam preview, 1-click camera toggle, real-time pose target guidance, ear measurement,
-//     acoustic-optical calibration (mirrorX polarity, speed-of-sound scale, Front-averaged optical zero,
-//     webcam-grounded XTPM pose anchors), and 1-click apply + tracking activation into a single screen.
-//   - Modes:
-//       1) [8구역 통합 (권장)]: Front-1, Yaw-L 12°, Yaw-R 12°, Lean-Fwd 8cm, Front-2, Shift-L 8cm, Shift-R 8cm, Desk (about 25cm forward).
-//          When webcam is locked: interactively waits in each zone and auto-fires sweeps after 0.8 s rock-still lock!
-//          When webcam is absent/off: falls back seamlessly to fixed voice-guided timer (~1m 50s).
-//       2) [빠른 정면]: 2 repeated front sweeps (~37s) for fast stationary calibration + clock drift removal.
-//     There was a third one until 2026-12-24, a closed-loop correction with the filter switched on. Room and ears are linear:
-//     it only measured the front once more. The five times the user recorded it, the corrected filter separated the ears by
-//     +0.1, -1.5, -2.3, +0.5 and -0.4 dB more than the one it started from (250-1000 Hz, on other recordings but for the third).
-//   - Saves exact sweep schedule + optical zone poses to LucidField-measure-poses.txt on BOTH standalone recorder
-//     playback ([측정음 재생]) and USB live capture ([USB로 바로 측정]), so [녹음 파일 분석] automatically pairs
-//     WAV files with webcam calibration data!
+// The ear measurement, in place of the main screen while it is open. One instruction at a time at the left, the webcam at the right.
+//   8자세       front, head turned left and right, leaning forward, front, moved left and right, at the desk
+//   빠른 정면    the front twice
+//   효과 확인    sweeps through the filter as it runs: how much really still reaches the far ear. Changes nothing
+// With the webcam each pose is waited for, and the sweep starts by itself once the head has been still for 0.8 s; without it a voice
+// and a fixed schedule lead through the poses. When the sweeps were played and what the webcam saw meanwhile is written down
+// (xtc::ht::MeasurePoseSession), so that a recording made with a separate recorder finds them when it is opened.
+//
+// There was a fourth one until 2026-12-24, a closed-loop correction with the filter switched on. Room and ears are linear: it only
+// measured the front once more. The five times the user recorded it, the corrected filter separated the ears by +0.1, -1.5, -2.3,
+// +0.5 and -0.4 dB more than the one it started from (250-1000 Hz, on other recordings but for the third).
 class MeasurePanel : public juce::Component, private juce::Timer
 {
 public:
@@ -35,8 +31,9 @@ public:
     void resized() override;
     void applyTheme();
     void visibilityChanged() override;
-    std::function<void()> onClose;
     std::function<void()> onVisibilityChange;
+    std::function<void()> onZeroHere;                      // the listener still sits where the ears were measured
+    std::function<void()> onDone;                          // back to the main screen
 
     void analyzeFile (const juce::File& wav);
     bool pollJob();
@@ -44,6 +41,8 @@ public:
     juce::String getLogText() const { return log.getText(); }
     bool hasResultToUse() const { return resultFile != juce::File() && ! applied; }
 
+    // The output the filter sits on, by Equalizer APO's config. Empty: Windows' default
+    static juce::String outputDevice();
     static bool writeMeasuringFlag (juce::int64 untilMs);
 
     // Process-wide ref-counted RAII lease for LucidField-measuring.flag:
@@ -58,79 +57,102 @@ public:
         MeasuringFlagLease& operator= (const MeasuringFlagLease&) = delete;
     };
 
+    // All that the left side shows
+    struct Scene
+    {
+        struct Note { juce::String text; bool warn = false; };
+        juce::String head;                                 // the instruction, large
+        std::vector<Note> notes;                           // under it
+        int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
+        float poseDone = 0.0f;                             // 0..1 of that one
+        bool  numbers = false;                             // 효과 확인: 저음, 중음, 중고음 as on the main screen
+        float number[3] = {};
+        bool  gauge = false, onTarget = false;             // where the head is, against where it should be
+        float value = 0.0f, from = 0.0f, to = 0.0f, low = -1.0f, high = 1.0f, held = 0.0f;
+        juce::String lowEnd, highEnd;
+    };
+    void showScene (const Scene& s);                       // for a picture of it; stays until the next click
+
 private:
-    enum class Kind { play, analyze, live, liveVerifyPlay, liveVerifyUsb };
-    enum class UiMode { tracking7, quickFront2, liveVerify };
-    void setUiMode (UiMode m);
-    void start (Kind, const juce::File& wav = {});
-    void work (Kind, juce::File wav);
+    enum class Mode { poses8, front2, check };
+    enum class Job { play, analyze, live, checkPlay, checkUsb };     // play: for a recorder on its own; live: one connected by USB
+    enum class Outcome { none, played, measured, checked, stopped, failed, inUse };
+
+    // What the worker hands over at its end
+    struct Finished
+    {
+        juce::String log, error;
+        juce::File file;                                   // a measurement that can be used
+        xtc::meas::UnifiedOpticalCalibration calibration;
+        int  poses = 0;
+        bool good = true, checked = false, xtcWasOn = true;
+        float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
+    };
+
+    void setMode (Mode m);
+    xtc::meas::Sequence sequenceFor (Mode m) const;
+    void start (Job, const juce::File& wav = {});
+    void work (Job, juce::File wav);
     void timerCallback() override;
-    void updateProgress();
+    void watchWebcam();
     void chooseRecording();
-    void toggleCandidatePreview();
-    void stopCandidatePreview();
-    void toggleWebcam();
+    void setPreviewing (bool on);
     void useMeasurement();
     void updateButtons();
     void addLog (const juce::String&);
     void showLog (bool);
-    int  currentActiveZoneIndex() const;
-    void drawCameraPreview (juce::Graphics&, juce::Rectangle<float>);
-    void drawPoseGuideStrip (juce::Graphics&, juce::Rectangle<float>);
+    Scene sceneNow() const;
+    Scene::Note poseHint (int pose) const;
+    Scene::Note webcamNote() const;
+    juce::String statusLine() const;
+    void refresh();                                        // draws again if anything on it is different
+    float down (float y) const { return 60.0f + scale * (y - 60.0f); }
+    int   placeButton (juce::TextButton&, int x, int y);
+    void  paintGauge (juce::Graphics&, const Scene&, float y);
+    void  paintPoses (juce::Graphics&, const Scene&, float y);
 
     ClearXtcProcessor& proc;
-    juce::Label progress;
-    juce::TextButton modeTrack7Button, modeQuickButton, modeVerifyButton;
-    juce::TextButton camToggleButton;
-    juce::TextButton playButton, analyzeButton, liveButton, stopButton;
-    juce::TextButton previewAbButton, useButton, closeButton, logButton;
+    juce::TextButton modeButtons[3];
+    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, previewButton, againButton, zeroButton, doneButton, logButton;
+    ui::Switch camSwitch { juce::String::fromUTF8 ("웹캠으로 자세 보기") };
     juce::TextEditor log;
-    bool logShown = false;
-    juce::Rectangle<int> camPreviewArea;
-    juce::Rectangle<int> poseStripArea;
-    juce::Rectangle<int> cards[3];
     std::unique_ptr<juce::FileChooser> chooser;
+    int leftEnd = 0, rightStart = 0;                       // of the two columns
+    float scale = 1.0f;                                    // of the distances down the left column
+    juce::Rectangle<float> pictureArea;
+    juce::String drawn, deviceName;
+    std::unique_ptr<Scene> shownForPicture;
 
-    UiMode uiMode = UiMode::tracking7;
-    xtc::meas::Protocol selectedProtocol = xtc::meas::Protocol::tracking7;
-    double defaultWaitSec = 15.0;
+    Mode mode = Mode::poses8;
+    double waitSec = 15.0;
     xtc::meas::Sequence seq;
 
-    bool previewingCandidate = false;
-    int64_t lastPreviewRenewMs = 0;
+    Outcome outcome = Outcome::none;
+    Finished result;
+    juce::String usedNote;                                 // after [이 측정값 쓰기]: what became of the earlier ones
+    bool askForZero = false;                               // ... and the webcam does not know this seat yet
+    bool previewing = false;
+    int64_t previewRenewedMs = 0;
 
-    // Live webcam snapshot & picture inside the unified panel
-    xtc::ht::ControlBlock liveCtrl {};
-    xtc::ht::PoseBlock    livePose {};
-    bool camEnabledNow   = false;
-    bool camTrackerAlive = false;
-    bool camTrackingNow  = false;
+    xtc::ht::ControlBlock ctrl {};
+    xtc::ht::PoseBlock    pose {};
+    bool camOn = false, camAlive = false, camFollows = false;
     ui::CameraView cameraView;
 
-    // Real-time interactive pose-lock telemetry from worker thread
-    std::atomic<int>   guidedStage      { -1 };
-    std::atomic<int>   guidedZone       { -1 };
-    std::atomic<float> guidedHold01     { 0.0f };
-    std::atomic<bool>  guidedInTarget   { false };
-    std::atomic<bool>  guidedCamLocked  { false };
-    std::atomic<bool>  guidedUsedWebcam { false };
-    std::atomic<bool>  camFallbackNotice { false };
-    std::atomic<float> guidedRelX       { 0.0f };
-    std::atomic<float> guidedRelZ       { 0.0f };
-    std::atomic<float> guidedRelYaw     { 0.0f };
+    // From the worker while it plays
+    std::atomic<double> elapsed { -1.0 };                  // seconds, -1 before the first sound, -2 while computing
+    std::atomic<int>    guidedStage { -1 }, guidedZone { -1 };
+    std::atomic<double> guidedStageSec { 0.0 };
+    std::atomic<float>  guidedHeld { 0.0f }, guidedX { 0.0f }, guidedZ { 0.0f }, guidedYaw { 0.0f };
+    std::atomic<bool>   guided { false }, guidedOnTarget { false }, guidedSeen { false }, camMissing { false };
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };
-    std::atomic<double> elapsed { -1.0 }, activeTotalLen { 0.0 }, activeWaitLen { 15.0 };
-    Kind running = Kind::play;
-    std::mutex resultLock;
-    juce::String resultText, resultReason;
-    juce::File resultPending;
+    Job running = Job::play;
+    std::mutex handoverLock;
+    Finished handover;
     juce::File resultFile;
-    xtc::meas::UnifiedOpticalCalibration pendingCalWorker, pendingCal;
     bool applied = false;
-    juce::String doneText;
-    ui::Tone doneTone = ui::Tone::sub;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MeasurePanel)
 };
