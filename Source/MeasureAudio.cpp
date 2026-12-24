@@ -4,6 +4,7 @@
 #include <aclapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 #include <sapi.h>
@@ -17,6 +18,8 @@
 #include <filesystem>
 #include <mutex>
 #include <unordered_set>
+
+#pragma comment (lib, "avrt.lib")
 
 namespace xtc::meas
 {
@@ -142,16 +145,43 @@ struct Stream
     ~Stream() { if (client) client->Release(); if (wf) CoTaskMemFree (wf); }
 };
 
-struct KeepAliveGen
+// While it lives this thread comes before everything that is not sound
+struct SoundFirst
 {
-    uint32_t rng = 0x517E1234u;
-    float next() noexcept
+    DWORD  index = 0;
+    HANDLE task  = AvSetMmThreadCharacteristicsW (L"Pro Audio", &index);
+    ~SoundFirst() { if (task != nullptr) AvRevertMmThreadCharacteristics (task); }
+};
+
+// Hands over what the recorder has delivered. What got lost on the way (the device says so and its clock agrees) becomes silence
+// of the same length: everything behind it stays where it belongs
+struct Recording
+{
+    UINT64 next = 0, nextQpc = 0;
+
+    bool read (IAudioCaptureClient* cap, int channels, double fs, std::vector<std::vector<float>>& rec)
     {
-        rng = rng * 1664525u + 1013904223u;
-        const double u1 = ((rng >> 8) / 16777216.0) - 0.5;
-        rng = rng * 1664525u + 1013904223u;
-        const double u2 = ((rng >> 8) / 16777216.0) - 0.5;
-        return (float) ((u1 + u2) * 8.0e-5);   // TPDF ~ -89.7 dBFS RMS (-82 dBFS peak), inaudible & toggles 16/24-bit PCM
+        UINT32 waiting = 0;
+        HRESULT hr = S_OK;
+        while (SUCCEEDED (hr = cap->GetNextPacketSize (&waiting)) && waiting > 0)
+        {
+            BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0; UINT64 at = 0, qpc = 0;
+            if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, &at, &qpc))) break;
+            if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0 && next > 0 && at > next && qpc > nextQpc)
+            {
+                const double lost = (double) (at - next) / fs, byClock = (double) (qpc - nextQpc) * 1.0e-7;
+                if (lost < 3.0 && std::abs (lost - byClock) < 0.005)
+                    for (int c = 0; c < channels; ++c) rec[(size_t) c].insert (rec[(size_t) c].end(), (size_t) (at - next), 0.0f);
+            }
+            next    = at + fr;
+            nextQpc = qpc + (UINT64) std::llround ((double) fr / fs * 1.0e7);
+            const float* f = (const float*) d;
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            for (UINT32 i = 0; i < fr; ++i)
+                for (int c = 0; c < channels; ++c) rec[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * channels + c]);
+            cap->ReleaseBuffer (fr);
+        }
+        return SUCCEEDED (hr);
     }
 };
 } // namespace
@@ -240,6 +270,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
     Stream in;
     Ptr<IMMDevice> inDev;
     Ptr<IAudioCaptureClient> cap;
+    Recording recording;
     int chIn = 0;
     if (rec != nullptr)
     {
@@ -252,6 +283,7 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
         rec->assign ((size_t) std::max (chIn, 2), {});
         in.client->Start();
     }
+    const SoundFirst first;
     size_t written = 0;
     out.client->Start();
     const ULONGLONG t0 = GetTickCount64();
@@ -277,26 +309,11 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
             rr->ReleaseBuffer (n, 0);
             written += n;
         }
-        if (cap)
+        if (cap && ! recording.read (cap.p, chIn, *recFs, *rec))
         {
-            UINT32 ps = 0;
-            HRESULT hr = S_OK;
-            while (SUCCEEDED (hr = cap->GetNextPacketSize (&ps)) && ps > 0)
-            {
-                BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0;
-                if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
-                const float* f = (const float*) d;
-                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                for (UINT32 i = 0; i < fr; ++i)
-                    for (int c = 0; c < chIn; ++c) (*rec)[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * chIn + c]);
-                cap->ReleaseBuffer (fr);
-            }
-            if (FAILED (hr))
-            {
-                error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
-                ok = false;
-                break;
-            }
+            error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
+            ok = false;
+            break;
         }
         const ULONGLONG now = GetTickCount64() - t0;
         if (progress && now - lastProgress >= 50) { lastProgress = now; progress ((double) now / 1000.0); }
@@ -421,7 +438,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
 }
 
 bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
-                          const Sequence& s, const Prompts* prompts,
+                          const Sequence& s, const Prompts* prompts, bool webcam,
                           const std::function<GuidedPoseSample()>& readPose,
                           const std::function<void (int zoneIndex)>& onZoneLock,
                           GuidedScheduleOut& outSchedule,
@@ -438,14 +455,13 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
     if (! out.open (outDev.p, error)) return false;
-    const double fsOut = out.wf->nSamplesPerSec;
-    const int chOut = out.wf->nChannels;
     Ptr<IAudioRenderClient> rr;
     if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
     Stream in;
     Ptr<IMMDevice> inDev;
     Ptr<IAudioCaptureClient> cap;
+    Recording recording;
     int chIn = 0;
     if (rec != nullptr)
     {
@@ -456,392 +472,57 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         rec->assign ((size_t) std::max (chIn, 2), {});
-        in.client->Start();
     }
 
-    const double amp = std::pow (10.0, s.levelDb / 20.0);
-    const auto sweepD = makeSweep (fsOut, amp, s.sweepSec);
-    std::vector<float> sweepF (sweepD.size());
-    for (size_t i = 0; i < sweepD.size(); ++i) sweepF[i] = (float) sweepD[i];
-
-    auto makeBeep = [fsOut] (double freqHz, double durSec = 0.12)
-    {
-        const size_t n = std::max<size_t> (1, (size_t) std::lround (durSec * fsOut));
-        std::vector<float> b (n);
-        for (size_t i = 0; i < n; ++i)
-            b[i] = (float) (0.035 * std::sin (kPi * (double) i / (double) n) * std::sin (2.0 * kPi * freqHz * (double) i / fsOut));
-        return b;
-    };
-    auto resamplePrompt = [fsOut, amp] (const Prompt* p, double maxLenSec) -> std::vector<float>
-    {
-        if (p == nullptr || p->x.empty() || p->fs <= 0.0 || maxLenSec < 0.4) return {};
-        double pk = 0.0;
-        for (double v : p->x) pk = std::max (pk, std::abs (v));
-        if (pk <= 0.0) return {};
-        size_t b = 0, e = p->x.size();
-        while (b < e && std::abs (p->x[b]) < 0.01 * pk) ++b;
-        while (e > b && std::abs (p->x[e - 1]) < 0.01 * pk) --e;
-        const size_t m = std::min ((size_t) ((double) (e - b) * fsOut / p->fs), (size_t) (maxLenSec * fsOut));
-        const size_t fade = (size_t) (0.05 * fsOut);
-        std::vector<float> y (m);
-        for (size_t i = 0; i < m; ++i)
-        {
-            const double t = (double) b + (double) i * p->fs / fsOut;
-            const size_t i0 = (size_t) t;
-            const double fr = t - (double) i0;
-            const double v = i0 + 1 < e ? p->x[i0] * (1.0 - fr) + p->x[i0 + 1] * fr : p->x[std::min (i0, e - 1)];
-            const double env = (m - i < fade) ? (double) (m - i) / (double) fade : 1.0;
-            y[i] = (float) (v * amp / pk * env);
-        }
-        return y;
-    };
-
-    const auto beepMove  = makeBeep (660.0, 0.12);
-    const auto beepLock  = makeBeep (880.0, 0.12);
-    const auto beepCount = makeBeep (1000.0, 0.12);
-    const auto beepEnd1  = makeBeep (990.0, 0.12);
-
-    // Continuous ring queue of scheduled stereo samples; guarantees exact sample-clock timestamps & zero clicks.
-    // Non-sweep waits/prompts receive an inaudible (-90 dBFS RMS) TPDF keep-alive so HDMI/eARC/AVR never silence-gates,
-    // while every sweep and its quiet guard margin (0.50 s pre-sweep, gapLR, 1.05 s post-sweep tail) stays strictly 0.0f.
-    std::vector<float> qL, qR;
-    size_t qRead = 0;
-    uint64_t totalRendered = 0;
-    KeepAliveGen kaL { 0x517E1234u }, kaR { 0x9E3779B9u };
-    auto compactQueue = [&]
-    {
-        if (qRead > 32768 && qRead * 2 >= qL.size())
-        {
-            qL.erase (qL.begin(), qL.begin() + (ptrdiff_t) qRead);
-            qR.erase (qR.begin(), qR.begin() + (ptrdiff_t) qRead);
-            qRead = 0;
-        }
-    };
-    auto queuedFrames = [&] () -> size_t { return qL.size() - qRead; };
-    auto futureFrameIndex = [&] () -> uint64_t { return totalRendered + (uint64_t) queuedFrames(); };
-    auto appendExactSilence = [&] (double sec)
-    {
-        const size_t n = (size_t) std::max<long> (0L, std::lround (sec * fsOut));
-        qL.insert (qL.end(), n, 0.0f);
-        qR.insert (qR.end(), n, 0.0f);
-    };
-    auto appendKeepAlive = [&] (size_t n)
-    {
-        qL.reserve (qL.size() + n);
-        qR.reserve (qR.size() + n);
-        for (size_t i = 0; i < n; ++i)
-        {
-            qL.push_back (kaL.next());
-            qR.push_back (kaR.next());
-        }
-    };
-    auto appendSilence = [&] (double sec)
-    {
-        const size_t n = (size_t) std::max<long> (0L, std::lround (sec * fsOut));
-        appendKeepAlive (n);
-    };
-    auto appendMono = [&] (const std::vector<float>& clip, bool withKeepAlive = false)
-    {
-        if (! withKeepAlive)
-        {
-            qL.insert (qL.end(), clip.begin(), clip.end());
-            qR.insert (qR.end(), clip.begin(), clip.end());
-            return;
-        }
-        qL.reserve (qL.size() + clip.size());
-        qR.reserve (qR.size() + clip.size());
-        for (float v : clip)
-        {
-            qL.push_back (v + kaL.next());
-            qR.push_back (v + kaR.next());
-        }
-    };
-    auto appendSingleSpeaker = [&] (const std::vector<float>& clip, bool leftSpeaker)
-    {
-        if (leftSpeaker)
-        {
-            qL.insert (qL.end(), clip.begin(), clip.end());
-            qR.insert (qR.end(), clip.size(), 0.0f);
-        }
-        else
-        {
-            qL.insert (qL.end(), clip.size(), 0.0f);
-            qR.insert (qR.end(), clip.begin(), clip.end());
-        }
-    };
-
-    // Build initial wait buffer (spoken prompt + 3-2-1 countdown beeps + inaudible keep-alive)
-    if (s.wait >= 4.0)
-    {
-        const size_t waitN = (size_t) std::lround (s.wait * fsOut);
-        std::vector<float> wBuf (waitN, 0.0f);
-        const auto sp = resamplePrompt (prompts ? &prompts->start : nullptr, std::max (0.5, s.wait - 3.6));
-        const size_t oSp = (size_t) std::lround (0.3 * fsOut);
-        for (size_t i = 0; i < sp.size() && oSp + i < waitN; ++i) wBuf[oSp + i] += sp[i];
-        for (int c = 3; c >= 1; --c)
-        {
-            const size_t ob = (size_t) std::lround ((s.wait - (double) c) * fsOut);
-            for (size_t i = 0; i < beepCount.size() && ob + i < waitN; ++i) wBuf[ob + i] += beepCount[i];
-        }
-        appendMono (wBuf, true);
-    }
-    else if (s.wait > 0.05)
-    {
-        appendSilence (s.wait);
-    }
-    const uint64_t waitEndFrame = futureFrameIndex();
-
-    outSchedule.actualStartL.assign ((size_t) s.positions, 0.0);
-    outSchedule.actualStartR.assign ((size_t) s.positions, 0.0);
-    outSchedule.usedPoseAutoTrigger = true;
-
-    PoseAutoTriggerState trig;
-    trig.resetSession();
-    trig.noCamFallbackSec = std::clamp (s.pauseSec - 1.2, 2.5, 5.5);
-
-    GuidedStage stage = (waitEndFrame > 0) ? GuidedStage::waitStart : GuidedStage::guidingPose;
-    int zone = 0;
-    uint64_t stageStartFrame = 0;
-    uint64_t zonePromptEndFrame = 0;
-    uint64_t curSweepLStart = 0, curSweepLEnd = 0, curSweepRStart = 0, curSweepREnd = 0, curTailEnd = 0;
-    uint64_t finishEndFrame = 0;
-    bool zonePromptQueued = false;
-    bool lockCbFired = false;
-
-    auto queueZonePrompt = [&] (int zIdx)
-    {
-        appendMono (beepMove);
-        appendSilence (0.18);
-        if (zIdx > 0 && prompts != nullptr && zIdx < (int) prompts->move.size())
-        {
-            const auto mp = resamplePrompt (&prompts->move[(size_t) zIdx], 5.5);
-            if (! mp.empty()) appendMono (mp);
-            else { appendSilence (0.12); appendMono (beepMove); }
-        }
-        appendSilence (0.25);
-        zonePromptEndFrame = futureFrameIndex();
-        zonePromptQueued = true;
-    };
-
-    if (stage == GuidedStage::guidingPose)
-    {
-        queueZonePrompt (0);
-        trig.beginZone (0, 0.0);
-    }
-
-    const UINT32 lowLatencyCap = std::max<UINT32> (256, std::min<UINT32> (out.frames, (UINT32) std::lround (0.045 * fsOut)));
+    GuidedSession session (s, prompts, out.wf->nSamplesPerSec, rec != nullptr ? *recFs : 0.0, webcam, readPose, onZoneLock, cancel);
+    const SoundFirst first;
+    if (cap) in.client->Start();
     out.client->Start();
     ULONGLONG lastProgress = 0;
     bool ok = true;
-    bool done = false;
-
-    while (! done)
+    for (;;)
     {
         if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
 
-        UINT32 pad = 0;
+        UINT32 pad = 0;                                    // frames that the device still has to play
         if (FAILED (out.client->GetCurrentPadding (&pad)))
         {
             error = "재는 도중 출력 장치가 끊겼어요. TV나 스피커가 꺼졌는지 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
-
-        // Exact real-time audible frame index in the room (accounts for WASAPI output buffer padding)
-        const uint64_t audibleFrame = totalRendered > (uint64_t) pad ? (totalRendered - (uint64_t) pad) : 0;
-        const double audibleSec = (double) audibleFrame / fsOut;
-
-        GuidedPoseSample ps {};
-        if (readPose) ps = readPose();
-
-        PoseAutoTriggerState::EvalResult eval {};
-        if (stage == GuidedStage::waitStart)
+        if (cap && ! recording.read (cap.p, chIn, *recFs, *rec))
         {
-            if (audibleFrame >= waitEndFrame)
-            {
-                stage = GuidedStage::guidingPose;
-                stageStartFrame = audibleFrame;
-                zone = 0;
-                zonePromptQueued = false;
-                queueZonePrompt (0);
-                trig.beginZone (0, audibleSec);
-            }
+            error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
+            ok = false;
+            break;
         }
-        else if (stage == GuidedStage::guidingPose)
+        if (pad == 0 && session.rendered() > 0)
+            session.ranDry();
+        if (! session.step (session.rendered() > (uint64_t) pad ? session.rendered() - pad : 0, rec))
         {
-            if (! zonePromptQueued)
-                queueZonePrompt (zone);
-
-            // Evaluate pose once the spoken guide has finished playing so user doesn't trigger mid-prompt
-            const bool promptDone = (audibleFrame >= zonePromptEndFrame);
-            if (promptDone)
-            {
-                if (trig.activeZone != zone)
-                    trig.beginZone (zone, audibleSec);
-                eval = trig.update (s.protocol, zone, audibleSec, ps.camLocked, ps.xCm, ps.zCm, ps.yawDeg);
-            }
-            else
-            {
-                trig.beginZone (zone, audibleSec);
-                eval.relXCm    = trig.hasBaseZero ? (ps.xCm - trig.baseX) * trig.inferredSign : 0.0f;
-                eval.relZCm    = trig.hasBaseZero ? (ps.zCm - trig.baseZ) : 0.0f;
-                eval.relYawDeg = trig.hasBaseZero ? (ps.yawDeg - trig.baseYaw) * trig.inferredSign : 0.0f;
-            }
-
-            if (promptDone && eval.readyToFire)
-            {
-                if (zone == 0 && ps.camLocked && ! trig.hasBaseZero)
-                    trig.setFrontBaseline (ps.xCm, ps.zCm, ps.yawDeg);
-                if (onZoneLock && ! lockCbFired)
-                {
-                    onZoneLock (zone);
-                    lockCbFired = true;
-                }
-
-                // Queue lock chime + 0.50 s strictly-zero settle (>0.3 s deconvolution pre-window) + L sweep + gap + R sweep + 1.05 s zero tail
-                appendMono (beepLock);
-                appendExactSilence (0.50);
-                curSweepLStart = futureFrameIndex();
-                appendSingleSpeaker (sweepF, true);
-                curSweepLEnd = futureFrameIndex();
-                appendExactSilence (s.gapLRSec);
-                curSweepRStart = futureFrameIndex();
-                appendSingleSpeaker (sweepF, false);
-                curSweepREnd = futureFrameIndex();
-                appendExactSilence (1.05);
-                curTailEnd = futureFrameIndex();
-
-                outSchedule.actualStartL[(size_t) zone] = (double) curSweepLStart / fsOut;
-                outSchedule.actualStartR[(size_t) zone] = (double) curSweepRStart / fsOut;
-
-                stage = GuidedStage::lockingZone;
-                stageStartFrame = audibleFrame;
-            }
-        }
-        else if (stage == GuidedStage::lockingZone || stage == GuidedStage::sweepingL
-                 || stage == GuidedStage::gapLR || stage == GuidedStage::sweepingR || stage == GuidedStage::postTail)
-        {
-            if (audibleFrame < curSweepLStart)      stage = GuidedStage::lockingZone;
-            else if (audibleFrame < curSweepLEnd)   stage = GuidedStage::sweepingL;
-            else if (audibleFrame < curSweepRStart) stage = GuidedStage::gapLR;
-            else if (audibleFrame < curSweepREnd)   stage = GuidedStage::sweepingR;
-            else if (audibleFrame < curTailEnd)     stage = GuidedStage::postTail;
-            else
-            {
-                ++zone;
-                lockCbFired = false;
-                if (zone < s.positions)
-                {
-                    stage = GuidedStage::guidingPose;
-                    stageStartFrame = audibleFrame;
-                    zonePromptQueued = false;
-                    queueZonePrompt (zone);
-                    trig.beginZone (zone, audibleSec);
-                }
-                else
-                {
-                    // Queue completion chime (3 beeps) + spoken end prompt + tail
-                    appendMono (beepEnd1); appendSilence (0.08);
-                    appendMono (beepEnd1); appendSilence (0.08);
-                    appendMono (beepEnd1); appendSilence (0.35);
-                    if (prompts != nullptr)
-                    {
-                        const auto ep = resamplePrompt (&prompts->end, 5.0);
-                        if (! ep.empty()) appendMono (ep);
-                    }
-                    appendSilence (std::max (0.6, s.tailSec));
-                    finishEndFrame = futureFrameIndex();
-                    stage = GuidedStage::finishing;
-                    stageStartFrame = audibleFrame;
-                }
-            }
-        }
-        else if (stage == GuidedStage::finishing)
-        {
-            if (audibleFrame >= finishEndFrame && queuedFrames() == 0)
-                done = true;
+            error = session.error;
+            ok = error.empty();
+            break;
         }
 
-        // Keep WASAPI render buffer fed cleanly (short 45 ms lead-ahead while waiting for pose, full buffer during sweeps)
-        const bool keepLowLatency = (stage == GuidedStage::guidingPose);
-        const UINT32 targetFill = keepLowLatency ? lowLatencyCap : out.frames;
-        if (pad < targetFill)
+        const UINT32 keep = (UINT32) std::min<size_t> (out.frames, session.leadFrames());
+        BYTE* p = nullptr;
+        if (pad < keep && SUCCEEDED (rr->GetBuffer (keep - pad, &p)))
         {
-            const UINT32 want = targetFill - pad;
-            if (queuedFrames() < (size_t) want)
-            {
-                const size_t deficit = (size_t) want - queuedFrames();
-                if (stage == GuidedStage::guidingPose || stage == GuidedStage::waitStart || stage == GuidedStage::finishing)
-                {
-                    appendKeepAlive (deficit);
-                }
-                else
-                {
-                    qL.insert (qL.end(), deficit, 0.0f);
-                    qR.insert (qR.end(), deficit, 0.0f);
-                }
-            }
-            BYTE* p = nullptr;
-            if (want > 0 && SUCCEEDED (rr->GetBuffer (want, &p)))
-            {
-                float* f = (float*) p;
-                for (UINT32 i = 0; i < want; ++i)
-                {
-                    const float lSmp = qL[qRead + i];
-                    const float rSmp = qR[qRead + i];
-                    for (int c = 0; c < chOut; ++c)
-                        f[(size_t) i * chOut + c] = (c == 0) ? lSmp : (c == 1) ? rSmp : 0.0f;
-                }
-                rr->ReleaseBuffer (want, 0);
-                qRead += want;
-                totalRendered += want;
-                compactQueue();
-            }
+            session.render ((float*) p, out.wf->nChannels, keep - pad);
+            rr->ReleaseBuffer (keep - pad, 0);
         }
 
-        if (cap)
+        const ULONGLONG now = GetTickCount64();
+        if (progress && now - lastProgress >= 40)
         {
-            UINT32 psN = 0;
-            HRESULT hr = S_OK;
-            while (SUCCEEDED (hr = cap->GetNextPacketSize (&psN)) && psN > 0)
-            {
-                BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0;
-                if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
-                const float* f = (const float*) d;
-                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                for (UINT32 i = 0; i < fr; ++i)
-                    for (int c = 0; c < chIn; ++c)
-                        (*rec)[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * chIn + c]);
-                cap->ReleaseBuffer (fr);
-            }
-            if (FAILED (hr))
-            {
-                error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
-                ok = false;
-                break;
-            }
-        }
-
-        const ULONGLONG nowTick = GetTickCount64();
-        if (progress && nowTick - lastProgress >= 40)
-        {
-            lastProgress = nowTick;
-            GuidedProgress gp;
-            gp.stage        = stage;
-            gp.zoneIndex    = std::clamp (zone, 0, s.positions - 1);
-            gp.elapsedSec   = audibleSec;
-            gp.stageSec     = audibleFrame >= stageStartFrame ? (double) (audibleFrame - stageStartFrame) / fsOut : 0.0;
-            gp.holdProgress = eval.holdProgress;
-            gp.inTarget     = eval.inTarget;
-            gp.camLocked    = ps.camLocked;
-            gp.relXCm       = eval.relXCm;
-            gp.relZCm       = eval.relZCm;
-            gp.relYawDeg    = eval.relYawDeg;
-            progress (gp);
+            lastProgress = now;
+            progress (session.progress());
         }
         Sleep (5);
     }
-
+    outSchedule = session.schedule();
     out.client->Stop();
     if (cap) in.client->Stop();
     if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
@@ -916,6 +597,9 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
         };
         for (int k = 6; k <= positions; ++k) texts.push_back ({ "pos" + std::to_string (k), "자세를 아주 조금만 바꾸세요." });
     }
+
+    texts.push_back ({ "again", "잘 안 담겼어요. 그대로 한 번 더 잴게요." });
+    texts.push_back ({ "stop",  "측정을 멈췄습니다. 화면을 봐 주세요." });
 
     CreateDirectoryW (wide (dir).c_str(), nullptr);
     int count = 0;

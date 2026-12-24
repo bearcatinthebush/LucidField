@@ -573,9 +573,10 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         return s;
     }
 
-    const bool byWebcam = guided.load(), byHand = running == Job::play || running == Job::checkPlay;     // byHand: a recorder on its own
+    const bool staged = guided.load(), byWebcam = staged && guidedByCam.load();
+    const bool byHand = running == Job::play || running == Job::checkPlay;                               // a recorder on its own
     const auto stage = (GuidedStage) guidedStage.load();
-    if (byWebcam ? guidedStage.load() <= (int) GuidedStage::waitStart : t < seq.wait)
+    if (staged ? guidedStage.load() <= (int) GuidedStage::waitStart : t < seq.wait)
     {
         s.head = (byHand ? K ("녹음을 켜고 ") : juce::String()) + (mode == Mode::check ? K ("가만히 계세요") : K ("정면을 보세요"));
         say (juce::String (juce::jmax (1, (int) std::ceil (seq.wait - t))) + K ("초 뒤에 시작해요."));
@@ -584,8 +585,14 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         return s;
     }
 
-    const int k = juce::jlimit (0, seq.positions - 1, byWebcam ? guidedZone.load() : seq.poseAt (t));
-    if (byWebcam ? stage == GuidedStage::finishing : t >= seq.cueAt (seq.positions - 1))
+    const int k = juce::jlimit (0, seq.positions - 1, staged ? guidedZone.load() : seq.poseAt (t));
+    if (guidedStopped.load())
+    {
+        s.pose = k;
+        s.head = K ("재지 못했어요");
+        return s;
+    }
+    if (staged ? stage == GuidedStage::finishing : t >= seq.cueAt (seq.positions - 1))
     {
         s.pose = s.poses;
         s.head = K ("다 됐어요");
@@ -595,7 +602,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
 
     s.pose = k;
     bool sounding = false, after = false;
-    if (byWebcam)
+    if (staged)
     {
         const double sound = 0.62 + 2.0 * seq.sweepSec + seq.gapLRSec + 1.05;       // from the lock to the end of the silence behind it
         sounding = stage >= GuidedStage::lockingZone && stage <= GuidedStage::sweepingR;
@@ -620,6 +627,11 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         s.head = K ("움직이지 마세요");
         say (K ("측정음이 나오고 있어요."));
     }
+    else if (after && staged && ! byHand)
+    {
+        s.head = K ("그대로 계세요");
+        say (K ("잘 담겼는지 보고 있어요."));
+    }
     else if (after)
     {
         s.head = K ("좋아요");
@@ -627,9 +639,11 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     }
     else
     {
+        const auto again = (xtc::meas::Again) guidedAgain.load();
         const bool still = mode == Mode::front2 && k > 0;
-        s.head = still ? K ("그대로 계세요") : K (kPoses[k].say);
-        say (still ? K ("같은 자세로 한 번 더 재요.") : K (kPoses[k].more));
+        s.head = again != xtc::meas::Again::no ? K ("그대로 한 번 더 잴게요") : still ? K ("그대로 계세요") : K (kPoses[k].say);
+        say (again == xtc::meas::Again::broken ? K ("소리가 잠깐 끊겼어요.") : again == xtc::meas::Again::moved ? K ("재는 사이에 머리가 움직였어요.")
+             : again == xtc::meas::Again::loud ? K ("소리가 너무 크게 담겼어요.") : still ? K ("같은 자세로 한 번 더 재요.") : K (kPoses[k].more));
         if (byWebcam)
         {
             const auto hint = poseHint (k);
@@ -904,6 +918,7 @@ void MeasurePanel::start (Job job, const juce::File& wav)
     cancel = false; finished = false; elapsed = -1.0;
     guided = false; guidedStage = -1; guidedZone = -1; guidedStageSec = 0.0;
     guidedHeld = 0.0f; guidedOnTarget = false; guidedSeen = false; camMissing = false;
+    guidedByCam = false; guidedAgain = 0; guidedStopped = false;
     running = job;
     outcome = Outcome::none;
     result = {};
@@ -1160,9 +1175,9 @@ void MeasurePanel::work (Job job, juce::File wav)
             text << S (err) << "\n";
 
         // Snapshot webcam state right before starting playback.
-        // Only enter interactive playGuidedAndRecord when head tracking is enabled AND the tracker daemon has a live
-        // heartbeat with an open camera stream (kStatusSearchingFace or kStatusTracking). When the camera is unplugged
-        // or failing to open, fall back cleanly to fixed-schedule playAndRecord (200 ms full buffer, no dead pose waits).
+        // Only look for the poses when head tracking is enabled AND the tracker daemon has a live heartbeat with an open camera
+        // stream (kStatusSearchingFace or kStatusTracking). When the camera is unplugged or failing to open, the spoken guide alone
+        // sets the pace.
         xtc::ht::ControlBlock startCtrl {};
         xtc::ht::PoseBlock startPose {};
         proc.getHeadTrackState (startCtrl, startPose);
@@ -1171,14 +1186,15 @@ void MeasurePanel::work (Job job, juce::File wav)
         const bool startCameraOpen   = startTrackerAlive
                                     && (startPose.status == xtc::ht::kStatusSearchingFace
                                         || startPose.status == xtc::ht::kStatusTracking);
-        const bool useGuided = (startCtrl.enabled != 0 && startCameraOpen);
+        const bool byCam      = (startCtrl.enabled != 0 && startCameraOpen);
+        const bool poseByPose = byCam || job == Job::live;     // a recorder on USB is heard at once: a pose whose sound broke off is asked for again
         if (startCtrl.enabled != 0 && ! startCameraOpen)
         {
             camMissing = true;
             text << K ("웹캠이 연결되어 있지 않아 말과 시간에 맞춰 쟀어요.\n");
         }
 
-        std::vector<ZoneAccum> accum ((size_t) juce::jmax (1, runSeq.positions));
+        std::vector<std::array<ZoneAccum, 3>> accum ((size_t) juce::jmax (1, runSeq.positions));     // of every take of a pose
         GuidedScheduleOut gSched;
         bool played = false;
         bool tplCaptured = false;
@@ -1187,11 +1203,12 @@ void MeasurePanel::work (Job job, juce::File wav)
             juce::Thread::sleep (400);
             err.clear();
 
-            if (useGuided)
+            if (poseByPose)
             {
                 guided = true;
+                guidedByCam = byCam;
                 played = playGuidedAndRecord (
-                    U (outputDevice()), inName, runSeq, &prompts,
+                    U (outputDevice()), inName, runSeq, &prompts, byCam,
                     [&] () -> GuidedPoseSample
                     {
                         xtc::ht::ControlBlock c {};
@@ -1236,6 +1253,8 @@ void MeasurePanel::work (Job job, juce::File wav)
                         guidedX         = gp.relXCm;
                         guidedZ         = gp.relZCm;
                         guidedYaw       = gp.relYawDeg;
+                        guidedAgain     = (int) gp.again;
+                        guidedStopped   = gp.stopped;
 
                         // Sample optical pose during the exact audible sweep window of this zone
                         if (gp.zoneIndex >= 0 && gp.zoneIndex < (int) accum.size()
@@ -1246,7 +1265,7 @@ void MeasurePanel::work (Job job, juce::File wav)
                             if (proc.getHeadTrackState (c, p) && c.enabled != 0
                                 && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
                             {
-                                accum[(size_t) gp.zoneIndex].add (p);
+                                accum[(size_t) gp.zoneIndex][(size_t) juce::jlimit (0, 2, gp.take)].add (p);
                             }
                         }
                     }, &cancel);
@@ -1266,7 +1285,7 @@ void MeasurePanel::work (Job job, juce::File wav)
                         {
                             for (int zk = 0; zk < runSeq.positions; ++zk)
                                 if (t >= runSeq.startL (zk) + 0.15 && t <= runSeq.startR (zk) + runSeq.sweepSec)
-                                    accum[(size_t) zk].add (p);
+                                    accum[(size_t) zk][0].add (p);
                         }
                     }, &cancel);
             }
@@ -1277,7 +1296,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         // Build & persist unified pose-schedule session (both single latest + 10-entry ring history for multi-take batches!)
         liveSession.createdEpochMs   = xtc::ht::nowEpochMs();
         liveSession.protocol         = (int) runSeq.protocol;
-        liveSession.webcamDriven     = (useGuided && gSched.usedPoseAutoTrigger
+        liveSession.webcamDriven     = (poseByPose && gSched.usedPoseAutoTrigger
                                         && gSched.actualStartL.size() == (size_t) runSeq.positions);
         liveSession.mirrorXAtCapture = (startCtrl.mirrorX != 0);
         liveSession.camDistAtCapture = xtc::ht::webcamDistanceCm (startPose, startCtrl);
@@ -1290,7 +1309,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         {
             const double stL = liveSession.webcamDriven ? gSched.actualStartL[(size_t) zk] : runSeq.startL (zk);
             const double stR = liveSession.webcamDriven ? gSched.actualStartR[(size_t) zk] : runSeq.startR (zk);
-            auto zp = accum[(size_t) zk].finish (zk, stL, stR);
+            auto zp = accum[(size_t) zk][liveSession.webcamDriven ? (size_t) juce::jlimit (0, 2, gSched.take[(size_t) zk]) : 0].finish (zk, stL, stR);
             if (zp.camValid) ++validCamCount;
             liveSession.zones.push_back (zp);
         }
@@ -1301,6 +1320,9 @@ void MeasurePanel::work (Job job, juce::File wav)
         {
             runSeq.customStartL = gSched.actualStartL;
             runSeq.customStartR = gSched.actualStartR;
+            runSeq.heardAfterSec = gSched.heardAfterSec;
+            if (gSched.repeats > 0)
+                text << K ("다시 잰 횟수: ") << gSched.repeats << "\n";
         }
         xtc::ht::saveMeasurePoseSession (liveSession, poseSessionPath);
         xtc::ht::appendMeasurePoseHistory (liveSession, poseHistoryPath);
@@ -1412,7 +1434,7 @@ void MeasurePanel::work (Job job, juce::File wav)
     Analysis a;
     if (job == Job::live)
     {
-        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel);
+        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel, true);
     }
     else
     {
@@ -1422,43 +1444,48 @@ void MeasurePanel::work (Job job, juce::File wav)
         bool matchedVarHist = false;
 
         // First scan recent (< 4 h) variable-schedule sessions in history (newest first);
-        // exact 14-sweep variable timing uniquely identifies the exact WAV even across multi-take Zoom H1 batches!
-        for (const auto& s : poseHist)
+        // exact variable timing uniquely identifies the exact WAV even across multi-take Zoom H1 batches!
+        const auto couldBe = [&] (const xtc::ht::MeasurePoseSession& s)
         {
-            if (cancel.load()) break;
-            if (! s.webcamDriven || s.zones.empty()) continue;
+            if (! s.webcamDriven || s.zones.empty()) return false;
             const int64_t ageMs = nowMs - s.createdEpochMs;
-            if (ageMs < -60000 || ageMs > 4LL * 3600LL * 1000LL) continue;
+            if (ageMs < -60000 || ageMs > 4LL * 3600LL * 1000LL) return false;
             const double spanSec = (s.zones.back().actualStartR + s.sweepSec) - s.zones.front().actualStartL;
-            if (recDurSec < spanSec * 0.90) continue;
-
+            return recDurSec >= spanSec * 0.90;
+        };
+        const auto readAs = [&] (const xtc::ht::MeasurePoseSession& s, bool partly)
+        {
             Sequence candSeq = (s.protocol == (int) Protocol::quickFront2)
                              ? Sequence::makeQuickFront2 (0.0)
                              : Sequence::makeTracking7 (0.0);
             candSeq.positions = (int) s.zones.size();
             candSeq.sweepSec  = s.sweepSec;
             candSeq.gapLRSec  = s.gapLRSec;
-            candSeq.customStartL.clear();
-            candSeq.customStartR.clear();
             for (const auto& z : s.zones)
             {
                 candSeq.customStartL.push_back (z.actualStartL);
                 candSeq.customStartR.push_back (z.actualStartR);
             }
-            auto cand = analyze (rec, fs, candSeq, 6.0, &cancel);
-            if (cand.error.empty())
+            return analyze (rec, fs, candSeq, 6.0, &cancel, partly);
+        };
+        const auto takeIt = [&] (Analysis&& found, const xtc::ht::MeasurePoseSession& s)
+        {
+            a = std::move (found);
+            a.matchedHintSchedule = true;
+            liveSession = s;
+            hasLiveSession = a.error.empty();
+            matchedVarHist = true;
+        };
+        for (const auto& s : poseHist)
+        {
+            if (cancel.load()) break;
+            if (! couldBe (s)) continue;
+            auto cand = readAs (s, false);
+            if (cand.dropout)                       // this one, but the sound broke off somewhere: what is left of it
+                cand = readAs (s, true);
+            if (cand.error.empty() || cand.dropout)
             {
-                cand.matchedHintSchedule = true;
-                a = std::move (cand);
-                liveSession = s;
-                hasLiveSession = true;
-                matchedVarHist = true;
-                break;
-            }
-            if (cand.dropout)
-            {
-                a = std::move (cand);
-                matchedVarHist = true;
+                takeIt (std::move (cand), s);
                 break;
             }
         }
@@ -1498,6 +1525,18 @@ void MeasurePanel::work (Job job, juce::File wav)
                     hasLiveSession = true;
                 }
             }
+            else
+                // Whole sweeps are missing: the session in which the others are where they should be
+                for (const auto& s : poseHist)
+                {
+                    if (cancel.load()) break;
+                    if (! couldBe (s)) continue;
+                    if (auto cand = readAs (s, true); cand.error.empty())
+                    {
+                        takeIt (std::move (cand), s);
+                        break;
+                    }
+                }
         }
     }
     if (! a.error.empty())
@@ -1544,7 +1583,7 @@ void MeasurePanel::work (Job job, juce::File wav)
 
     const std::string existingPath = (baseFile != juce::File() && baseFile.existsAsFile()) ? U (baseFile.getFullPathName()) : std::string();
     text << S (report (a, &out.good, existingPath));
-    out.poses = (int) a.pos.size();
+    out.poses = a.numOk();
 
     const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
     if (writeXtch (U (file.getFullPathName()), a, ClearXtcProcessor::kSpeakerHalfAngleDeg))

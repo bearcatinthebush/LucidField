@@ -1531,6 +1531,14 @@ int main()
                         s = {};
                         s.head = u ("움직이지 마세요"); s.notes = { { u ("측정음이 나오고 있어요.") } }; s.pose = 3; s.poseDone = 0.6f;
                         panel->showScene (s); snapshot ("measure_sounding.png");
+                        s.head = u ("그대로 한 번 더 잴게요"); s.notes = { { u ("재는 사이에 머리가 움직였어요.") }, { u ("좋아요. 그대로 멈춰 주세요.") } }; s.poseDone = 0.1f;
+                        s.gauge = true; s.low = -6.0f; s.high = 18.0f; s.from = 4.5f; s.to = 16.0f; s.value = 8.0f; s.held = 0.5f; s.onTarget = true;
+                        s.lowEnd = u ("뒤"); s.highEnd = u ("앞");
+                        panel->showScene (s); snapshot ("measure_again.png");
+                        s = {};
+                        s.head = u ("재지 못했어요"); s.pose = 0;
+                        s.notes = { { u ("측정음이 녹음되지 않아요. 스피커가 켜져 있는지, 마이크가 꽂혔는지 확인해 주세요."), true } };
+                        panel->showScene (s); snapshot ("measure_no_sound.png");
                         s = {};
                         s.head = u ("잘 되고 있어요"); s.poses = s.pose = 2; s.numbers = true;
                         s.number[0] = -15.2f; s.number[1] = -17.9f; s.number[2] = -6.4f;

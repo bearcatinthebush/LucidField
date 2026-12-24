@@ -4,6 +4,7 @@
 //  3) User-triggered stereo L -> Centre -> R audition signal and WASAPI loopback self-verification.
 #pragma once
 
+#include "GuidedTake.h"
 #include "Measure.h"
 
 #include <atomic>
@@ -25,52 +26,11 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
                     std::vector<std::vector<float>>* rec, double* recFs, std::string& error,
                     const std::function<void (double)>& progress = {}, const std::atomic<bool>* cancel = nullptr);
 
-enum class GuidedStage : int
-{
-    waitStart   = 0,
-    guidingPose = 1,
-    lockingZone = 2,
-    sweepingL   = 3,
-    gapLR       = 4,
-    sweepingR   = 5,
-    postTail    = 6,
-    finishing   = 7
-};
-
-struct GuidedProgress
-{
-    GuidedStage stage        = GuidedStage::waitStart;
-    int         zoneIndex    = 0;
-    double      elapsedSec   = 0.0;
-    double      stageSec     = 0.0;
-    float       holdProgress = 0.0f;
-    bool        inTarget     = false;
-    bool        camLocked    = false;
-    float       relXCm       = 0.0f;
-    float       relZCm       = 0.0f;
-    float       relYawDeg    = 0.0f;
-};
-
-struct GuidedPoseSample
-{
-    bool  camLocked = false;
-    float xCm       = 0.0f;
-    float zCm       = 0.0f;
-    float yawDeg    = 0.0f;
-};
-
-struct GuidedScheduleOut
-{
-    std::vector<double> actualStartL;
-    std::vector<double> actualStartR;
-    bool                usedPoseAutoTrigger = false;
-};
-
-// Interactive webcam-guided playback + optional USB capture: waits in each zone until the listener matches
-// the target pose and holds rock-still for 0.8 s (with automatic safety timeout fallback), emitting exact
-// sample-clock sweep timestamps so both standalone WAV and USB live analysis achieve sub-sample precision.
+// Pose by pose: waits until the listener has taken the pose and holds still (webcam: seen; without one: a moment after the spoken
+// guide), plays its sweeps, and with a USB recorder looks at them at once and measures the pose again if the sound broke off
+// (GuidedTake.h). outSchedule: when the sweeps that count were played, exact to the sample.
 bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
-                          const Sequence& s, const Prompts* prompts,
+                          const Sequence& s, const Prompts* prompts, bool webcam,
                           const std::function<GuidedPoseSample()>& readPose,
                           const std::function<void (int zoneIndex)>& onZoneLock,
                           GuidedScheduleOut& outSchedule,

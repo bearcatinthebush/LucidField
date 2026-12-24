@@ -18,6 +18,8 @@ jobs:
         run: build/Release/xtc_design_test.exe data/sadie_hrir.xtch
       - name: Ear-aim test
         run: build/Release/ear_aim_test.exe
+      - name: Guided-measurement test
+        run: build/Release/guided_take_test.exe
       - name: Measurement self-test
         run: build/Release/xtc_measure.exe selftest data/sadie_hrir.xtch --save-recording build/fake_recording.wav
       - name: Processor test

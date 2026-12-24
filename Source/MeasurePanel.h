@@ -141,10 +141,11 @@ private:
 
     // From the worker while it plays
     std::atomic<double> elapsed { -1.0 };                  // seconds, -1 before the first sound, -2 while computing
-    std::atomic<int>    guidedStage { -1 }, guidedZone { -1 };
+    std::atomic<int>    guidedStage { -1 }, guidedZone { -1 }, guidedAgain { 0 };
     std::atomic<double> guidedStageSec { 0.0 };
     std::atomic<float>  guidedHeld { 0.0f }, guidedX { 0.0f }, guidedZ { 0.0f }, guidedYaw { 0.0f };
-    std::atomic<bool>   guided { false }, guidedOnTarget { false }, guidedSeen { false }, camMissing { false };
+    std::atomic<bool>   guided { false };                  // pose by pose, each when it is ready: guidedStage tells how far it is
+    std::atomic<bool>   guidedByCam { false }, guidedOnTarget { false }, guidedSeen { false }, guidedStopped { false }, camMissing { false };
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };

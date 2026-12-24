@@ -84,6 +84,10 @@ target_compile_definitions(xtc_design_test PRIVATE CLEARXTC_HRTF_FILE="data/sadi
 add_executable(ear_aim_test tests/ear_aim_test.cpp)
 target_include_directories(ear_aim_test PRIVATE Source)
 
+# A guided ear measurement in a simulated room, from the first word to the poses in the file (no JUCE, no sound device)
+add_executable(guided_take_test tests/guided_take_test.cpp)
+target_include_directories(guided_take_test PRIVATE Source)
+
 # Developer tool: CPU cost of the filtering path (old stereo 4096-tap convolution vs delay + mono FIR)
 juce_add_console_app(cpu_bench PRODUCT_NAME "cpu_bench")
 target_sources(cpu_bench PRIVATE tools/cpu_bench.cpp)

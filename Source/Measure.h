@@ -52,6 +52,7 @@ struct Sequence
     // Optional exact variable sweep start times (seconds from playback start) from webcam-guided pose-lock playback
     std::vector<double> customStartL;
     std::vector<double> customStartR;
+    double heardAfterSec = -1.0;          // a recorder on USB: its recording has them about this much later. < 0: not known
 
     // The eighth pose: as the listener sits at the desk, 15 to 35 cm in front of the seat. A filter measured 8 cm in front
     // of the seat leaves 7 dB of separation 17-26 cm in front of it, 5 dB farther on; one measured there 10 to 11 dB (model
@@ -124,7 +125,7 @@ struct Sequence
 // Spoken prompts (mono WAV, any rate): start (during the wait), move[k] = before position k
 // (k = 1 .. positions-1; [0] unused), end. Missing prompts fall back to beeps.
 struct Prompt { std::vector<double> x; double fs = 0; };
-struct Prompts { Prompt start, end; std::vector<Prompt> move; };
+struct Prompts { Prompt start, end, again, stop; std::vector<Prompt> move; };     // again: the same pose once more
 
 inline std::vector<double> makeSweep (double fs, double amp, double durSec = Sequence::sweep)
 {
@@ -282,6 +283,8 @@ inline int loadPrompts (const std::string& dir, int positions, Prompts& p)
     };
     one ("start.wav", p.start);
     one ("end.wav", p.end);
+    one ("again.wav", p.again);
+    one ("stop.wav", p.stop);
     p.move.assign ((size_t) positions, {});
     for (int k = 1; k < positions; ++k) one ("pos" + std::to_string (k + 1) + ".wav", p.move[(size_t) k]);
     return count;
@@ -391,6 +394,7 @@ inline double itdUs (const std::vector<float>& ipsi, const std::vector<float>& c
 
 struct PositionResult
 {
+    bool ok = true;                                      // false: the sound broke off, it is left out of everything
     std::vector<float> lFromL, rFromL, lFromR, rFromR;   // windowed IRs: <ear> from <speaker>
     std::array<std::vector<float>, 4> longIR;            // 150 ms windowed IRs: lFromL, rFromL, lFromR, rFromR
     double itdL = 0, itdR = 0, ildL = 0, ildR = 0, snr = 0, peakDb = 0;
@@ -432,6 +436,11 @@ struct Analysis
     bool matchedHintSchedule = false;
     double clockPpm = 0;   // recorder clock relative to the player, estimated from the repeated front position
     bool dropout = false;  // the error is a loudspeaker that fell silent within a sweep
+    bool missing = false;  // the error is that not all of the sweeps were found
+    double firstSec = 0;   // where the first left sweep begins in the recording
+    std::vector<std::array<double, 9>> bandDb[2];   // per loudspeaker and pose: how strong its sweep arrived, in nine bands
+    std::vector<double> apartMs;                    // per pose: how much later than planned the right one arrived after the left one
+    int numOk() const { return (int) std::count_if (pos.begin(), pos.end(), [] (const PositionResult& p) { return p.ok; }); }
     std::string error;
     std::string note;      // for the report: what could not be used of a recording that is good otherwise
 };
@@ -493,24 +502,45 @@ inline void delayLowIR (std::vector<float>& h, double seconds, double fs)
     for (size_t i = 0; i < h.size(); ++i) h[i] = (float) X[i].real();
 }
 
-// cancel (optional): checked between the expensive steps; a cancelled analysis returns an error
+inline const char* const kOneEarSilent = "한쪽 귀 마이크의 소리가 거의 녹음되지 않았어요. 마이크 플러그가 끝까지 꽂혔는지, "
+                                         "녹음기의 플러그인 파워가 켜졌는지 확인하고 다시 재 주세요.";
+inline const char* const kBothTheSame  = "왼쪽과 오른쪽 녹음이 똑같아요. 녹음기가 스테레오로 녹음하는지, 마이크 플러그가 "
+                                         "스테레오(링이 두 개)인지 확인하고 다시 재 주세요.";
+
+// cancel (optional): checked between the expensive steps; a cancelled analysis returns an error.
+// partly: a pose in which the sound broke off is left out (PositionResult::ok) instead of refusing the whole recording
 inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const Sequence& s, double windowMs = 6.0,
-                         const std::atomic<bool>* cancel = nullptr)
+                         const std::atomic<bool>* cancel = nullptr, bool partly = false)
 {
     Analysis a;
     a.protocol = s.protocol;
     a.fs = fs;
     if (rec.size() < 2) { a.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return a; }
     {
-        float maxRecPeak = 0.0f;
+        float loudest = 0.0f, apart = 0.0f, loud[2] = {};
         for (size_t c = 0; c < 2; ++c)
-            for (float v : rec[c])
-                maxRecPeak = std::max (maxRecPeak, std::abs (v));
-        if (! (maxRecPeak > 1.0e-7f))
         {
-            a.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요.";
-            return a;
+            std::vector<float> some;
+            for (size_t i = 0; i < rec[c].size(); ++i)
+            {
+                loudest = std::max (loudest, std::abs (rec[c][i]));
+                if (i % 7 == 0) some.push_back (std::abs (rec[c][i]));
+            }
+            if (some.empty()) continue;
+            const auto tenth = some.begin() + (ptrdiff_t) (some.size() * 9 / 10);      // what the loudest tenth exceeds: no bump counts
+            std::nth_element (some.begin(), tenth, some.end());
+            loud[c] = *tenth;
         }
+        for (size_t i = 0; i < rec[0].size() && i < rec[1].size(); ++i)
+            apart = std::max (apart, std::abs (rec[0][i] - rec[1][i]));
+        if (! (loudest > 1.0e-7f))
+            a.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요.";
+        else if (std::min (loud[0], loud[1]) < 0.01f * std::max (loud[0], loud[1]))    // each ear has a loudspeaker of its own: they are never so different
+            a.error = kOneEarSilent;
+        else if (apart < 0.01f * loudest)
+            a.error = kBothTheSame;
+        if (! a.error.empty())
+            return a;
     }
     if (rec[0].size() < (size_t) ((s.startR (s.positions - 1) + s.sweepSec + 1.0 - s.startL (0)) * fs))
     { a.error = "녹음이 너무 짧아요. 시작하기 전에 녹음을 켜고, 끝났다는 안내가 나온 뒤에 멈춰 주세요."; return a; }
@@ -519,7 +549,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     const size_t sweepN = sweep.size();
 
     // 1) find every sweep: matched deconvolution over the whole recording, in overlapping chunks
-    size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
+    size_t N = 1; while (N < std::min ((size_t) (16.0 * fs), rec[0].size()) + sweepN) N <<= 1;
     const auto S = spectrum (sweep, N);
     std::vector<double> env (rec[0].size(), 0.0);
     const size_t hop = N - sweepN;
@@ -532,8 +562,16 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     const double mx = *std::max_element (env.begin(), env.end());
     if (! (mx > 1e-9))
     { a.error = "녹음에 소리가 거의 없어요. 마이크 플러그가 꽂혔는지, 녹음기의 플러그인 파워가 켜졌는지 확인해 주세요."; return a; }
+    // Noise alone has peaks as well, of four times its middle. A sweep stands out by hundreds
+    double floorOf = 0.0;
+    {
+        std::vector<double> some;
+        for (size_t i = 0; i < env.size(); i += 61) some.push_back (env[i]);
+        std::nth_element (some.begin(), some.begin() + (ptrdiff_t) (some.size() / 2), some.end());
+        floorOf = some[some.size() / 2];
+    }
     std::vector<size_t> peaks;
-    for (size_t i = 0; i < env.size(); ++i)
+    for (size_t i = 0; i < env.size() && mx > 15.0 * floorOf; ++i)
     {
         if (env[i] < 0.3 * mx) continue;
         if (! peaks.empty() && i - peaks.back() < (size_t) (1.0 * fs)) { if (env[i] > env[peaks.back()]) peaks.back() = i; continue; }
@@ -553,12 +591,49 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         }
         if (hits == (int) sched.size()) first = peaks[i];
     }
+    std::vector<char> found (sched.size(), 1);
+    if (first == SIZE_MAX && partly)
+    {
+        // Some are missing, perhaps the first ones: the place of the pattern that explains the most of the others. The true one
+        // explains them all; with poses at equal distances one pose off leaves one out, unless a whole pose is missing at the
+        // beginning or the end. Then the place has to be known (heardAfterSec)
+        const double lo = s.heardAfterSec < 0.0 ? 0.0 : (sched[0] + s.heardAfterSec - 0.6) * fs, hi = s.heardAfterSec < 0.0 ? 1.0e18 : (sched[0] + s.heardAfterSec + 1.0) * fs;
+        auto fits = [&] (double zero, std::vector<char>* which)
+        {
+            int n = 0;
+            for (size_t j = 0; j < sched.size(); ++j)
+            {
+                bool any = false;
+                for (size_t p : peaks) any = any || std::abs ((double) p - zero - (sched[j] - sched[0]) * fs) < 0.12 * fs;
+                if (which != nullptr) (*which)[j] = any ? 1 : 0;
+                n += any ? 1 : 0;
+            }
+            return n;
+        };
+        std::vector<std::pair<int, double>> places;
+        for (size_t p : peaks)
+            for (double t : sched)
+                if (const double zero = (double) p - (t - sched[0]) * fs; zero >= lo && zero <= hi)
+                    places.push_back ({ fits (zero, nullptr), zero });
+        const auto best = std::max_element (places.begin(), places.end(), [] (const auto& u, const auto& v) { return u.first < v.first; });
+        int second = 0;
+        if (best != places.end())
+            for (const auto& [n, zero] : places) if (std::abs (zero - best->second) > 0.5 * fs) second = std::max (second, n);
+        if (best != places.end() && best->first > second && (s.heardAfterSec >= 0.0 || best->first + 6 >= (int) sched.size()))
+        {
+            first = (size_t) std::lround (best->second);
+            fits (best->second, &found);
+        }
+    }
     if (first == SIZE_MAX)
     {
         a.error = "녹음에서 측정음 " + std::to_string (sched.size()) + "개를 다 찾지 못했어요(찾은 소리 " + std::to_string (peaks.size())
                 + "개). 시작하기 전에 녹음을 켜고, 끝났다는 안내가 나온 뒤에 멈췄는지 확인해 주세요.";
+        a.missing = true;
         return a;
     }
+
+    a.firstSec = (double) first / fs;
 
     // 2) per sweep: precise IR of both ears
     const double needMs = std::max (10.7, kPreMs + windowMs + 0.1);
@@ -608,7 +683,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
     // channel check on the first left-speaker sweep: the left ear must hear it first and loudest
     {
-        const auto r = measure (sched[0]);
+        size_t j = 0;
+        while (j + 2 < sched.size() && ! found[j]) j += 2;
+        const auto r = measure (sched[j]);
         const double eL = energyDb (r.ear[0], r.peak[0] - pre, r.peak[0] + win), eR = energyDb (r.ear[1], r.peak[1] - pre, r.peak[1] + win);
         if (r.peak[1] < r.peak[0] && eR > eL) { std::swap (rec[0], rec[1]); a.swapped = true; }
     }
@@ -801,7 +878,6 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         if (anyFail)
         {
             outErr = makeDropoutMsg (zoneIdx, spkIdx, failLo, failHi);
-            a.dropout = true;
             return false;
         }
         return true;
@@ -816,9 +892,24 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     {
         if (cancelled()) return a;
         PositionResult pr;
+        auto leaveOut = [&]
+        {
+            pr.ok = false;
+            for (auto* h : { &pr.lFromL, &pr.rFromL, &pr.lFromR, &pr.rFromR }) h->assign ((size_t) a.taps, 0.0f);
+            for (auto& h : pr.longIR) h.assign ((size_t) a.longTaps, 0.0f);
+            winL.push_back (0.0);
+            winR.push_back (0.0);
+            a.pos.push_back (std::move (pr));
+        };
+        if (! found[(size_t) (2 * k)] || ! found[(size_t) (2 * k + 1)]) { leaveOut(); continue; }
         const auto rl = measure (s.startL (k)), rr = measure (s.startR (k));
-        if (! checkSweepContinuity (k, 0, rl, spkBandPsd[0][(size_t) k], a.error)) return a;
-        if (! checkSweepContinuity (k, 1, rr, spkBandPsd[1][(size_t) k], a.error)) return a;
+        if (std::string why; ! checkSweepContinuity (k, 0, rl, spkBandPsd[0][(size_t) k], why) || ! checkSweepContinuity (k, 1, rr, spkBandPsd[1][(size_t) k], why))
+        {
+            if (partly) { leaveOut(); continue; }
+            a.error = why;
+            a.dropout = true;
+            return a;
+        }
         // window both ears from the ipsilateral direct sound (keeps the interaural delay)
         const size_t sl = rl.peak[0] - (size_t) pre, sr = rr.peak[1] - (size_t) pre;
         // one level for both speakers (the left sweep's): the speaker level difference stays in the
@@ -843,6 +934,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         a.pos.push_back (std::move (pr));
     }
 
+    static_assert (kNumDropoutBands == 9, "Analysis::bandDb");
+    for (int spk = 0; spk < 2; ++spk) a.bandDb[spk] = spkBandPsd[spk];
+
     // 2c) Cross-sweep consistency per speaker & octave band (catches shorter partial dropouts on any single sweep)
     if (s.positions >= 2 && nDropoutBands >= 4)
     {
@@ -853,11 +947,12 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             {
                 std::vector<double> vals;
                 vals.reserve ((size_t) s.positions);
-                for (int k = 0; k < s.positions; ++k) vals.push_back (spkBandPsd[spk][(size_t) k][b]);
+                for (int k = 0; k < s.positions; ++k) if (a.pos[(size_t) k].ok) vals.push_back (spkBandPsd[spk][(size_t) k][b]);
                 spkMed[b] = medianOf (std::move (vals));
             }
             for (int k = 0; k < s.positions; ++k)
             {
+                if (! a.pos[(size_t) k].ok) continue;
                 double failLo = 1e9, failHi = 0.0;
                 bool anyDrop = false;
                 for (size_t b = 0; b < nDropoutBands; ++b)
@@ -870,7 +965,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                         failHi = std::max (failHi, kDropoutBands[b].fHi);
                     }
                 }
-                if (anyDrop)
+                if (anyDrop && partly)
+                    a.pos[(size_t) k].ok = false;
+                else if (anyDrop)
                 {
                     a.error = makeDropoutMsg (k, spk, failLo, failHi);
                     a.dropout = true;
@@ -880,6 +977,34 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         }
     }
 
+    // 2d) The right sweep follows the left one at a known distance, and the head changes that by less than a millisecond. More is
+    //     a piece that got lost on the way in between
+    a.apartMs.assign (a.pos.size(), 0.0);
+    {
+        std::vector<double> all;
+        for (size_t k = 0; k < a.pos.size(); ++k)
+            if (a.pos[k].ok)
+                all.push_back (a.apartMs[k] = ((winR[k] - winL[k]) / fs - (s.startR ((int) k) - s.startL ((int) k))) * 1000.0);
+        const double usual = all.size() >= 3 ? medianOf (all) : 0.0, most = all.size() >= 3 ? 1.2 : 4.0;
+        for (size_t k = 0; k < a.pos.size(); ++k)
+            if (a.pos[k].ok && std::abs (a.apartMs[k] - usual) > most)
+            {
+                if (partly) { a.pos[k].ok = false; continue; }
+                a.error = "재는 도중 소리가 잠깐 밀렸어요(" + std::to_string (k + 1) + "번째 자세). 다시 재 주세요.";
+                a.dropout = true;
+                return a;
+            }
+    }
+    size_t front0 = 0, front1 = s.positions >= 5 ? 4 : (size_t) s.positions - 1;      // the front, twice
+    if (! a.pos[front0].ok) front0 = front1;
+    if (! a.pos[front1].ok) front1 = front0;
+    if (! a.pos[front0].ok || (a.numOk() < s.positions && a.numOk() < 3))
+    {
+        a.error = "재는 도중 소리가 여러 번 끊겨서 쓸 수 없어요. 출력 장치의 연결을 확인하고 다시 재 주세요.";
+        a.dropout = true;
+        return a;
+    }
+
     // 3) both speakers on one time base. The recorder runs on its own clock (tens of ppm off the PC's:
     //    40 ppm moves the right-speaker sweep, 4.5 s after the left one, by 180 us). The clock ratio
     //    comes from the left and right sweeps at positions 1 and 5 (the same front posture, 54 s
@@ -887,16 +1012,45 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     //    right-speaker IRs are then moved onto the left sweep's time base.
     if (s.positions >= 2)
     {
-        const size_t k0 = 0, k1 = s.positions >= 5 ? 4 : (size_t) s.positions - 1;
+        const size_t k0 = front0, k1 = front1;
         const double maxLag = 0.002 * fs;
-        const double dL = winL[k1] - winL[k0] + lagSamples (a.pos[k0].lFromL, a.pos[k1].lFromL, maxLag);
-        const double dR = winR[k1] - winR[k0] + lagSamples (a.pos[k0].rFromR, a.pos[k1].rFromR, maxLag);
-        const double ratio = 0.5 * (dL + dR) / ((s.startL ((int) k1) - s.startL ((int) k0)) * fs);
+        auto planned = [&] (size_t p, size_t q) { return (s.startL ((int) q) - s.startL ((int) p)) * fs; };
+        auto between = [&] (size_t p, size_t q)
+        {
+            const double dL = winL[q] - winL[p] + lagSamples (a.pos[p].lFromL, a.pos[q].lFromL, maxLag);
+            const double dR = winR[q] - winR[p] + lagSamples (a.pos[p].rFromR, a.pos[q].rFromR, maxLag);
+            return 0.5 * (dL + dR);
+        };
+        // The other poses that stay as far from the loudspeakers: turned or beside the seat, not leaning forward
+        std::vector<size_t> others;
+        for (size_t k = 0; k < a.pos.size(); ++k)
+            if (a.pos[k].ok && k != k0 && k != k1 && k != 3 && k != (size_t) Sequence::kDeskPose) others.push_back (k);
+        double ratio = 0.0;
+        if (k0 != k1)
+            ratio = between (k0, k1) / planned (k0, k1);
+        else
+        {
+            double up = 0.0, down = 0.0;          // one of the two is missing: the line through the others
+            for (const size_t k : others) { up += planned (k0, k) * between (k0, k); down += planned (k0, k) * planned (k0, k); }
+            ratio = others.size() >= 2 ? up / down : 0.0;
+        }
+        // Clocks are off by up to 100 ppm, this recorder by 11 to 21. What looks like much may be a piece that was lost on the way:
+        // then the poses in between do not lie on the line (10 ms lost between the fronts would move the loudspeakers against
+        // each other by 0.7 ms)
+        if (std::abs (ratio - 1.0) > 4e-5 && std::abs (ratio - 1.0) < 1e-3)
+            for (const size_t k : others)
+                if (std::abs (between (k0, k) - ratio * planned (k0, k)) > 0.8e-3 * fs)
+                {
+                    a.error = "재는 도중 녹음이 잠깐 밀렸어요. 녹음기의 연결을 확인하고 다시 재 주세요.";
+                    a.dropout = true;
+                    return a;
+                }
         if (std::abs (ratio - 1.0) < 1e-3)   // anything larger is not a clock (a broken recording)
         {
             a.clockPpm = (ratio - 1.0) * 1e6;
             for (size_t k = 0; k < a.pos.size(); ++k)
             {
+                if (! a.pos[k].ok) continue;
                 const double d = winR[k] - winL[k] - (s.startR ((int) k) - s.startL ((int) k)) * fs * ratio;
                 delayIR (a.pos[k].lFromR, d);
                 delayIR (a.pos[k].rFromR, d);
@@ -920,7 +1074,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
             for (size_t k = 0; k < a.pos.size(); ++k)
             {
-                if (k == k0 || k == k1)
+                if (k == k0 || k == k1 || ! a.pos[k].ok)
                 {
                     a.pos[k].estXCm = a.pos[k].estZCm = a.pos[k].estYawDeg = 0.0f;
                     continue;
@@ -947,22 +1101,22 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     }
 
     // 3c) Extract top 3 room early reflections (0.8 .. 18.0 ms after direct sound) from Front 150 ms IRs
-    if (! a.pos.empty() && ! a.pos[0].longIR[0].empty())
+    if (const auto& front = a.pos[front0]; ! front.longIR[0].empty())
     {
         const int preSmp = (int) std::lround (kPreMs * 1.0e-3 * fs);
         const int minOff = std::max (4, (int) std::lround (0.80e-3 * fs));
-        const int maxOff = std::min ((int) a.pos[0].longIR[0].size() - preSmp - 2, (int) std::lround (18.0e-3 * fs));
+        const int maxOff = std::min ((int) front.longIR[0].size() - preSmp - 2, (int) std::lround (18.0e-3 * fs));
         const int guard  = std::max (3, (int) std::lround (0.45e-3 * fs));
         double dirPeak = 1.0e-9;
         for (int q : { 0, 3 })
             for (int d = -6; d <= 6; ++d)
-                if (preSmp + d >= 0 && preSmp + d < (int) a.pos[0].longIR[(size_t) q].size())
-                    dirPeak = std::max (dirPeak, (double) std::abs (a.pos[0].longIR[(size_t) q][(size_t) (preSmp + d)]));
+                if (preSmp + d >= 0 && preSmp + d < (int) front.longIR[(size_t) q].size())
+                    dirPeak = std::max (dirPeak, (double) std::abs (front.longIR[(size_t) q][(size_t) (preSmp + d)]));
 
         std::vector<EarlyReflectionPeak> cands;
         for (int q = 0; q < 4; ++q)
         {
-            const auto& ir = a.pos[0].longIR[(size_t) q];
+            const auto& ir = front.longIR[(size_t) q];
             const bool contra = (q == 1 || q == 2);
             // For contralateral paths, skip the direct crosstalk arrival itself (~0.2..0.7 ms after ipsi) -> start >= 1.15 ms
             const int qMin = contra ? std::max (minOff, (int) std::lround (1.15e-3 * fs)) : minOff;
@@ -1000,21 +1154,87 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     // recordings that cannot be ears: one microphone (almost) silent, or the same signal on both
     for (const auto& p : a.pos)
     {
+        if (! p.ok) continue;
         if (std::abs (p.ildL) > 30.0 || std::abs (p.ildR) > 30.0)
         {
-            a.error = "한쪽 귀 마이크의 소리가 거의 녹음되지 않았어요. 마이크 플러그가 끝까지 꽂혔는지, "
-                      "녹음기의 플러그인 파워가 켜졌는지 확인하고 다시 재 주세요.";
+            a.error = kOneEarSilent;
             break;
         }
         if (std::abs (p.ildL) < 0.5 && std::abs (p.ildR) < 0.5 && std::abs (p.itdL) < 30.0 && std::abs (p.itdR) < 30.0)
         {
-            a.error = "왼쪽과 오른쪽 녹음이 똑같아요. 녹음기가 스테레오로 녹음하는지, 마이크 플러그가 "
-                      "스테레오(링이 두 개)인지 확인하고 다시 재 주세요.";
+            a.error = kBothTheSame;
             break;
         }
     }
     return a;
 }
+
+//------------------------------------------------------------------------------
+// One pose, judged as soon as its two sweeps are over: the listener still sits like that and only has to hold it once more. On
+// 2026-12-23 the sound was gone for seconds in four of seven poses, and that came out only after the whole measurement.
+enum class Take { good, again, hopeless };
+
+struct TakeJudge
+{
+    std::string why;                                    // of the last one that was not good, for the listener
+    bool        tooLoud = false;                        // that was the reason
+
+    // cut: both channels, from half a second or more before the left sweep to the end of the silence after the right one
+    Take judge (std::vector<std::vector<float>> cut, double fs, const Sequence& s, const std::atomic<bool>* cancel = nullptr)
+    {
+        Sequence one = s;
+        one.positions = 1;
+        one.wait = 0.0;
+        one.heardAfterSec = -1.0;
+        one.customStartL = { 1.0 };
+        one.customStartR = { 1.0 + s.sweepSec + s.gapLRSec };
+        const auto a = analyze (std::move (cut), fs, one, 6.0, cancel);
+        const bool plug = a.error == kOneEarSilent || a.error == kBothTheSame;
+        why = plug || a.dropout || a.error.empty() ? a.error : std::string ("측정음이 녹음되지 않아요. 스피커가 켜져 있는지, 마이크가 꽂혔는지 확인해 주세요.");
+        tooLoud = a.error.empty() && a.pos[0].peakDb > -1.0 && apart.empty();     // later on somebody has only come nearer
+        if (! a.error.empty())
+            return plug ? Take::hopeless : Take::again;
+        if (tooLoud)                                    // once it may have been a bump against the microphone
+        {
+            why = "녹음이 너무 커요. 스피커 소리를 조금 줄이고 다시 시작해 주세요.";
+            return ++loud >= 2 ? Take::hopeless : Take::again;
+        }
+        // Against the good ones before: a band that is far weaker is a hole too short to be seen in one sweep alone, and the
+        // right sweep comes at the same distance after the left one every time
+        bool same = true;
+        if (apart.size() >= 2)
+        {
+            for (int spk = 0; spk < 2; ++spk)
+                for (size_t b = 0; b < 9; ++b)
+                {
+                    std::vector<double> v { a.bandDb[spk][0][b] };
+                    for (const auto& k : band[spk]) v.push_back (k[b]);
+                    same = same && a.bandDb[spk][0][b] >= middle (std::move (v)) - (b == 0 ? 18.0 : 15.0);
+                }
+            auto v = apart;
+            v.push_back (a.apartMs[0]);
+            same = same && std::abs (a.apartMs[0] - middle (std::move (v))) <= 1.2;
+        }
+        if (! same)
+        {
+            why = "재는 도중 스피커 소리가 잠깐 끊겼어요.";
+            return Take::again;
+        }
+        for (int spk = 0; spk < 2; ++spk) band[spk].push_back (a.bandDb[spk][0]);
+        apart.push_back (a.apartMs[0]);
+        return Take::good;
+    }
+
+private:
+    static double middle (std::vector<double> v)
+    {
+        std::sort (v.begin(), v.end());
+        return v.size() % 2 == 1 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+    }
+    std::vector<std::array<double, 9>> band[2];         // of the good ones
+    std::vector<double> apart;
+    int loud = 0;
+};
 
 // Automatic protocol-detecting open-loop analyzer: seamlessly recognizes webcam-guided variable timing (via optional
 // hintSeq), the fixed cadence of the tracking poses (eight, or seven in older recordings), legacy 5-position, and 2-front quick measurements.
@@ -1056,12 +1276,26 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
         if (cancel != nullptr && cancel->load())
             return res;
         if (res.dropout && seqCand.positions <= Sequence::kDeskPose)
-            return res;
+        {
+            lastErr = std::move (res);
+            break;
+        }
         if (res.dropout)
             deskError = res.error;          // of eight: if only the eighth is broken, the seven before it are still good
         // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for this many poses"
         if (lastErr.error.empty() || lastErr.error.find ("너무 짧아요") != std::string::npos)
             lastErr = std::move (res);
+    }
+    // None of them is there whole: the poses that are may still be enough
+    for (const int poses : { Sequence::kDeskPose + 1, (int) Sequence::kDeskPose })
+    {
+        if (cancel != nullptr && cancel->load())
+            break;
+        auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true);
+        if (res.error.empty() && res.pos.back().ok)         // of eight without the last: read as seven
+            return res;
+        if (res.error.empty() && poses == Sequence::kDeskPose)
+            return res;
     }
     return lastErr;
 }
@@ -1088,6 +1322,7 @@ struct UnifiedOpticalCalibration
     bool  mirrorFlipped   = false;
     bool  mirrorX         = false;
     bool  scaleCalibrated = false;
+    bool  scaleRefused    = false;
     float oldScale        = 1.0f;
     float newScale        = 1.0f;
     float acousticSpanCm  = 0.0f;
@@ -1130,7 +1365,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
 
     // 1) Mirror polarity + speed-of-sound lateral scale check from tracking7 Shift-L (idx 5) & Shift-R (idx 6)
     if (a.protocol == Protocol::tracking7 && a.commonTime && zones.size() >= 7
-        && zones[5].camValid && zones[6].camValid)
+        && zones[5].camValid && zones[6].camValid && a.pos[5].ok && a.pos[6].ok)
     {
         const float camSpan = zones[6].meanXCm - zones[5].meanXCm;
         const float acSpan  = a.pos[6].estXCm  - a.pos[5].estXCm;
@@ -1144,15 +1379,21 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 cal.mirrorX       = ! mirrorXAtCapture;
                 signMul           = -1.0f;
             }
+            // The size of the face tells the distance to within some percent. If the sound says something quite different, one of
+            // the two is wrong about this measurement, and a wrong scale would stay
             const float ratio   = std::abs (acSpan / camSpan);
-            cal.newScale        = std::clamp (cal.oldScale * ratio, 0.45f, 2.40f);
-            scaleMul            = cal.newScale / cal.oldScale;
-            cal.scaleCalibrated = true;
+            cal.scaleRefused    = ratio < 0.65f || ratio > 1.5f;
+            if (! cal.scaleRefused)
+            {
+                cal.newScale        = std::clamp (cal.oldScale * ratio, 0.45f, 2.40f);
+                scaleMul            = cal.newScale / cal.oldScale;
+                cal.scaleCalibrated = true;
+            }
         }
     }
     // Fallback mirror polarity check from Yaw-L (idx 1) & Yaw-R (idx 2) if lateral shift wasn't wide enough
     if (! cal.mirrorFlipped && ! cal.scaleCalibrated && a.protocol == Protocol::tracking7 && a.commonTime
-        && zones.size() >= 3 && zones[1].camValid && zones[2].camValid)
+        && zones.size() >= 3 && zones[1].camValid && zones[2].camValid && a.pos[1].ok && a.pos[2].ok)
     {
         const float camYawSpan = zones[2].meanYawDeg - zones[1].meanYawDeg;
         const float acYawSpan  = a.pos[2].estYawDeg  - a.pos[1].estYawDeg;
@@ -1174,7 +1415,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     int nFront = 0;
     for (size_t idx : frontIdx)
     {
-        if (idx < zones.size() && zones[idx].camValid)
+        if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok)
         {
             sumCx  += zones[idx].rawCx;
             sumCy  += zones[idx].rawCy;
@@ -1202,7 +1443,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     // 3) Stamp calibrated metric coordinates & stillness QC onto each Analysis::pos[k]
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
-        if (! zones[k].camValid) continue;
+        if (! zones[k].camValid || ! a.pos[k].ok) continue;
         a.pos[k].hasCamPose   = true;
         a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
         a.pos[k].camZCm       = std::clamp ((zones[k].meanZCm - z0) * scaleMul, -60.0f, 90.0f);
@@ -1227,6 +1468,11 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     {
         std::snprintf (buf, sizeof (buf), ", 거리 배율 %.2f -> %.2f (움직인 폭: 소리로 %.1f cm, 웹캠으로 %.1f cm)",
                        cal.oldScale, cal.newScale, cal.acousticSpanCm, cal.opticalSpanCm);
+        log += buf;
+    }
+    if (cal.scaleRefused)
+    {
+        std::snprintf (buf, sizeof (buf), ", 거리 배율은 그대로(움직인 폭이 소리로 %.1f cm, 웹캠으로 %.1f cm라서 믿기 어려움)", cal.acousticSpanCm, cal.opticalSpanCm);
         log += buf;
     }
     if (cal.shakyZones > 0)
@@ -1594,7 +1840,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
 
     for (const auto& zm : zones)
     {
-        if (zm.posIdx >= a.pos.size()) continue;   // seven poses: recorded before 2026-12-24
+        if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok) continue;   // seven poses: recorded before 2026-12-24
         PositionResult pr = a.pos[zm.posIdx];
         const float xCm    = std::clamp (pr.hasCamPose ? pr.camXCm    : pr.estXCm,    -60.0f, 60.0f);
         const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 90.0f);
@@ -1642,9 +1888,10 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
     if (! o) return false;
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
     auto f32 = [&] (float v) { o.write ((const char*) &v, 4); };
-    o.write ("XTCH", 4); u32 (a.commonTime ? 2 : 1); u32 ((uint32_t) a.fs); u32 ((uint32_t) a.taps); u32 ((uint32_t) a.pos.size());
+    o.write ("XTCH", 4); u32 (a.commonTime ? 2 : 1); u32 ((uint32_t) a.fs); u32 ((uint32_t) a.taps); u32 ((uint32_t) a.numOk());
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
+        if (! a.pos[k].ok) continue;
         // In quickFront2 mode (2 front sweeps), name the second front sweep "MyEars-5" so ownEarPerEarWeight (1 || 5),
         // XTCL and XTCF are the same in 2-front, 5-position and tracking7 files.
         const size_t subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : (k + 1);
@@ -1661,7 +1908,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
         for (size_t k = 0; k < a.pos.size(); ++k)
         {
             const int subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : ((int) k + 1);
-            if (! (ownEarPerEarWeight (subjNum) > 0.0)) continue;
+            if (! (ownEarPerEarWeight (subjNum) > 0.0) || ! a.pos[k].ok) continue;
             const auto& p = a.pos[k];
             if (angle > 0.0)
             {
@@ -2047,7 +2294,7 @@ inline std::string compareSeatingToExisting (const Analysis& a, const std::strin
         return {};
     std::vector<FrontResponses> now;
     for (size_t k = 0; k < a.pos.size(); ++k)
-        if (ownEarPerEarWeight (a.protocol == Protocol::quickFront2 && k == 1 ? 5 : (int) k + 1) > 0.0)
+        if (a.pos[k].ok && ownEarPerEarWeight (a.protocol == Protocol::quickFront2 && k == 1 ? 5 : (int) k + 1) > 0.0)
             now.push_back ({ a.pos[k].longIR });
     const auto before = ownLongFronts (prev);
     if (now.empty() || before.empty())
@@ -2073,10 +2320,18 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     static const char* kTrack7Names[] = {
         "정면", "왼쪽 보기", "오른쪽 보기", "앞으로", "정면", "왼쪽으로", "오른쪽으로", "책상"
     };
+    std::string without;
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const auto& p = a.pos[k];
-        if (a.protocol == Protocol::tracking7 && k < std::size (kTrack7Names))
+        const bool named = a.protocol == Protocol::tracking7 && k < std::size (kTrack7Names);
+        if (! p.ok)
+        {
+            without += (without.empty() ? "" : ", ") + (named ? std::string (kTrack7Names[k]) : std::to_string (k + 1) + "번째");
+            t += format ("  %zu. ", k + 1) + (named ? std::string (kTrack7Names[k]) + ": " : std::string()) + "소리가 끊겨서 뺐어요\n";
+            continue;
+        }
+        if (named)
         {
             t += format ("  %zu. %s: 가로 %+.1f cm, 앞뒤 %+.1f cm, 회전 %+.1f°, 귀 사이 시간차 %.0f / %.0f us, 신호 대 잡음 %.0f dB\n",
                          k + 1, kTrack7Names[k], p.estXCm, p.estZCm, p.estYawDeg, p.itdL, p.itdR, p.snr);
@@ -2088,6 +2343,12 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
         }
     }
     int warnings = 0;
+    if (! without.empty())
+    {
+        const int missing = (int) a.pos.size() - a.numOk();
+        if (missing > 2 || ! a.pos[0].ok || ! a.pos[std::min<size_t> (4, a.pos.size() - 1)].ok) ++warnings;
+        t += "주의: 소리가 끊긴 자세는 빼고 만들었어요(" + without + ").\n";
+    }
     auto isFrontPoseIndex = [&] (size_t k)
     {
         if (a.protocol == Protocol::quickFront2) return true;
@@ -2099,6 +2360,7 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const auto& p = a.pos[k];
+        if (! p.ok) continue;
         peak = std::max (peak, p.peakDb); snr = std::min (snr, p.snr);
         const double mean = 0.5 * (p.itdL + p.itdR);
         itdMin = std::min (itdMin, mean); itdMax = std::max (itdMax, mean);
@@ -2110,7 +2372,7 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     if (a.commonTime && front > 0)
     {
         double lag = 0;
-        for (size_t k = 0; k < a.pos.size(); ++k) if (isFrontPoseIndex (k)) lag += a.pos[k].spkLagUs;
+        for (size_t k = 0; k < a.pos.size(); ++k) if (isFrontPoseIndex (k) && a.pos[k].ok) lag += a.pos[k].spkLagUs;
         lag /= front;
         t += format ("정면에서 오른쪽 스피커의 소리가 %.0f us %s 닿음(거리로 약 %.1f cm), 녹음기 시계의 차이 %+.0f ppm\n",
                      std::abs (lag), lag >= 0 ? "늦게" : "먼저", std::abs (lag) * 1e-6 * kSpeedOfSound * 100.0, a.clockPpm);
