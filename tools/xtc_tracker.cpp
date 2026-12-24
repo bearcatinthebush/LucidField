@@ -776,6 +776,10 @@ struct OpticalPoseVision
     } own, earlier[3];
     bool        onOwn = false;            // it tells where the head is, not the zero picture
     int         views = 0, tried = 0;     // counts the times one was taken into use; earlier ones tried since the last good fit
+    int         ownTry = 0;               // counts the looks from the detector's box
+    int         unseen = 0, again = 0;    // pictures since such a look, and tries without one
+    int         sinceFound = 0;           // pictures since the face was found again
+    float       widthThen = 0.0f;         // the width at that look
     HeadFit     mirror;                   // working space
     MirrorVotes zeroFront;                // how far the head is turned from the camera at the zero
     int         sinceMirror = 0;          // looks of the detector since the last one in the mirror
@@ -822,7 +826,7 @@ struct OpticalPoseVision
         auto y = [&] (float& v) { v = to.fromY (from.toY (v)); };
         x (cxPx); x (featCxPx); x (fit.cx); x (own.fit.cx); x (seenX);
         y (cyPx); y (fit.cy); y (own.fit.cy); y (seenY); y (seenEnd);
-        bwPx *= sx; boxWPx *= sx; silWidthAvg *= sx; fit.w *= sx; own.fit.w *= sx; seenW *= sx; glideX *= sx;
+        bwPx *= sx; boxWPx *= sx; widthThen *= sx; silWidthAvg *= sx; fit.w *= sx; own.fit.w *= sx; seenW *= sx; glideX *= sx;
         bhPx *= sy;
         fit.shape *= sy / sx;
         own.fit.shape *= sy / sx;
@@ -963,9 +967,13 @@ struct OpticalPoseVision
             zeroFront.forget();
             zeroInMirror();
         }
-        const bool wasOwn = onOwn, was = onFace();
+        const bool wasOwn = onOwn, was = onFace() && sinceFound > 20;      // just found it may still be in the wrong place
         fitZeroPicture (img, look);
         followOwnView (img, look);
+        if (look)
+            unseen = 0;
+        else if (++unseen % (onFace() ? 4 : 2) == 0 && (! onFace() || laid().like < 0.80f || std::abs (laid().turnRad) > 0.70f))
+            lookAgain (img);
         if (look)
         {
             if (onFace() && (onOwn ? own.fit.like : zeroFits()) > 0.80f) tried = 0;
@@ -976,9 +984,10 @@ struct OpticalPoseVision
         if (take != onOwn)
         {
             onOwn = take;
-            if (was)
-                keepOn();
+            if (was) keepOn();
+            else     glideTurn = glideX = glideSize = 0.0f;
         }
+        sinceFound = onFace() ? sinceFound + 1 : 0;
         if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
         {
             const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fit.w / refSize.picture), 0.88f, 1.12f);
@@ -995,6 +1004,37 @@ struct OpticalPoseVision
         glideX    *= 0.96f;
         glideSize *= 0.97f;
         return onFace();
+    }
+
+    // The detector does not find the face, and it is lost to the pictures too, or they may have got stuck in a wrong place, as when
+    // a head comes back quickly from a large turn. They are tried again where it should be, one turn after the other
+    bool lookAgain (const uint8_t* img) noexcept
+    {
+        static constexpr float kTurns[] = { 0.0f, -0.45f, 0.45f };
+        const bool on = onFace();
+        if (seenW <= 0.0f || (! on && sinceFit >= kHoldFit))
+            return false;
+        if (! on && sinceFit <= 2)
+            again = 0;                           // just lost: the picture taken last first, as it was in front
+        const bool  mine = own.has && (on ? onOwn : (again & 1) == 0);
+        const float turn = kTurns[(on || ! own.has ? again : again / 2) % 3];
+        const float x = on ? laid().cx : featCxPx, y = on ? laid().cy : cyPx;
+        const float high = (mine ? own.high : refSize.shape > 0.0f ? refSize.shape : HeadFit::kBoxShape) / pointShape;
+        HeadFit& with = mine ? own.head : head;
+        with.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
+        const PictureFit f = with.aroundBox (x + 0.2f * std::sin (turn) * seenW, y, seenW, high, turn, on ? 1 : 2);
+        ++again;
+        if (f.like < (on ? std::max (0.65f, laid().like + 0.05f) : mine ? 0.72f : 0.72f + 0.5f * std::max (0.0f, std::abs (f.nodRad) - 0.12f)) || std::hypot (f.cx - x, f.cy - y) > 0.45f * seenW || f.w < 0.70f * seenW || f.w > 1.45f * seenW)
+            return false;
+        (mine ? own.fit : fit) = f;
+        (mine ? own.locked : fitLocked) = true;
+        if (! on)
+        {
+            onOwn     = mine;
+            sinceFit  = 0;
+            glideTurn = glideX = glideSize = 0.0f;
+        }
+        return true;
     }
 
     // The head is in front, but nothing shows it well: a picture taken now will be good for the next turn
@@ -1036,10 +1076,16 @@ struct OpticalPoseVision
         {
             own.fit    = own.head.refine (own.fit, 6);
             own.locked = own.fit.like > 0.55f && ! (look && ! nearBox (own.fit));
+            if (own.locked && look && ++ownTry % (own.fit.like < 0.80f ? 1 : 4) == 0)
+            {
+                static constexpr float kTurns[] = { 0.0f, -0.45f, 0.45f };
+                const PictureFit f = own.head.aroundBox (seenX, seenEnd - 0.5f * own.high / pointShape * seenW, seenW, own.high / pointShape, kTurns[(own.fit.like < 0.80f ? ownTry : ownTry / 4) % 3], 1);
+                if (f.like > own.fit.like + 0.03f && nearBox (f)) own.fit = f;
+            }
             if (own.locked && look && onOwn)
             {
                 // The detector's box is rough and changes with the pose, but it does not drift: its mean over many looks counts
-                own.size += 1.0f / (float) (20 + std::min (own.looks++, 180)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
+                own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
                 if (own.front.sure() && zeroFront.sure())
                 {
                     const float to = own.front.turn() - zeroFront.turn();
@@ -1229,7 +1275,12 @@ struct OpticalPoseVision
     {
         const float box = boxWPx / refSize.box;
         if (onFace())
+        {
             w = std::clamp (laidWidth() * (1.0f + glideSize), 0.80f * box, 1.25f * box);
+            // Behind a hand, or turned too far for the detector, a size read from what is left says little
+            if (unseen > 20 && widthThen > 0.0f && laid().like < 0.85f)
+                w = std::clamp (w, 0.95f * widthThen, 1.05f * widthThen);
+        }
         else if (silLocked && ! holding() && refSize.edges > 0.0f)
             w = std::clamp (silWidthAvg / refSize.edges, 0.94f * box, 1.06f * box);
         else
@@ -1427,7 +1478,14 @@ struct OpticalPoseVision
         {
             // Nothing to follow from picture to picture, but the zero picture may still be found where it was
             if (! onFace())
-                return false;
+            {
+                sinceFit = std::min (kNoFit, sinceFit + 1);
+                if (! hasRefTpl || ++unseen % 2 != 0 || ! lookAgain (cur))
+                {
+                    prevLuma = curLuma;
+                    return false;
+                }
+            }
             rawYawDeg = estimateYawRawSensorDeg (cur);
             prevLuma  = curLuma;
             return onFace();
@@ -1580,6 +1638,7 @@ struct OpticalPoseVision
         rawYawDeg = estimateYawRawSensorDeg (curLuma.data(), true);
         if (float w = 0.0f; onFace() && ! wasOn && widthByRulers (w))
             bwPx = w;
+        widthThen = bwPx;
         confidence    = std::max (confidence, 0.85f);
         prevLuma      = curLuma;
     }
@@ -1819,7 +1878,7 @@ private:
         {
             // Turned or lowered too far for the detector, but the picture on it still tells where it is
         }
-        else if (++vision.missedDetects >= 8)
+        else if (++vision.missedDetects >= (vision.holding() ? 40 : 8))
         {
             vision.trackingLocked = false;
             vision.confidence     = 0.0f;
@@ -2007,6 +2066,7 @@ struct TestRoom
     bool    lowBoxes = false;      // the shape of the detector's boxes
     float   boxAside = 0.0f;       // how far beside the face they lie (face widths)
     float   light    = 1.0f;       // less: a dark room, with noise
+    bool    blind    = false;      // the detector finds nothing: a hand before the mouth, a quick movement
     float   cameraCm;
     int64_t clockUs  = 0, tickUs = 16667;
     FaceFollower             fol;
@@ -2033,7 +2093,7 @@ struct TestRoom
                 b.x += boxAside * b.w;
                 const float x0 = inWindow ? fol.window.fromX (b.x) : b.x * (float) width,        y0 = inWindow ? fol.window.fromY (b.y) : b.y * (float) height;
                 const float bw = inWindow ? b.w / fol.window.pointW() : b.w * (float) width, bh = inWindow ? b.h / fol.window.pointH() : b.h * (float) height;
-                if (head.facesTheCamera() && bw >= 24.0f && x0 >= 0.0f && y0 >= 0.0f && x0 + bw <= (float) width && y0 + bh <= (float) height)
+                if (head.facesTheCamera() && ! blind && bw >= 24.0f && x0 >= 0.0f && y0 >= 0.0f && x0 + bw <= (float) width && y0 + bh <= (float) height)
                     found.push_back ({ std::round (x0), std::round (y0), std::round (bw), std::round (bh) });
             }
             return found;
@@ -2197,6 +2257,22 @@ int runSelfTest()
             expect (turn > 0.0f ? "2 m: turned to the right" : "2 m: turned to the left", r, on, 0.0f, 0.0f, turn, 1.0f, 6.0f, std::abs (turn) < 20.0f ? 3.0f : 6.0f);
             r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
         }
+        // Far to one side and quickly back, and the detector finds nothing for a second after that: in the last picture of the
+        // large turn nothing fits any more, and it must be found again without a box
+        bool found = true;
+        for (const float turn : { 60.0f, -60.0f })
+        {
+            r.blind = true;
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; });
+            r.rest (15);
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
+            r.rest (12);
+            on    = r.rest (30);
+            found = found && on && std::abs (r.yawDeg) < 3.0f && std::abs (r.xCm) < 1.5f && std::abs (r.zCm) < 5.0f;
+            r.blind = false;
+            r.rest (20);
+        }
+        check ("2 m: quickly back from 60 deg, unseen by the detector", found);
         on = r.run (20, [&] (float s) { r.heads[0].away = 200.0f - 20.0f * s; }) && r.rest (40);
         expect ("2 m: 20 cm forward", r, on, 0.0f, 20.0f, seenTurned (seat.x, 180.0f) - atSeat, 0.8f, 2.0f, 2.5f);
         reaches();
