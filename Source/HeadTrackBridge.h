@@ -176,20 +176,22 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
 
     const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, 320.0f);
-    outZCm = std::clamp (z0 - zCur, -40.0f, 40.0f);   // + = leaned forward toward speakers
+    outZCm = std::clamp (z0 - zCur, -60.0f, 60.0f);   // + = leaned forward toward speakers
 
     // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
     const float sign  = mirrorX ? 1.0f : -1.0f;
     const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
-    const float fovWidthAtZ = kDefaultTanHalfHfov2 * zCur;
-    outXCm   = std::clamp (sign * (rawCx - refCx) * fovWidthAtZ * scale, -65.0f, 65.0f);
+    // The place beside the camera's axis now less that at the zero point: straight forward from a zero beside the middle of the
+    // picture is not a step to the side
+    outXCm   = std::clamp (sign * kDefaultTanHalfHfov2 * ((rawCx - 0.5f) * zCur - (refCx - 0.5f) * z0) * scale, -65.0f, 65.0f);
     // estimateYawRawSensorDeg already returns + when nose moves left in raw sensor (listener turned RIGHT);
     // if camera pre-mirrors its UVC stream (mirrorX == true), invert yaw sign accordingly.
-    outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -35.0f, 35.0f);
+    outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -45.0f, 45.0f);
 }
 
-// How much closer to the camera a face of this width is than one of refFaceW (cm, not limited). Nobody leans that far:
-// beyond kOutOfReachCm it is the webcam that has been moved, or the listener sits somewhere else altogether.
+// How much closer to the camera a face of this width is than one of refFaceW (cm, not limited). A face that turns up beyond
+// kOutOfReachCm means that the webcam has been moved, or that the listener sits somewhere else altogether. One that was
+// followed there from the seat has only leaned forward (ZeroReach in the tracker).
 constexpr float kOutOfReachCm = 45.0f;
 inline float closerThanCm (float faceW, float refFaceW, float cameraDistCm) noexcept
 {

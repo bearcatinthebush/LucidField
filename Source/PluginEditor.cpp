@@ -588,10 +588,15 @@ void EngineMonitorCard::update (const xtc::bridge::EngineTelemetry& t, bool exte
     const bool trackerFresh = faceSeen && ! zeroOutOfReach;
     const float targetX   = trackerFresh ? pose.xCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackXCm    : 0.0f);
     const float targetZ   = trackerFresh ? pose.zCm    : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackZCm    : 0.0f);
-    const float targetYaw = trackerFresh ? pose.yawDeg : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackYawDeg : 0.0f);
+    // The camera sees how far the head is turned away from itself; the radar shows the turn in the room, as the engine uses it
+    const float seenYaw   = trackerFresh ? pose.yawDeg : ((t.flags & xtc::bridge::kFlagHeadTrackLocked) != 0 ? t.trackYawDeg : 0.0f);
+    const float targetYaw = seenYaw + (float) xtc::lookingAtCameraDeg (targetX, targetZ, juce::jlimit (30.0f, 280.0f, ctrl.cameraDistCm));
     smoothXCm    += 0.45f * (targetX   - smoothXCm);
     smoothZCm    += 0.45f * (targetZ   - smoothZCm);
     smoothYawDeg += 0.45f * (targetYaw - smoothYawDeg);
+    const float farCm = std::hypot (smoothXCm, smoothZCm);
+    radarWide = farCm > (radarWide ? 0.75f * kRadarNearCm : kRadarNearCm);
+    radarCm  += 0.25f * ((radarWide ? kRadarWideCm : kRadarNearCm) - radarCm);
 
     const bool htOn = (ctrl.enabled != 0) || ((t.flags & xtc::bridge::kFlagHeadTrackOn) != 0);
     recenterBigButton.setEnabled (htOn);
@@ -979,11 +984,30 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
             g.drawText (side < 0 ? "L" : "R", sb, juce::Justification::centred);
         }
 
-        // Sweet-spot range rings (+-10 cm inner ring, +-25 cm outer ring) & crosshairs
-        g.setColour (ui::line());
-        g.drawEllipse (cx - rad, cy - rad * 0.72f, 2.0f * rad, 1.44f * rad, 1.0f);
+        // All of it is to scale and seen at the same slant: a centimetre forward is as long as one to the side
+        constexpr float kSlant = 0.72f;
+        const float perCm = rad / radarCm;
+        auto at = [&] (float xCm, float zCm)
+        {
+            return juce::Point<float> (cx + perCm * juce::jlimit (-1.1f * radarCm, 1.1f * radarCm, xCm),
+                                       cy - perCm * kSlant * juce::jlimit (-radarCm, radarCm, zCm));
+        };
+        // Range rings (10 and 25 cm, 60 cm while the listener is farther away) & crosshairs
+        for (const float cm : { 10.0f, kRadarNearCm, kRadarWideCm })
+            if (const float r = perCm * cm; r < 1.05f * rad)
+            {
+                const bool outer = r > 0.9f * rad;
+                g.setColour (outer ? ui::line() : ui::grid());
+                g.drawEllipse (cx - r, cy - kSlant * r, 2.0f * r, 2.0f * kSlant * r, 1.0f);
+                if (outer)
+                {
+                    g.setColour (ui::muted());
+                    g.setFont (ui::font (9.5f));
+                    g.drawText (juce::String ((int) cm) + " cm", juce::Rectangle<float> (cx + 0.72f * r, cy + kSlant * 0.72f * r, 40.0f, 12.0f),
+                                juce::Justification::centredLeft);
+                }
+            }
         g.setColour (ui::grid());
-        g.drawEllipse (cx - rad * 0.42f, cy - rad * 0.30f, 0.84f * rad, 0.60f * rad, 1.0f);
         g.drawHorizontalLine ((int) cy, cx - rad - 8.0f, cx + rad + 8.0f);
         g.drawVerticalLine ((int) cx, cy - rad * 0.75f, cy + rad * 0.75f);
 
@@ -991,36 +1015,30 @@ void EngineMonitorCard::drawHeadTrackTab (juce::Graphics& g, juce::Rectangle<flo
         if (tel.poseBins >= 5)
         {
             g.setColour (ui::teal().withAlpha (0.45f));
-            g.fillEllipse (cx - rad * 0.33f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
-            g.fillEllipse (cx + rad * 0.33f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
-            g.fillEllipse (cx - 3.0f, cy - rad * 0.28f - 3.0f, 6.0f, 6.0f);
+            for (const auto& p : { at (-8.0f, 0.0f), at (8.0f, 0.0f), at (0.0f, 8.0f) })
+                g.fillEllipse (p.x - 3.0f, p.y - 3.0f, 6.0f, 6.0f);
         }
 
         // The measured seat, when the zero (centre of the radar) lies away from it
         if (seat.off && htOn)
         {
-            const float sx = cx - juce::jlimit (-1.15f, 1.15f, seat.xCm / 24.0f) * rad;
-            const float sy = cy + juce::jlimit (-0.95f, 0.95f, seat.zCm / 22.0f) * (rad * 0.68f);
+            const auto s = at (-seat.xCm, -seat.zCm);
             g.setColour (ui::warn());
-            g.drawEllipse (sx - 8.0f, sy - 8.0f, 16.0f, 16.0f, 2.0f);
+            g.drawEllipse (s.x - 8.0f, s.y - 8.0f, 16.0f, 16.0f, 2.0f);
         }
 
         // Live tracked listener head position & nose heading vector
-        const float normX = juce::jlimit (-1.15f, 1.15f, smoothXCm / 24.0f);
-        const float normZ = juce::jlimit (-0.95f, 0.95f, smoothZCm / 22.0f);
-        const float hx = cx + normX * rad;
-        const float hy = cy - normZ * (rad * 0.68f);
+        const auto head = at (smoothXCm, smoothZCm);
         const float yawRad = smoothYawDeg * (juce::MathConstants<float>::pi / 180.0f);
         const juce::Colour headCol = (! htOn || zeroOutOfReach) ? ui::muted() : (trackerLocked ? ui::teal() : ui::accent());
 
         // Heading arrow (0 deg = straight up toward center between L & R speakers; +yaw = turned right)
-        const float nx = hx + std::sin (yawRad) * 16.5f;
-        const float ny = hy - std::cos (yawRad) * 16.5f;
+        const juce::Point<float> ahead (std::sin (yawRad), -kSlant * std::cos (yawRad));
         g.setColour (headCol);
-        g.drawLine (hx, hy, nx, ny, 2.4f);
-        g.fillEllipse (hx - 9.0f, hy - 9.0f, 18.0f, 18.0f);
+        g.drawArrow ({ head, head + ahead * 40.0f }, 3.0f, 11.0f, 10.0f);
+        g.fillEllipse (head.x - 9.0f, head.y - 9.0f, 18.0f, 18.0f);
         g.setColour (ui::card());
-        g.fillEllipse (hx - 4.0f, hy - 4.0f, 8.0f, 8.0f);
+        g.fillEllipse (head.x - 4.0f, head.y - 4.0f, 8.0f, 8.0f);
     }
 
     // Bottom readout strip inside stageArea

@@ -30,6 +30,8 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include "HeadTrackBridge.h"
+#include "HeadFit.h"
+#include "DrawnHead.h"
 
 #include <algorithm>
 #include <array>
@@ -671,6 +673,44 @@ struct Window
     }
 };
 
+// The turn from the camera at which a picture was taken, from many looks in the mirror: one of them may be wrong, but not many
+// in the same way
+struct MirrorVotes
+{
+    void forget() noexcept { *this = {}; }
+    bool empty() const noexcept { return count == 0; }
+
+    void add (float turnRad, float like) noexcept
+    {
+        const float at = turnRad * (float) (180.0 / kPi) + 45.0f, weight = 4.0f * (like - 0.5f) * std::max (0.0f, like - 0.5f);
+        if (weight <= 0.0f)
+            return;
+        ++count;
+        for (int i = 0; i < kBins; ++i)
+            mass[i] = 0.99f * mass[i] + weight * std::max (0.0f, 1.0f - std::abs ((float) i - at) / 3.0f);
+        best = 0;
+        for (int i = 1; i < kBins; ++i)
+            if (mass[i] > mass[best]) best = i;
+        float sum = 0.0f, where = 0.0f, others = 0.0f;
+        for (int i = 0; i < kBins; ++i)
+        {
+            if (std::abs (i - best) <= 3) { sum += mass[i]; where += mass[i] * (float) i; }
+            else if (std::abs (i - best) > 5) others = std::max (others, mass[i]);
+        }
+        mean  = (where / sum - 45.0f) * (float) (kPi / 180.0);
+        known = mass[best] > 0.25f && mass[best] > 1.5f * others;
+    }
+
+    bool  sure() const noexcept { return known; }
+    float turn() const noexcept { return mean; }      // rad
+
+private:
+    static constexpr int kBins = 91;                  // a degree each, -45 ... 45
+    float mass[kBins] = {}, mean = 0.0f;
+    int   best = 0, count = 0;
+    bool  known = false;
+};
+
 //------------------------------------------------------------------------------
 // Pure C++ Sub-Pixel Optical Face & 3D Head-Pose Estimator (runs at 120 Hz in <0.25 ms/frame!)
 struct OpticalPoseVision
@@ -704,11 +744,52 @@ struct OpticalPoseVision
     float confidence = 0.0f;
     std::vector<uint8_t> prevLuma;
 
-    // The zero picture laid onto the face of the last picture (see fitZeroPicture)
-    struct PictureFit { float cx = 0.0f, cy = 0.0f, w = 0.0f, rollRad = 0.0f, shape = 1.0f, like = -1.0f; };
+    // The zero picture put onto the head of the last picture (see fitZeroPicture)
+    HeadFit    head;
     PictureFit fit;
-    bool fitLocked = false;
-    int  fitSearchWait = 0;
+    float nearness  = 0.0f;                            // width of the face over its distance
+    bool  fitLocked = false;
+    int   fitTry    = 0;                               // counts the looks from the detector's box
+    int   sinceFit  = kNoFit;                          // pictures since the zero picture was found on the face
+    float seenX = 0.0f, seenY = 0.0f, seenW = 0.0f;    // where the detector's last box expects the face of the zero picture
+    float seenEnd = 0.0f;                              // the lower edge of that box
+    static constexpr int kNoFit = 100000, kHoldFit = 60;
+
+    // The listener's face as it was seen while following it, for poses the zero picture does not show. Somebody who presses the
+    // zero leaning back with the face raised and then bends over the desk looks 30 deg further down: nothing of the zero picture
+    // fits any more, and the turn stood still (2026-12-24). Any picture of the face shows the way from there on.
+    struct OwnView
+    {
+        HeadFit    head;
+        PictureFit fit;
+        std::vector<float>  picture;      // as it is on the head
+        std::vector<double> sum;          // of the first pictures, against the noise of a dark room
+        bool  has = false, locked = false;
+        int   laid = 0, looks = 0;        // pictures in the sum, looks of the detector while it was in use
+        float size = 1.0f;                // width of the face per width of the picture
+        float turn = 0.0f;                // rad: how far the head was turned from the zero when the picture was taken
+        bool  sure = false;               // ... and that has been read in the mirror
+        float high = 1.28f;               // height to width of the face in it
+        bool  aside = false;              // the head was not in front then: another one will be better
+        int   usedAt = 0;
+        MirrorVotes front;                // how far it was turned from the camera
+    } own, earlier[3];
+    bool        onOwn = false;            // it tells where the head is, not the zero picture
+    int         views = 0, tried = 0;     // counts the times one was taken into use; earlier ones tried since the last good fit
+    HeadFit     mirror;                   // working space
+    MirrorVotes zeroFront;                // how far the head is turned from the camera at the zero
+    int         sinceMirror = 0;          // looks of the detector since the last one in the mirror
+    int         noMirror    = 0;          // and how many of those told nothing
+    float glideTurn = 0.0f, glideX = 0.0f, glideSize = 0.0f;   // what is left of the step from one picture to the other
+    float zeroSize  = 1.0f;               // what the detector's box makes of the width where the zero picture does not fit well
+    std::vector<uint8_t> mirrored;
+
+    // The picture that tells where the head is
+    bool onFace() const noexcept { return hasRefTpl && (fitLocked || onOwn); }
+    const PictureFit& laid() const noexcept { return onOwn ? own.fit : fit; }
+
+    // It has only just been lost, in a large turn for example: turn and size are kept for a moment
+    bool holding() const noexcept { return hasRefTpl && ! onFace() && sinceFit < kHoldFit; }
 
     void reset (bool keepRefTemplate = false)
     {
@@ -719,9 +800,18 @@ struct OpticalPoseVision
         missedDetects  = 0;
         rawRollDeg     = 0.0f;
         confidence     = 0.0f;
-        fitLocked      = false;
-        fitSearchWait  = 0;
+        letGo();
+        sinceFit       = kNoFit;
         prevLuma.clear();
+    }
+
+    void letGo() noexcept { fitLocked = own.locked = onOwn = false; }
+
+    void forgetViews()
+    {
+        own = {};
+        for (auto& v : earlier) v = {};
+        onOwn = false;
     }
 
     // The tracking goes on in another window of the same picture. seen: that picture through the new window
@@ -730,11 +820,12 @@ struct OpticalPoseVision
         const float sx = from.pointW() / to.pointW(), sy = from.pointH() / to.pointH();
         auto x = [&] (float& v) { v = to.fromX (from.toX (v)); };
         auto y = [&] (float& v) { v = to.fromY (from.toY (v)); };
-        x (cxPx); x (featCxPx); x (fit.cx);
-        y (cyPx); y (fit.cy);
-        bwPx *= sx; boxWPx *= sx; silWidthAvg *= sx; fit.w *= sx;
+        x (cxPx); x (featCxPx); x (fit.cx); x (own.fit.cx); x (seenX);
+        y (cyPx); y (fit.cy); y (own.fit.cy); y (seenY); y (seenEnd);
+        bwPx *= sx; boxWPx *= sx; silWidthAvg *= sx; fit.w *= sx; own.fit.w *= sx; seenW *= sx; glideX *= sx;
         bhPx *= sy;
         fit.shape *= sy / sx;
+        own.fit.shape *= sy / sx;
         prevLuma = seen;
     }
 
@@ -811,16 +902,30 @@ struct OpticalPoseVision
 
     void captureZeroReferenceTemplate (const uint8_t* img) noexcept
     {
+        // The same part of the face every time, that of a high box around its middle: not the middle of the head's outline, which
+        // hair, an ear or something behind it move to one side, and not that of a low box, which leaves the eyes out
+        const bool  on = hasRefTpl && fitLocked, seen = missedDetects == 0 && seenW > 0.0f;
+        const float x  = seen ? seenX : on ? fit.cx : cxPx, high = HeadFit::kBoxShape / pointShape * bwPx;
+        const float y  = (seen ? seenEnd : on ? fit.cy + 0.5f * fit.shape * fit.w : cyPx + 0.5f * bhPx) - 0.5f * high;
         float tmp[kTplW * kTplH];
-        if (extractFaceTemplate (img, cxPx, cyPx, bwPx, bhPx, tmp))
+        if (extractFaceTemplate (img, x, y, bwPx, high, tmp))
         {
+            cxPx = x;
+            cyPx = y;
+            bhPx = high;
             std::memcpy (refTpl, tmp, sizeof (refTpl));
             hasRefTpl = true;
-            featCxPx  = cxPx;   // this picture IS yaw 0, so the parallax cue restarts from 0 as well
-            fit       = { cxPx, cyPx, bwPx, 0.0f, bhPx / std::max (1.0f, bwPx), 1.0f };
+            fit       = { cxPx, cyPx, bwPx, 0.0f, bhPx / std::max (1.0f, bwPx), 1.0f };   // this picture is the head at 0 deg
             fitLocked = true;
+            sinceFit  = 0;
+            forgetViews();
+            glideTurn = glideX = glideSize = 0.0f;
+            zeroSize  = 1.0f;
             refSize       = {};
             refSize.shape = fit.shape * pointShape;   // the rulers follow with the mean of the zero (ZeroTaker)
+            head.setZeroPicture (refTpl, refSize.shape);
+            fit.cx  += head.middleInZero() * fit.w;
+            featCxPx = fit.cx;
         }
     }
 
@@ -831,7 +936,7 @@ struct OpticalPoseVision
         for (int j = 0; j < kTplH; ++j)
             for (int i = 0; i < kTplW; ++i)
             {
-                const float dx = fit.w * (-0.42f + 0.84f * ((float) i / (float) (kTplW - 1)));
+                const float dx = fit.w * (-0.42f + 0.84f * ((float) i / (float) (kTplW - 1)) - head.middleInZero());
                 const float dy = fit.w * fit.shape * (-0.30f + 0.58f * ((float) j / (float) (kTplH - 1)));
                 sum[(size_t) (j * kTplW + i)] += sampleBilinear (img, kWorkW, kWorkH, fit.cx + dx * c - dy * s, fit.cy + dx * s + dy * c);
             }
@@ -849,204 +954,319 @@ struct OpticalPoseVision
             for (size_t i = 0; i < sum.size(); ++i) refTpl[i] = (float) ((sum[i] - m) / std::sqrt (v));
     }
 
-    // Samples the picture where the points of the zero picture lie under the fit f and returns the likeness (-1..1).
-    // Every second point of the 48x36, without the two outermost columns on each side.
-    static constexpr int kFitN = ((kTplW - 4) / 2) * (kTplH / 2);
-    float sampleFit (const uint8_t* img, const PictureFit& f, float* val, float* gx, float* gy) const noexcept
+    // Follows the face from picture to picture, by the zero picture and where that does not fit by one taken on the way
+    bool fitPictures (const uint8_t* img, bool look)
     {
-        const float c = std::cos (f.rollRad), s = std::sin (f.rollRad);
-        double sv = 0.0, st = 0.0, svv = 0.0, stt = 0.0, svt = 0.0;
-        int k = 0;
-        for (int j = 0; j < kTplH; j += 2)
-            for (int i = 2; i < kTplW - 2; i += 2, ++k)
-            {
-                const float dx = f.w * (-0.42f + 0.84f * ((float) i / (float) (kTplW - 1)));
-                const float dy = f.w * f.shape * (-0.30f + 0.58f * ((float) j / (float) (kTplH - 1)));
-                const float px = f.cx + dx * c - dy * s, py = f.cy + dx * s + dy * c;
-                const float v  = sampleBilinear (img, kWorkW, kWorkH, px, py);
-                const float t  = refTpl[j * kTplW + i];
-                val[k] = v;
-                if (gx != nullptr)
-                {
-                    gx[k] = 0.5f * (sampleBilinear (img, kWorkW, kWorkH, px + 1.0f, py) - sampleBilinear (img, kWorkW, kWorkH, px - 1.0f, py));
-                    gy[k] = 0.5f * (sampleBilinear (img, kWorkW, kWorkH, px, py + 1.0f) - sampleBilinear (img, kWorkW, kWorkH, px, py - 1.0f));
-                }
-                sv += v; st += t; svv += (double) v * v; stt += (double) t * t; svt += (double) v * t;
-            }
-        const double n = (double) k, vv = svv - sv * sv / n, tt = stt - st * st / n;
-        return vv > 1.0 && tt > 1.0e-3 ? (float) ((svt - sv * st / n) / std::sqrt (vv * tt)) : -1.0f;
-    }
-
-    // Lays the zero picture onto the face: place, size, tilt and height-to-width together (Gauss-Newton with robust weights).
-    // The height to width must be free: the detector's box is 43x55 at one time and 44x38 at another, and a zero picture taken
-    // in one and compared in the shape of the other matched at any angle (-30 and +30 deg from a head kept still).
-    PictureFit refineFit (const uint8_t* img, PictureFit f, int steps) const noexcept
-    {
-        float val[kFitN], gx[kFitN], gy[kFitN], res[kFitN], sorted[kFitN];
-        PictureFit best = f;
-        best.like = sampleFit (img, f, val, nullptr, nullptr);
-        for (int step = 0; step < steps; ++step)
+        if (head.setZeroPicture (refTpl, refSize.shape))
         {
-            const float like = sampleFit (img, f, val, gx, gy);
-            if (like < 0.05f) break;
-            double mv = 0.0, mt = 0.0, tt = 0.0, tv = 0.0;
-            int k = 0;
-            for (int j = 0; j < kTplH; j += 2)
-                for (int i = 2; i < kTplW - 2; i += 2, ++k)
-                {
-                    const double t = refTpl[j * kTplW + i];
-                    mv += val[k]; mt += t; tt += t * t; tv += t * val[k];
-                }
-            const double n = (double) k, gain = (tv - mv * mt / n) / std::max (1.0e-3, tt - mt * mt / n), offset = (mv - gain * mt) / n;
-            k = 0;
-            for (int j = 0; j < kTplH; j += 2)
-                for (int i = 2; i < kTplW - 2; i += 2, ++k)
-                {
-                    res[k] = (float) (gain * refTpl[j * kTplW + i] + offset - val[k]);
-                    sorted[k] = std::abs (res[k]);
-                }
-            std::nth_element (sorted, sorted + kFitN / 2, sorted + kFitN);
-            const float scale = 4.5f * sorted[kFitN / 2] + 1.0e-3f;
-
-            // Unknowns: x, y, size, tilt, shape, gain, offset
-            constexpr int U = 7;
-            double q[U][U + 1] = {}, err = 0.0;
-            const float c = std::cos (f.rollRad), s = std::sin (f.rollRad);
-            k = 0;
-            for (int j = 0; j < kTplH; j += 2)
-                for (int i = 2; i < kTplW - 2; i += 2, ++k)
-                {
-                    const float u = -0.42f + 0.84f * ((float) i / (float) (kTplW - 1));
-                    const float v = -0.30f + 0.58f * ((float) j / (float) (kTplH - 1));
-                    const float x = u * c - v * f.shape * s, y = u * s + v * f.shape * c;
-                    const float r = res[k] / scale, wt = 1.0f / (1.0f + r * r);
-                    const double a[U] = { gx[k], gy[k], gx[k] * x + gy[k] * y, f.w * (gy[k] * x - gx[k] * y),
-                                          f.w * v * (gy[k] * c - gx[k] * s), -refTpl[j * kTplW + i], -1.0 };
-                    for (int m = 0; m < U; ++m)
-                    {
-                        for (int o = m; o < U; ++o) q[m][o] += wt * a[m] * a[o];
-                        q[m][U] += wt * a[m] * res[k];
-                    }
-                    err += wt * res[k] * res[k];
-                }
-            const double var = 12.0 * err / n;   // neighbouring points are alike, so they count for less
-            auto hold = [&] (int m, double sigma, double now) { q[m][m] += var / (sigma * sigma); q[m][U] -= var / (sigma * sigma) * now; };
-            hold (3, 0.26, f.rollRad);           // tilt around 0 +- 15 deg
-            hold (4, 0.30, f.shape - 1.05);
-            for (int m = 0; m < U; ++m)
-            {
-                q[m][m] = q[m][m] * 1.001 + 1.0e-9;
-                for (int o = 0; o < m; ++o) q[m][o] = q[o][m];
-            }
-            for (int m = 0; m < U; ++m)
-            {
-                const double pivot = q[m][m];
-                for (int o = m; o <= U; ++o) q[m][o] /= pivot;
-                for (int r = 0; r < U; ++r)
-                    if (r != m)
-                    {
-                        const double g = q[r][m];
-                        for (int o = m; o <= U; ++o) q[r][o] -= g * q[m][o];
-                    }
-            }
-            const float most = 0.08f * f.w;
-            const float mx = std::clamp ((float) q[0][U], -most, most), my = std::clamp ((float) q[1][U], -most, most), mw = std::clamp ((float) q[2][U], -most, most);
-            const float mr = std::clamp ((float) q[3][U], -0.12f, 0.12f), ms = std::clamp ((float) q[4][U], -0.10f, 0.10f);
-            f.cx += mx; f.cy += my;
-            f.w       = std::clamp (f.w + mw, 14.0f, 200.0f);
-            f.rollRad = std::clamp (f.rollRad + mr, -0.45f, 0.45f);
-            f.shape   = std::clamp (f.shape + ms, 0.60f, 1.60f);
-            f.like    = sampleFit (img, f, val, nullptr, nullptr);
-            if (f.like >= best.like - 0.002f) best = f;
-            if (std::abs (mx) + std::abs (my) + std::abs (mw) + 0.5f * f.w * (std::abs (mr) + std::abs (ms)) < 0.03f) break;
+            forgetViews();                     // they were measured against the zero before
+            zeroFront.forget();
+            zeroInMirror();
         }
-        return best;
+        const bool wasOwn = onOwn, was = onFace();
+        fitZeroPicture (img, look);
+        followOwnView (img, look);
+        if (look)
+        {
+            if (onFace() && (onOwn ? own.fit.like : zeroFits()) > 0.80f) tried = 0;
+            else if (tried < 3) tryEarlier (img);
+        }
+        // The zero picture as long as it fits well, and back to it when it does again
+        const bool take = own.locked && (! fitLocked || (zeroFits() < (wasOwn ? 0.80f : 0.70f) && own.fit.like > zeroFits() + 0.05f));
+        if (take != onOwn)
+        {
+            onOwn = take;
+            if (was)
+                keepOn();
+        }
+        if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
+        {
+            const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fit.w / refSize.picture), 0.88f, 1.12f);
+            zeroSize += 0.05f * (to - zeroSize);
+        }
+        if (look && ++sinceMirror >= 5 && (! onFace() || laid().like < 0.70f || needsPicture() || (onOwn && ! own.sure)
+                                           || sinceMirror >= (zeroFront.sure() ? 40 : 15)))
+        {
+            sinceMirror = 0;
+            lookInMirror (img);
+        }
+        sinceFit = onFace() ? 0 : std::min (kNoFit, sinceFit + 1);
+        glideTurn *= 0.96f;
+        glideX    *= 0.96f;
+        glideSize *= 0.97f;
+        return onFace();
     }
 
-    // Follows the zero picture from frame to frame; looks for it anew around the detector's box when it is lost.
-    bool fitZeroPicture (const uint8_t* img, bool mayLook) noexcept
+    // The head is in front, but nothing shows it well: a picture taken now will be good for the next turn
+    bool needsPicture() const noexcept
     {
-        auto nearBox = [&] (const PictureFit& f)
+        return onFace() && std::abs (laidTurn()) < 0.12f && (onOwn ? own.aside || own.fit.like < 0.80f : zeroFits() < 0.85f && ! (own.locked && ! own.aside && own.fit.like > 0.80f));
+    }
+
+    // How well the zero picture shows this pose. Seen from much further above or below than at the zero, the nose stands out by
+    // another amount: likeness alone does not tell that the turn is then read too large and the distance too short
+    float zeroFits() const noexcept { return fit.like - 0.5f * std::max (0.0f, std::abs (fit.nodRad) - 0.12f); }
+
+    // Turn of the head from the zero (rad) and its middle, as the picture on it says
+    float laidTurn() const noexcept { return onOwn ? own.fit.turnRad + own.turn : fit.turnRad; }
+    float laidX() const noexcept
+    {
+        if (! onOwn)
+            return head.headX (fit);
+        const float zero = zeroFront.sure() ? zeroFront.turn() : 0.0f, now = zero + laidTurn();
+        return own.fit.cx + own.size * own.fit.w * (HeadFit::kFaceDepth * (std::sin (now) * std::cos (own.fit.nodRad) - std::sin (zero)) - head.middleInZero());
+    }
+    float laidWidth() const noexcept { return onOwn ? own.fit.w * own.size : fit.w / refSize.picture * zeroSize; }
+
+    // Another picture tells where the head is: its reading goes on from that of the one before without a step
+    void keepOn() noexcept
+    {
+        glideTurn = std::clamp (rawYawDeg * (float) (kPi / 180.0) - laidTurn(), -0.35f, 0.35f);
+        glideX    = std::clamp (cxPx - laidX(), -0.12f * bwPx, 0.12f * bwPx);
+        glideSize = std::clamp (bwPx / std::max (1.0f, laidWidth()) - 1.0f, -0.05f, 0.05f);
+    }
+
+    // Follows the picture taken on the way
+    void followOwnView (const uint8_t* img, bool look)
+    {
+        if (! own.has)
+            return;
+        own.head.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
+        if (own.locked)
         {
-            return std::hypot (f.cx - cxPx, f.cy - cyPx) < 0.40f * bwPx && f.w > 0.65f * boxWPx && f.w < 1.55f * boxWPx;
-        };
+            own.fit    = own.head.refine (own.fit, 6);
+            own.locked = own.fit.like > 0.55f && ! (look && ! nearBox (own.fit));
+            if (own.locked && look && onOwn)
+            {
+                // The detector's box is rough and changes with the pose, but it does not drift: its mean over many looks counts
+                own.size += 1.0f / (float) (20 + std::min (own.looks++, 180)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
+                if (own.front.sure() && zeroFront.sure())
+                {
+                    const float to = own.front.turn() - zeroFront.turn();
+                    own.turn += std::clamp (to - own.turn, -0.006f, 0.006f);      // 5 deg a second
+                    own.sure  = std::abs (to - own.turn) < 0.03f;
+                }
+            }
+            if (own.locked && own.laid < 8 && own.fit.like > 0.75f && std::hypot (own.fit.turnRad, own.fit.nodRad) < 0.06f)
+            {
+                std::vector<float> more;
+                if (HeadFit::cut (img, kWorkW, kWorkH, own.fit, more))
+                {
+                    for (size_t i = 0; i < more.size(); ++i) own.sum[i] += more[i];
+                    if (++own.laid == 8)
+                    {
+                        for (size_t i = 0; i < more.size(); ++i) own.picture[i] = (float) (own.sum[i] / own.laid);
+                        own.head.setPicture (own.picture, own.high);
+                    }
+                }
+            }
+        }
+        else if (look && ! (fitLocked && fit.like > 0.70f))
+        {
+            const PictureFit f = own.head.aroundBox (seenX, seenEnd - 0.5f * own.high / pointShape * seenW, seenW, own.high / pointShape, 0.0f, 1);
+            if (f.like > 0.70f && nearBox (f))
+            {
+                own.fit    = f;
+                own.locked = true;
+            }
+        }
+    }
+
+    // A pose that comes back, the screen, the keyboard, the screen again, is best told by the picture taken then. One per look
+    void tryEarlier (const uint8_t* img)
+    {
+        OwnView& v = earlier[tried++];
+        if (! v.has)
+            return;
+        const float high = v.high / pointShape, now = onFace() ? (onOwn ? own.fit.like : zeroFits()) : 0.0f;
+        v.head.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
+        const PictureFit f = v.head.aroundBox (seenX, seenEnd - 0.5f * high * seenW, seenW, high, onFace() ? std::clamp (laidTurn() - v.turn, -0.5f, 0.5f) : 0.0f, 1);
+        if (f.like < std::max (0.75f, now + 0.08f) || ! nearBox (f))
+            return;
+        std::swap (own, v);
+        v.locked   = false;
+        own.fit    = f;
+        own.locked = true;
+        own.usedAt = ++views;
+        const bool was = onFace();
+        onOwn = true;
+        if (was)
+            keepOn();
+    }
+
+    // How far the face is turned from the camera, read in the mirror. Also takes the picture when there is none that fits
+    void lookInMirror (const uint8_t* img)
+    {
+        mirrored.resize ((size_t) (kWorkW * kWorkH));
+        for (int y = 0; y < kWorkH; ++y)
+            std::reverse_copy (img + y * kWorkW, img + (y + 1) * kWorkW, mirrored.begin() + y * kWorkW);
+        const bool  on   = onFace() && laid().like > 0.5f;
+        const float high = HeadFit::kBoxShape / pointShape;
+        PictureFit  at { on ? laid().cx : seenX, seenEnd - 0.5f * high * seenW, seenW, on ? laid().rollRad : 0.0f, high };
+        const PictureFit seen = mirror.againstMirror (img, mirrored.data(), kWorkW, kWorkH, pointShape, nearness, at);
+        const bool clear = seen.like > 0.80f && std::abs (seen.turnRad) < 0.32f;
+        if (clear && fitLocked && fit.like > 0.80f) zeroFront.add (seen.turnRad - fit.turnRad, seen.like);
+        if (clear && own.locked && own.fit.like > 0.75f) own.front.add (seen.turnRad - own.fit.turnRad, seen.like);
+
+        // A new picture: the ones there are do not fit, or it will be good to have for the next turn
+        const bool poor = ! on || laid().like < 0.70f, spare = on && ! poor && needsPicture();
+        if ((! poor && ! spare) || tried < 3)
+            return;
+        if (! clear && ! spare && ++noMirror < (on ? 6 : 3))
+            return;
+        noMirror = 0;
+        if (seen.like > 0.60f) at = seen;
+        at.w = seenW;
+        std::vector<float> taken;
+        if (! HeadFit::cut (img, kWorkW, kWorkH, at, taken))
+            return;
+        const float before = rawYawDeg * (float) (kPi / 180.0);
+        if (own.has && own.laid >= 8)
+            std::swap (own, *std::min_element (std::begin (earlier), std::end (earlier), [] (const OwnView& a, const OwnView& b) { return (a.has ? a.usedAt : -1) < (b.has ? b.usedAt : -1); }));
+        own.usedAt = ++views;
+        own.high   = at.shape * pointShape;
+        own.picture = taken;
+        own.head.setPicture (own.picture, own.high);
+        own.sum.assign (own.picture.begin(), own.picture.end());
+        own.laid  = 1;
+        own.looks = 0;
+        own.fit  = { at.cx, at.cy, at.w, at.rollRad, at.shape, 1.0f };
+        own.size = bwPx / std::max (1.0f, own.fit.w);
+        if (poor)
+            own.size = 0.5f * (own.size + 1.0f / refSize.picture);      // the width so far may lag behind; the box is of this moment
+        own.has  = own.locked = true;
+        own.front.forget();
+        if (clear) own.front.add (seen.turnRad, seen.like);
+        const bool known = clear && zeroFront.sure();
+        own.turn  = known ? seen.turnRad - zeroFront.turn() : on || sinceFit < kHoldFit ? before : clear ? seen.turnRad : 0.0f;
+        own.sure  = known;
+        own.aside = clear ? std::abs (seen.turnRad) > 0.15f : ! on || std::abs (own.turn) > 0.15f;
+        if (spare && ! onOwn)
+            return;                                  // the zero picture goes on
+        onOwn = true;
+        if (on)
+            keepOn();
+        else
+            glideTurn = glideX = glideSize = 0.0f;
+    }
+
+    // The same for the zero picture itself
+    void zeroInMirror()
+    {
+        constexpr float w = 64.0f;
+        const float high = refSize.shape > 0.0f ? refSize.shape : 1.2f;
+        std::vector<uint8_t> a ((size_t) (kWorkW * kWorkH), 128), b;
+        for (int y = 0; y < kWorkH; ++y)
+            for (int x = 0; x < kWorkW; ++x)
+            {
+                const float i = (((float) x - 0.5f * kWorkW) / w + 0.42f) / 0.84f * (float) (kTplW - 1), j = (((float) y - 0.5f * kWorkH) / (w * high) + 0.30f) / 0.58f * (float) (kTplH - 1);
+                if (i < 0.0f || j < 0.0f || i >= (float) (kTplW - 1) || j >= (float) (kTplH - 1)) continue;
+                const int p = (int) i, q = (int) j;
+                const float fx = i - (float) p, fy = j - (float) q;
+                const float* r = refTpl + q * kTplW + p;
+                a[(size_t) (y * kWorkW + x)] = (uint8_t) std::clamp (128.0f + 40.0f * ((1.0f - fy) * ((1.0f - fx) * r[0] + fx * r[1]) + fy * ((1.0f - fx) * r[kTplW] + fx * r[kTplW + 1])), 0.0f, 255.0f);
+            }
+        b.resize (a.size());
+        for (int y = 0; y < kWorkH; ++y)
+            std::reverse_copy (a.begin() + y * kWorkW, a.begin() + (y + 1) * kWorkW, b.begin() + y * kWorkW);
+        const PictureFit seen = mirror.againstMirror (a.data(), b.data(), kWorkW, kWorkH, 1.0f, 0.08f, { 0.5f * kWorkW + head.middleInZero() * w, 0.5f * kWorkH, w, 0.0f, high });
+        if (std::abs (seen.turnRad) < 0.32f)
+            zeroFront.add (seen.turnRad, seen.like);
+    }
+
+    bool nearBox (const PictureFit& f) const noexcept
+    {
+        return std::hypot (f.cx - seenX, f.cy - seenY) < 0.45f * seenW && f.w > 0.70f * seenW && f.w < 1.45f * seenW;
+    }
+
+    // look: the detector has just found the face. Then the zero picture is also looked for anew from there now and then, in three
+    // turns one after the other, so that a wrong place that looks a little like the face cannot last.
+    void fitZeroPicture (const uint8_t* img, bool look) noexcept
+    {
+        static constexpr float kTurns[] = { 0.0f, -0.45f, 0.45f };
+        head.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
+        const float high = refSize.shape > 0.0f ? refSize.shape / pointShape : bhPx / std::max (1.0f, bwPx);
         if (fitLocked)
         {
-            fit = refineFit (img, fit, 6);
-            fitLocked = fit.like > 0.55f && nearBox (fit);
+            fit = head.refine (fit, 6);
+            fitLocked = fit.like > 0.48f && ! (look && ! nearBox (fit));
         }
-        if (! fitLocked && mayLook && --fitSearchWait < 0)
+        if (look)
         {
-            constexpr int kBest = 4;
-            PictureFit top[kBest];
-            float val[kFitN];
-            for (float shape : { 0.87f, 1.24f })
-                for (float size : { 0.90f, 1.0f, 1.11f })
-                    for (int a = -3; a <= 3; ++a)
-                        for (int b = -3; b <= 3; ++b)
-                        {
-                            PictureFit f { cxPx + 0.05f * bwPx * (float) b, cyPx + 0.07f * bwPx * (float) a, bwPx * size, 0.0f, shape, -1.0f };
-                            f.like = sampleFit (img, f, val, nullptr, nullptr);
-                            for (int p = 0; p < kBest; ++p)
-                                if (f.like > top[p].like) std::swap (f, top[p]);
-                        }
+            ++fitTry;
             PictureFit found;
-            for (const auto& start : top)
-                if (start.like > 0.2f)
-                {
-                    const PictureFit f = refineFit (img, start, 15);
-                    if (f.like > found.like && nearBox (f)) found = f;
-                }
-            fitLocked = found.like > 0.60f;
-            if (fitLocked) fit = found;
-            else           fitSearchWait = 6;   // about half a second
+            if (! fitLocked && onOwn)
+            {
+                if (fitTry % 6 == 0)
+                    found = head.aroundBox (seenX, seenY, seenW, high, std::clamp (laidTurn(), -0.7f, 0.7f), 1);
+                if (found.like < 0.60f || ! nearBox (found)) found.like = -1.0f;
+            }
+            else if (! fitLocked)
+            {
+                if (sinceFit < kHoldFit || fitTry % 6 == 0)
+                    for (const float turn : kTurns)
+                        if (const PictureFit f = head.aroundBox (seenX, seenY, seenW, high, turn, 2); f.like > found.like && nearBox (f))
+                            found = f;
+                if (found.like < 0.60f) found.like = -1.0f;
+            }
+            else if (fitTry % (fit.like < 0.75f ? 1 : 4) == 0)
+            {
+                const PictureFit f = head.aroundBox (seenX, seenY, seenW, high, kTurns[(fitTry / 4) % 3], 1);
+                if (f.like > fit.like + 0.03f && nearBox (f)) found = f;
+            }
+            if (found.like > 0.0f)
+            {
+                fit       = found;
+                fitLocked = true;
+            }
         }
-        return fitLocked;
     }
 
-    // How wide the face is, and with it how far away. There are three rulers, and each fails in another way: the detector's box
-    // is rough (one point of it is 4 cm of distance two metres away), the zero picture laid on the face is exact but shrinks
-    // when the head nods (by 30 cm of distance for someone who reads in their lap), and the span between the head's outer edges
-    // is exact but changes when the head turns or something behind it lines up with it (10 cm). The middle one counts; without
-    // the edges it is the zero picture, kept within 6 % of the box. false: only the box is there.
+    // How wide the face is, and with it how far away. The zero picture on a turning and nodding head is the ruler. Without it
+    // there are the detector's box (rough: one point of it is 4 cm of distance two metres away) and the span between the head's
+    // outer edges, which also changes when the head turns or when something behind it lines up with it.
     bool widthByRulers (float& w) const noexcept
     {
-        const float box = boxWPx / refSize.box, picture = pictureWidth() / refSize.picture;
-        const float edges = silLocked && refSize.edges > 0.0f ? silWidthAvg / refSize.edges : 0.0f;
-        if (picture > 0.0f && edges > 0.0f)
-            w = std::clamp (edges, std::min (box, picture), std::max (box, picture));
-        else if (picture > 0.0f || edges > 0.0f)
-            w = std::clamp (std::max (picture, edges), 0.94f * box, 1.06f * box);
+        const float box = boxWPx / refSize.box;
+        if (onFace())
+            w = std::clamp (laidWidth() * (1.0f + glideSize), 0.80f * box, 1.25f * box);
+        else if (silLocked && ! holding() && refSize.edges > 0.0f)
+            w = std::clamp (silWidthAvg / refSize.edges, 0.94f * box, 1.06f * box);
         else
             return false;
         return true;
     }
 
-    // By the size of the zero picture (0: not laid on). A head that turns gets narrower and one that nods gets flatter, but only
-    // one that comes closer grows: where width and height have changed differently the larger one counts, otherwise their middle.
-    float pictureWidth() const noexcept
-    {
-        if (! hasRefTpl || ! fitLocked || refSize.shape <= 0.0f)
-            return 0.0f;
-        const float taller = std::log (std::max (0.1f, fit.shape * pointShape / refSize.shape));
-        return fit.w * std::exp (taller * std::clamp (0.5f + 5.0f * taller, 0.0f, 1.0f));
-    }
+    float pictureWidth() const noexcept { return hasRefTpl && fitLocked ? fit.w : 0.0f; }
 
-    // Head yaw (degrees, + = listener turned toward the RIGHT speaker => the features move LEFT against the head's edges in the
-    // raw unmirrored picture): where the zero picture's features lie against the middle between the edges.
+    // Head yaw (degrees, + = listener turned toward the RIGHT speaker => the features move LEFT in the raw unmirrored picture),
+    // and with it the middle of the head: from the zero picture on the head.
     float estimateYawRawSensorDeg (const uint8_t* img, bool mayLook = false) noexcept
     {
+        constexpr float toDeg = (float) (180.0 / kPi);
         if (bwPx < 16.0f || bhPx < 16.0f)
             return rawYawDeg;
-
-        const float reach = 0.44f * std::max (16.0f, bwPx);   // how far the features lie in front of the head's axis
-        if (hasRefTpl && fitZeroPicture (img, mayLook))
+        if (hasRefTpl && fitPictures (img, mayLook))
         {
-            featCxPx   = std::clamp (fit.cx, cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
-            rawRollDeg = fit.rollRad * (float) (180.0 / kPi);
+            const PictureFit& f = laid();
+            featCxPx   = f.cx;
+            bhPx       = f.shape * f.w;
+            cyPx       = std::clamp (f.cy, bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
+            cxPx       = std::clamp (laidX() + glideX, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
+            rawRollDeg = f.rollRad * toDeg;
+            // Where little of the picture is left to see the turn is followed slowly
+            const float sure = std::clamp ((f.like - 0.45f) / 0.20f, 0.05f, 1.0f);
+            return rawYawDeg + sure * (std::clamp ((laidTurn() + glideTurn) * toDeg, -50.0f, 50.0f) - rawYawDeg);
         }
-        // Without a match featCxPx goes on from the optical flow alone
-        return std::clamp ((float) (std::asin (std::clamp ((cxPx - featCxPx) / reach, -0.65f, 0.65f)) * 180.0 / kPi), -32.0f, 32.0f);
+        if (holding())
+        {
+            cxPx = featCxPx + (HeadFit::kFaceDepth * std::sin (rawYawDeg / toDeg) - head.middleInZero()) * bwPx;
+            return rawYawDeg;
+        }
+        // Not on the face any more: back to the front within a second or two. Where the features lie between the outer edges of the
+        // head does not tell the turn. The edges are those of hair, an ear or a chair as often as not, and the angle read from
+        // them lay on the wrong side up to three times out of four (drawn heads, 2026-12-24).
+        return 0.985f * rawYawDeg;
     }
 
     // Refines the outer head silhouette center (cxPx) from left/right cheek-border horizontal gradients around guessCx
@@ -1204,7 +1424,14 @@ struct OpticalPoseVision
         }
 
         if (goodCount < 2)
-            return false;
+        {
+            // Nothing to follow from picture to picture, but the zero picture may still be found where it was
+            if (! onFace())
+                return false;
+            rawYawDeg = estimateYawRawSensorDeg (cur);
+            prevLuma  = curLuma;
+            return onFace();
+        }
 
         // Estimate incremental roll & scale from bilateral eye/cheek anchor pairs BEFORE computing centroid translation
         // so pure head roll around (cx, cy) does not inject fake horizontal parallax into featCxPx!
@@ -1215,7 +1442,8 @@ struct OpticalPoseVision
             const float newSpan = oldSpan + (anchorDx[1] - anchorDx[0]) * cr + (anchorDy[1] - anchorDy[0]) * sr;
             if (oldSpan > 6.0f && newSpan > 4.0f)
             {
-                const float sRatio = std::clamp (newSpan / oldSpan, 0.96f, 1.04f);
+                // It also shrinks when the head turns, so it counts only without the zero picture
+                const float sRatio = onFace() || holding() ? 1.0f : std::clamp (newSpan / oldSpan, 0.96f, 1.04f);
                 bwPx = std::clamp (bwPx * (0.75f + 0.25f * sRatio), 20.0f, kWorkW * 0.75f);
                 bhPx = std::clamp (bhPx * (0.75f + 0.25f * sRatio), 24.0f, kWorkH * 0.90f);
                 const float dPerp = -(anchorDx[1] - anchorDx[0]) * sr + (anchorDy[1] - anchorDy[0]) * cr;
@@ -1254,10 +1482,10 @@ struct OpticalPoseVision
 
         const float oldCxPx = cxPx;
         featCxPx = std::clamp (featCxPx + medDx, bwPx * 0.30f, (float) kWorkW - bwPx * 0.30f);
-        fit.cx += medDx;
-        fit.cy += medDy;
+        for (PictureFit* f : { &fit, &own.fit }) { f->cx += medDx; f->cy += medDy; }
 
-        // Separate true head translation from head-turn feature parallax using outer cheek/silhouette edges!
+        // Without the zero picture: separate true head translation from head-turn feature parallax by the outer edges of the head.
+        // They are wrong as soon as hair, an ear or something behind the head stands out more.
         float silCx = cxPx + medDx, silW = bwPx;
         bool silOk = false;
         refineSilhouetteCenter (cur, cxPx + 0.5f * medDx, silCx, silW, silOk);
@@ -1270,7 +1498,7 @@ struct OpticalPoseVision
             silOk = widthOk;
         }
         silLocked = silOk;
-        if (silOk)
+        if (silOk && ! onFace() && ! holding())
         {
             cxPx = std::clamp (silCx, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
         }
@@ -1283,12 +1511,17 @@ struct OpticalPoseVision
         const float dParX  = medDx - dHeadX;
         const float tanR   = std::tan (rawRollDeg * (float) (kPi / 180.0));
         cyPx     = std::clamp (cyPx + (medDy - dParX * tanR), bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
-        featCxPx = std::clamp (featCxPx, cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
+        featCxPx = std::clamp (featCxPx, cxPx - 0.45f * bwPx, cxPx + 0.45f * bwPx);
         rawYawDeg = estimateYawRawSensorDeg (cur);
         if (float w = 0.0f; widthByRulers (w))
         {
-            const float sure = fitLocked ? std::clamp ((fit.like - 0.70f) / 0.25f, 0.1f, 1.0f) : 0.4f;   // noise in a dark room makes it unsteady
-            bwPx += 0.30f * sure * sure * (w - bwPx);
+            // Noise in a dark room makes it unsteady. On a turned head the common head is a few per cent off, up to 10 cm of
+            // distance, so there it is corrected within a second or two only: nobody comes closer by turning.
+            const bool  on    = onFace();
+            const float sure  = on ? std::clamp ((laid().like - 0.70f) / 0.25f, 0.1f, 1.0f) : 0.4f;
+            const float front = on ? std::clamp (1.0f - std::hypot (laid().turnRad / 0.35f, laid().nodRad / 0.50f), 0.0f, 1.0f) : 1.0f;
+            const float least = on && laid().like > 0.60f ? 0.012f : 0.003f;
+            bwPx += std::max (least, 0.30f * sure * sure * front) * (w - bwPx);
         }
 
         float meanCorr = 0.0f;
@@ -1302,6 +1535,12 @@ struct OpticalPoseVision
     {
         const float detCx = bx + 0.5f * bw;
         const float detCy = by + 0.5f * bh;
+        // The boxes are high or low with the same lower edge; the zero picture has the height of its own box
+        seenW   = bw / refSize.box * refSize.picture;
+        seenX   = detCx;
+        seenEnd = by + bh;
+        seenY   = refSize.shape > 0.0f ? seenEnd - 0.5f * refSize.shape / pointShape * bw / refSize.box : detCy;
+        missedDetects = 0;
         if (! trackingLocked)
         {
             cxPx     = detCx;
@@ -1320,21 +1559,27 @@ struct OpticalPoseVision
             const float dist = std::hypot (detCx - cxPx, detCy - cyPx);
             const float alphaPos = dist > 0.35f * bwPx ? 0.65f : 0.14f;
             const float oldCx = cxPx;
-            // While the head edges are found they are the absolute reference: learn where the pixel-rounded box sits next to
-            // them, and use the box (corrected by that) only while the edges are lost.
-            if (silLocked && dist <= 0.35f * bwPx)
+            // The zero picture, or without it the edges of the head, is the absolute reference: learn where the pixel-rounded box
+            // sits next to it, and use the box (corrected by that) only while both are lost.
+            const bool onPicture = onFace();
+            if ((onPicture || silLocked) && dist <= 0.45f * bwPx)
                 boxToHead += 0.05f * ((cxPx - detCx) / std::max (16.0f, bwPx) - boxToHead);
             else
                 cxPx += alphaPos * (detCx + boxToHead * bwPx - cxPx);
-            featCxPx = std::clamp (featCxPx + (cxPx - oldCx), cxPx - 0.32f * bwPx, cxPx + 0.32f * bwPx);
-            cyPx     += alphaPos * (detCy - cyPx);
+            featCxPx = std::clamp (featCxPx + (cxPx - oldCx), cxPx - 0.45f * bwPx, cxPx + 0.45f * bwPx);
+            if (! onPicture)
+            {
+                cyPx += alphaPos * (detCy - cyPx);
+                bhPx += 0.12f * (bh - bhPx);
+            }
             boxWPx   += 0.12f * (bw - boxWPx);
-            if (float w = 0.0f; ! widthByRulers (w))
+            if (float w = 0.0f; ! widthByRulers (w) && ! holding())
                 bwPx += 0.12f * (bw - bwPx);
-            bhPx     += 0.12f * (bh - bhPx);
         }
-        missedDetects = 0;
-        rawYawDeg     = estimateYawRawSensorDeg (curLuma.data(), true);
+        const bool wasOn = onFace();
+        rawYawDeg = estimateYawRawSensorDeg (curLuma.data(), true);
+        if (float w = 0.0f; onFace() && ! wasOn && widthByRulers (w))
+            bwPx = w;
         confidence    = std::max (confidence, 0.85f);
         prevLuma      = curLuma;
     }
@@ -1430,6 +1675,7 @@ private:
     void look (const CameraPicture& pic)
     {
         vision.pointShape = window.pointH() * (float) window.camH / (window.pointW() * (float) window.camW);
+        vision.nearness   = vision.bwPx * window.pointW() * xtc::ht::kDefaultTanHalfHfov2;
         if (window.whole()) pic.whole (fine);
         else                pic.shrink (window.x0, window.y0, window.k, kWorkW, kWorkH, fine);
         toBytes (fine, work);
@@ -1474,7 +1720,9 @@ private:
     {
         vision.silWidthAvg = 0.0f;   // learnt in another window or at another distance
         vision.silLocked   = false;
-        vision.fitLocked   = false;
+        vision.letGo();
+        vision.nearness    = b.w * window.pointW() * xtc::ht::kDefaultTanHalfHfov2;
+        vision.sinceFit    = std::min (vision.sinceFit, OpticalPoseVision::kHoldFit - 1);   // the zero picture is looked for at once
         vision.anchorWithDetectedBox (view(), b.x, b.y, b.w, b.h);
         tracked    = true;
         othersUs   = nowUs;
@@ -1567,6 +1815,10 @@ private:
             vision.anchorWithDetectedBox (view(), best.x, best.y, best.w, best.h);
             tracked = true;
         }
+        else if (vision.onFace() && vision.laid().like > 0.55f)
+        {
+            // Turned or lowered too far for the detector, but the picture on it still tells where it is
+        }
         else if (++vision.missedDetects >= 8)
         {
             vision.trackingLocked = false;
@@ -1589,20 +1841,26 @@ private:
 };
 
 //------------------------------------------------------------------------------
-// Whether the zero still fits what the camera sees. Nobody leans 45 cm away from it: the webcam has been moved, or the
-// listener sits somewhere else altogether. Until there is a new zero the pose is then counted from where the face was found.
+// Whether the zero still fits what the camera sees. A face that is found more than 45 cm away from it: the webcam has been moved,
+// or the listener sits somewhere else altogether. Until there is a new zero the pose is then counted from there. Somebody who
+// was followed all the way only leans forward, over the desk for example, and the zero stays for a minute (on 2026-12-24 the
+// listener leaned 48 cm to the keyboard, and the head jumped back to the zero point).
 struct ZeroReach
 {
     bool out = false;
     xtc::ht::PersistedConfig instead;
 
+    // For every picture in which the face is followed
     void update (const xtc::ht::PersistedConfig& zero, float cx, float cy, float faceW, float yawDeg, float cameraDistCm, int64_t nowUs)
     {
         const float away = std::abs (xtc::ht::closerThanCm (faceW, zero.zeroFaceW, cameraDistCm));
         const bool  now  = zero.hasZero && away > (out ? xtc::ht::kOutOfReachCm - 8.0f : xtc::ht::kOutOfReachCm);
+        if (nowUs - lastUs > 1500000) cameFromZero = false;      // the face was lost in between
+        if (! now)                    cameFromZero = true;
+        lastUs = nowUs;
         if (now == out)               { sinceUs = 0; return; }
         if (sinceUs == 0)             { sinceUs = nowUs; return; }
-        if (nowUs - sinceUs < 700000) return;
+        if (nowUs - sinceUs < (now && cameFromZero ? 60000000 : 700000)) return;
         sinceUs = 0;
         out     = now;
         instead = zero;
@@ -1611,7 +1869,8 @@ struct ZeroReach
     void newZero() { out = false; sinceUs = 0; }
 
 private:
-    int64_t sinceUs = 0;
+    int64_t sinceUs = 0, lastUs = 0;
+    bool    cameFromZero = false;
 };
 
 // A new zero: the mean picture of the face during half a second, and the mean of what is read on it. The noise of a single
@@ -1665,7 +1924,7 @@ struct ZeroTaker
             zero.zeroCx     = (float) (cx / n);
             zero.zeroCy     = (float) (cy / n);
             zero.zeroFaceW  = (float) (w / n);
-            zero.zeroYawDeg = (float) (yaw / n);
+            zero.zeroYawDeg = withPicture > n / 2 ? 0.0f : (float) (yaw / n);   // the mean picture itself is the front
             const double face = std::max (1.0e-3, w / n);
             auto& read = f.vision.refSize;
             read.box     = std::clamp ((float) (box / n / face), 0.75f, 1.35f);
@@ -1741,160 +2000,85 @@ private:
 };
 
 //------------------------------------------------------------------------------
-// Deterministic Self-Test (--selftest): validates synthetic 3D face tracking & shared-memory seqlocks without a physical webcam
-int runSelfTest()
+// Deterministic Self-Test (--selftest): follows drawn heads whose place and turn are known, without a webcam
+struct TestRoom
 {
-    OpticalPoseVision vis;
-    auto drawSyntheticFace = [] (std::vector<uint8_t>& img, int W, int H, float cx, float cy, float bw, float bh, float yawRightDeg, float rollDeg)
+    std::vector<DrawnHead> heads;
+    bool    lowBoxes = false;      // the shape of the detector's boxes
+    float   boxAside = 0.0f;       // how far beside the face they lie (face widths)
+    float   light    = 1.0f;       // less: a dark room, with noise
+    float   cameraCm;
+    int64_t clockUs  = 0, tickUs = 16667;
+    FaceFollower             fol;
+    xtc::ht::PersistedConfig zero;
+    float   xCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f;
+
+    // post: where in the picture something bright stands behind the listener, beside the head: it is a stronger edge than hair
+    TestRoom (int width, int height, float distanceCm, float post) : cameraCm (distanceCm), w (width), h (height), empty ((size_t) (width * height))
     {
-        const float rad = yawRightDeg * (float) (kPi / 180.0);
-        const float sp = std::sin (rad), cp = std::cos (rad);
-        const float rRad = rollDeg * (float) (kPi / 180.0);
-        const float cr = std::cos (rRad), sr = std::sin (rRad);
-        const float reach = 0.6f * std::max (bw, bh) + 2.0f;
-        for (int y = std::max (0, (int) (cy - reach)); y < std::min (H, (int) (cy + reach) + 1); ++y)
-            for (int x = std::max (0, (int) (cx - reach)); x < std::min (W, (int) (cx + reach) + 1); ++x)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
             {
-                const float rx = (float) x - cx;
-                const float ry = (float) y - cy;
-                // Inverse image-plane roll rotation back to upright head frame
-                const float ux =  rx * cr + ry * sr;
-                const float uy = -rx * sr + ry * cr;
-                const float uObs = ux / bw;
-                const float v    = uy / bh;
-                const float rEll = uObs * uObs * 4.0f + v * v * 4.0f;
-                if (rEll > 1.05f) continue;
-                // Inverse 3D cylindrical projection back to frontal face coordinates (u0, v)
-                const float u0 = (uObs + 0.44f * sp) / std::max (0.6f, cp);
-                float lum = 158.0f - 42.0f * rEll;
-                // Dark eyes at u0 = +-0.19, v = -0.15
-                const float dEyeL = std::hypot ((u0 + 0.19f) * 5.0f, (v + 0.15f) * 8.0f);
-                const float dEyeR = std::hypot ((u0 - 0.19f) * 5.0f, (v + 0.15f) * 8.0f);
-                lum -= 75.0f * std::exp (-dEyeL * dEyeL) + 75.0f * std::exp (-dEyeR * dEyeR);
-                // Bright nose ridge at u0 = 0, v in [-0.15..+0.08]
-                const float dNose = std::hypot (u0 * 11.0f, (v + 0.03f) * 4.0f);
-                lum += 38.0f * std::exp (-dNose * dNose);
-                // Mouth shadow at u0 = 0, v = +0.20
-                const float dMouth = std::hypot (u0 * 3.5f, (v - 0.20f) * 10.0f);
-                lum -= 48.0f * std::exp (-dMouth * dMouth);
-                img[(size_t) y * (size_t) W + (size_t) x] = (uint8_t) std::clamp (std::lround (lum), 0L, 255L);
+                const float u = (float) x / (float) w;
+                empty[(size_t) (y * w + x)] = u > post && u < post + 0.012f ? (uint8_t) 235 : (uint8_t) (30.0f + 110.0f * u + 30.0f * (float) y / (float) h);
             }
-    };
-    auto renderSyntheticFace = [&] (float cx, float cy, float bw, float bh, float yawRightDeg, float rollDeg = 0.0f)
-    {
-        std::vector<uint8_t> img (kWorkW * kWorkH, 42);
-        drawSyntheticFace (img, kWorkW, kWorkH, cx, cy, bw, bh, yawRightDeg, rollDeg);
-        return img;
-    };
-
-    const float bw0 = 64.0f, bh0 = 76.0f;
-    auto f0 = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 0.0f);
-    vis.anchorWithDetectedBox (f0, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
-    vis.captureZeroReferenceTemplate (f0.data());
-
-    xtc::ht::PersistedConfig cfg;
-    cfg.hasZero        = true;
-    cfg.cameraDistCm   = 90.0f;
-    cfg.zeroCx         = vis.cxPx / (float) kWorkW;
-    cfg.zeroCy         = vis.cyPx / (float) kWorkH;
-    cfg.zeroFaceW      = vis.bwPx / (float) kWorkW;
-    cfg.zeroYawDeg     = vis.rawYawDeg;
-
-    // 1) Lateral move +6 cm right -> raw sensor shifts left by dxPx = -6 / (1.498 * 90) * 320 = -14.24 px
-    const float targetXCm = 6.0f;
-    const float shiftPx   = -targetXCm / (kDefaultTanHalfHfov2 * 90.0f) * (float) kWorkW;
-    for (int step = 1; step <= 4; ++step)
-    {
-        const float fStep = (float) step / 4.0f;
-        auto frame = renderSyntheticFace (160.0f + shiftPx * fStep, 90.0f, bw0, bh0, 0.0f);
-        if (! vis.stepInterFrame (frame)) return 1;
-    }
-    float xCmShift = 0, zCmShift = 0, yawDegShift = 0;
-    computeMetricPose (vis.cxPx / (float) kWorkW, vis.bwPx / (float) kWorkW, vis.rawYawDeg,
-                       cfg, false, 90.0f, 1.0f, xCmShift, zCmShift, yawDegShift);
-    if (std::abs (xCmShift - targetXCm) > 0.45f)
-    {
-        std::printf ("FAIL selftest lateral: got %.2f cm, want %.2f cm\n", xCmShift, targetXCm);
-        return 2;
-    }
-
-    // 2) Head rotation +12 deg right at center (must keep lateral shift near 0 cm!)
-    vis.reset();
-    vis.anchorWithDetectedBox (f0, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
-    vis.captureZeroReferenceTemplate (f0.data());
-    auto fTurn = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 12.0f);
-    vis.stepInterFrame (fTurn);
-    float xCmTurn = 0, zCmTurn = 0, yawDegTurn = 0;
-    computeMetricPose (vis.cxPx / (float) kWorkW, vis.bwPx / (float) kWorkW, vis.rawYawDeg,
-                       cfg, false, 90.0f, 1.0f, xCmTurn, zCmTurn, yawDegTurn);
-    if (std::abs (yawDegTurn - 12.0f) > 2.5f || std::abs (xCmTurn) > 0.8f)
-    {
-        std::printf ("FAIL selftest yaw: got yaw=%.2f deg (want +12.0), crossTalkX=%.2f cm (want ~0)\n", yawDegTurn, xCmTurn);
-        return 3;
-    }
-
-    // 3) Head Roll (+10 deg tilt) with 0 deg Yaw AND +12 deg Yaw: Roll->Yaw decoupling must reject false yaw (< 2.0 deg)!
-    vis.reset();
-    vis.anchorWithDetectedBox (f0, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
-    vis.captureZeroReferenceTemplate (f0.data());
-    for (int step = 1; step <= 4; ++step)
-    {
-        auto fRoll = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 0.0f, 10.0f * (float) step / 4.0f);
-        vis.stepInterFrame (fRoll);
-    }
-    const float rollOnlyYawErr = std::abs (vis.rawYawDeg - cfg.zeroYawDeg);
-    const float estRoll10 = vis.rawRollDeg;
-    auto fRollYaw = renderSyntheticFace (160.0f, 90.0f, bw0, bh0, 12.0f, 10.0f);
-    vis.stepInterFrame (fRollYaw);
-    const float rollPlusYaw = vis.rawYawDeg - cfg.zeroYawDeg;
-    if (rollOnlyYawErr > 2.0f || std::abs (estRoll10 - 10.0f) > 3.5f || std::abs (rollPlusYaw - 12.0f) > 3.0f)
-    {
-        std::printf ("FAIL selftest roll decoupling: roll=%.1f (want 10), rollOnlyYawErr=%.2f, roll+12yaw=%.2f\n",
-                     estRoll10, rollOnlyYawErr, rollPlusYaw);
-        return 4;
-    }
-
-    // 4) Windows' detector gives boxes of two shapes (about 43x55 and 44x38 with the same lower edge). A zero pressed in the low
-    //    one must read the same angle when the box is the high one, and the other way round.
-    auto anchorShape = [&] (const std::vector<uint8_t>& f, bool low)
-    {
-        const float h = low ? 0.69f * bh0 : bh0;
-        vis.anchorWithDetectedBox (f, 160.0f - 0.5f * bw0, 90.0f + 0.5f * bh0 - h, bw0, h);
-    };
-    float yawShape[2][2][2] = {};   // [zero in the low box][box now low][facing front / +12 deg]
-    for (int zeroLow = 0; zeroLow < 2; ++zeroLow)
-        for (int nowLow = 0; nowLow < 2; ++nowLow)
-            for (int turn = 0; turn < 2; ++turn)
-            {
-                vis.reset();
-                vis.silWidthAvg = 0.0f;
-                anchorShape (f0, zeroLow != 0);
-                vis.captureZeroReferenceTemplate (f0.data());
-                const auto& f = turn == 0 ? f0 : fTurn;
-                for (int i = 0; i < 40; ++i)
-                {
-                    vis.stepInterFrame (f);
-                    anchorShape (f, nowLow != 0);
-                }
-                yawShape[zeroLow][nowLow][turn] = vis.rawYawDeg;
-            }
-    float worstFront = 0.0f, worstTurn = 0.0f;
-    for (int a = 0; a < 2; ++a)
-        for (int b = 0; b < 2; ++b)
+        // As the detector of Windows: whole points, nothing below 24 of them, and no face that is turned away
+        fol.findFaces = [this] (const std::vector<uint8_t>&, int width, int height)
         {
-            worstFront = std::max (worstFront, std::abs (yawShape[a][b][0]));
-            worstTurn  = std::max (worstTurn, std::abs (yawShape[a][b][1] - 12.0f));
-        }
-    if (worstFront > 1.5f || worstTurn > 2.5f)
-    {
-        std::printf ("FAIL selftest box shape: facing front up to %.1f deg off, at +12 deg up to %.1f deg off\n", worstFront, worstTurn);
-        return 5;
+            std::vector<FaceBox> found;
+            const bool inWindow = width == kWorkW && height == kWorkH && ! fol.window.whole();
+            for (const auto& head : heads)
+            {
+                auto b = head.box ((float) w, (float) h, lowBoxes);
+                b.x += boxAside * b.w;
+                const float x0 = inWindow ? fol.window.fromX (b.x) : b.x * (float) width,        y0 = inWindow ? fol.window.fromY (b.y) : b.y * (float) height;
+                const float bw = inWindow ? b.w / fol.window.pointW() : b.w * (float) width, bh = inWindow ? b.h / fol.window.pointH() : b.h * (float) height;
+                if (head.facesTheCamera() && bw >= 24.0f && x0 >= 0.0f && y0 >= 0.0f && x0 + bw <= (float) width && y0 + bh <= (float) height)
+                    found.push_back ({ std::round (x0), std::round (y0), std::round (bw), std::round (bh) });
+            }
+            return found;
+        };
     }
+    TestRoom (const TestRoom&) = delete;
 
-    // 5) Dark room: a tenth of the contrast plus camera noise must give the same place as the lit pictures of 1). A lit picture
-    //    must not switch the dark mode on, and noise without a scene (lens cover) must count as blank.
-    uint32_t seed = 1u;
-    auto noise = [&seed]   // bell shaped, sigma 1
+    bool step()
+    {
+        if (light < 1.0f || picture.empty() || std::memcmp (drawn.data(), heads.data(), std::min (drawn.size(), heads.size()) * sizeof (DrawnHead)) != 0 || drawn.size() != heads.size())
+        {
+            picture = empty;
+            for (const auto& head : heads) head.draw (picture, w, h);
+            drawn = heads;
+        }
+        if (light < 1.0f)
+            for (auto& v : picture) v = (uint8_t) std::clamp ((int) (18.5f + light * ((float) v - 16.0f) + 3.0f * noise()), 0, 255);
+        CameraPicture pic;
+        pic.top = picture.data(); pic.pitch = w; pic.width = (uint32_t) w; pic.height = (uint32_t) h; pic.step = 1;
+        fol.step (pic, 1.0e6f / (float) tickUs, clockUs += tickUs);
+        computeMetricPose (fol.cx(), fol.faceW(), fol.vision.rawYawDeg, zero, false, cameraCm, 1.0f, xCm, zCm, yawDeg);
+        return fol.vision.trackingLocked && fol.tracked;
+    }
+    // move (s): s goes from 0 to 1. True when the face was followed all the time
+    template <class Move> bool run (int pictures, Move move)
+    {
+        bool all = true;
+        for (int i = 1; i <= pictures; ++i)
+        {
+            move ((float) i / (float) pictures);
+            all = step() && all;
+        }
+        return all;
+    }
+    bool rest (int pictures) { return run (pictures, [] (float) {}); }
+    void takeZero()
+    {
+        ZeroTaker taker;
+        taker.start (fol, zero, clockUs);
+        while (taker.busy)
+            taker.step (fol, step(), zero, clockUs);
+        fol.hasSeat = true;
+        fol.seatCx = zero.zeroCx; fol.seatCy = zero.zeroCy; fol.seatW = zero.zeroFaceW;
+    }
+    float noise()                  // bell shaped, sigma 1
     {
         float s = 0.0f;
         for (int i = 0; i < 4; ++i)
@@ -1903,165 +2087,199 @@ int runSelfTest()
             s += (float) (seed >> 16) * (1.0f / 65536.0f);
         }
         return (s - 2.0f) * 1.732f;
-    };
-    std::vector<float>   allDark (f0.size());
-    std::vector<uint8_t> workDark (f0.size()), look;
-    auto darken = [&] (auto level)
-    {
-        for (size_t i = 0; i < allDark.size(); ++i)
-        {
-            allDark[i]  = 18.0f + level (i) + 0.8f * noise();
-            workDark[i] = (uint8_t) std::lround (allDark[i] + 1.1f * noise());
-        }
-    };
-    DarkRoom dark;
-    dark.update (f0, {});
-    const bool litUntouched = ! dark.on && ! dark.blank;
-    vis.reset();
-    vis.silWidthAvg = 0.0f;
-    for (int step = 0; step <= 8; ++step)
-    {
-        const float shift = shiftPx * (float) step / 8.0f;
-        const auto lit = renderSyntheticFace (160.0f + shift, 90.0f, bw0, bh0, 0.0f);
-        darken ([&] (size_t i) { return 0.1f * ((float) lit[i] - 16.0f); });
-        dark.update (workDark, dark.on ? allDark : std::vector<float>());
-        if (step == 0)
-            vis.anchorWithDetectedBox (dark.view, 160.0f - 0.5f * bw0, 90.0f - 0.5f * bh0, bw0, bh0);
-        else
-            vis.stepInterFrame (dark.view);
-    }
-    dark.lookPicture (look);
-    float xCmDark = 0, zCmDark = 0, yawDark = 0;
-    computeMetricPose (vis.cxPx / (float) kWorkW, vis.bwPx / (float) kWorkW, vis.rawYawDeg,
-                       cfg, false, 90.0f, 1.0f, xCmDark, zCmDark, yawDark);
-    const bool darkFollowed = dark.on && ! dark.blank && look.size() == f0.size() && std::abs (xCmDark - targetXCm) < 0.6f;
-    darken ([] (size_t i) { const float r = std::hypot ((float) (i % kWorkW) / kWorkW - 0.5f, (float) (i / kWorkW) / kWorkH - 0.5f); return 7.0f * r * r; });
-    dark.update (workDark, allDark);
-    if (! litUntouched || ! darkFollowed || ! dark.on || ! dark.blank)
-    {
-        std::printf ("FAIL selftest dark room: lit untouched=%d, dark x=%.2f cm (want %.2f), covered lens seen=%d\n",
-                     litUntouched, xCmDark, targetXCm, dark.on && dark.blank);
-        return 6;
     }
 
-    // 6) Webcam two metres away: the face is 105 of 1920 pixels wide, 17 of 320 points. It must be found, followed from window to
-    //    window (30 cm to the side, a turn, 20 cm forward), also in the dark, let go when it is gone, and something that only
-    //    looks like a face must not hold the tracking when the listener comes back. The detector here says where the drawn faces
-    //    are when they are large enough for the real one, in whole points as the real one does.
-    struct Drawn { float x, y, w, yaw; };   // middle and width in camera pixels
-    constexpr int cw = 1920, ch = 1080;
-    std::vector<Drawn> drawn;
-    std::vector<uint8_t> empty ((size_t) cw * ch), scene;
-    for (int y = 0; y < ch; ++y)
-        for (int x = 0; x < cw; ++x)
-            empty[(size_t) y * cw + (size_t) x] = (uint8_t) (30 + 110 * x / cw + 30 * y / ch);
-    FaceFollower fol;
-    fol.findFaces = [&] (const std::vector<uint8_t>&, int w, int h)
+private:
+    int w, h;
+    std::vector<uint8_t> empty, picture;
+    std::vector<DrawnHead> drawn;
+    uint32_t seed = 1u;
+};
+
+int runSelfTest()
+{
+    int  failed = 0;
+    auto expect = [&failed] (const char* what, const TestRoom& r, bool followed, float x, float z, float yaw, float dx, float dz, float dyaw)
     {
-        std::vector<FaceBox> found;
-        const bool inWindow = w == kWorkW && h == kWorkH && ! fol.window.whole();
-        const float k = inWindow ? (float) fol.window.k : (float) cw / (float) w;
-        const float x0 = inWindow ? (float) fol.window.x0 : 0.0f, y0 = inWindow ? (float) fol.window.y0 : 0.0f;
-        for (const auto& d : drawn)
+        const bool ok = followed && std::abs (r.xCm - x) <= dx && std::abs (r.zCm - z) <= dz && std::abs (r.yawDeg - yaw) <= dyaw;
+        std::printf ("%s %-46s side %+6.2f cm (%+.1f)  forward %+6.2f cm (%+.1f)  turned %+6.2f deg (%+.1f)%s\n", ok ? "ok  " : "FAIL",
+                     what, r.xCm, x, r.zCm, z, r.yawDeg, yaw, followed ? "" : "  lost");
+        if (! ok) ++failed;
+    };
+    auto check = [&failed] (const char* what, bool ok)
+    {
+        std::printf ("%s %s\n", ok ? "ok  " : "FAIL", what);
+        if (! ok) ++failed;
+    };
+    auto seenTurned = [] (float x, float away) { return std::atan2 (x, away) * (float) (180.0 / kPi); };   // looks straight ahead, not into the webcam
+
+    // 1) At arm's length
+    {
+        TestRoom r (640, 360, 60.0f, 0.62f);
+        r.heads = { {} };
+        r.rest (20);
+        r.takeZero();
+        bool on = r.run (20, [&] (float s) { r.heads[0].x = 6.0f * s; }) && r.rest (20);
+        expect ("60 cm: 6 cm to the right", r, on, 6.0f, 0.0f, seenTurned (6.0f, 60.0f), 0.6f, 2.0f, 3.0f);
+        r.run (20, [&] (float s) { r.heads[0].x = 6.0f - 6.0f * s; });
+        for (const float turn : { 12.0f, -12.0f, 30.0f, -30.0f })
         {
-            const FaceBox b { std::round ((d.x - 0.5f * d.w - x0) / k), std::round ((d.y - 0.6f * d.w - y0) / k), std::round (d.w / k), std::round (1.2f * d.w / k) };
-            if (b.w >= 24.0f && b.x >= 0.0f && b.y >= 0.0f && b.x + b.w <= (float) w && b.y + b.h <= (float) h)
-                found.push_back (b);
+            on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (10);
+            expect (turn > 0.0f ? "60 cm: turned to the right" : "60 cm: turned to the left", r, on, 0.0f, 0.0f, turn, 0.8f, 2.5f, std::abs (turn) < 20.0f ? 3.0f : 6.0f);
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
         }
-        return found;
-    };
-    int64_t clockUs = 0;
-    float   light = 1.0f;
-    auto run = [&] (int pictures, auto move)
-    {
-        for (int i = 1; i <= pictures; ++i)
-        {
-            move ((float) i / (float) pictures);
-            scene = empty;
-            for (const auto& d : drawn)
-                drawSyntheticFace (scene, cw, ch, d.x, d.y, d.w, 1.2f * d.w, d.yaw, 0.0f);
-            if (light < 1.0f)
-                for (auto& v : scene) v = (uint8_t) std::clamp ((int) (18.5f + light * ((float) v - 16.0f) + 3.0f * noise()), 0, 255);
-            CameraPicture pic;
-            pic.top = scene.data(); pic.pitch = cw; pic.width = cw; pic.height = ch; pic.step = 1;
-            fol.step (pic, 60.0f, clockUs += 16667);
-        }
-    };
-    auto still = [] (float) {};
-    xtc::ht::PersistedConfig cfgFar;
-    float xFar = 0, zFar = 0, yawFar = 0;
-    auto poseFar = [&]
-    {
-        computeMetricPose (fol.cx(), fol.faceW(), fol.vision.rawYawDeg, cfgFar, false, 200.0f, 1.0f, xFar, zFar, yawFar);
-        return fol.vision.trackingLocked && fol.tracked;
-    };
-    auto zeroHere = [&]
-    {
-        ZeroTaker taker;
-        taker.start (fol, cfgFar, clockUs);
-        while (taker.busy)
-        {
-            run (1, still);
-            taker.step (fol, fol.vision.trackingLocked && fol.tracked, cfgFar, clockUs);
-        }
-        fol.hasSeat = true;
-        fol.seatCx = cfgFar.zeroCx; fol.seatCy = cfgFar.zeroCy; fol.seatW = cfgFar.zeroFaceW;
-    };
-    const Drawn seatFar { 990.0f, 470.0f, 105.0f, 0.0f };
-    const float sideFar = -30.0f / (kDefaultTanHalfHfov2 * 200.0f) * (float) cw;
-    drawn = { seatFar };
-    run (40, still);
-    bool okFar = poseFar() && fol.window.k == 2;
-    zeroHere();
-    run (40, [&] (float s) { drawn[0].x = seatFar.x + s * sideFar; });
-    okFar = poseFar() && okFar;
-    const float xSide = xFar;
-    run (12, [&] (float s) { drawn[0].yaw = 12.0f * s; });
-    run (20, still);
-    okFar = poseFar() && okFar;
-    const float xTurn = xFar, yawTurnFar = yawFar, zTurn = zFar;
-    run (20, [&] (float s) { drawn[0].yaw = 12.0f * (1.0f - s); drawn[0].w = seatFar.w * 200.0f / (200.0f - 20.0f * s); });
-    run (90, still);
-    okFar = poseFar() && okFar;
-    const float zLean = zFar;
-    drawn.clear();
-    run (60, still);
-    const bool letGo = ! fol.vision.trackingLocked && fol.window.whole();
-    drawn = { { 420.0f, 260.0f, 80.0f, 0.0f } };
-    run (40, still);
-    const bool fooled = fol.vision.trackingLocked && std::abs (fol.cx() - 420.0f / (float) cw) < 0.02f;
-    drawn.push_back (seatFar);
-    run (400, still);
-    const bool cameBack = fol.vision.trackingLocked && std::abs (fol.cx() - cfgFar.zeroCx) < 0.01f;
-    light = 0.1f;
-    drawn = { seatFar };
-    run (60, still);
-    zeroHere();
-    run (30, [&] (float s) { drawn[0].x = seatFar.x + s * sideFar / 3.0f; });
-    bool  okDark = fol.dark.on && fol.window.k == 2;
-    float xDark = 0.0f, zDark = 0.0f;
-    for (int i = 0; i < 20; ++i)      // the picture is noisy: the mean of a third of a second, as the filter after it does
-    {
-        run (1, still);
-        okDark = poseFar() && okDark;
-        xDark += xFar / 20.0f;
-        zDark += zFar / 20.0f;
-    }
-    if (! okFar || ! letGo || ! fooled || ! cameBack || ! okDark || std::abs (xSide - 30.0f) > 0.6f || std::abs (xTurn - xSide) > 1.0f
-        || std::abs (yawTurnFar - 12.0f) > 2.5f || std::abs (zTurn) > 4.0f || std::abs (zLean - 20.0f) > 1.5f || std::abs (xDark - 10.0f) > 0.8f
-        || std::abs (zDark) > 5.0f)
-    {
-        std::printf ("FAIL selftest two metres: followed=%d, side=%.2f cm (want 30), turned yaw=%.2f deg (want 12) moved %.2f and %.2f cm, forward=%.2f cm (want 20), "
-                     "let go=%d, held by a pattern=%d and back to the listener=%d, dark followed=%d x=%.2f cm (want 10) forward=%.2f cm (want 0)\n",
-                     okFar, xSide, yawTurnFar, xTurn - xSide, zTurn, zLean, letGo, fooled, cameBack, okDark, xDark, zDark);
-        return 7;
+        on = r.run (20, [&] (float s) { r.heads[0].roll = 10.0f * s; }) && r.rest (10);
+        const float roll = r.fol.vision.rawRollDeg;
+        expect ("60 cm: tilted by 10 deg", r, on && std::abs (roll - 10.0f) < 2.0f, 0.0f, 0.0f, 0.0f, 0.8f, 2.0f, 2.0f);
+        on = r.run (20, [&] (float s) { r.heads[0].yaw = 12.0f * s; }) && r.rest (10);
+        expect ("60 cm: tilted and turned to the right", r, on, 0.0f, 0.0f, 12.0f, 0.8f, 2.5f, 3.5f);
+        r.run (20, [&] (float s) { r.heads[0].yaw = 12.0f - 12.0f * s; r.heads[0].roll = 10.0f - 10.0f * s; });
+        on = r.run (20, [&] (float s) { r.heads[0].nod = 15.0f * s; }) && r.rest (10);
+        expect ("60 cm: looks down", r, on, 0.0f, 0.0f, 0.0f, 0.6f, 3.0f, 2.5f);
     }
 
-    std::printf ("PASS ClearXtcTracker selftest: lateral=%+.2f cm (want +6.00), yaw=%+.2f deg (want +12.00, turnX=%+.2f cm), "
-                 "roll10=%.1f deg (falseYaw=%.2f, roll+12yaw=%+.2f), box shapes: worst %.1f deg in front, %.1f at +12 deg, dark room=%+.2f cm (want +6.00), "
-                 "two metres away: side=%+.2f cm (want +30), yaw=%+.2f deg (want +12, distance %+.2f cm), forward=%+.2f cm (want +20), dark side=%+.2f cm (want +10, forward %+.2f)\n",
-                 xCmShift, yawDegTurn, xCmTurn, estRoll10, rollOnlyYawErr, rollPlusYaw, worstFront, worstTurn, xCmDark, xSide, yawTurnFar, zTurn, zLean, xDark, zDark);
-    return 0;
+    // 2) The detector gives boxes of two shapes (about 43x55 and 44x38 with the same lower edge), and a zero picture may lie
+    //    beside the middle of the face, as those of older versions do. Neither may change what is read.
+    for (const bool zeroLow : { false, true })
+        for (const float aside : { 0.0f, 0.1f, -0.1f })
+        {
+            TestRoom r (640, 360, 60.0f, 0.62f);
+            r.heads    = { {} };
+            r.lowBoxes = zeroLow;
+            r.boxAside = aside;
+            r.rest (20);
+            r.takeZero();
+            r.lowBoxes = ! zeroLow;
+            r.boxAside = 0.0f;
+            bool on = r.rest (20);
+            expect ("other box shape, in front", r, on, 0.0f, 0.0f, 0.0f, 0.5f, 1.5f, 1.5f);
+            const float turn = aside < 0.0f ? -20.0f : 20.0f;
+            on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (10);
+            expect ("other box shape, turned", r, on, 0.0f, 0.0f, turn, 0.9f, 3.0f, 5.0f);
+        }
+
+    // 3) A dark room: a tenth of the contrast plus the noise of the webcam. A lit picture must not switch the dark mode on, and
+    //    noise without a scene (lens cover) must count as blank.
+    {
+        TestRoom r (640, 360, 60.0f, 0.62f);
+        r.heads = { {} };
+        r.rest (10);
+        const bool lit = ! r.fol.dark.on && ! r.fol.dark.blank;
+        r.light = 0.1f;
+        r.rest (40);
+        r.takeZero();
+        const bool on = r.run (20, [&] (float s) { r.heads[0].x = 6.0f * s; }) && r.rest (10);
+        expect ("dark room: 6 cm to the right", r, on && lit && r.fol.dark.on && ! r.fol.dark.blank, 6.0f, 0.0f, seenTurned (6.0f, 60.0f), 0.8f, 3.5f, 5.0f);
+        r.light = 0.0f;
+        r.rest (60);
+        check ("covered lens", r.fol.blank());
+    }
+
+    // 4) Webcam two metres away: the face is 105 of 1920 pixels wide, 17 of 320 points. It must be found, followed from window to
+    //    window, also in the dark, and let go when it is gone; something that only looks like a face must not hold the tracking
+    //    when the listener comes back; and leaning far forward is not taken for a moved webcam.
+    {
+        const DrawnHead seat { -4.7f, -10.9f, 200.0f };
+        TestRoom r (1920, 1080, 200.0f, 0.555f);
+        ZeroReach reach;
+        auto reaches = [&] { reach.update (r.zero, r.fol.cx(), r.fol.cy(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.cameraCm, r.clockUs); };
+        r.heads = { seat };
+        r.rest (40);
+        const bool window = r.fol.window.k == 2;
+        r.takeZero();
+        const float atSeat = seenTurned (seat.x, 200.0f);
+        bool on = r.run (40, [&] (float s) { r.heads[0].x = seat.x + 30.0f * s; }) && r.rest (10);
+        expect ("2 m: 30 cm to the right", r, on && window, 30.0f, 0.0f, seenTurned (seat.x + 30.0f, 200.0f) - atSeat, 0.8f, 4.0f, 3.0f);
+        r.run (40, [&] (float s) { r.heads[0].x = seat.x + 30.0f - 30.0f * s; });
+        for (const float turn : { 12.0f, 30.0f, -30.0f })
+        {
+            on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (10);
+            expect (turn > 0.0f ? "2 m: turned to the right" : "2 m: turned to the left", r, on, 0.0f, 0.0f, turn, 1.0f, 6.0f, std::abs (turn) < 20.0f ? 3.0f : 6.0f);
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
+        }
+        on = r.run (20, [&] (float s) { r.heads[0].away = 200.0f - 20.0f * s; }) && r.rest (40);
+        expect ("2 m: 20 cm forward", r, on, 0.0f, 20.0f, seenTurned (seat.x, 180.0f) - atSeat, 0.8f, 2.0f, 2.5f);
+        reaches();
+        on = r.run (30, [&] (float s) { r.heads[0].away = 180.0f - 32.0f * s; }) && r.rest (30);
+        for (int i = 0; i < 90; ++i) { on = r.step() && on; reaches(); }
+        expect ("2 m: leans 52 cm forward, the zero stays", r, on && ! reach.out, 0.0f, 52.0f, seenTurned (seat.x, 148.0f) - atSeat, 1.2f, 3.0f, 3.0f);
+        r.heads.clear();
+        r.rest (110);
+        check ("2 m: lets go when nobody is there", ! r.fol.vision.trackingLocked && r.fol.window.whole());
+        r.heads = { { seat.x, seat.y, 148.0f } };
+        for (int i = 0; i < 90; ++i) if (r.step()) reaches();
+        const bool moved = reach.out;
+        r.heads = { seat };
+        for (int i = 0; i < 90; ++i) if (r.step()) reaches();
+        check ("2 m: found anew 52 cm away the zero does not fit, back at the seat it does", moved && ! reach.out);
+        r.heads.clear();
+        r.rest (40);
+        r.heads = { { 111.0f, -57.4f, 262.0f } };
+        r.rest (40);
+        const auto pattern = r.heads[0].box (1920.0f, 1080.0f);
+        const bool fooled  = r.fol.vision.trackingLocked && std::abs (r.fol.cx() - pattern.x - 0.5f * pattern.w) < 0.02f;
+        r.heads.push_back (seat);
+        r.rest (400);
+        check ("2 m: held by a pattern, then back to the listener", fooled && r.fol.vision.trackingLocked && std::abs (r.fol.cx() - r.zero.zeroCx) < 0.01f);
+        r.light = 0.1f;
+        r.heads = { seat };
+        r.rest (60);
+        r.takeZero();
+        on = r.run (30, [&] (float s) { r.heads[0].x = seat.x + 10.0f * s; });
+        float x = 0.0f, z = 0.0f, yaw = 0.0f;
+        for (int i = 0; i < 20; ++i)      // the picture is noisy: the mean of a third of a second, as the filter after it does
+        {
+            on = r.step() && on;
+            x += r.xCm / 20.0f; z += r.zCm / 20.0f; yaw += r.yawDeg / 20.0f;
+        }
+        r.xCm = x; r.zCm = z; r.yawDeg = yaw;
+        expect ("2 m, dark: 10 cm to the right", r, on && r.fol.dark.on && r.fol.window.k == 2, 10.0f, 0.0f, seenTurned (seat.x + 10.0f, 200.0f) - atSeat, 0.9f, 6.0f, 4.0f);
+    }
+
+    // 5) The zero is pressed by someone who leans back with the face raised, and who then sits up
+    {
+        const DrawnHead seat { 3.0f, -6.0f, 200.0f };
+        TestRoom r (1920, 1080, 200.0f, 0.60f);
+        r.heads = { seat };
+        r.heads[0].nod = -22.0f;
+        r.rest (40);
+        r.takeZero();
+        const float atSeat = seenTurned (seat.x, 200.0f);
+        bool on = r.run (30, [&] (float s) { r.heads[0].nod = -22.0f + 22.0f * s; }) && r.rest (30);
+        expect ("2 m: zero with the face raised, sits up", r, on, 0.0f, 0.0f, 0.0f, 1.2f, 7.0f, 4.0f);
+        for (const float turn : { 20.0f, -20.0f })
+        {
+            on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (10);
+            expect (turn > 0.0f ? "    and turns to the right" : "    and turns to the left", r, on, 0.0f, 0.0f, turn, 2.0f, 12.0f, 9.0f);
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
+        }
+        on = r.run (30, [&] (float s) { r.heads[0].x = seat.x + 10.0f * s; }) && r.rest (10);
+        expect ("    and moves 10 cm to the right", r, on, 10.0f, 0.0f, seenTurned (seat.x + 10.0f, 200.0f) - atSeat, 1.5f, 8.0f, 4.0f);
+
+        // Bent over the desk the face looks 34 deg further down than at the zero, and nothing of the zero picture fits: from there
+        // on it goes by pictures taken on the way. The same when the tracker is started only then
+        const float atDesk = seenTurned (seat.x, 160.0f) - atSeat;
+        on = r.run (40, [&] (float s) { r.heads[0] = { seat.x + 10.0f * (1.0f - s), seat.y + 4.0f * s, 200.0f - 40.0f * s, 0.0f, 12.0f * s }; }) && r.rest (60);
+        for (const bool anew : { false, true })
+        {
+            if (anew)
+            {
+                r.fol.forget();
+                r.rest (60);
+                on = r.step();
+            }
+            expect (anew ? "2 m: started bent over the desk" : "    and bends over the desk", r, on, 0.0f, 40.0f, atDesk, 1.5f, 14.0f, 6.0f);
+            for (const float turn : { 20.0f, -20.0f })
+            {
+                on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (10);
+                expect (turn > 0.0f ? "    and turns to the right" : "    and turns to the left", r, on, 0.0f, 40.0f, turn + atDesk, 2.0f, 14.0f, 11.0f);
+                on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
+            }
+        }
+    }
+
+    std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
+    return failed == 0 ? 0 : 1;
 }
 
 //------------------------------------------------------------------------------
@@ -2373,7 +2591,7 @@ int runTrackerDaemon()
             {
                 std::memcpy (vision.refTpl, promoted, sizeof (promoted));
                 vision.hasRefTpl = true;
-                vision.fitLocked = false;   // another picture now: look for it anew
+                vision.letGo();             // another picture now: look for it anew
                 if (vision.refSize.shape <= 0.0f)
                     pcfg.zeroYawDeg = 0.0f;   // the picture is from an older build; otherwise the angle given was read on it
                 std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only

@@ -103,6 +103,9 @@ private:
     bool compareOffUi = false;
     float smoothMid = -96.0f, smoothSide = -96.0f, smoothDelta = -96.0f, smoothGr = 0.0f;
     float smoothXCm = 0.0f, smoothZCm = 0.0f, smoothYawDeg = 0.0f, smoothUpCm = 0.0f;
+    static constexpr float kRadarNearCm = 25.0f, kRadarWideCm = 60.0f;
+    float radarCm = kRadarNearCm;       // how far the radar reaches; wide while the listener is farther from the zero
+    bool  radarWide = false;
     int   lastFaceCut = 0;                  // where the picture cut the face when it was last seen (xtc::ht::faceCutAt)
 
     ui::CameraView cameraView;

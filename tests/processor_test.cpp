@@ -1729,6 +1729,12 @@ int main()
                 ce2->getMonitorCard().setShowCameraPreview (false);
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_light_headtrack_radar.png");
+                // Turned, and leaning farther forward than the near radar reaches
+                cpRef.setSimulatedHeadPose (true, -12.0f, 34.0f, 28.0f);
+                for (int k = 0; k < 40; ++k) { run (*p, noise (480, false, 0.25f, 42 + k), 480); ce2->refreshUiNow(); }
+                snapTheme (*edReload, "theme_light_headtrack_radar_wide.png");
+                cpRef.setSimulatedHeadPose (true, 5.4f, 3.0f, -8.0f);
+                for (int k = 0; k < 40; ++k) { run (*p, noise (480, false, 0.25f, 42 + k), 480); ce2->refreshUiNow(); }
 
                 auto& aim = ce2->getMonitorCard().getAimPanel();
                 using AimPhase = EarAimPanel::Phase;
