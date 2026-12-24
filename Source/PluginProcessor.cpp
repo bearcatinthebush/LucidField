@@ -588,6 +588,7 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
     const auto seat = xtc::ht::loadSeatZero (folder);
     seatState = SeatZeroState {};
     seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
+    seatState.followed = cfg.zeroFollowed;
     if (seat.valid && cfg.hasZero && seatPendingToken == 0 && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
         && ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.cameraDistCm))
     {

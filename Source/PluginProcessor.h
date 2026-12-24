@@ -76,6 +76,7 @@ public:
     {
         bool known = false, off = false; float xCm = 0.0f, zCm = 0.0f;
         bool hasZero = false; float zeroCx = 0.5f, zeroCy = 0.5f, zeroFaceW = 0.18f;   // the present zero, for the height readout and the picture
+        uint32_t followed = 0;                                                         // how often it was moved after a turned webcam
     };
     SeatZeroState getSeatZeroState();                 // present zero against the measured seat; the panel polls this
     bool restoreSeatZero();                           // puts the zero back to the measured seat, wherever the head is now

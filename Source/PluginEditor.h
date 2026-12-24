@@ -69,6 +69,8 @@ public:
     int  zeroCountdown() const noexcept;                            // whole seconds left, 0 = not running
     bool zeroFailed() const noexcept { return zeroFailedAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - zeroFailedAtMs < 5000.0; }
     bool zeroTaken() const noexcept  { return zeroTakenAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - zeroTakenAtMs < 6000.0; }
+    void forgetZeroMessage() noexcept { zeroTakenAtMs = 0.0; }
+    bool webcamTurned() const noexcept { return webcamTurnedAtMs > 0.0 && juce::Time::getMillisecondCounterHiRes() - webcamTurnedAtMs < 8000.0; }
 
     // For the switch below: "추적 중", "얼굴 찾는 중", ... trouble: something is to be done about it
     juce::String trackingState (bool& trouble) const;
@@ -120,6 +122,7 @@ private:
     double zeroAtMs = 0.0;                                          // when the zero will be taken (getMillisecondCounterHiRes), 0 = no countdown
     double zeroFailedAtMs = 0.0;                                    // when a zero could not be taken because no face was seen
     double zeroAskedAtMs = 0.0, zeroTakenAtMs = 0.0;                // when the tracker was asked for a zero (0: it has answered), when it had one
+    double webcamTurnedAtMs = 0.0;                                  // when the tracker moved the zero because the webcam points elsewhere
     bool   zeroIsSeat = false;
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;

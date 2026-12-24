@@ -590,7 +590,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     headTo (5.4f, 6.2f); proc.triggerHeadTrackRecenter();
     const auto faraway = settle();    line ("zero pressed 5.4 / 6.2 cm away", faraway);
     // The panel says so and offers the way back on the button people press by habit
-    bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false;
+    bool did = false, wired = false, countdownOk = false, movedOk = false, opensOnPosition = false, tiltOk = false, switchOk = false, unpluggedOk = false, turnedOk = false;
     xtc::ht::PersistedConfig restored;
     {
         headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * (80.0f - 6.2f));     // sits up by 3 cm: shown, nothing else
@@ -764,6 +764,26 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             tiltOk = saysTaken && tilted.known && ! tilted.off && std::abs (tilted.xCm) < 0.1f && std::abs (xtc::ht::loadSeatZero (folder).cx - 0.52f) < 1.0e-4f;
             std::printf ("  webcam tilted: zero confirmed=%d, new seat known=%d off=%d at %+.1f / %+.1f cm\n", saysTaken, tilted.known, tilted.off, tilted.xCm, tilted.zCm);
 
+            // The webcam is turned by 3 deg: the tracker moves the zero and the seat in their files, the panel tells
+            {
+                auto cfg = xtc::ht::loadPersistedConfig (folder);
+                auto file2 = xtc::ht::loadSeatZero (folder);
+                const float by = 0.035f;
+                headCx = headCx + by; cfg.zeroCx += by; file2.cx += by; ++cfg.zeroFollowed;
+                xtc::ht::saveSeatZero (file2, folder);
+                xtc::ht::savePersistedConfig (cfg, folder);
+                const bool quietBefore = ! ce->getSidePanel().webcamTurned();
+                juce::Thread::sleep (450);
+                ce->refreshUiNow();
+                const auto after = proc.getSeatZeroState();
+                turnedOk = quietBefore && ce->getSidePanel().webcamTurned() && after.known && ! after.off && std::abs (after.zeroCx - cfg.zeroCx) < 1.0e-5f
+                        && xtc::ht::loadPersistedConfig (folder).zeroFollowed == cfg.zeroFollowed;
+                ce->getSidePanel().forgetZeroMessage();
+                ce->refreshUiNow();
+                save ("headtrack_webcam_turned.png");
+                std::printf ("  webcam turned: the panel tells=%d, the seat stays known=%d off=%d\n", ce->getSidePanel().webcamTurned(), after.known, after.off);
+            }
+
             // Switched off: the switch stays where it was put although the engine still reports the tracking for a moment
             withPicture = false;
             engineFollows();
@@ -816,6 +836,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (unpluggedOk, "camera picture: goes away when the webcam is unplugged");
     check (switchOk, "head-tracking switch: does not jump back while the engine still reports the tracking");
     check (tiltOk, "seat zero: after the webcam was tilted the next zero is the seat, and the panel says that it was taken");
+    check (turnedOk, "seat zero: when the tracker has moved it after a turned webcam, the panel says so and the seat stays known");
     {
         const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };
         const float a = xtc::ht::computeHeightCm (up (3.0f, 80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                       // up, same distance

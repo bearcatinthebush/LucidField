@@ -601,8 +601,12 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         }
     }
 
+    const auto followedBefore = seat.followed;
+    const bool firstLook = ! seat.hasZero;
     seat = proc.getSeatZeroState();
     seat.off = seat.off && trackingOn;
+    if (! firstLook && seat.followed > followedBefore)
+        webcamTurnedAtMs = ms;
     const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, ctrl.cameraDistCm, ctrl.acousticScaleFactor) : 0.0f;
     upCm += 0.45f * (up - upCm);
     if (fresh)
@@ -741,7 +745,8 @@ SidePanel::Message SidePanel::positionMessage() const
         return { K ("웹캠을 옮겼나요?"), K ("듣는 자리에서 영점을 다시 잡아 주세요"), true };
     if (headSeen)
         return seat.off    ? Message { K ("영점이 잰 자리에서 벗어났어요"), awayFromSeat (seat), true }
-             : zeroTaken() ? Message { K ("영점을 잡았어요"), K ("웹캠을 옮기지 않으면 다시 누르지 않아도 돼요") } : Message {};
+             : zeroTaken() ? Message { K ("영점을 잡았어요"), K ("웹캠을 다른 곳으로 옮길 때만 다시 눌러 주세요") }
+             : webcamTurned() ? Message { K ("웹캠이 돌아가서 영점도 함께 옮겼어요"), K ("다시 누르지 않아도 돼요") } : Message {};
     if (trackerAlive && pose.status == xtc::ht::kStatusSearchingFace)
         return xtc::ht::cameraSeesNothing (pose) ? Message { K ("화면이 깜깜해요"), K ("웹캠의 렌즈 덮개를 확인해 주세요"), true }
              : lastFaceCut < 0 ? Message { K ("얼굴이 화면 위로 벗어났어요"), K ("웹캠을 조금 위로 향하게 해 주세요"), true }

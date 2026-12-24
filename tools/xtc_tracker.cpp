@@ -32,6 +32,7 @@
 #include "HeadTrackBridge.h"
 #include "HeadFit.h"
 #include "DrawnHead.h"
+#include "RoomKeeper.h"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,7 @@
 #include <emmintrin.h>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2059,6 +2061,60 @@ private:
 };
 
 //------------------------------------------------------------------------------
+// The room behind the listener as a turned webcam sees it, for the self test
+struct TestWall
+{
+    struct Thing { float x0, y0, x1, y1, light, other, bar; };
+    std::vector<Thing> things;
+    float aside = 0.0f;                                     // the webcam stands so many cm to the side; the things are 2 to 5 m away
+    float day   = 0.5f;                                     // 0: only every other thing can be told from the wall, 1: only the others
+    std::mt19937 rng;
+
+    TestWall (uint32_t seed, int count) : rng (seed)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const float x = in (-1.3f, 1.2f), y = in (-0.8f, 0.7f);
+            things.push_back ({ x, y, x + in (0.05f, 0.35f), y + in (0.05f, 0.35f), in (30.0f, 220.0f), in (30.0f, 220.0f), in (0.02f, 0.09f) });
+        }
+    }
+    float in (float a, float b) { return a + (b - a) * (float) (rng() >> 8) / 16777216.0f; }
+
+    // lamp: how bright, side: the light falls off to one side
+    void draw (const xtc::room::Turn& camera, float lamp, float side, const xtc::room::Sitter& who, std::vector<float>& out) const
+    {
+        out.resize (640 * 360);
+        const auto back = camera.back();
+        const float f = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+        for (int y = 0; y < 360; ++y)
+            for (int x = 0; x < 640; ++x)
+            {
+                float sum = 0.0f;
+                for (int q = 0; q < 4; ++q)
+                {
+                    float u = 0.0f, v = 0.0f, c = 120.0f;
+                    if (back.move (((float) x + 0.25f + 0.5f * (float) (q & 1)) / 640.0f - 0.5f, ((float) y + 0.25f + 0.5f * (float) (q >> 1) - 180.0f) / 640.0f, f, u, v))
+                    {
+                        u /= f; v /= f;
+                        for (size_t i = 0; i < things.size(); ++i)
+                        {
+                            const auto& t = things[i];
+                            const float s = u + aside / (200.0f + 40.0f * (float) (i % 8));
+                            if (s < t.x0 || s >= t.x1 || v < t.y0 || v >= t.y1) continue;
+                            const float shows = std::min (1.0f, 2.0f * (i & 1 ? day : 1.0f - day));
+                            c = 120.0f + shows * ((((int) ((s - t.x0) / t.bar) + (int) ((v - t.y0) / (1.7f * t.bar))) & 1 ? t.light : t.other) - 120.0f);
+                        }
+                    }
+                    sum += c * lamp * (1.0f + side * u);
+                }
+                const float px = ((float) x + 0.5f) / 640.0f - who.cx, py = ((float) y + 0.5f) / 360.0f - who.cy;
+                const bool head = px * px / (who.w * who.w) * 3.0f + py * py / (who.h * who.h) * 3.0f < 1.0f, chest = py > 0.5f * who.h && std::abs (px) < 1.6f * who.w;
+                out[(size_t) (y * 640 + x)] = who.seen && (head || chest) ? (head ? 150.0f : 60.0f + 40.0f * (float) (y / 6 & 1)) : std::min (255.0f, 0.25f * sum);
+            }
+    }
+};
+
+//------------------------------------------------------------------------------
 // Deterministic Self-Test (--selftest): follows drawn heads whose place and turn are known, without a webcam
 struct TestRoom
 {
@@ -2354,6 +2410,123 @@ int runSelfTest()
         }
     }
 
+    // The zero in the room: a webcam that is turned, in changing light and with a listener who moves
+    {
+        using namespace xtc::room;
+        std::error_code ec;
+        const auto folder = std::filesystem::temp_directory_path (ec) / ("LucidField-selftest-" + std::to_string (GetCurrentProcessId()));
+        std::filesystem::create_directories (folder, ec);
+        TestWall wall (7, 60);
+        const TestWall elsewhere (8, 60), bare (9, 0);
+        std::mt19937 rng (5);
+        std::normal_distribution<float> noise (0.0f, 1.2f);
+        xtc::ht::PersistedConfig zero;
+        zero.hasZero = true; zero.cameraDistCm = 200.0f;
+        zero.zeroCx = 0.56f; zero.zeroCy = 0.45f; zero.zeroFaceW = 0.055f;
+        const Spot seatAt { 0.53f, 0.47f, 0.056f };
+        const auto keeper = std::make_unique<RoomKeeper>();
+        int64_t t = 1000000;
+        const auto start = [&] (RoomKeeper& k) { k.here = true; k.open (folder.u8string()); };
+        const auto watch = [&] (RoomKeeper& k, const TestWall& w, const Turn& camera, float lamp, float side, float aside, int looks)
+        {
+            std::vector<float> clean, picture;
+            Sitter who { true, zero.zeroCx + aside, zero.zeroCy, 0.055f, 0.12f };
+            bool moved = false;
+            for (int n = 0; n < looks; ++n)
+            {
+                who.cx += 0.01f;
+                w.draw (camera, lamp, side, who, clean);
+                while (! k.wantsPicture (t)) { moved = k.step (zero, "drawn", true, t) || moved; t += 16667; }
+                for (int i = 0; i < 8; ++i, t += 60000)
+                {
+                    picture = clean;
+                    for (float& v : picture) v = std::clamp (v + noise (rng), 0.0f, 255.0f);
+                    k.add (picture, 640, 360, who, t);
+                    moved = k.step (zero, "drawn", true, t) || moved;
+                }
+            }
+            return moved;
+        };
+        // Where the place of the first picture lies after the turn, against where the keeper put it (cm at two metres)
+        const auto off = [&] (const Turn& camera, const Spot& was, float cx, float cy)
+        {
+            const float f = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+            float x = 0.0f, y = 0.0f;
+            camera.move (was.cx - 0.5f, (was.cy - 0.5f) * 0.5625f, f, x, y);
+            return 200.0f / f * std::hypot (x + 0.5f - cx, y - (cy - 0.5f) * 0.5625f);
+        };
+        const Spot first { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+        xtc::ht::SeatZero seat;
+        seat.valid = true; seat.earsId = "drawn"; seat.camera = "drawn"; seat.cx = seatAt.cx; seat.cy = seatAt.cy; seat.faceW = seatAt.w; seat.savedMs = 5;
+        xtc::ht::saveSeatZero (seat, folder.u8string());
+        const auto degrees = [] (float tilt, float pan, float roll) { return Turn::about (tilt * 0.0174533f, pan * 0.0174533f, roll * 0.0174533f); };
+
+        start (*keeper);
+        const bool quiet = ! watch (*keeper, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && keeper->knows() && ! keeper->turned();
+        check ("room: noted, and nothing moves while the webcam stands still", quiet && ! watch (*keeper, wall, Turn(), 0.6f, 0.4f, 0.03f, 3) && off (Turn(), first, zero.zeroCx, zero.zeroCy) < 0.001f);
+
+        const Turn a = degrees (3.0f, -4.5f, 1.0f);
+        const bool went = watch (*keeper, wall, a, 0.7f, -0.3f, -0.04f, 3);
+        seat = xtc::ht::loadSeatZero (folder.u8string());
+        std::printf ("     webcam turned by 5.4 deg: the zero is %.2f cm off, the seat %.2f cm, without this %.1f cm\n", off (a, first, zero.zeroCx, zero.zeroCy), off (a, seatAt, seat.cx, seat.cy), off (a, first, first.cx, first.cy));
+        check ("room: the zero and the seat follow a turned webcam", went && zero.zeroFollowed == 1 && off (a, first, zero.zeroCx, zero.zeroCy) < 0.5f && off (a, seatAt, seat.cx, seat.cy) < 0.5f);
+        const Spot back = keeper->toRoom ({ zero.zeroCx, zero.zeroCy, zero.zeroFaceW });
+        check ("room: a head at the zero is read as being there", keeper->turned() && std::abs (back.cx - first.cx) < 1.0e-4f && std::abs (back.w - first.w) < 1.0e-4f);
+
+        // Switched off, turned back a little, switched on again
+        const Turn b = degrees (1.0f, -2.0f, 0.3f);
+        const auto later = std::make_unique<RoomKeeper>();
+        start (*later);
+        const bool again = watch (*later, wall, b, 1.1f, 0.2f, 0.02f, 3);
+        check ("room: also when it is turned while the PC is off", again && zero.zeroFollowed == 2 && off (b, first, zero.zeroCx, zero.zeroCy) < 0.5f);
+
+        // Another zero in the known room, then a turn
+        zero.zeroCx += 0.02f;
+        const Spot second = later->toRoom ({ zero.zeroCx, zero.zeroCy, zero.zeroFaceW });
+        const bool kept = ! watch (*later, wall, b, 1.0f, 0.0f, 0.0f, 2) && watch (*later, wall, a, 1.0f, 0.0f, 0.0f, 3);
+        check ("room: a new zero is taken over", kept && off (a, second, zero.zeroCx, zero.zeroCy) < 0.5f);
+
+        // The light of another time of day shows other things: half an hour later the evening's things are gone
+        const Spot third { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+        bool calm = true;
+        for (float hour : { 0.4f, 0.25f, 0.15f, 0.05f, 0.0f, 0.0f, 0.15f, 0.3f, 0.5f, 0.7f, 0.85f, 1.0f, 1.0f })
+        {
+            wall.day = hour;
+            t += 61000000;
+            calm = ! watch (*later, wall, a, 1.0f, 0.0f, 0.02f, 2) && calm;
+        }
+        const Turn c = degrees (-1.5f, 1.0f, -0.4f);
+        const bool byDay = watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 3);
+        const Spot thirdInRoom = [&] { Spot s = third; const float f = 1.0f / xtc::ht::kDefaultTanHalfHfov2; float x, y; a.back().move (s.cx - 0.5f, (s.cy - 0.5f) * 0.5625f, f, x, y); s.cx = x + 0.5f; s.cy = y / 0.5625f + 0.5f; return s; }();
+        std::printf ("     light of another time of day: %d corners learnt, the zero is %.2f cm off after a turn\n", later->learnt, off (c, thirdInRoom, zero.zeroCx, zero.zeroCy));
+        check ("room: known by day and by night", calm && byDay && later->learnt > 30 && off (c, thirdInRoom, zero.zeroCx, zero.zeroCy) < 0.5f);
+        wall.day = 0.5f;
+
+        // Carried 30 cm to the side: said, and taken back when it stands where it stood. A new zero there counts at once
+        const auto stood = zero;
+        wall.aside = 30.0f;
+        const bool stays = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 5) && stood.zeroCx == zero.zeroCx, says = later->carried();
+        wall.aside = 0.0f;
+        const bool takesBack = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 2) && ! later->carried();
+        wall.aside = 30.0f;
+        watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 5);
+        const bool again2 = later->carried();
+        zero.zeroCx -= 0.03f;
+        const bool newPlace = ! watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 3) && again2 && ! later->carried() && later->knows() && ! later->turned();
+        check ("room: a webcam carried to another place is noticed, until it is back or there is a new zero", stays && says && takesBack && newPlace);
+        wall.aside = 0.0f;
+        zero.zeroCx += 0.03f;
+        watch (*later, wall, a, 1.0f, 0.0f, 0.0f, 3);
+
+        // A room it does not know, a covered lens, a bare wall: hands off
+        const auto before = zero;
+        const bool alone = ! watch (*later, elsewhere, a, 1.0f, 0.0f, 0.0f, 4) && ! watch (*later, wall, a, 0.0f, 0.0f, 0.0f, 2);
+        check ("room: another room moves nothing", alone && before.zeroCx == zero.zeroCx && before.zeroCy == zero.zeroCy);
+        zero.zeroCx = 0.5f;
+        check ("room: a bare wall is not noted", ! watch (*later, bare, Turn(), 1.0f, 0.0f, 0.0f, 4) && ! later->knows());
+        std::filesystem::remove_all (folder, ec);
+    }
+
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
     return failed == 0 ? 0 : 1;
 }
@@ -2471,6 +2644,9 @@ int runTrackerDaemon()
     int64_t  zeroAskedMs = 0, followedSinceMs = 0;
     ZeroReach reach;
     ZeroTaker taker;
+    xtc::room::RoomKeeper room;
+    room.open (sigFolder);
+    std::vector<float> roomPicture;
     uint32_t lastCustomZeroTok = ctrl.customZeroToken;
     uint32_t lastPendingTplTok = ctrl.pendingTplToken;
     std::string activePrefCam = ctrl.preferredCamera;
@@ -2637,7 +2813,7 @@ int runTrackerDaemon()
         smoothedFps = smoothedFps > 1.0f ? 1.0f / (0.92f / smoothedFps + 0.08f * dtSec) : 1.0f / dtSec;
 
         // Steps 1 and 2: find the face or follow it
-        follower.hasSeat = pcfg.hasZero && ! reach.out;
+        follower.hasSeat = pcfg.hasZero && ! reach.out && ! room.carried();
         follower.seatCx  = pcfg.zeroCx;
         follower.seatCy  = pcfg.zeroCy;
         follower.seatW   = pcfg.zeroFaceW;
@@ -2708,6 +2884,19 @@ int runTrackerDaemon()
             appliedRecenterTok = lastRecenterTok;
         }
 
+        // Step 3d: the zero stays at its place in the room when the webcam is turned
+        if (room.wantsPicture (curTickUs))
+        {
+            const int k = std::max (1, pic.width / 640);
+            pic.shrink (0, 0, k, pic.width / k, pic.height / k, roomPicture);
+            room.add (roomPicture, pic.width / k, pic.height / k, { following, follower.cx(), follower.cy(), follower.faceW(), follower.faceH() }, curTickUs);
+        }
+        if (room.step (pcfg, cam.cameraName, ! taker.busy, curTickUs))
+        {
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+        }
+
         // Step 4: Publish smoothed metric pose + optional preview picture
         xtc::ht::PoseBlock outPose {};
         outPose.heartbeatMs        = nowMs;
@@ -2734,8 +2923,11 @@ int runTrackerDaemon()
             reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, ctrl.cameraDistCm, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
             float xRaw = 0.0f, zRaw = 0.0f, yawRaw = 0.0f;
-            computeMetricPose (rawCx, rawFw, vision.rawYawDeg, reach.out ? reach.instead : pcfg, ctrl.mirrorX != 0,
-                               ctrl.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
+            // Counted in the room, so that forward and sideways stay what they were at the zero
+            const bool inRoom = room.turned() && ! reach.out && ! room.carried() && ! taker.busy;
+            const auto at = inRoom ? room.toRoom ({ rawCx, rawCy, rawFw }) : xtc::room::Spot { rawCx, rawCy, rawFw };
+            computeMetricPose (at.cx, at.w, vision.rawYawDeg, inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg,
+                               ctrl.mirrorX != 0, ctrl.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
 
             outPose.status     = xtc::ht::kStatusTracking;
             outPose.xCm        = filtX.filter (xRaw, dtSec);
@@ -2756,7 +2948,7 @@ int runTrackerDaemon()
             outPose.status     = xtc::ht::kStatusSearchingFace;
             outPose.confidence = follower.blank() ? -1.0f : 0.0f;   // -1: the panel asks for the lens cover instead of the face
         }
-        outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
+        outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out || room.carried() ? xtc::ht::kZeroOutOfReach : xtc::ht::kZeroFits;
         shm.writePose (outPose);
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)

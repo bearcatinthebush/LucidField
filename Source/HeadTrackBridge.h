@@ -159,6 +159,7 @@ struct PersistedConfig
     float       zeroFaceW           = 0.18f;
     float       zeroYawDeg          = 0.0f;
     uint32_t    recenterToken       = 1;
+    uint32_t    zeroFollowed        = 0;       // how often the tracker has moved the zero in the picture after a turned webcam
 };
 
 // Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
@@ -799,6 +800,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
         else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
         else if (k == "recenter_token")   cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
+        else if (k == "zero_followed")    cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
     }
     return cfg;
 }
@@ -823,7 +825,8 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
           << "zero_cy=" << cfg.zeroCy << "\n"
           << "zero_face_w=" << cfg.zeroFaceW << "\n"
           << "zero_yaw_deg=" << cfg.zeroYawDeg << "\n"
-          << "recenter_token=" << cfg.recenterToken << "\n";
+          << "recenter_token=" << cfg.recenterToken << "\n"
+          << "zero_followed=" << cfg.zeroFollowed << "\n";
     }
    #ifdef _WIN32
     if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
