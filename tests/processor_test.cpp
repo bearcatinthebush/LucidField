@@ -1512,6 +1512,12 @@ int main()
                         s.number[0] = -15.2f; s.number[1] = -17.9f; s.number[2] = -6.4f;
                         s.notes = { { u ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요.") } };
                         panel->showScene (s); snapshot ("measure_checked.png");
+                        s = {};
+                        s.head = u ("새 측정값을 쓰고 있어요"); s.poses = s.pose = 2;
+                        s.notes = { { u ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
+                        panel->showScene (s); snapshot ("measure_kept_poses.png");
+                        s.notes = { { u ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 8자세로 재 주세요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
+                        panel->showScene (s); snapshot ("measure_other_setup.png");
                         if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
                     }
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("어둡게")))
@@ -1576,23 +1582,33 @@ int main()
                                  positions, keptInUse ? "yes" : "NO", replaced ? "yes" : "no", kept ? "yes" : "no");
                     check (ready && untouched && appliedOk && keptInUse && replaced && kept, "panel: analysing a recording and using it");
 
-                    // Merge 3 sittings of the same setup and verify the single-engine UI summary + snapshots
+                    // A file with three sittings, as versions until 2026-12-24 wrote it: the UI summary + snapshots
                     {
                         const int sittingsBefore = cp.getMyEarsSittings();
                         {
                             xtc::meas::RawFile own;
                             const auto utf8 = [] (const juce::File& f) { return f.getFullPathName().toStdString(); };
-                            const auto quieter = tmp.getChildFile ("quieter.xtch"), merged = tmp.getChildFile ("merged.xtch");
+                            const auto three = tmp.getChildFile ("three.xtch");
                             xtc::meas::readXtch (utf8 (ears), own);
-                            for (float gain : { 0.9f, 0.8f })
+                            auto g = own;
+                            for (int k = 1; k <= 2; ++k)
                             {
-                                auto g = own;
-                                for (auto& q : g.subjects) for (auto* side : { &q.l, &q.r }) for (auto& h : *side) for (auto& v : h) v *= gain;
-                                for (auto& lf : g.longFront) for (auto& h : lf.h) for (auto& v : h) v *= gain;
-                                xtc::meas::writeXtch (utf8 (quieter), g);
-                                xtc::meas::mergeSittings (utf8 (quieter), utf8 (ears), utf8 (merged));
-                                juce::MemoryBlock mb; merged.loadFileAsData (mb); ears.replaceWithData (mb.getData(), mb.getSize());
+                                const float gain = 1.0f - 0.1f * (float) k;
+                                for (auto q : own.subjects)
+                                    if (xtc::meas::isFrontSubject (q, own.version))
+                                    {
+                                        for (auto* side : { &q.l, &q.r }) for (auto& h : *side) for (auto& v : h) v *= gain;
+                                        q.name = xtc::kEarlierPrefix + std::to_string (k) + q.name.substr (q.name.rfind ('-'));
+                                        g.subjects.push_back (std::move (q));
+                                    }
+                                for (auto lf : own.longFront)
+                                {
+                                    for (auto& h : lf.h) for (auto& v : h) v *= gain;
+                                    g.longFront.push_back (std::move (lf));
+                                }
                             }
+                            xtc::meas::writeXtch (utf8 (three), g);
+                            juce::MemoryBlock mb; three.loadFileAsData (mb); ears.replaceWithData (mb.getData(), mb.getSize());
                         }
                         for (int i = 0; i < 60 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
                         juce::Thread::sleep (600);
@@ -1635,7 +1651,7 @@ int main()
                                      sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8(), tapSpec.toRawUTF8());
                         check (sittingsBefore == 1 && cp.getMyEarsSittings() == 3 && cp.getMyEarsPositions() == 5
                                && engineSpec == juce::String::fromUTF8 ("3회, 5자세") && tapSpec == juce::String::fromUTF8 ("4096탭, 85 ms"),
-                               "panel: 3 merged sittings reflected in single-engine summary");
+                               "panel: the three sittings of an old file are shown");
                     }
                 }
                 else

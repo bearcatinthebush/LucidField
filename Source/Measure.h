@@ -1645,7 +1645,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         // In quickFront2 mode (2 front sweeps), name the second front sweep "MyEars-5" so ownEarPerEarWeight (1 || 5),
-        // XTCL, XTCF, and mergeSittings work 100% identically across 2-front, 5-position, and tracking7 files!
+        // XTCL and XTCF are the same in 2-front, 5-position and tracking7 files.
         const size_t subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : (k + 1);
         const std::string name = "MyEars-" + std::to_string (subjNum);
         u32 ((uint32_t) name.size()); o.write (name.data(), (std::streamsize) name.size());
@@ -1680,9 +1680,8 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Several sittings in one "my ears" file, for the pooled fit (xtc::kFineLambda). The newest measurement is
-// the file's own ("MyEars-<n>", every filter choice); the front positions of earlier ones with the same
-// speaker set-up follow as "Earlier<k>-<n>".
+// An ear file as it is on disk. Those written until 2026-12-24 can carry more than one sitting: behind the newest one's
+// positions ("MyEars-<n>") the front positions of earlier ones ("Earlier<k>-<n>"). They are still read and used as they are.
 struct RawSubject { std::string name; float priority = 1.0f; std::vector<float> az; std::vector<std::vector<float>> l, r; };
 struct RawFile
 {
@@ -1829,129 +1828,203 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
     return (bool) o;
 }
 
-// How alike two sittings are (0..1): peak of the normalised cross-correlation at 300 Hz-3 kHz, mean over
-// the four speaker-to-ear paths and all pairs of front positions. The user's measurements: same set-up
-// 0.95-0.99 minutes apart and 0.85-0.96 hours apart (one of those four 0.65-0.70: something had moved),
-// other speaker and absorber positions 0.59-0.72.
-constexpr double kSameSetupSimilarity = 0.8;
-constexpr int kMaxSittings = 5;   // in one file, the newest included
+// ---------------------------------------------------------------------------------------------
+// Taking a new measurement into use
 
-inline double sittingSimilarity (const std::vector<RawSubject>& a, const std::vector<RawSubject>& b, double fs)
+// The front responses (150 ms) of the file's own measurement, without those of earlier sittings in it
+inline std::vector<FrontResponses> ownLongFronts (const RawFile& f)
 {
-    const size_t N = 8192;
-    const size_t k0 = (size_t) std::ceil (300.0 * (double) N / fs), k1 = std::min (N / 2, (size_t) (3000.0 * (double) N / fs));
-    // Phase-coherent common-lag gate (+-65 us): fitPooled/fitLong sum complex responses at lag 0, so a sitting whose
-    // relative L/R speaker delay shifted (e.g. after Dirac ART / speaker / off-centre setup change) must not merge.
-    const size_t maxLag = std::min (N / 4, std::max<size_t> (2, (size_t) std::lround (65.0e-6 * fs)));
-    auto spectra = [&] (const std::vector<RawSubject>& v)   // per position: left speaker at both ears, right speaker at both ears
+    std::vector<FrontResponses> v;
+    size_t i = 0;
+    for (const auto& q : f.subjects)
+        if (isFrontSubject (q, f.version))
+        {
+            if (i < f.longFront.size() && q.name.rfind (kEarlierPrefix, 0) != 0) v.push_back (f.longFront[i]);
+            ++i;
+        }
+    return v;
+}
+
+// Are the loudspeakers (and the room) still arranged the same? Compared are the front responses up to 40 ms at 250-800 Hz,
+// each loudspeaker on a lag of its own that both ears share, mean over all pairs of front positions. The user's ten
+// recordings of 2026-12-19 to 24 reach 0.85 or more with each other and at most 0.79 with the four made before the
+// loudspeakers were moved. (The rule until then took 6 ms, 300 Hz-3 kHz and one lag of +-65 us for all four paths. Time zero
+// is the highest peak of the direct sound, which can be the neighbouring one, 0.25 ms away, the next time: two sittings of the
+// same evening then came out at 0.55, less than some pairs from before and after the move.)
+constexpr double kSameSetupSimilarity = 0.82;
+
+struct SetupMatch
+{
+    double similarity = 0.0;     // 0..1
+    double speakerLagUs = 0.0;   // how much later in a than in b the right loudspeaker arrives, against the left one
+};
+
+inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::vector<FrontResponses>& b, double fs)
+{
+    const size_t end = (size_t) std::lround ((kPreMs + 40.0) * 1.0e-3 * fs), fade = (size_t) std::lround (4.0e-3 * fs);
+    size_t N = 1; while (N < 2 * end) N <<= 1;
+    std::vector<double> weight (N / 2, 0.0);
+    for (size_t k = 1; k < N / 2; ++k)
     {
-        std::vector<std::vector<cd>> o;
-        for (const auto& q : v)
-            for (bool left : { true, false })
-                for (size_t i = 0; i < q.az.size(); ++i)
-                    if ((q.az[i] > 0.0f) == left)
-                        for (const auto* h : { &q.l[i], &q.r[i] }) o.push_back (spectrum (std::vector<double> (h->begin(), h->end()), N));
+        const double f = double (k) * fs / double (N);
+        weight[k] = std::clamp (std::min (std::log (f / 212.5) / std::log (250.0 / 212.5), std::log (920.0 / f) / std::log (920.0 / 800.0)), 0.0, 1.0);
+    }
+    auto spectra = [&] (const std::vector<FrontResponses>& v)
+    {
+        std::vector<std::array<std::vector<cd>, 4>> o (v.size());
+        for (size_t j = 0; j < v.size(); ++j)
+            for (size_t q = 0; q < 4; ++q)
+            {
+                const auto& h = v[j].h[q];
+                std::vector<double> x (end, 0.0);
+                for (size_t i = 0; i < end && i < h.size(); ++i) x[i] = h[i] * std::min (1.0, double (end - i) / double (fade));
+                o[j][q] = spectrum (x, N);
+            }
         return o;
     };
     const auto A = spectra (a), B = spectra (b);
-    if (A.size() != 4 * a.size() || B.size() != 4 * b.size() || A.empty() || B.empty()) return 0.0;
-    double sum = 0.0; int n = 0;
-    std::vector<double> commonCorr (2 * maxLag + 1);
-    for (size_t ta = 0; ta < a.size(); ++ta)
-        for (size_t tb = 0; tb < b.size(); ++tb, ++n)
+    SetupMatch m;
+    if (A.empty() || B.empty()) return m;
+    const long reach = std::lround (0.8e-3 * fs);
+    for (const auto& x : A)
+        for (const auto& y : B)
         {
-            std::fill (commonCorr.begin(), commonCorr.end(), 0.0);
-            for (size_t q = 0; q < 4; ++q)
+            double ex = 0.0, ey = 0.0, sum = 0.0, lag[2] {};
+            for (size_t speaker = 0; speaker < 2; ++speaker)
             {
-                const auto& sa = A[4 * ta + q];
-                const auto& sb = B[4 * tb + q];
-                std::vector<cd> c (N, 0.0); double ea = 0, eb = 0;
-                for (size_t k = k0; k < k1; ++k) { c[k] = sa[k] * std::conj (sb[k]); ea += std::norm (sa[k]); eb += std::norm (sb[k]); }
-                fft (c, true);
-                const double norm = 0.25 * (double) N / std::sqrt (std::max (ea * eb, 1e-60));
-                for (size_t l = 0; l <= maxLag; ++l) commonCorr[maxLag + l] += c[l].real() * norm;
-                for (size_t l = 1; l <= maxLag; ++l) commonCorr[maxLag - l] += c[N - l].real() * norm;
+                std::vector<cd> cross (N, 0.0);
+                for (size_t q = 2 * speaker; q < 2 * speaker + 2; ++q)
+                    for (size_t k = 1; k < N / 2; ++k)
+                    {
+                        cross[k] += weight[k] * x[q][k] * std::conj (y[q][k]);
+                        ex += weight[k] * std::norm (x[q][k]);
+                        ey += weight[k] * std::norm (y[q][k]);
+                    }
+                fft (cross, true);
+                auto at = [&] (long l) { return cross[(size_t) ((l + (long) N) % (long) N)].real(); };
+                long best = 0;
+                for (long l = -reach; l <= reach; ++l) if (at (l) > at (best)) best = l;
+                const double y0 = at (best - 1), y1 = at (best), y2 = at (best + 1), den = y0 - 2.0 * y1 + y2;
+                lag[speaker] = double (best) + (std::abs (den) > 1e-30 ? std::clamp (0.5 * (y0 - y2) / den, -0.5, 0.5) : 0.0);
+                sum += y1 * double (N);
             }
-            sum += std::max (0.0, *std::max_element (commonCorr.begin(), commonCorr.end()));
+            m.similarity   += std::max (0.0, sum) / std::sqrt (std::max (ex * ey, 1e-60));
+            m.speakerLagUs += (lag[1] - lag[0]) / fs * 1.0e6;
         }
-    return n > 0 ? sum / n : 0.0;
+    m.similarity   /= double (A.size() * B.size());
+    m.speakerLagUs /= double (A.size() * B.size());
+    return m;
 }
 
-struct MergeResult { bool ok = false; int sittings = 0, dropped = 0; };   // dropped: earlier sittings of another set-up
-
-// Writes `newest` to `out`, behind it the earlier sittings of `current` (the file in use; may be missing)
-// that have the same set-up, newest first. The same measurement applied again counts once.
-inline MergeResult mergeSittings (const std::string& newest, const std::string& current, const std::string& out)
+// Takes a filter pair to where the right loudspeaker arrives later by `us`, against the left one, than where it was fitted
+// (a head a little further left). The centre passes as before. A sound from the left alone comes from the right loudspeaker with
+// (1 - hR) / (1 + hL) of the left one's, one from the right alone from the left with (1 - hL) / (1 + hR) of the right one's:
+// those two turn by the delay, and hL and hR follow. The side envelope holds as before.
+inline void shiftSpeakerLag (CachedPoseSpectrum& cp, double us)
 {
-    MergeResult res;
+    if (cp.hL.size() != cp.hR.size()) return;
+    for (size_t k = 0; k < cp.hL.size(); ++k)
+    {
+        const double f = double (k) * cp.binHz, most = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+        const cd turn = std::polar (1.0, 2.0 * kPi * f * us * 1.0e-6), l = cp.hL[k], r = cp.hR[k];
+        const cd over = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);      // 1 / (l + r), harmless where the two cancel
+        auto inside = [&] (cd h, double was)
+        {
+            const double m = std::max (std::abs (h), 1.0e-9);
+            return h * (std::clamp (m, std::min (1.0 / most, was), std::max (most, was)) / m);
+        };
+        cp.hL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
+        cp.hR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
+    }
+}
+
+// Lets the filter for a moved head, from an earlier measurement, give way to the new front filter where that knows better.
+// What has changed at the front since then, |new - old|^2, is about what the earlier filter is wrong by now; what the move of
+// the head changes, |pose - old|^2, is about what the front filter is wrong by there. Two guesses with errors of their own are
+// averaged best with each one's share given by the other one's error (over an octave): minutes later the earlier filter stays
+// nearly as it is, days later it gets about half, in the bass after a change of the subwoofers next to nothing.
+inline void mixWithNewFront (CachedPoseSpectrum& pose, const CachedPoseSpectrum& oldFront, const CachedPoseSpectrum& newFront)
+{
+    const size_t n = pose.hL.size();
+    for (const auto* f : { &oldFront, &newFront })
+        if (f->hL.size() != n || f->hR.size() != n || f->binHz != pose.binHz) return;
+    std::vector<double> since (n), move (n);
+    for (size_t k = 0; k < n; ++k)
+    {
+        since[k] = std::norm (newFront.hL[k] - oldFront.hL[k]) + std::norm (newFront.hR[k] - oldFront.hR[k]);
+        move[k]  = std::norm (pose.hL[k] - oldFront.hL[k]) + std::norm (pose.hR[k] - oldFront.hR[k]);
+    }
+    octaveMean (since, 1.0);
+    octaveMean (move, 1.0);
+    for (size_t k = 0; k < n; ++k)
+    {
+        const double share = since[k] / (since[k] + move[k] + 1.0e-9);
+        pose.hL[k] += share * (newFront.hL[k] - pose.hL[k]);
+        pose.hR[k] += share * (newFront.hR[k] - pose.hR[k]);
+    }
+}
+
+struct Adopted
+{
+    bool ok = false;
+    bool keptPoses = false;      // the filters for a moved head go on from the measurement before
+    bool otherSetup = false;     // they were left out: the loudspeakers are arranged differently now
+    SetupMatch match;            // against the measurement before; only looked at for the two above
+};
+
+// Writes to `out` what is to be used once `newest` was measured, `current` being the file in use until then (may be missing).
+// That is the newest measurement and nothing else, with one exception: the quick front measurement brings no filters for a moved
+// head. While the loudspeakers stay where they were, those of `current` go on, taken to the head's new place and to the new front.
+// The plugin's own filters scored with the user's recordings, the head at the five other poses, 250-1000 Hz, mean of both ears:
+//                                                    the same evening   another day (16 pairs)
+//     the new front filter alone                          9.1 dB             9.4 dB      (nearly always so until 2026-12-24)
+//     the earlier filters as they were                   14.6                8.5
+//     the earlier filters going on as here               15.5               10.6
+//     every pose measured again                          16.8               16.7
+// Until then the front responses of up to five sittings were also pooled into one filter: 0.8 dB deeper on a day not yet
+// measured, but 3.8 dB shallower on the evening of the measurement itself.
+inline Adopted adoptMeasurement (const std::string& newest, const std::string& current, const std::string& out)
+{
+    Adopted res;
     RawFile a, b;
     if (! readXtch (newest, a)) return res;
-    struct SittingData
+    const bool frontOnly = a.longTaps > 0 && a.cachedPoses.empty()
+                        && std::all_of (a.subjects.begin(), a.subjects.end(), [&] (const auto& q) { return isFrontSubject (q, a.version); });
+    if (frontOnly && readXtch (current, b) && ! b.cachedPoses.empty() && a.fs == b.fs && a.taps == b.taps)
     {
-        std::vector<RawSubject> subj;
-        std::vector<FrontResponses> longFront;
-    };
-    auto isEarlier = [] (const RawSubject& q) { return q.name.rfind (kEarlierPrefix, 0) == 0; };
-    // the sittings of a file, newest first (its own positions, then Earlier1, Earlier2, ..): front positions only
-    auto sittingsOf = [&] (const RawFile& f)
+        res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
+        res.keptPoses  = res.match.similarity >= kSameSetupSimilarity;
+        res.otherSetup = ! res.keptPoses;
+    }
+    if (res.keptPoses)
     {
-        std::vector<SittingData> v; std::string last = "-";
-        size_t lfIdx = 0;
-        for (const auto& q : f.subjects)
+        const double us = res.match.speakerLagUs;
+        auto front = [] (const RawFile& f) { CachedPoseSpectrum s; s.binHz = f.cachedBinHz; s.hL = f.cachedHL; s.hR = f.cachedHR; return s; };
+        auto oldFront = front (b);
+        const auto newFront = front (a);
+        shiftSpeakerLag (oldFront, us);
+        for (auto& cp : b.cachedPoses)
         {
-            if (! isFrontSubject (q, f.version)) continue;
-            const size_t dash = q.name.rfind ('-');
-            const std::string tag = q.name.substr (0, dash);
-            if (tag != last) { v.emplace_back(); last = tag; }
-            v.back().subj.push_back (q);
-            if (f.longTaps > 0 && lfIdx < f.longFront.size())
-                v.back().longFront.push_back (f.longFront[lfIdx++]);
+            shiftSpeakerLag (cp, us);
+            if (cp.truePose) mixWithNewFront (cp, oldFront, newFront);      // older files' filters carry the delay of their place, a front filter does not
         }
-        return v;
-    };
-    auto same = [] (const std::vector<RawSubject>& s, const std::vector<RawSubject>& t)
-    {
-        if (s.size() != t.size()) return false;
-        for (size_t i = 0; i < s.size(); ++i) if (s[i].az != t[i].az || s[i].l != t[i].l || s[i].r != t[i].r) return false;
-        return true;
-    };
-
-    auto kept = sittingsOf (a);   // [0]: the newest measurement itself; a file merged before may bring its own earlier ones
-    a.subjects.erase (std::remove_if (a.subjects.begin(), a.subjects.end(), isEarlier), a.subjects.end());
-    if (a.version != 2) kept.clear();
-    if (kept.empty()) { a.longTaps = 0; a.longFront.clear(); }
-    if (! kept.empty())
-    {
-        std::vector<SittingData> candidates (kept.begin() + 1, kept.end());
-        if (readXtch (current, b) && b.version == 2 && b.fs == a.fs && b.taps == a.taps && b.longTaps == a.longTaps)
-            for (auto& s : sittingsOf (b)) candidates.push_back (std::move (s));
-        kept.resize (1);
-        for (auto& s : candidates)
-        {
-            if ((int) kept.size() >= kMaxSittings) break;
-            if (std::any_of (kept.begin(), kept.end(), [&] (const auto& k) { return same (k.subj, s.subj); })) continue;
-            if (sittingSimilarity (kept[0].subj, s.subj, a.fs) < kSameSetupSimilarity) { ++res.dropped; continue; }
-            if (a.longTaps > 0 && s.longFront.size() != s.subj.size()) continue;
-            kept.push_back (std::move (s));
-            for (auto q : kept.back().subj)
+        a.cachedPoses = std::move (b.cachedPoses);
+        for (auto& q : b.subjects)                       // the side tone of those filters is set by the responses there
+            if (q.name.rfind ("MyEars-", 0) == 0 && ! isFrontSubject (q, b.version))
             {
-                q.name = kEarlierPrefix + std::to_string (kept.size() - 1) + q.name.substr (q.name.rfind ('-'));
+                for (size_t i = 0; i < q.az.size(); ++i)
+                    if (q.az[i] < 0.0f) { delayIR (q.l[i], us * 1.0e-6 * a.fs); delayIR (q.r[i], us * 1.0e-6 * a.fs); }
                 a.subjects.push_back (std::move (q));
             }
-        }
-        a.longFront.clear();
-        if (a.longTaps > 0)
-            for (const auto& k : kept)
-                for (const auto& lf : k.longFront)
-                    a.longFront.push_back (lf);
-
-        // If `newest` was a Quick-Front update (no off-center poses of its own) on the SAME speaker setup,
-        // preserve `current`'s XTPM multi-pose tracking bank so head tracking keeps full 3D pose coverage!
-        if (a.cachedPoses.empty() && ! b.cachedPoses.empty() && kept.size() > 1 && res.dropped == 0)
-            a.cachedPoses = b.cachedPoses;
     }
-    res.sittings = (int) kept.size();
-    res.ok = writeXtch (out, a);
+    if (res.keptPoses || (a.longTaps > 0 && a.cachedHL.empty()))      // the second: its filter is from an older version
+    {
+        res.ok = writeXtch (out, a);
+        return res;
+    }
+    std::error_code failed;
+    std::filesystem::copy_file (pathOf (newest), pathOf (out), std::filesystem::copy_options::overwrite_existing, failed);
+    res.ok = ! failed;
     return res;
 }
 
@@ -1968,50 +2041,22 @@ inline std::string format (const char* f, ...)
 // Compares a newly analyzed sitting against an existing XTCH file on disk (returns concise Korean seating comparison line).
 inline std::string compareSeatingToExisting (const Analysis& a, const std::string& existingXtchPath)
 {
-    if (! a.commonTime || a.pos.empty() || existingXtchPath.empty())
-        return {};
     RawFile prev;
-    if (! readXtch (existingXtchPath, prev) || prev.version != 2 || (double) prev.fs != a.fs)
+    if (! a.commonTime || existingXtchPath.empty() || ! readXtch (existingXtchPath, prev) || (double) prev.fs != a.fs)
+        return {};
+    std::vector<FrontResponses> now;
+    for (size_t k = 0; k < a.pos.size(); ++k)
+        if (ownEarPerEarWeight (a.protocol == Protocol::quickFront2 && k == 1 ? 5 : (int) k + 1) > 0.0)
+            now.push_back ({ a.pos[k].longIR });
+    const auto before = ownLongFronts (prev);
+    if (now.empty() || before.empty())
         return {};
 
-    std::vector<RawSubject> prevFront, curFront;
-    for (const auto& q : prev.subjects)
-        if (q.name.rfind ("MyEars-", 0) == 0 && isFrontSubject (q, prev.version))
-            prevFront.push_back (q);
-    for (size_t k = 0; k < a.pos.size(); ++k)
-    {
-        const int subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : ((int) k + 1);
-        if (ownEarPerEarWeight (subjNum) > 0.0)
-        {
-            RawSubject rq;
-            rq.name = "MyEars-" + std::to_string (subjNum);
-            rq.az   = { 25.9f, -25.9f };
-            rq.l    = { a.pos[k].lFromL, a.pos[k].lFromR };
-            rq.r    = { a.pos[k].rFromL, a.pos[k].rFromR };
-            curFront.push_back (std::move (rq));
-        }
-    }
-    if (prevFront.empty() || curFront.empty())
-        return {};
-
-    const double maxLag = 0.002 * a.fs;
-    const auto frPrev = frontFromRaw (prevFront[0]);
-    const double prevSpkLagUs = lagSamples (frPrev.h[0], frPrev.h[3], maxLag) / a.fs * 1.0e6;
-    double curSpkLagUs = 0.0;
-    int cnt = 0;
-    for (size_t k = 0; k < a.pos.size(); ++k)
-    {
-        const int subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : ((int) k + 1);
-        if (ownEarPerEarWeight (subjNum) > 0.0) { curSpkLagUs += a.pos[k].spkLagUs; ++cnt; }
-    }
-    if (cnt > 0) curSpkLagUs /= cnt;
-
-    // spkLagUs = t(R->R) - t(L->L): moving RIGHT (+x) brings listener closer to Right speaker (smaller t_RR, negative deltaUs)
-    const double deltaUs = curSpkLagUs - prevSpkLagUs;
-    const double deltaCm = -(deltaUs * 1.0e-6 * kSpeedOfSound * 100.0) / (2.0 * std::sin (25.9 * kPi / 180.0));
-    const double simPct  = sittingSimilarity (curFront, prevFront, a.fs) * 100.0;
+    // moving to the right (+x) brings the right loudspeaker nearer: it arrives earlier
+    const auto m = matchSetups (now, before, a.fs);
+    const double cm = -(m.speakerLagUs * 1.0e-6 * kSpeedOfSound * 100.0) / (2.0 * std::sin (25.9 * kPi / 180.0));
     return format ("지금 쓰는 측정과 견준 자리: 좌우 도달차 %+.0f us (가로 약 %+.1f cm, %s), 배치가 닮은 정도 %.0f%%\n",
-                   deltaUs, deltaCm, std::abs (deltaCm) < 0.25 ? "같은 자리" : (deltaCm > 0 ? "오른쪽" : "왼쪽"), simPct);
+                   m.speakerLagUs, cm, std::abs (cm) < 0.25 ? "같은 자리" : (cm > 0 ? "오른쪽" : "왼쪽"), m.similarity * 100.0);
 }
 
 // the per-position values, warnings and a verdict (Korean text, one item per line).

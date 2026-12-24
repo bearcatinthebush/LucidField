@@ -129,7 +129,7 @@ private:
 
     Outcome outcome = Outcome::none;
     Finished result;
-    juce::String usedNote;                                 // after [이 측정값 쓰기]: what became of the earlier ones
+    juce::String usedNote;                                 // after [이 측정값 쓰기]: what is used now
     bool askForZero = false;                               // ... and the webcam does not know this seat yet
     bool previewing = false;
     int64_t previewRenewedMs = 0;

@@ -610,7 +610,7 @@ int main (int argc, char** argv)
         }
     }
 
-    // ---- 4h. several sittings in one file (meas::mergeSittings) and the pooled fit from them ----------
+    // ---- 4h. several sittings in one file (as written until 2026-12-24) and the pooled fit from them ----------
     // A made-up room: at each ear the near speaker, the far one 12 samples later and softer, and four
     // reflections per path, strong and late like the user's. Every sitting moves each reflection by up to
     // 1 sample and 10 %; another speaker set-up puts them elsewhere.
@@ -663,58 +663,30 @@ int main (int argc, char** argv)
             if (! loadMeasuredSet (blob.data(), blob.size(), s, true)) s = MeasuredSet();
             return s;
         };
-        for (uint32_t s = 1; s <= 7; ++s) writeXtch (path ("s" + std::to_string (s)), sitting (1, s));
-        writeXtch (path ("other"), sitting (2, 1));
-
-        const auto r1 = mergeSittings (path ("s1"), path ("missing"), path ("m1"));   // the first one: no file in use yet
-        const auto r2 = mergeSittings (path ("s2"), path ("m1"), path ("m2"));
-        const auto r3 = mergeSittings (path ("s3"), path ("m2"), path ("m3"));
-        const auto rAgain = mergeSittings (path ("s3"), path ("m3"), path ("again"));
-        const auto rOther = mergeSittings (path ("other"), path ("m3"), path ("mOther"));
-        // Phase-coherent common-lag gate (+-65 us):
-        //  a) Negative test: an identical waveform shifted by +12 samples (250 us) on the right speaker alone
-        //     (changed Dirac/speaker alignment) must NOT merge, because lag-0 summation would cancel at 2 kHz.
-        //  b) Positive test: a normal re-sitting shifted by +1 sample on L and +3 samples on R (21-62 us, ~1-2 cm
-        //     natural seating offset within the same speaker setup) MUST still merge without being discarded.
+        auto several = [&] (uint32_t newest, uint32_t count)   // the newest sitting, behind it the front positions of the ones before
         {
-            auto shifted = sitting (1, 1);
-            for (auto& q : shifted.subjects)
-                for (size_t i = 0; i < q.az.size(); ++i)
-                    if (q.az[i] < 0.0f)
+            auto f = sitting (1, newest);
+            for (uint32_t k = 1; k < count; ++k)
+            {
+                const auto before = sitting (1, newest - k);
+                for (const auto& q : before.subjects)
+                    if (isFrontSubject (q, before.version))
                     {
-                        std::rotate (q.l[i].rbegin(), q.l[i].rbegin() + 12, q.l[i].rend());
-                        std::rotate (q.r[i].rbegin(), q.r[i].rbegin() + 12, q.r[i].rend());
+                        f.subjects.push_back (q);
+                        f.subjects.back().name = kEarlierPrefix + std::to_string (k) + q.name.substr (q.name.rfind ('-'));
                     }
-            writeXtch (path ("shiftedR"), shifted);
-            const auto rShifted = mergeSittings (path ("s3"), path ("shiftedR"), path ("mShifted"));
-            check (rShifted.ok && rShifted.sittings == 1 && rShifted.dropped == 1,
-                   "phase-coherent sittingSimilarity rejects relative L/R speaker delay shifts (>65 us)");
-
-            auto normalResit = sitting (1, 2);
-            for (auto& q : normalResit.subjects)
-                for (size_t i = 0; i < q.az.size(); ++i)
-                {
-                    const int d = q.az[i] > 0.0f ? 1 : 3;   // +21 us L, +62.5 us R (~1.4 cm re-sitting offset)
-                    std::rotate (q.l[i].rbegin(), q.l[i].rbegin() + d, q.l[i].rend());
-                    std::rotate (q.r[i].rbegin(), q.r[i].rbegin() + d, q.r[i].rend());
-                }
-            writeXtch (path ("normalResit"), normalResit);
-            const auto rResit = mergeSittings (path ("s3"), path ("normalResit"), path ("mResit"));
-            check (rResit.ok && rResit.sittings == 2 && rResit.dropped == 0,
-                   "phase-coherent sittingSimilarity keeps normal 1-2 cm re-sittings of the same setup");
-        }
-        auto r7 = r3;
-        for (uint32_t s = 4; s <= 7; ++s) r7 = mergeSittings (path ("s" + std::to_string (s)), path ("m" + std::to_string (s - 1)), path ("m" + std::to_string (s)));
-        const bool bad = mergeSittings (path ("missing"), path ("m3"), path ("mBad")).ok;
-        const auto one = load ("s3"), three = load ("m3"), other = load ("mOther"), seven = load ("m7");
-        std::printf ("\n[sittings] merged 1st/2nd/3rd: %d %d %d; same one again: %d; 7th: %d (want 5); another set-up: %d, dropped %d; "
-                     "loaded: %zu positions, %d sittings, %zu front responses; missing file refused: %s\n",
-                     r1.sittings, r2.sittings, r3.sittings, rAgain.sittings, r7.sittings, rOther.sittings, rOther.dropped,
-                     three.subjects.size(), three.sittings, three.front.size(), bad ? "NO" : "yes");
-        check (r1.ok && r1.sittings == 1 && r2.sittings == 2 && r3.sittings == 3 && rAgain.sittings == 3 && r7.ok && r7.sittings == kMaxSittings
-               && rOther.ok && rOther.sittings == 1 && rOther.dropped == 3 && ! bad, "sittings of one set-up are pooled, others dropped");
-        check (three.subjects.size() == 5 && three.sittings == 3 && three.front.size() == 6 && one.sittings == 1 && other.sittings == 1
-               && seven.sittings == kMaxSittings && seven.front.size() == 2 * (size_t) kMaxSittings, "a merged file loads: five positions, every sitting's front responses");
+            }
+            return f;
+        };
+        writeXtch (path ("s3"), sitting (1, 3));
+        writeXtch (path ("s7"), sitting (1, 7));
+        writeXtch (path ("m3"), several (3, 3));
+        writeXtch (path ("m7"), several (7, 5));
+        const auto one = load ("s3"), three = load ("m3"), seven = load ("m7");
+        std::printf ("\n[sittings] a file with 3 of them: %zu positions, %d sittings, %zu front responses; with 5: %d, %zu\n",
+                     three.subjects.size(), three.sittings, three.front.size(), seven.sittings, seven.front.size());
+        check (one.subjects.size() == 5 && one.sittings == 1 && one.front.size() == 2 && three.subjects.size() == 5 && three.sittings == 3 && three.front.size() == 6
+               && seven.sittings == 5 && seven.front.size() == 10, "a file with several sittings loads: five positions, every sitting's front responses");
 
         // the robust choices do not see the earlier sittings
         Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
@@ -833,7 +805,7 @@ int main (int argc, char** argv)
         auto path = [&] (const std::string& n) { return (dir / (n + ".xtch")).u8string(); };
         uint32_t seed = 42;
         auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return (double) (seed >> 8) / 16777216.0; };
-        auto longSitting = [&] (uint32_t sit, bool withLong)
+        auto longSitting = [&] (uint32_t sit, bool withLong, uint32_t room = 0, double lateWidth = 7.5)
         {
             RawFile f; f.version = 2; f.fs = 48000; f.taps = 1024; f.longTaps = withLong ? 8192 : 0;
             for (int n = 1; n <= 5; ++n)
@@ -859,12 +831,12 @@ int main (int argc, char** argv)
                     // early reflection inside 6 ms + four strong low-mid room reflections at 12..38 ms
                     for (int r = 0; r < 5; ++r)
                     {
-                        seed = 9000u + (uint32_t) (path4 * 20 + r); rnd(); rnd();
+                        seed = 9000u + 1000u * room + (uint32_t) (path4 * 20 + r); rnd(); rnd();
                         double at = r == 0 ? 220.0 + 80.0 * rnd() : 700.0 + 1200.0 * rnd();
                         double g = (r == 0 ? 0.22 : 0.16 + 0.14 * rnd()) * (r % 2 == 0 ? 1.0 : -1.0);
                         seed = sit * 100000u + (uint32_t) (n * 100 + path4 * 20 + r); rnd(); rnd();
                         at += 1.2 * rnd() - 0.6; g *= 0.94 + 0.12 * rnd();
-                        addLong (at, g, r == 0 ? 2.0 : 7.5);   // broader width = < 1.5 kHz reflection
+                        addLong (at, g, r == 0 ? 2.0 : lateWidth);   // broader width = < 1.5 kHz reflection
                     }
                     std::vector<double> hd (hl.begin(), hl.end());
                     hs = windowIR (hd, 0, 1.0, 48000.0, 6.0, 1024);
@@ -888,19 +860,141 @@ int main (int argc, char** argv)
             writeXtch (path ("l" + std::to_string (s)), longSitting (s, true));
             writeXtch (path ("sh" + std::to_string (s)), longSitting (s, false));
         }
-        const auto mL1 = mergeSittings (path ("l1"), path ("missing"), path ("mL1"));
-        const auto mL2 = mergeSittings (path ("l2"), path ("mL1"), path ("mL2"));
-        const auto mL3 = mergeSittings (path ("l3"), path ("mL2"), path ("mL3"));
-        const auto mMix = mergeSittings (path ("l3"), path ("sh1"), path ("mMix"));   // short-only file must not mix into long
-        const auto mS1 = mergeSittings (path ("sh1"), path ("missing"), path ("mS1"));
-        const auto mS2 = mergeSittings (path ("sh2"), path ("mS1"), path ("mS2"));
-        const auto mS3 = mergeSittings (path ("sh3"), path ("mS2"), path ("mS3"));
-        (void) mL1; (void) mL2; (void) mS1; (void) mS2;
-
+        for (bool withLong : { true, false })   // three sittings in one file, as versions until 2026-12-24 wrote them
+        {
+            auto f = longSitting (3, withLong);
+            for (uint32_t k = 1; k <= 2; ++k)
+            {
+                const auto before = longSitting (3 - k, withLong);
+                for (const auto& q : before.subjects)
+                    if (isFrontSubject (q, before.version))
+                    {
+                        f.subjects.push_back (q);
+                        f.subjects.back().name = kEarlierPrefix + std::to_string (k) + q.name.substr (q.name.rfind ('-'));
+                    }
+                f.longFront.insert (f.longFront.end(), before.longFront.begin(), before.longFront.end());
+            }
+            check (writeXtch (path (withLong ? "mL3" : "mS3"), f), "a file with three sittings is written");
+        }
         const auto setLong = load ("mL3"), setShort = load ("mS3"), unseenLong = load ("l4");
-        check (mL3.ok && mL3.sittings == 3 && setLong.longFront.size() == 6 && ! setLong.cachedFineHL.empty()
-               && mMix.ok && mMix.sittings == 1 && mS3.ok && mS3.sittings == 3 && setShort.longFront.empty(),
-               "XTCL and XTCF trailers merge across long sittings and reject short-only mixes");
+        check (setLong.sittings == 3 && setLong.front.size() == 6 && setLong.longFront.size() == 6 && ! setLong.cachedFineHL.empty()
+               && setShort.sittings == 3 && setShort.front.size() == 6 && setShort.longFront.empty(),
+               "XTCL and XTCF trailers carry every sitting of a file, one without them loads as before");
+
+        // Taking a measurement into use (meas::adoptMeasurement)
+        {
+            auto bytes = [&] (const std::string& n)
+            {
+                std::ifstream f (pathOf (path (n)), std::ios::binary);
+                return std::string ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
+            };
+            auto later = [] (RawFile& f, double left, double right)   // the loudspeakers' responses, that many samples later
+            {
+                for (auto& q : f.subjects)
+                    for (size_t i = 0; i < q.az.size(); ++i)
+                        for (auto* h : { &q.l[i], &q.r[i] }) delayIR (*h, q.az[i] > 0.0f ? left : right);
+                for (auto& lf : f.longFront)
+                    for (size_t q = 0; q < 4; ++q) delayIR (lf.h[q], q < 2 ? left : right);
+            };
+            auto quickFront = [&] (uint32_t sit, uint32_t room, double left, double right)   // two front positions, no filters for a moved head
+            {
+                auto f = longSitting (sit, true, room);
+                f.subjects = { f.subjects[0], f.subjects[4] };
+                later (f, left, right);
+                return f;
+            };
+            // the filter of a turned head: other responses of the same loudspeakers
+            const auto turned = longSitting (1, true, 7, 2.0);
+            const auto fit = precomputeDefaultFine ({ frontFromRaw (turned.subjects[0]), frontFromRaw (turned.subjects[4]) }, turned.longFront, 48000.0);
+            CachedPoseSpectrum pose;
+            pose.kind = 1; pose.xCm = 2.0f; pose.zCm = 1.0f; pose.yawDeg = -15.0f; pose.truePose = true;
+            pose.binHz = fit.binHz; pose.hL = fit.hL; pose.hR = fit.hR;
+            auto full = longSitting (1, true);
+            full.cachedPoses = { pose };
+            writeXtch (path ("full"), full);
+
+            // Time zero of the new responses lies on the next peak of the direct sound (12 samples), and the head a little
+            // further left: the right loudspeaker arrives 10 samples (208 us) later
+            writeXtch (path ("quick"), quickFront (2, 0, 12.0, 22.0));
+            const auto same = adoptMeasurement (path ("quick"), path ("full"), path ("inUse"));
+            const auto inUse = load ("inUse"), quickAlone = load ("quick");
+            check (same.ok && same.keptPoses && ! same.otherSetup && inUse.sittings == 1 && inUse.front.size() == 2 && inUse.cachedPoses.size() == 1
+                   && inUse.subjects.size() == 5
+                   && inUse.cachedFineHL == quickAlone.cachedFineHL && inUse.cachedFineHR == quickAlone.cachedFineHR,
+                   "after a quick front measurement the front filter is new and the poses' filters go on");
+            const bool kept = inUse.cachedPoses.size() == 1;
+            const auto& k0 = kept ? inUse.cachedPoses[0] : pose;
+            check (kept && k0.kind == pose.kind && k0.xCm == pose.xCm && k0.zCm == pose.zCm && k0.yawDeg == pose.yawDeg && k0.truePose, "a kept filter keeps its pose");
+
+            auto separation = [&] (const CachedPoseSpectrum& cp, const RawFile& at)   // 250-1000 Hz, both ears (dB)
+            {
+                double own[2] {}, other[2] {};
+                for (const auto& lf : at.longFront)
+                {
+                    std::array<std::vector<cd>, 4> H;
+                    for (size_t q = 0; q < 4; ++q) H[q] = spectrum (std::vector<double> (lf.h[q].begin(), lf.h[q].end()), 16384);
+                    for (size_t k = 86; k <= 341; ++k)
+                    {
+                        const cd l = cp.hL[k], r = cp.hR[k];
+                        own[0]   += std::norm (H[0][k] * (1.0 + l) + H[2][k] * (1.0 - r)) / double (k);
+                        other[0] += std::norm (H[1][k] * (1.0 + l) + H[3][k] * (1.0 - r)) / double (k);
+                        own[1]   += std::norm (H[3][k] * (1.0 + r) + H[1][k] * (1.0 - l)) / double (k);
+                        other[1] += std::norm (H[2][k] * (1.0 + r) + H[0][k] * (1.0 - l)) / double (k);
+                    }
+                }
+                return 0.25 * (db (own[0] / other[0]) + db (own[1] / other[1]));   // the mean of both, as energies
+            };
+            auto turnedNow = turned;
+            later (turnedNow, 0.0, 10.0);
+            const double before = separation (pose, turned), unmoved = separation (pose, turnedNow), moved = separation (k0, turnedNow);
+            std::printf ("[adopt] same arrangement: likeness %.3f, right loudspeaker %+.1f us later (want +208.3); a turned head: %.1f dB as fitted, "
+                         "%.1f dB at the new place, %.1f dB after moving the filter there\n", same.match.similarity, same.match.speakerLagUs, before, unmoved, moved);
+            check (std::abs (same.match.speakerLagUs - 208.3) < 4.0 && before > 10.0 && unmoved < before - 4.0 && moved > before - 1.0, "a kept filter is moved to the new place of the head");
+            auto there = pose, back = pose;
+            shiftSpeakerLag (there, 208.3);
+            shiftSpeakerLag (back, 0.0);
+            double over = 0.0, changed = 0.0;
+            for (size_t k = 0; k < pose.hL.size(); ++k)
+            {
+                for (const cd h : { there.hL[k], there.hR[k] }) over = std::max (over, std::abs (20.0 * std::log10 (std::abs (h))) - defaultFineEnvelopeDb (double (k) * pose.binHz));
+                changed = std::max ({ changed, std::abs (back.hL[k] - pose.hL[k]), std::abs (back.hR[k] - pose.hR[k]) });
+            }
+            check (separation (there, turnedNow) > before - 0.3 && over < 0.3, "a moved filter is as deep there and stays inside the envelope");
+            check (changed < 1.0e-9, "no difference in arrival, no change");
+
+            // how much of a kept filter the new front filter takes over: nothing where the front is as it was, all where the head's move
+            // makes no difference, half where both changed as much
+            {
+                auto flat = [] (cd h) { CachedPoseSpectrum s; s.binHz = 48000.0 / 16384.0; s.hL.assign (8193, h); s.hR = s.hL; return s; };
+                const cd was (1.0, 0.0), moveTo (1.4, 0.3), nowAt (0.7, 0.4);
+                auto mixed = [&] (cd poseNow, cd frontNow) { auto s = flat (poseNow); mixWithNewFront (s, flat (was), flat (frontNow)); return s; };
+                auto is = [] (const CachedPoseSpectrum& s, cd h) { double e = 0.0; for (size_t k = 0; k < s.hL.size(); ++k) e = std::max ({ e, std::abs (s.hL[k] - h), std::abs (s.hR[k] - h) }); return e < 1.0e-6; };
+                check (is (mixed (moveTo, was), moveTo) && is (mixed (was, nowAt), nowAt) && is (mixed (moveTo, nowAt), 0.5 * (moveTo + nowAt)),
+                       "the new front filter takes over from a kept one as far as the front has changed");
+            }
+
+            // the loudspeakers were moved: other reflections
+            writeXtch (path ("quickOther"), quickFront (3, 2, 0.0, 0.0));
+            const auto other = adoptMeasurement (path ("quickOther"), path ("full"), path ("inUseOther"));
+            std::printf ("[adopt] another arrangement: likeness %.3f\n", other.match.similarity);
+            check (other.ok && ! other.keptPoses && other.otherSetup && load ("inUseOther").cachedPoses.empty() && bytes ("inUseOther") == bytes ("quickOther"),
+                   "with the loudspeakers moved the old poses' filters are left out");
+
+            // a whole measurement replaces everything, whatever was in use; so does one of the old five positions, and an old file with
+            // several sittings goes back into use as it was
+            auto next = longSitting (4, true);
+            next.cachedPoses = { pose, pose };
+            next.cachedPoses[1].kind = 2;
+            writeXtch (path ("next"), next);
+            for (const char* n : { "next", "l2", "mL3", "sh2" })
+            {
+                const auto r = adoptMeasurement (path (n), path ("full"), path ("whole"));
+                check (r.ok && ! r.keptPoses && ! r.otherSetup && bytes ("whole") == bytes (n) && ! bytes (n).empty(), "a whole measurement is taken as it is");
+            }
+            const auto first = adoptMeasurement (path ("quick"), path ("missing"), path ("first"));
+            check (first.ok && ! first.keptPoses && ! first.otherSetup && bytes ("first") == bytes ("quick"), "the first measurement needs no file before it");
+            check (! adoptMeasurement (path ("missing"), path ("full"), path ("none")).ok && ! std::filesystem::exists (pathOf (path ("none"))), "a missing measurement is refused");
+        }
 
         Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
         p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.bassEnvelopeDb = 12.0;
@@ -1518,6 +1612,8 @@ int main (int argc, char** argv)
                 anShiftR.pos[idx].lFromR   = meas::windowIR (std::vector<double> (plShiftR.h[2].begin(), plShiftR.h[2].end()), 0, 1.0, fs, 6.0, an7.taps);
                 anShiftR.pos[idx].rFromR   = meas::windowIR (std::vector<double> (plShiftR.h[3].begin(), plShiftR.h[3].end()), 0, 1.0, fs, 6.0, an7.taps);
                 anShiftR.pos[idx].spkLagUs = meas::lagSamples (anShiftR.pos[idx].lFromL, anShiftR.pos[idx].rFromR, 0.002 * fs) / fs * 1.0e6;
+                for (size_t q = 0; q < 4; ++q)
+                    anShiftR.pos[idx].longIR[q] = meas::windowIR (std::vector<double> (plShiftR.h[q].begin(), plShiftR.h[q].end()), 0, 1.0, fs, kLongWindowMs, an7.longTaps);
             }
             const auto cmpLine = meas::compareSeatingToExisting (anShiftR, f7);
             std::printf ("  Seating +4.0 cm right diagnostic: %s", cmpLine.c_str());

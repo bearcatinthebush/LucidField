@@ -74,12 +74,12 @@ juce::File newestRecorderWav()
     return best;
 }
 
-bool installFile (const juce::File& src, const juce::File& target, xtc::meas::MergeResult& merged)
+bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Adopted& how)
 {
     target.getParentDirectory().createDirectory();
     const auto tmp = target.getSiblingFile (target.getFileName() + ".new");
-    merged = xtc::meas::mergeSittings (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
-    const bool ok = merged.ok && xtc::meas::moveFileOver (U (tmp.getFullPathName()), U (target.getFullPathName()));
+    how = xtc::meas::adoptMeasurement (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
+    const bool ok = how.ok && xtc::meas::moveFileOver (U (tmp.getFullPathName()), U (target.getFullPathName()));
     tmp.deleteFile();
     return ok;
 }
@@ -945,8 +945,8 @@ void MeasurePanel::useMeasurement()
     const auto target = ClearXtcProcessor::getMyEarsFile();
     if (target != juce::File() && target.existsAsFile())
         target.copyFileTo (resultFile.getSiblingFile (K ("이전 측정값.xtch")));
-    xtc::meas::MergeResult merged;
-    if (target == juce::File() || ! resultFile.existsAsFile() || ! installFile (resultFile, target, merged))
+    xtc::meas::Adopted how;
+    if (target == juce::File() || ! resultFile.existsAsFile() || ! installFile (resultFile, target, how))
     {
         result.error = K ("귀 측정 파일을 저장하지 못했어요. 폴더의 권한을 확인해 주세요.");
         addLog (K ("저장하지 못한 파일: ") + target.getFullPathName());
@@ -957,11 +957,12 @@ void MeasurePanel::useMeasurement()
     }
     applied = true;
     outcome = Outcome::inUse;
-    usedNote = merged.sittings > 1 ? K ("같은 배치에서 잰 ") + juce::String (merged.sittings) + K ("번을 합쳤어요.")
-             : merged.dropped > 0  ? K ("스피커 배치가 달라져서 이전 측정은 합치지 않았어요.") : K ("이제 이 값으로 소리를 맞춰요.");
+    usedNote = how.keptPoses  ? K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
+             : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 8자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
     addLog (K ("귀 측정 파일을 바꿨어요: ") + target.getFullPathName());
-    addLog (K ("합친 측정: ") + juce::String (juce::jmax (1, merged.sittings)) + K ("번")
-            + (merged.dropped > 0 ? K (", 스피커 배치가 달라 뺀 측정: ") + juce::String (merged.dropped) + K ("번") : juce::String()));
+    if (how.keptPoses || how.otherSetup)
+        addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
+                + juce::String (juce::roundToInt (100.0 * how.match.similarity)) + K ("%, 좌우 도달 차이 ") + ui::number ((float) how.match.speakerLagUs, 0, true) + K (" us)."));
 
     const auto& cal = result.calibration;
     askForZero = ! cal.applied && proc.isHeadTrackingEnabled();     // measured without the webcam: the next zero tells it where this seat is

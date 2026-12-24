@@ -13,8 +13,7 @@
 //     (Windows voice); --prompts: folder with start.wav, pos2.wav .. pos<K>.wav, end.wav
 //   xtc_measure voice <dir> [--wait 20] [--positions 5]   only write the spoken prompts
 //   xtc_measure analyze <recording.wav> [--angle 25.2] [--file out.xtch] [--positions 5] [--window-ms 6]
-//   xtc_measure merge <newest.xtch> <earlier.xtch> .. --file out.xtch    several sittings in one file (newest
-//     first), as the panel does when a measurement is applied (meas::mergeSittings)
+//   xtc_measure apply <newest.xtch> <file in use.xtch> --file out.xtch   what [use this measurement] writes (meas::adoptMeasurement)
 //   xtc_measure selftest <sadie_hrir.xtch> [--save-recording fake.wav]
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -808,22 +807,17 @@ int main (int, char**)
         if (! ok) { std::printf ("%s\n", err.c_str()); return 2; }
         return 0;
     }
-    if (mode == "merge" && argc > 3)
+    if (mode == "apply" && argc > 3)
     {
         const std::string out = arg (argc, argv, "--file");
-        std::vector<std::string> in;
-        for (int i = 2; i < argc; ++i)
-            if (std::string (argv[i]) == "--file") ++i; else in.push_back (argv[i]);
-        if (out.empty() || in.size() < 2) { std::printf ("측정 파일 두 개 이상과 --file <결과.xtch>가 필요합니다.\n"); return 1; }
-        // oldest first: each step puts the next newer sitting in front
-        auto r = mergeSittings (in.back(), {}, out);
-        for (size_t i = in.size() - 1; r.ok && i-- > 0;)
-        {
-            r = mergeSittings (in[i], out, out + ".new");
-            r.ok = r.ok && moveFileOver (out + ".new", out);
-            std::printf ("%s: 측정 %d회, 배치가 달라 뺀 것 %d회\n", in[i].c_str(), r.sittings, r.dropped);
-        }
-        if (! r.ok) { std::printf ("합치지 못했습니다.\n"); return 4; }
+        if (out.empty()) { std::printf ("--file <결과.xtch>가 필요합니다.\n"); return 1; }
+        const auto r = adoptMeasurement (argv[2], argv[3], out);
+        if (! r.ok) { std::printf ("저장하지 못했습니다.\n"); return 4; }
+        if (r.keptPoses || r.otherSetup)
+            std::printf ("움직였을 때의 필터: %s (배치가 닮은 정도 %.3f, 좌우 도달 차이 %+.0f us)\n",
+                         r.keptPoses ? "쓰던 것을 이어 씀" : "배치가 달라 뺌", r.match.similarity, r.match.speakerLagUs);
+        else
+            std::printf ("새 측정 그대로\n");
         return 0;
     }
     if (mode == "selftest" && argc > 2) return selftest (argv[2], arg (argc, argv, "--save-recording"));
@@ -836,7 +830,7 @@ int main (int, char**)
                  "  xtc_measure analyze <녹음.wav> [--angle 25.2] [--file ClearXTC-my-ears.xtch]   (폐루프 WAV 자동 판별 포함)\n"
                  "  xtc_measure closedloop-play [--file ClearXTC-my-ears.xtch] [--out ...] [--wait 15]\n"
                  "  xtc_measure refine <폐루프녹음.wav> [--base ClearXTC-my-ears.xtch] [--file ClearXTC-my-ears.xtch]\n"
-                 "  xtc_measure merge <최신.xtch> <이전.xtch> .. --file <결과.xtch>\n"
+                 "  xtc_measure apply <새 측정.xtch> <쓰던 측정.xtch> --file <결과.xtch>\n"
                  "  xtc_measure selftest <sadie_hrir.xtch> [--save-recording 가짜.wav]\n");
     return 1;
 }

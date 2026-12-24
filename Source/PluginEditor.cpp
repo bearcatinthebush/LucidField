@@ -699,7 +699,7 @@ juce::StringPairArray SidePanel::monitorRows() const
 
     const int poses = (int) tel.earsPositions, sittings = (int) tel.sittingsMerged, taps = (int) tel.activeTaps;
     const double fs = tel.sampleRate >= 8000 ? (double) tel.sampleRate : 48000.0;
-    rows.set (K ("측정"), poses <= 0 ? K ("없음") : (sittings > 0 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세"));
+    rows.set (K ("측정"), poses <= 0 ? K ("없음") : (sittings > 1 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세"));
     rows.set (K ("필터"), poses <= 0 || taps <= 0 ? K ("없음") : juce::String (taps) + K ("탭, ") + juce::String ((int) std::lround (1000.0 * taps / fs)) + " ms");
     if (trackingOn)
         rows.set (K ("보정"), headSeen ? ui::number (tel.trackDelayUs, 0, true) + K (" μs") : K ("기다리는 중"));

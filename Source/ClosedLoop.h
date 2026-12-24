@@ -658,8 +658,7 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
     }
 
     // Build refined RawFile: keep baseRaw's 5-position layout, update front positions (MyEars-1 & MyEars-5)
-    // with the closed-loop operating-point plant, and rotate compatible earlier sittings newest-first (FIFO)
-    // through sittingSimilarity so prior open-loop sittings become Earlier1 and unaligned legacy sittings drop!
+    // with the closed-loop operating-point plant. Front positions of earlier sittings (files until 2026-12-24) are left out.
     refinedOut = baseRaw;
     refinedOut.cachedBinHz = 0.0;
     refinedOut.cachedHL.clear();
@@ -675,37 +674,12 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
                 break;
             }
 
-        struct CandSitting
-        {
-            std::vector<meas::RawSubject> subj;
-            std::vector<FrontResponses> longFront;
-        };
-        std::vector<CandSitting> oldSittings;
-        {
-            std::string lastTag = "-";
-            size_t lfCursor = 0;
-            for (const auto& q : baseRaw.subjects)
-            {
-                if (! meas::isFrontSubject (q, baseRaw.version))
-                    continue;
-                const size_t dash = q.name.rfind ('-');
-                const std::string tag = q.name.substr (0, dash);
-                if (tag != lastTag) { oldSittings.emplace_back(); lastTag = tag; }
-                oldSittings.back().subj.push_back (q);
-                if (lfCursor < baseRaw.longFront.size())
-                    oldSittings.back().longFront.push_back (baseRaw.longFront[lfCursor]);
-                ++lfCursor;
-            }
-        }
-
-        // Remove all Earlier* entries from refinedOut so we can rebuild newest-first up to kMaxSittings
         refinedOut.subjects.erase (
             std::remove_if (refinedOut.subjects.begin(), refinedOut.subjects.end(),
                             [] (const meas::RawSubject& q) { return q.name.rfind (kEarlierPrefix, 0) == 0; }),
             refinedOut.subjects.end());
 
         size_t pairUse = 0;
-        std::vector<meas::RawSubject> newFrontSubj;
         std::vector<FrontResponses> rebuiltLong;
         for (auto& q : refinedOut.subjects)
         {
@@ -716,31 +690,11 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
                 q.az[li] = azL; q.az[ri] = azR;
                 q.l[li] = f6.h[0]; q.r[li] = f6.h[1];
                 q.l[ri] = f6.h[2]; q.r[ri] = f6.h[3];
-                newFrontSubj.push_back (q);
                 rebuiltLong.push_back (opLongFront[pairUse]);
                 ++pairUse;
             }
         }
 
-        int keptSittings = 1;
-        for (const auto& cand : oldSittings)
-        {
-            if (keptSittings >= meas::kMaxSittings)
-                break;
-            if (cand.subj.empty() || cand.longFront.size() != cand.subj.size())
-                continue;
-            if (! newFrontSubj.empty() && meas::sittingSimilarity (newFrontSubj, cand.subj, fs) < meas::kSameSetupSimilarity)
-                continue;
-            const int tagIdx = keptSittings;
-            for (size_t i = 0; i < cand.subj.size(); ++i)
-            {
-                auto q = cand.subj[i];
-                q.name = std::string (kEarlierPrefix) + std::to_string (tagIdx) + q.name.substr (q.name.rfind ('-'));
-                refinedOut.subjects.push_back (std::move (q));
-                rebuiltLong.push_back (cand.longFront[i]);
-            }
-            ++keptSittings;
-        }
         refinedOut.longTaps = (uint32_t) targetLongTaps;
         refinedOut.longFront = std::move (rebuiltLong);
         // Preserve any XTPM multi-pose head-tracking bank from baseRaw across closed-loop front calibration!

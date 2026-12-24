@@ -298,8 +298,8 @@ struct CachedPoseSpectrum
     std::vector<cd> hL, hR;
 };
 
-// Own-ear files can carry the front positions of earlier sittings with the same speaker set-up, as
-// subjects "Earlier<k>-<n>" (k = 1 the newest of them, n the position; written by meas::mergeSittings).
+// Own-ear files written until 2026-12-24 can carry the front positions of earlier sittings with the same speaker
+// set-up, as subjects "Earlier<k>-<n>" (k = 1 the newest of them, n the position).
 // Only the pooled fit (Params::finePerEar) uses them; they are never heads of their own.
 constexpr const char* kEarlierPrefix = "Earlier";
 
@@ -835,7 +835,7 @@ constexpr double kPerEarBand[4] = { 100.0, 200.0, 2000.0, 3000.0 };   // 0 -> fu
 //     robust (choice 2) -17.8 -16.0  -7.0  -8.6 -6.3 -4.7
 //     this, 1 sitting   -21.8 -23.8 -14.8 -12.9 -8.9 -8.7
 //     this, 2 sittings  -22.7 -24.5 -15.5 -13.7 -9.3 -8.8
-//   old room, hours apart, the sittings that look alike (meas::mergeSittings)
+//   old room, hours apart, the sittings that look alike
 //     robust            -14.5 -14.8 -13.1  -9.7 -7.4 -5.9
 //     this, 1-2 pooled  -15.4 -16.4 -13.6 -11.0 -6.2 -6.2
 //   old room, hours apart, every pair, also after something had moved
@@ -843,7 +843,7 @@ constexpr double kPerEarBand[4] = { 100.0, 200.0, 2000.0, 3000.0 };   // 0 -> fu
 //     this, 1 sitting   -14.9 -15.9 -10.1  -8.5 -4.4 -7.1
 // (The first version of choice 3, 1/6 octave and one sitting: -21.0 -18.8 -9.8 -10.3 -7.9 -7.4 in the new
 // room.) A sitting from another set-up spoils it (-15.8 -10.9 -7.9 at 0.4-2.5 kHz with the old room mixed
-// in), so meas::mergeSittings only keeps sittings whose responses look alike.
+// in). Since 2026-12-24 a file holds one measurement only: see meas::adoptMeasurement.
 constexpr double kFineLambda = 0.02;
 constexpr double kFineOctaves = 1.0 / 24.0;
 constexpr double kFineNormOctaves = 1.0;
@@ -1957,6 +1957,13 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     if (withSpectra)
         out.spectra = frontSpectraForDisplay (front6, longFront, fs);
     return out;
+}
+
+// The side envelope of precomputeDefaultFine at f: +- so many dB
+inline double defaultFineEnvelopeDb (double f)
+{
+    auto ramp = [f] (double a, double b) { return std::clamp (std::log (std::max (f, 1.0) / a) / std::log (b / a), 0.0, 1.0); };
+    return 6.0 + 6.0 * std::min (ramp (kBassEnvelopeHz[0], kBassEnvelopeHz[1]), 1.0 - ramp (kBassEnvelopeHz[2], kBassEnvelopeHz[3]));
 }
 
 inline PooledFit precomputeDefaultFine (const std::vector<FrontResponses>& front6,
