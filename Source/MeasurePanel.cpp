@@ -212,6 +212,7 @@ struct ZoneAccum
     }
 };
 const char* kNoUsbRecorder   = "USB로 연결한 녹음기를 찾지 못했어요. 녹음기를 USB 마이크로 연결하거나, '시작'을 눌러 따로 녹음해 주세요.";
+const char* kSessionName     = "자세_세션.txt";            // beside a recording: when its sweeps were and where the webcam saw the head
 const char* kNothingRecorded = "소리가 녹음되지 않았어요. 녹음기가 USB 마이크로 연결됐는지 확인해 주세요.";
 } // namespace
 
@@ -261,7 +262,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     doneButton.setButtonText    (K ("완료"));
     logButton.setButtonText     (K ("자세한 기록"));
 
-    startButton.onClick   = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };
+    startButton.onClick   = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };     // for a recorder on its own
     usbButton.onClick     = [this] { start (mode == Mode::check ? Job::checkUsb : Job::live); };
     openButton.onClick    = [this] { chooseRecording(); };
     stopButton.onClick    = [this] { cancel = true; };
@@ -278,7 +279,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
         refresh();
     };
 
-    for (auto* b : { &startButton, &useButton, &zeroButton }) ui::style (*b, Kind::filled);
+    for (auto* b : { &useButton, &zeroButton }) ui::style (*b, Kind::filled);
     ui::style (logButton, Kind::text);
     logButton.getProperties().set ("subdued", true);
     for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &previewButton, &againButton, &zeroButton, &doneButton })
@@ -316,6 +317,7 @@ void MeasurePanel::visibilityChanged()
         if (outcome != Outcome::measured && outcome != Outcome::played)     // these two still wait for something
             setMode (mode);
         deviceName = outputDevice();
+        lookForRecorder();
         watchWebcam();
         updateButtons();
         refresh();
@@ -329,9 +331,11 @@ void MeasurePanel::visibilityChanged()
         onVisibilityChange();
 }
 
-xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m) const
+xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m, bool usb) const
 {
     if (m == Mode::poses8) return xtc::meas::Sequence::makeTracking7 (waitSec);
+    // With the webcam it begins as soon as the head is still where the seat is, without it there is time to sit back
+    if (m == Mode::front2 && usb) return xtc::meas::Sequence::makeQuickFrontUsb (juce::jmin (waitSec, camFollows ? 3.0 : 6.5));
     if (m == Mode::front2) return xtc::meas::Sequence::makeQuickFront2 (waitSec);
     xtc::closedloop::LiveVerifySpec check;
     check.wait = waitSec;
@@ -344,7 +348,7 @@ void MeasurePanel::setMode (Mode m)
     if (worker.joinable()) return;
     setPreviewing (false);
     mode = m;
-    seq = sequenceFor (m);
+    seq = sequenceFor (m, usbReady());
     for (int i = 0; i < 3; ++i)
         modeButtons[i].setToggleState (i == (int) m, juce::dontSendNotification);
     outcome = Outcome::none;
@@ -375,10 +379,37 @@ void MeasurePanel::timerCallback()
     pollJob();
     if (! isVisible())
         return;
+    if (! worker.joinable() && juce::Time::currentTimeMillis() - lookedMs > 2500)
+        lookForRecorder();
     watchWebcam();
     if (previewing && juce::Time::currentTimeMillis() - previewRenewedMs > 2000)
         setPreviewing (true);
     refresh();
+}
+
+// Is a recorder connected that can listen at once? Asking Windows takes some ten milliseconds, so another thread does it
+void MeasurePanel::lookForRecorder()
+{
+    lookedMs = juce::Time::currentTimeMillis();
+    if (looking->exchange (true))
+        return;
+    juce::Component::SafePointer<MeasurePanel> safe (this);
+    juce::Thread::launch ([safe, busy = looking]
+    {
+        const auto want = env ("CLEARXTC_MEASURE_IN");
+        const bool there = ! (want.isNotEmpty() ? xtc::meas::findDeviceName (true, U (want)) : xtc::meas::findUsbRecorder()).empty();
+        busy->store (false);
+        juce::MessageManager::callAsync ([safe, there]
+        {
+            if (safe == nullptr || safe->usbRecorder.exchange (there) == there)
+                return;
+            if (! safe->worker.joinable() && (safe->outcome == Outcome::none || safe->outcome == Outcome::stopped || safe->outcome == Outcome::failed))
+                safe->seq = safe->sequenceFor (safe->mode, there);
+            safe->updateButtons();
+            safe->refresh();
+            safe->repaint();
+        });
+    });
 }
 
 void MeasurePanel::watchWebcam()
@@ -497,13 +528,16 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     s.head = K ("지금 귀에 들리는 그대로 재 봐요");
                     say (K ("마이크를 끼우고, XTC를 켠 채 원하는 자세로 가만히 계세요. 필터는 바꾸지 않아요."));
                     say (noPhantom, true);
-                    say (K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
+                    say (usbReady() ? K ("녹음기가 연결됐어요. 시작하면 ") + juce::String ((int) waitSec) + K ("초 뒤에 재요.")
+                                    : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
                     break;
                 }
                 s.head = K ("마이크를 귀에 끼우세요");
                 say (K ("L이 왼쪽 귀예요. 녹음기의 플러그인 파워를 켜 주세요."));
                 say (noPhantom, true);
-                say (K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜면, 나머지는 말로 안내해요."));
+                say (K ("문, 커튼, 책상, 의자는 음악 들을 때처럼 두세요."));
+                say (usbReady() ? K ("녹음기가 연결됐어요. 시작하면 나머지는 말로 안내해요.")
+                                : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜면, 나머지는 말로 안내해요."));
                 break;
 
             case Outcome::played:
@@ -516,6 +550,16 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             {
                 s.poses = s.pose = result.poses;
                 s.head = result.good ? K ("잘 쟀어요") : K ("다시 재는 게 좋아요");
+                const bool compared = result.good && result.depth.ok, still = compared && mode == Mode::front2 && result.depth.before - result.depth.now < 2.0;
+                if (compared)
+                {
+                    s.numbers = 2;
+                    s.numberName[0] = K ("쓰던 필터");
+                    s.numberName[1] = K ("새 필터");
+                    s.number[0] = (float) result.depth.before;
+                    s.number[1] = (float) result.depth.now;
+                    say (K ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요."));
+                }
                 juce::StringArray l;
                 l.addLines (result.log);
                 int shown = 0;
@@ -524,6 +568,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                         say (line.fromFirstOccurrenceOf (":", false, false).trim(), true);
                 if (previewing)
                     say (K ("지금은 새 측정값으로 들려요. 아직 바꾼 것은 아니에요."));
+                else if (shown == 0 && still)
+                    say (K ("쓰던 필터도 아직 잘 맞아요. 바꾸지 않아도 돼요."));
                 else if (shown == 0)
                     say (previewButton.isVisible() ? K ("바꾸기 전에 지금 쓰는 것과 번갈아 들어 볼 수 있어요.") : K ("쓰기를 누르면 바로 소리에 적용돼요."));
                 if (result.calibration.applied)
@@ -534,7 +580,10 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
 
             case Outcome::checked:
                 s.pose = s.poses = 2;
-                s.numbers = true;
+                s.numbers = 3;
+                s.numberName[0] = K ("저음");
+                s.numberName[1] = K ("중음");
+                s.numberName[2] = K ("중고음");
                 std::copy (std::begin (result.left), std::end (result.left), std::begin (s.number));
                 s.head = ! result.xtcWasOn ? K ("XTC가 꺼진 채로 쟀어요") : result.good ? K ("잘 되고 있어요") : K ("생각보다 많이 새고 있어요");
                 say (K ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요."));
@@ -569,7 +618,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     if (t == -2.0 || running == Job::analyze || t < 0.0)
     {
         s.head = t == -2.0 ? K ("계산하고 있어요") : running == Job::analyze ? K ("녹음을 읽고 있어요") : K ("준비하고 있어요");
-        say (t == -2.0 ? K ("10초쯤 걸려요.") : K ("잠시만 기다려 주세요."));
+        say (t == -2.0 && mode == Mode::poses8 ? K ("10초쯤 걸려요.") : K ("잠시만 기다려 주세요."));
         return s;
     }
 
@@ -604,7 +653,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     bool sounding = false, after = false;
     if (staged)
     {
-        const double sound = 0.62 + 2.0 * seq.sweepSec + seq.gapLRSec + 1.05;       // from the lock to the end of the silence behind it
+        const double sound = 0.62 + 2.0 * seq.sweepSec + seq.gapLRSec + (seq.brisk ? seq.afterSec() + 0.15 : 1.05);       // from the lock to the end of the silence behind it
         sounding = stage >= GuidedStage::lockingZone && stage <= GuidedStage::sweepingR;
         after    = stage == GuidedStage::postTail;
         s.poseDone = stage == GuidedStage::guidingPose ? 0.2f * guidedHeld.load() : (float) juce::jlimit (0.2, 1.0, 0.2 + 0.8 * guidedStageSec.load() / sound);
@@ -694,13 +743,20 @@ void MeasurePanel::showScene (const Scene& s)
     repaint();
 }
 
+void MeasurePanel::pretendUsbRecorder (bool there)
+{
+    lookedMs = juce::Time::currentTimeMillis() + 60000;
+    usbRecorder = there;
+    setMode (mode);
+}
+
 void MeasurePanel::refresh()
 {
     const auto s = sceneNow();
     juce::String now = s.head;
     auto add = [&now] (float v, float step) { now << ' ' << (int) std::lround (v / step); };
     for (const auto& n : s.notes) now << '|' << n.text << (int) n.warn;
-    now << '|' << s.poses << ' ' << s.pose << ' ' << (int) s.numbers << (int) s.gauge << (int) s.onTarget << statusLine() << webcamNote().text;
+    now << '|' << s.poses << ' ' << s.pose << ' ' << s.numbers << (int) s.gauge << (int) s.onTarget << statusLine() << webcamNote().text;
     add (s.poseDone, 0.005f); add (s.value, 0.1f); add (s.held, 0.02f);
     for (const float v : s.number) add (v, 0.1f);
     if (now != drawn)
@@ -715,7 +771,7 @@ void MeasurePanel::paint (juce::Graphics& g)
 {
     const float x0 = (float) kEdge, x1 = (float) leftEnd, w = x1 - x0;
     for (int i = 0; i < 3; ++i)
-        ui::say (g, ui::font (12.5f), ui::mute().withMultipliedAlpha (modeButtons[i].isEnabled() ? 1.0f : 0.5f), about (sequenceFor ((Mode) i).length()),
+        ui::say (g, ui::font (12.5f), ui::mute().withMultipliedAlpha (modeButtons[i].isEnabled() ? 1.0f : 0.5f), about (sequenceFor ((Mode) i, usbReady()).length()),
                  (float) (modeButtons[i].getRight() - ui::kReach) + 5.0f, (float) kTabs + 4.75f);
     if (! log.isVisible())
     {
@@ -723,18 +779,17 @@ void MeasurePanel::paint (juce::Graphics& g)
         const float headBase = down (100.0f);
         ui::sayIn (g, ui::font (24.0f).withExtraKerningFactor (-0.015f), ui::ink(), s.head, x0, headBase, w);
         float y = headBase + 22.0f * scale;
-        if (s.numbers)
+        if (s.numbers > 0)
         {
-            const char* names[] = { "저음", "중음", "중고음" };
             const float step = juce::jmin (132.0f, w / 3.0f), base = headBase + 34.0f;
-            for (int b = 0; b < 3; ++b)
+            for (int b = 0; b < s.numbers; ++b)
             {
                 const float x = x0 + (float) b * step;
-                ui::say (g, ui::font (12.0f), ui::sub(), K (names[b]), x, base);
+                ui::say (g, ui::font (12.0f), ui::sub(), s.numberName[b], x, base);
                 const float nw = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (s.number[b], 1), x, base + 36.0f);
                 ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + nw + 4.0f, base + 36.0f);
             }
-            y = base + 48.0f;
+            y = base + 54.0f;
         }
         for (const auto& n : s.notes)
         {
@@ -744,7 +799,7 @@ void MeasurePanel::paint (juce::Graphics& g)
         }
         if (s.gauge)
             paintGauge (g, s, down (212.0f));
-        if (s.poses > 0)
+        if (s.poses > 0 && s.numbers == 0)
             paintPoses (g, s, down (270.0f));
     }
 
@@ -829,7 +884,7 @@ void MeasurePanel::resized()
 
     int x = kEdge;
     for (int i = 0; i < 3; ++i)
-        x = ui::placeWords (modeButtons[i], x, kTabs) + 5 + (int) std::ceil (ui::textWidth (ui::font (12.5f), about (sequenceFor ((Mode) i).length()))) + 22;
+        x = ui::placeWords (modeButtons[i], x, kTabs) + 5 + (int) std::ceil (ui::textWidth (ui::font (12.5f), about (sequenceFor ((Mode) i, usbReady()).length()))) + 22;
 
     pictureArea = { (float) rightStart, 24.0f, (float) column, (float) column * 9.0f / 16.0f };
     camSwitch.setBounds (rightStart, (int) pictureArea.getBottom() + 14, camSwitch.idealWidth(), 28);
@@ -838,7 +893,7 @@ void MeasurePanel::resized()
     const int top = (int) down (100.0f) - 24, row = (int) down (336.0f);
     log.setBounds (kEdge, top, leftEnd - kEdge, row - 18 - top);
     x = kEdge;
-    for (auto* b : { &useButton, &previewButton, &zeroButton, &doneButton, &startButton, &usbButton, &stopButton })
+    for (auto* b : { &useButton, &previewButton, &zeroButton, &doneButton, usbReady() ? &usbButton : &startButton, usbReady() ? &startButton : &usbButton, &stopButton })
         x = placeButton (*b, x, row);
     // [녹음 파일 열기] comes first once there is a recording to open
     if (outcome == Outcome::played) { x = placeButton (openButton, x, row); placeButton (againButton, x, row); }
@@ -878,6 +933,10 @@ void MeasurePanel::updateButtons()
     camSwitch.setEnabled (! busy);
     startButton.setVisible (atStart);
     usbButton.setVisible (atStart);
+    startButton.setButtonText (usbReady() ? K ("따로 녹음해서 재기") : K ("시작"));
+    usbButton.setButtonText (usbReady() ? K ("시작") : K ("USB 마이크로 시작"));
+    ui::style (startButton, usbReady() ? Kind::quiet : Kind::filled);
+    ui::style (usbButton, usbReady() ? Kind::filled : Kind::quiet);
     openButton.setVisible (atStart || (! busy && outcome == Outcome::played));
     ui::style (openButton, outcome == Outcome::played ? Kind::filled : Kind::quiet);
     stopButton.setVisible (busy);
@@ -915,6 +974,8 @@ void MeasurePanel::start (Job job, const juce::File& wav)
     if (worker.joinable()) return;
     setPreviewing (false);
     shownForPicture.reset();
+    if (job != Job::analyze)
+        seq = sequenceFor (mode, job == Job::live);
     cancel = false; finished = false; elapsed = -1.0;
     guided = false; guidedStage = -1; guidedZone = -1; guidedStageSec = 0.0;
     guidedHeld = 0.0f; guidedOnTarget = false; guidedSeen = false; camMissing = false;
@@ -980,7 +1041,7 @@ void MeasurePanel::useMeasurement()
                 + juce::String (juce::roundToInt (100.0 * how.match.similarity)) + K ("%, 좌우 도달 차이 ") + ui::number ((float) how.match.speakerLagUs, 0, true) + K (" us)."));
 
     const auto& cal = result.calibration;
-    askForZero = ! cal.applied && proc.isHeadTrackingEnabled();     // measured without the webcam: the next zero tells it where this seat is
+    askForZero = ! cal.applied && ! result.old && proc.isHeadTrackingEnabled();     // measured without the webcam: the next zero tells it where this seat is
     if (cal.applied)
     {
         proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, cal.hasZero, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
@@ -1045,8 +1106,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         if (job == Job::checkUsb)
         {
             const auto want = env ("CLEARXTC_MEASURE_IN");
-            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findDeviceName (true, "H1");
-            if (inName.empty() && want.isEmpty()) inName = findDeviceName (true, "ZOOM");
+            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findUsbRecorder();
             if (inName.empty())
                 return fail (K (kNoUsbRecorder));
         }
@@ -1159,17 +1219,17 @@ void MeasurePanel::work (Job job, juce::File wav)
         if (job == Job::live)
         {
             const auto want = env ("CLEARXTC_MEASURE_IN");
-            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findDeviceName (true, "H1");
-            if (inName.empty() && want.isEmpty()) inName = findDeviceName (true, "ZOOM");
+            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findUsbRecorder();
             if (inName.empty())
                 return fail (K (kNoUsbRecorder));
         }
         const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t8"
+                                   : runSeq.brisk                             ? "clearxtc_voice_qfu"
                                    : runSeq.protocol == Protocol::quickFront2 ? "clearxtc_voice_qf2"
                                                                               : "clearxtc_voice";
         const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (voiceFolderName);
         Prompts prompts;
-        if (makeVoicePrompts (U (voiceDir.getFullPathName()), runSeq.wait, runSeq.positions, err, runSeq.protocol) > 0)
+        if (makeVoicePrompts (U (voiceDir.getFullPathName()), runSeq.wait, runSeq.positions, err, runSeq.protocol, runSeq.brisk) > 0)
             loadPrompts (U (voiceDir.getFullPathName()), runSeq.positions, prompts);
         else
             text << S (err) << "\n";
@@ -1221,6 +1281,8 @@ void MeasurePanel::work (Job job, juce::File wav)
                             sOut.xCm       = p.xCm;
                             sOut.zCm       = p.zCm;
                             sOut.yawDeg    = p.yawDeg;
+                            sOut.nearSeat  = (p.zeroCalibrated != xtc::ht::kZeroFits && p.zeroCalibrated != xtc::ht::kZeroInRoom)
+                                           || (std::abs (p.xCm) < 12.0f && std::abs (p.zCm) < 15.0f);
                         }
                         return sOut;
                     },
@@ -1340,6 +1402,7 @@ void MeasurePanel::work (Job job, juce::File wav)
             return fail (K (kNothingRecorded));
         newRecordDir();
         writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
+        xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));     // when its sweeps were: to read it again
     }
     else
     {
@@ -1476,9 +1539,21 @@ void MeasurePanel::work (Job job, juce::File wav)
             hasLiveSession = a.error.empty();
             matchedVarHist = true;
         };
+        // A recording that this panel has kept has its session beside it, however old it is
+        if (xtc::ht::MeasurePoseSession beside; xtc::ht::loadMeasurePoseSession (U (wav.getSiblingFile (K (kSessionName)).getFullPathName()), beside) && beside.webcamDriven)
+        {
+            auto cand = readAs (beside, false);
+            if (cand.dropout)
+                cand = readAs (beside, true);
+            if (cand.error.empty())
+            {
+                takeIt (std::move (cand), beside);
+                out.old = nowMs - beside.createdEpochMs > 4LL * 3600LL * 1000LL;
+            }
+        }
         for (const auto& s : poseHist)
         {
-            if (cancel.load()) break;
+            if (matchedVarHist || cancel.load()) break;
             if (! couldBe (s)) continue;
             auto cand = readAs (s, false);
             if (cand.dropout)                       // this one, but the sound broke off somewhere: what is left of it
@@ -1577,8 +1652,9 @@ void MeasurePanel::work (Job job, juce::File wav)
         if (out.calibration.applied)
         {
             text << S (out.calibration.summaryLog);
-            xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K ("자세_세션.txt")).getFullPathName()));
+            xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));
         }
+        out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
     }
 
     const std::string existingPath = (baseFile != juce::File() && baseFile.existsAsFile()) ? U (baseFile.getFullPathName()) : std::string();
@@ -1589,6 +1665,9 @@ void MeasurePanel::work (Job job, juce::File wav)
     if (writeXtch (U (file.getFullPathName()), a, ClearXtcProcessor::kSpeakerHalfAngleDeg))
     {
         out.file = file;
+        out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);
+        if (out.depth.ok)
+            text << S (format ("방금 잰 귀에서 반대쪽 귀에 남는 소리(250–1000 Hz, 계산값): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", out.depth.before, out.depth.now));
         text << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
     }
     else

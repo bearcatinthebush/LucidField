@@ -17,6 +17,7 @@ namespace xtc::meas
 struct Device { std::string name, id; };
 std::vector<Device> listDevices (bool capture);
 std::string findDeviceName (bool capture, const std::string& part);
+std::string findUsbRecorder();                            // a Zoom H1 that is connected as a microphone; empty: none
 
 // Adds an inaudible (-90 dBFS RMS TPDF) keep-alive signal outside every sweep and its quiet guard margin
 // ([startL - 0.50 s, startR + sweepSec + 1.05 s]) so HDMI/eARC/AVR outputs never silence-gate during long waits.
@@ -45,7 +46,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
                           const std::function<void (double)>& progress = {}, const std::atomic<bool>* cancel = nullptr);
 
 int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions, std::string& error,
-                      Protocol protocol = Protocol::legacy5);
+                      Protocol protocol = Protocol::legacy5, bool brisk = false);     // brisk: Sequence::makeQuickFrontUsb
 
 // Ensures `utf8Path` inherits ACLs from its parent folder (critical on Windows when replacing files inside
 // Equalizer APO's config folder so audiodg.exe running as NT AUTHORITY\LOCAL SERVICE never loses read access).

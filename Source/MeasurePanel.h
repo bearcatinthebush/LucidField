@@ -65,12 +65,14 @@ public:
         std::vector<Note> notes;                           // under it
         int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
         float poseDone = 0.0f;                             // 0..1 of that one
-        bool  numbers = false;                             // 효과 확인: 저음, 중음, 중고음 as on the main screen
+        int   numbers = 0;                                 // so many large ones: 효과 확인 has three, a new measurement two
+        juce::String numberName[3];
         float number[3] = {};
         bool  gauge = false, onTarget = false;             // where the head is, against where it should be
         float value = 0.0f, from = 0.0f, to = 0.0f, low = -1.0f, high = 1.0f, held = 0.0f;
         juce::String lowEnd, highEnd;
     };
+    void pretendUsbRecorder (bool there);                  // for pictures, as is showScene
     void showScene (const Scene& s);                       // for a picture of it; stays until the next click
 
 private:
@@ -87,10 +89,14 @@ private:
         int  poses = 0;
         bool good = true, checked = false, xtcWasOn = true;
         float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
+        xtc::meas::BeforeAfter depth;                      // the filter in use and the new one, at the ears just measured
+        bool old = false;                                  // a recording from another time: the webcam keeps its zero
     };
 
     void setMode (Mode m);
-    xtc::meas::Sequence sequenceFor (Mode m) const;
+    xtc::meas::Sequence sequenceFor (Mode m, bool usb) const;
+    bool usbReady() const { return usbRecorder.load(); }
+    void lookForRecorder();
     void start (Job, const juce::File& wav = {});
     void work (Job, juce::File wav);
     void timerCallback() override;
@@ -122,6 +128,10 @@ private:
     juce::Rectangle<float> pictureArea;
     juce::String drawn, deviceName;
     std::unique_ptr<Scene> shownForPicture;
+
+    std::atomic<bool> usbRecorder { false };               // one is connected: it is asked for first, and the quick front is quicker
+    std::shared_ptr<std::atomic<bool>> looking = std::make_shared<std::atomic<bool>> (false);
+    juce::int64 lookedMs = 0;
 
     Mode mode = Mode::poses8;
     double waitSec = 15.0;

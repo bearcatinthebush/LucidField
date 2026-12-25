@@ -249,6 +249,15 @@ std::string findDeviceName (bool capture, const std::string& part)
     return {};
 }
 
+std::string findUsbRecorder()
+{
+    const auto devices = listDevices (true);
+    for (const char* part : { "H1", "ZOOM" })
+        for (const auto& d : devices)
+            if (matchesDevicePart (d.name, d.id, part)) return d.name;
+    return {};
+}
+
 bool playAndRecord (const std::string& outPart, const std::string& inPart, const Sequence& s, const Prompts* prompts,
                     std::vector<std::vector<float>>* rec, double* recFs, std::string& error,
                     const std::function<void (double)>& progress, const std::atomic<bool>* cancel)
@@ -529,7 +538,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     return ok;
 }
 
-int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions, std::string& error, Protocol protocol)
+int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions, std::string& error, Protocol protocol, bool brisk)
 {
     Com com;
     Ptr<ISpObjectTokenCategory> cat;
@@ -575,6 +584,13 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
             { "start", waitTxt + "초 뒤에 효과 확인을 시작합니다. 녹음을 켜고, 듣는 자세 그대로 가만히 계세요." },
             { "pos2",  "움직이지 말고 그대로 계세요." },
             { "end",   "효과 확인이 끝났습니다. 녹음을 멈추세요." }
+        };
+    }
+    else if (protocol == Protocol::quickFront2 && brisk)
+    {
+        texts = {
+            { "start", "음악 들을 때처럼 앉아 정면을 보세요." },
+            { "end",   "끝났습니다." }
         };
     }
     else if (protocol == Protocol::quickFront2)

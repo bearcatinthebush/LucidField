@@ -53,6 +53,7 @@ struct GuidedPoseSample
     float xCm       = 0.0f;
     float zCm       = 0.0f;
     float yawDeg    = 0.0f;
+    bool  nearSeat  = true;                  // false: far from the zero, a brisk session waits until the listener is back
 };
 
 struct GuidedScheduleOut
@@ -104,7 +105,7 @@ public:
         worth.assign ((size_t) s.positions, 0);
 
         trig.resetSession();
-        noCamSec = webcam ? std::clamp (s.pauseSec - 1.2, 2.5, 5.5) : 2.4;
+        noCamSec = webcam ? std::clamp (s.pauseSec - 1.2, 2.5, 5.5) : s.brisk ? 0.5 : 2.4;
 
         // The wait: the spoken start and three beeps
         if (s.wait >= 4.0)
@@ -120,7 +121,15 @@ public:
             both (w, true);
         }
         else if (s.wait > 0.05)
-            keepAlive (s.wait);
+        {
+            const uint64_t until = ahead() + (uint64_t) std::lround (s.wait * fs);
+            if (const auto clip = s.brisk ? speech (prompts ? &prompts->start : nullptr, s.wait - 0.5) : std::vector<float> {}; ! clip.empty())
+            {
+                keepAlive (0.5);                           // the television opens its sound first
+                both (clip, true);
+            }
+            keepAlive ((double) (until - std::min (until, ahead())) / fs);
+        }
         waitEnd = ahead();
         if (waitEnd == 0)
             beginPose (0, 0, Again::no);
@@ -153,6 +162,7 @@ public:
             {
                 if (trig.activeZone != zone)
                     trig.beginZone (zone, sec);
+                trig.nearSeat = ! s.brisk || seen.nearSeat;
                 eval = trig.update (s.protocol, zone, sec, seen.camLocked, seen.xCm, seen.zCm, seen.yawDeg);
                 if (eval.readyToFire)
                     playSweeps (audible);
@@ -305,17 +315,22 @@ private:
         again      = why;
         stage      = GuidedStage::guidingPose;
         stageStart = audible;
-        both (beepMove);
-        keepAlive (0.18);
-        const Prompt* say = prompts == nullptr ? nullptr : why != Again::no ? &prompts->again : k > 0 && k < (int) prompts->move.size() ? &prompts->move[(size_t) k] : nullptr;
-        if (const auto clip = speech (say, 5.5); ! clip.empty())
-            both (clip);
-        else if (say != nullptr)
+        const bool goesOn = s.brisk && k > 0 && why == Again::no;                  // the same front once more: nothing to say
+        trig.holdRequiredSec = goesOn ? 0.3 : 0.8;
+        if (! goesOn)
         {
-            keepAlive (0.12);
             both (beepMove);
+            keepAlive (0.18);
+            const Prompt* say = prompts == nullptr ? nullptr : why != Again::no ? &prompts->again : k > 0 && k < (int) prompts->move.size() ? &prompts->move[(size_t) k] : nullptr;
+            if (const auto clip = speech (say, 5.5); ! clip.empty())
+                both (clip);
+            else if (say != nullptr)
+            {
+                keepAlive (0.12);
+                both (beepMove);
+            }
         }
-        keepAlive (0.25);
+        keepAlive (goesOn ? 0.05 : 0.25);
         promptEnd = ahead();
         if (k == 0 && why != Again::no)
             trig.hasBaseZero = false;                      // the front is where the listener sits now
@@ -334,7 +349,7 @@ private:
         startL = ahead();  oneSpeaker (true);   endL = ahead();
         silence (s.gapLRSec);
         startR = ahead();  oneSpeaker (false);  endR = ahead();
-        silence (1.05);
+        silence (s.brisk ? s.afterSec() + 0.15 : 1.05);
         tailEnd    = ahead();
         stage      = GuidedStage::lockingZone;
         stageStart = audible;
@@ -410,7 +425,7 @@ private:
             beginPose (zone + 1, audible, Again::no);
             return;
         }
-        for (int i = 0; i < 3; ++i) { both (beepEnd); keepAlive (i < 2 ? 0.08 : 0.35); }
+        for (int i = 0; i < 3 && ! s.brisk; ++i) { both (beepEnd); keepAlive (i < 2 ? 0.08 : 0.35); }
         finish (audible, prompts != nullptr ? &prompts->end : nullptr);
     }
 

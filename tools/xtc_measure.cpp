@@ -14,6 +14,7 @@
 //   xtc_measure voice <dir> [--wait 20] [--positions 5]   only write the spoken prompts
 //   xtc_measure analyze <recording.wav> [--angle 25.2] [--file out.xtch] [--positions 5] [--window-ms 6]
 //   xtc_measure apply <newest.xtch> <file in use.xtch> --file out.xtch   what [use this measurement] writes (meas::adoptMeasurement)
+//   xtc_measure compare <newest.xtch> <file in use.xtch>    how much either leaves at the far ear as it was just measured (meas::compareFrontFilters)
 //   xtc_measure selftest <sadie_hrir.xtch> [--save-recording fake.wav]
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -820,6 +821,13 @@ int main (int, char**)
             std::printf ("새 측정 그대로\n");
         return 0;
     }
+    if (mode == "compare" && argc > 3)
+    {
+        const auto r = compareFrontFilters (argv[2], argv[3]);
+        if (! r.ok) { std::printf ("견줄 수 없습니다. 정면을 두 번 잰 파일이 필요합니다.\n"); return 4; }
+        std::printf ("반대쪽 귀에 남는 소리(250-1000 Hz): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", r.before, r.now);
+        return 0;
+    }
     if (mode == "selftest" && argc > 2) return selftest (argv[2], arg (argc, argv, "--save-recording"));
 
     std::printf ("사용법:\n"
@@ -831,6 +839,7 @@ int main (int, char**)
                  "  xtc_measure closedloop-play [--file ClearXTC-my-ears.xtch] [--out ...] [--wait 15]\n"
                  "  xtc_measure refine <폐루프녹음.wav> [--base ClearXTC-my-ears.xtch] [--file ClearXTC-my-ears.xtch]\n"
                  "  xtc_measure apply <새 측정.xtch> <쓰던 측정.xtch> --file <결과.xtch>\n"
+                 "  xtc_measure compare <새 측정.xtch> <쓰던 측정.xtch>\n"
                  "  xtc_measure selftest <sadie_hrir.xtch> [--save-recording 가짜.wav]\n");
     return 1;
 }

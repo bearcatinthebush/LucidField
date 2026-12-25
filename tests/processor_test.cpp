@@ -1492,6 +1492,57 @@ int main()
                 std::printf ("[panel] silent recording: %s\n", clear ? "refused with a clear message, nothing written" : "NOT handled");
                 check (clear, "panel: silent recording");
 
+                // A guided recording has its sweeps at times of its own. The session that is kept beside it says when, also a day later
+                {
+                    const double fs = 48000.0, startL[] = { 3.1, 9.4 };
+                    const auto sq = xtc::meas::Sequence::makeQuickFrontUsb();
+                    std::vector<std::vector<float>> rec (2, std::vector<float> ((size_t) (14.0 * fs)));
+                    juce::Random hiss (3);
+                    for (auto& c : rec) for (auto& v : c) v = 2.0e-4f * (hiss.nextFloat() - 0.5f);
+                    xtc::ht::MeasurePoseSession ses;
+                    ses.createdEpochMs = xtc::ht::nowEpochMs() - 26LL * 3600LL * 1000LL;
+                    ses.protocol = (int) xtc::meas::Protocol::quickFront2;
+                    ses.webcamDriven = true;
+                    ses.sweepSec = sq.sweepSec;
+                    ses.gapLRSec = sq.gapLRSec;
+                    const auto sweep = xtc::meas::makeSweep (fs, 0.18, sq.sweepSec);
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        xtc::ht::RecordedZonePose z {};
+                        z.zoneIndex = k;
+                        z.actualStartL = startL[k];
+                        z.actualStartR = startL[k] + sq.sweepSec + sq.gapLRSec;
+                        ses.zones.push_back (z);
+                        for (size_t speaker = 0; speaker < 2; ++speaker)
+                            for (size_t ear = 0; ear < 2; ++ear)
+                            {
+                                const bool across = ear != speaker;
+                                const size_t at = (size_t) std::lround (((speaker == 0 ? z.actualStartL : z.actualStartR) + 0.006) * fs) + (across ? 13 : 0);
+                                for (size_t i = 0; i < sweep.size(); ++i)
+                                {
+                                    rec[ear][at + i] += (float) ((across ? 0.4 : 0.8) * sweep[i]);
+                                    rec[ear][at + i + (across ? 210 : 70)] += (float) (0.2 * sweep[i]);
+                                }
+                            }
+                    }
+                    const auto before = tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false);
+                    const auto dir = tmp.getChildFile ("kept");
+                    dir.createDirectory();
+                    const auto wav = dir.getChildFile ("rec.wav"), beside = dir.getChildFile (juce::String::fromUTF8 ("자세_세션.txt"));
+                    xtc::meas::writeWav (wav.getFullPathName().toStdString(), fs, rec);
+                    runJob (wav);
+                    const bool without = ! panel->hasResultToUse();
+                    xtc::ht::saveMeasurePoseSession (ses, beside.getFullPathName().toStdString());
+                    runJob (wav);
+                    const bool with = panel->hasResultToUse();
+                    std::printf ("[panel] a guided recording of yesterday: without its session %s, with it %s\n", without ? "not read" : "READ", with ? "read" : "NOT READ");
+                    if (! with) std::printf ("%s\n", panel->getLogText().toRawUTF8());
+                    check (without && with, "panel: a guided recording can be read again a day later");
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세"))) t7->onClick();
+                    for (const auto& d : tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false))
+                        if (! before.contains (d)) d.deleteRecursively();
+                }
+
                 // opt-in: pictures of the panel (closed and with the measurement open) for a visual check
                 const auto shots = juce::SystemStats::getEnvironmentVariable ("CLEARXTC_SNAPSHOT_DIR", {});
                 auto snapshot = [&] (const char* name)
@@ -1540,10 +1591,18 @@ int main()
                         s.notes = { { u ("측정음이 녹음되지 않아요. 스피커가 켜져 있는지, 마이크가 꽂혔는지 확인해 주세요."), true } };
                         panel->showScene (s); snapshot ("measure_no_sound.png");
                         s = {};
-                        s.head = u ("잘 되고 있어요"); s.poses = s.pose = 2; s.numbers = true;
+                        s.head = u ("잘 되고 있어요"); s.poses = s.pose = 2; s.numbers = 3;
+                        s.numberName[0] = u ("저음"); s.numberName[1] = u ("중음"); s.numberName[2] = u ("중고음");
                         s.number[0] = -15.2f; s.number[1] = -17.9f; s.number[2] = -6.4f;
                         s.notes = { { u ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요.") } };
                         panel->showScene (s); snapshot ("measure_checked.png");
+                        s = {};
+                        s.head = u ("잘 쟀어요"); s.poses = s.pose = 2; s.numbers = 2;
+                        s.numberName[0] = u ("쓰던 필터"); s.numberName[1] = u ("새 필터");
+                        s.number[0] = -10.3f; s.number[1] = -16.4f;
+                        s.notes = { { u ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요.") },
+                                    { u ("바꾸기 전에 지금 쓰는 것과 번갈아 들어 볼 수 있어요.") }, { u ("헤드트래킹의 영점도 함께 맞춰요.") } };
+                        panel->showScene (s); snapshot ("measure_compared.png");
                         s = {};
                         s.head = u ("새 측정값을 쓰고 있어요"); s.poses = s.pose = 2;
                         s.notes = { { u ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
@@ -1552,6 +1611,13 @@ int main()
                         panel->showScene (s); snapshot ("measure_other_setup.png");
                         if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
                     }
+                    // a recorder on USB: it starts with that one, and the quick front takes half a minute less
+                    panel->pretendUsbRecorder (true);
+                    snapshot ("measure_usb.png");
+                    if (auto* q = findButton (*panel, juce::String::fromUTF8 ("빠른 정면"))) q->onClick();
+                    snapshot ("measure_usb_quick.png");
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세"))) t7->onClick();
+                    panel->pretendUsbRecorder (false);
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("어둡게")))
                     {
                         dk->onClick();
@@ -1564,6 +1630,21 @@ int main()
                     if (auto* c = ed->getConstrainer())
                         ed->setSize (c->getMinimumWidth(), c->getMinimumHeight());
                     snapshot ("small_measure.png");
+                    panel->pretendUsbRecorder (true);
+                    snapshot ("small_measure_usb.png");
+                    panel->pretendUsbRecorder (false);
+                    {
+                        const auto u = [] (const char* t) { return juce::String::fromUTF8 (t); };
+                        MeasurePanel::Scene s;
+                        s.head = u ("잘 쟀어요"); s.poses = s.pose = 8; s.numbers = 2;
+                        s.numberName[0] = u ("쓰던 필터"); s.numberName[1] = u ("새 필터");
+                        s.number[0] = -10.3f; s.number[1] = -16.4f;
+                        s.notes = { { u ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요.") },
+                                    { u ("소리가 끊긴 자세는 빼고 만들었어요(왼쪽으로, 오른쪽으로)."), true },
+                                    { u ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요. 좌우가 뒤집힌 웹캠도 바로잡아요.") } };
+                        panel->showScene (s); snapshot ("small_measure_compared.png");
+                        if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
+                    }
                     panel->setVisible (false);
                     snapshot ("small_closed.png");
                     ed->setBounds (full);

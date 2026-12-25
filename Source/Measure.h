@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -89,6 +90,27 @@ struct Sequence
         s.tailSec   = 1.5;
         return s;
     }
+
+    // The two fronts with a recorder connected by USB: nobody has to switch it on, and every take is heard at once (GuidedTake.h).
+    // Shorter sweeps leave more of the room's noise in the responses. The user's recordings with that much more of their own
+    // noise, the filter scored on another recording of the same evening (250-1000 Hz, 80-160 Hz, dB):
+    //     2.4 to 3 s: 18.3, 12.4     1.5 s: 18.2, 12.1     1.2 s: 18.1, 11.9     0.6 s: 17.8, 10.9     0.3 s: 17.2, 9.3
+    // One front instead of two costs another 0.5 dB, and there is nothing to compare it with.
+    static Sequence makeQuickFrontUsb (double waitSec = 3.0)
+    {
+        Sequence s = makeQuickFront2 (waitSec);
+        s.brisk     = true;
+        s.leadSec   = 2.1;       // these three only for how long it takes: it goes on when the head is still
+        s.pauseSec  = 2.3;
+        s.tailSec   = 0.6;
+        s.sweepSec  = 1.2;
+        s.gapLRSec  = 0.6;
+        return s;
+    }
+    bool brisk = false;                   // nothing is said between the poses
+
+    // What is recorded after a sweep and belongs to it: a second, less where the next one follows sooner
+    double afterSec() const { return std::min (1.0, gapLRSec - 0.05); }
 
     bool hasCustomSchedule() const
     {
@@ -642,7 +664,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     const int pre = (int) std::lround (kPreMs * 1e-3 * fs), win = (int) std::lround (windowMs * 1e-3 * fs);
     size_t Ns = 1; while (Ns < sweepN + (size_t) (1.5 * fs)) Ns <<= 1;
     const auto Ss = spectrum (sweep, Ns);
-    const size_t lead = (size_t) (0.3 * fs);
+    const size_t lead = (size_t) (0.3 * fs), after = (size_t) (s.afterSec() * fs);
     if (first < lead + (size_t) (0.02 * fs))
     { a.error = "녹음이 첫 측정음과 거의 동시에 시작됐어요. 조금 더 일찍 녹음을 켜고 다시 재 주세요."; return a; }
 
@@ -657,9 +679,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         for (int c = 0; c < 2; ++c)
         {
             // recording level while this sweep plays (bumps before the start do not count)
-            for (size_t i = at > lead ? at - lead : 0; i < at + sweepN + (size_t) (1.0 * fs) && i < rec[(size_t) c].size(); ++i)
+            for (size_t i = at > lead ? at - lead : 0; i < at + sweepN + after && i < rec[(size_t) c].size(); ++i)
                 r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
-            r.ear[c] = deconvolve (rec[(size_t) c], at - lead, sweepN + (size_t) (1.0 * fs), Ss, fs);
+            r.ear[c] = deconvolve (rec[(size_t) c], at - lead, sweepN + after, Ss, fs);
             size_t pk = lead; double m = 0;
             for (size_t i = lead - (size_t) (0.01 * fs); i < lead + (size_t) (0.01 * fs); ++i)
                 if (std::abs (r.ear[c][i]) > m) { m = std::abs (r.ear[c][i]); pk = i; }
@@ -1045,6 +1067,12 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                     a.dropout = true;
                     return a;
                 }
+        if (s.positions == 2 && std::abs (ratio - 1.0) > 2e-4)      // two fronts have no poses in between
+        {
+            a.error = "재는 도중 녹음이 잠깐 밀렸어요. 녹음기의 연결을 확인하고 다시 재 주세요.";
+            a.dropout = true;
+            return a;
+        }
         if (std::abs (ratio - 1.0) < 1e-3)   // anything larger is not a clock (a broken recording)
         {
             a.clockPpm = (ratio - 1.0) * 1e6;
@@ -1581,6 +1609,7 @@ struct PoseAutoTriggerState
     }
 
     bool   hasBaseZero   = false;
+    bool   nearSeat      = true;     // the first front only counts where the zero says that the seat is (false: still at the desk)
     float  baseX = 0.0f, baseZ = 0.0f, baseYaw = 0.0f;
     bool   signLocked    = false;
     float  inferredSign  = 1.0f;   // +1 normal, -1 if webcam pre-mirrored before acoustic calibration
@@ -1671,7 +1700,12 @@ struct PoseAutoTriggerState
         if (zoneIndex == 0 && ! hasBaseZero)
         {
             // Initial Zone 0 defines the listener's natural front zero-point -> any comfortable steady posture qualifies!
-            inZone = true;
+            inZone = nearSeat;
+            if (! nearSeat)          // the way there
+            {
+                r.relXCm = xCm;
+                r.relZCm = zCm;
+            }
         }
         else
         {
@@ -2274,6 +2308,69 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
     std::filesystem::copy_file (pathOf (newest), pathOf (out), std::filesystem::copy_options::overwrite_existing, failed);
     res.ok = ! failed;
     return res;
+}
+
+// What one loudspeaker still leaves at the far ear with a front filter, against the near ear: energy of the whole measured
+// response over 250-1000 Hz, every octave alike, mean of the two sides, dB
+inline double leftAtFarEar (const CachedPoseSpectrum& filter, const std::vector<FrontResponses>& fronts, double fs)
+{
+    if (filter.binHz <= 0.0 || filter.hL.size() != filter.hR.size() || fronts.empty()) return 0.0;
+    const size_t from = (size_t) std::ceil (250.0 / filter.binHz), to = std::min (filter.hL.size(), (size_t) std::ceil (1000.0 / filter.binHz));
+    double sum = 0.0;
+    for (const auto& front : fronts)
+    {
+        double e[2][2] {};                                    // [which loudspeaker the sound belongs to][ear]
+        for (size_t k = from; k < to; ++k)
+        {
+            const double f = (double) k * filter.binHz;
+            cd H[4] {};                                       // left loudspeaker to both ears, right one to both ears
+            const cd step = std::polar (1.0, -2.0 * kPi * f / fs);
+            for (size_t q = 0; q < 4; ++q)
+                for (size_t i = front.h[q].size(); i-- > 0;) H[q] = H[q] * step + (double) front.h[q][i];
+            for (int side = 0; side < 2; ++side)
+            {
+                const double s = side == 0 ? 0.5 : -0.5;
+                const cd left = 0.5 + s * filter.hL[k], right = 0.5 - s * filter.hR[k];
+                for (int ear = 0; ear < 2; ++ear) e[side][ear] += std::norm (left * H[ear] + right * H[2 + ear]) / f;
+            }
+        }
+        for (int side = 0; side < 2; ++side) sum += 10.0 * std::log10 ((e[side][1 - side] + 1.0e-30) / (e[side][side] + 1.0e-30));
+    }
+    return sum / (2.0 * (double) fronts.size());
+}
+
+// The front filter in use until now and a new one, at the ears as they were just measured (calculated). Neither is scored on what
+// it was made from: the new one comes from one of the two fronts and is scored on the other, both ways round (from both of them
+// it gets a few tenths of a dB deeper than said here). The earlier one has the delay between the loudspeakers that the head
+// tracking would give it in this place: its best.
+struct BeforeAfter { bool ok = false; double before = 0.0, now = 0.0; };
+inline BeforeAfter compareFrontFilters (const std::string& newest, const std::string& current)
+{
+    BeforeAfter r;
+    RawFile a, b;
+    if (current.empty() || ! readXtch (newest, a) || ! readXtch (current, b) || a.fs != b.fs || b.cachedHL.empty()) return r;
+    const double fs = (double) a.fs;
+    const auto here = ownLongFronts (a), there = ownLongFronts (b);
+    std::vector<FrontResponses> close;                        // the same fronts, 6 ms of them
+    for (const auto& q : a.subjects)
+        if (isFrontSubject (q, a.version) && q.name.rfind (kEarlierPrefix, 0) != 0) close.push_back (frontFromRaw (q));
+    if (here.size() != 2 || close.size() != 2 || there.empty()) return r;
+    auto fromOneToOther = [&] (size_t one)
+    {
+        const auto fit = precomputeDefaultFine ({ close[one] }, { here[one] }, fs);
+        CachedPoseSpectrum is;
+        is.binHz = fit.binHz; is.hL = fit.hL; is.hR = fit.hR;
+        return fit.hL.empty() ? 1.0 : leftAtFarEar (is, { here[1 - one] }, fs);
+    };
+    auto back = std::async (std::launch::async, [&] { return fromOneToOther (1); });
+    const double there1 = fromOneToOther (0), there0 = back.get();
+    CachedPoseSpectrum was;
+    was.binHz = b.cachedBinHz; was.hL = b.cachedHL; was.hR = b.cachedHR;
+    shiftSpeakerLag (was, matchSetups (here, there, fs).speakerLagUs);
+    r.now    = 0.5 * (there1 + there0);
+    r.before = leftAtFarEar (was, here, fs);
+    r.ok     = there1 < 0.0 && there0 < 0.0;
+    return r;
 }
 
 inline std::string format (const char* f, ...)
