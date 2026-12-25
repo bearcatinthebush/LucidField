@@ -118,7 +118,7 @@
 4. **헤드트래킹 · 귀 측정 원스톱 통합 마법사 & 실시간 활성 실측 검증 (`Source/MeasurePanel.cpp`, `Source/MeasureAudio.cpp`, `Source/Measure.h`, `Source/ClosedLoop.h`)**:
    - `귀 측정` 한 화면에서 웹캠 미리보기, 목표 자세, 8자세 측정을 함께 진행합니다. 웹캠이 얼굴을 보면 각 목표 자세에 머리를 맞추고 0.8초 정지하면 측정음이 자동 발사되며(웹캠 미연결 시 기존 타이머 자동 폴백), 외장 녹음기 WAV와 USB 직결 모두 자세 세션(`LucidField-measure-poses.txt`)을 자동 매칭해 **정면 영점 평균·좌우반전 자동 수정·음속 거리 배율 교정·웹캠 좌표 기반 `XTPM` 앵커**를 계산하고 원클릭 적용 시 트래킹까지 한 번에 활성화합니다.
    - `효과 확인`은 XTC와 헤드트래킹을 켜 둔 채로 정면·오프센터 임의 자세의 실제 고막 분리도(`0–100 ms` / `0–6 ms` 6대역 dB)를 기존 귀 필터 변경 없이 읽기 전용으로 검증합니다.
-   - 참고: 개인 연구용 공개 프로젝트이며 별도 특허 법률 검토는 수행하지 않았습니다. 라이선스는 `AGPL-3.0`(상업적 이용 포함 가능, 수정·배포 시 소스 공개 의무)입니다.
+   - 참고: 개인 연구용 공개 프로젝트이며 별도 특허 법률 검토는 수행하지 않았습니다. 소스코드의 라이선스는 `MIT`입니다.
 
 ---
 
@@ -585,7 +585,8 @@ HRTF 데이터 다시 만들기(테스트·도구용, 플러그인에는 안 들
 - **위에서 본 머리의 자리** (`Source/PluginEditor.cpp`, `Source/Look.h`, 2026-12-21, 2026-12-24에 새로 그림): `위치`는 잰 자리에 견준 지금 머리의 자리와 방향을 실제와 같은 비율로 보여 줍니다. `카메라`는 웹캠 그림과 웹캠 고르기, 좌우 반전입니다. 웹캠까지의 거리는 얼굴 크기로 저절로 압니다.
 
 ## 출처 / 라이선스
-- **LucidField (구 ClearXTC) 소스코드**: 개인 연구·학습용으로 작성된 오픈소스 프로젝트이며 **GNU Affero General Public License v3.0 (AGPL-3.0-or-later)** ([LICENSE](LICENSE))로 배포됩니다(특허 법률 검토는 별도로 수행하지 않았습니다). 빌드에 사용되는 JUCE 8 프레임워크(AGPLv3 오픈소스 라이선스) 및 Steinberg VST3 SDK(GPLv3) 조건을 따릅니다.
+- **LucidField (구 ClearXTC) 소스코드**: 개인 연구·학습용으로 작성된 오픈소스 프로젝트이며 **MIT 라이선스**([LICENSE](LICENSE))입니다(특허 법률 검토는 별도로 수행하지 않았습니다). 2026-12-25 전의 판은 AGPL-3.0-or-later로 배포했습니다.
+- **빌드한 플러그인을 나눠 줄 때**: 빌드할 때 내려받는 JUCE 8(AGPLv3 또는 JUCE 상용 라이선스)과 그 안의 Steinberg VST3 SDK(GPLv3 또는 Steinberg 라이선스)의 조건도 따라야 합니다. 둘을 오픈소스 조건으로 쓰면 빌드한 플러그인 전체가 AGPLv3를 따릅니다. 함께 쓰는 것들은 [THIRD_PARTY.md](THIRD_PARTY.md)에 모았습니다.
 - **SADIE II Database**, University of York — **Apache License 2.0** ([data/SADIE_II_LICENSE.txt](data/SADIE_II_LICENSE.txt)). 2026-12-18부터 테스트와 도구에만 씁니다.
   "All measurements are Copyright University of York." 원본 데이터셋 인용 필요: https://www.york.ac.uk/sadie-project/database.html
 - 구형 모델 반지름: Algazi, Avendano & Duda (2001). 머리 그림자: Brown & Duda (1998).
