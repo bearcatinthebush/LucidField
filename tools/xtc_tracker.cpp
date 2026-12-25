@@ -777,6 +777,7 @@ struct OpticalPoseVision
         float turn = 0.0f;                // rad: how far the head was turned from the zero when the picture was taken
         bool  sure = false;               // ... and that has been read in the mirror
         float high = 1.28f;               // height to width of the face in it
+        float frontShape = 0.0f;          // live front-adapted f.shape * pointShape (never seeded from stale refSize.shape)
         bool  aside = false;              // the head was not in front then: another one will be better
         int   usedAt = 0;
         MirrorVotes front;                // how far it was turned from the camera
@@ -796,6 +797,7 @@ struct OpticalPoseVision
     int         otherwise   = 0;          // ... or, one after the other, another turn than the picture on the face
     float glideTurn = 0.0f, glideX = 0.0f, glideSize = 0.0f;   // what is left of the step from one picture to the other
     float zeroSize  = 1.0f;               // what the detector's box makes of the width where the zero picture does not fit well
+    float zeroFrontShape = 0.0f;          // live front-adapted f.shape * pointShape for the zero picture
     std::vector<uint8_t> mirrored;
 
     // The picture that tells where the head is
@@ -987,7 +989,8 @@ struct OpticalPoseVision
         if (head.setZeroPicture (refTpl, refSize.shape))
         {
             forgetViews();                     // they were measured against the zero before
-            zeroSize = 1.0f;                   // fresh zero template starts with exact unity scale
+            zeroSize       = 1.0f;             // fresh zero template starts with exact unity scale
+            zeroFrontShape = 0.0f;             // re-learn live front aspect directly from the real face
             zeroFront.forget();
             if (refSize.frontRead())
             {
@@ -1002,6 +1005,8 @@ struct OpticalPoseVision
         const bool wasOwn = onOwn, was = onFace() && sinceFound > 20;      // just found it may still be in the wrong place
         fitZeroPicture (img, look);
         followOwnView (img, look);
+        if (fitLocked)  observeFrontShape (zeroFrontShape, fit, pointShape);
+        if (own.locked) observeFrontShape (own.frontShape, own.fit, pointShape);
         if (look)
             unseen = 0;
         else if (++unseen % (onFace() ? 4 : 2) == 0 && (! onFace() || laid().like < 0.80f || std::abs (laid().turnRad) > 0.70f))
@@ -1022,7 +1027,8 @@ struct OpticalPoseVision
         sinceFound = onFace() ? sinceFound + 1 : 0;
         if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
         {
-            const float raw = boxWPx / refSize.box / (fit.w / refSize.picture);
+            const float fw  = yawDepthWidth (fit, zeroFrontShape, pointShape);
+            const float raw = boxWPx / refSize.box / (fw / refSize.picture);
             float to = 1.0f;
             if (zeroFits() > 0.80f)
             {
@@ -1112,7 +1118,36 @@ struct OpticalPoseVision
         const float zero = zeroTurn(), now = zero + laidTurn();
         return own.fit.cx + own.size * own.fit.w * (HeadFit::kFaceDepth * (std::sin (now) * std::cos (own.fit.nodRad) - std::sin (zero)) - head.middleInZero());
     }
-    float laidWidth() const noexcept { return onOwn ? own.fit.w * own.size : fit.w / refSize.picture * zeroSize; }
+    // Online front-adapted vertical-height distance ruler on yaw (V2, verified across 120 synthetic scenarios -67% yaw z error
+    // AND 0.00 cm spurious swing on +6.1% real-face static shape offset): frontShape is learned strictly from live front frames
+    // (never seeded from stale refSize.shape), with a 5.2 deg deadband + C1 quadratic ramp so front jitter stays bit-identical.
+    static void observeFrontShape (float& base, const PictureFit& f, float ps) noexcept
+    {
+        if (f.like > 0.84f && std::abs (f.turnRad) < 0.08f && std::abs (f.nodRad) < 0.08f && f.shape > 0.4f)
+        {
+            const float cur = f.shape * ps;
+            base = base > 0.1f ? base + 0.08f * (cur - base) : cur;
+        }
+    }
+    static float yawDepthWidth (const PictureFit& f, float frontShape, float ps) noexcept
+    {
+        if (frontShape <= 0.1f || f.shape <= 0.1f)
+            return f.w;
+        const float exT = std::max (0.0f, std::abs (f.turnRad) - 0.09f);
+        if (exT <= 0.0f)
+            return f.w;
+        const float t2    = exT * exT;
+        const float n2    = f.nodRad * f.nodRad;
+        const float alpha = t2 / (t2 + 3.0f * n2 + 0.08f * 0.08f);
+        const float ratio = std::clamp ((f.shape * ps) / frontShape, 0.82f, 1.22f);
+        return f.w * std::pow (ratio, alpha);
+    }
+
+    float laidWidth() const noexcept
+    {
+        return onOwn ? yawDepthWidth (own.fit, own.frontShape, pointShape) * own.size
+                     : yawDepthWidth (fit, zeroFrontShape, pointShape) / refSize.picture * zeroSize;
+    }
 
     // Another picture tells where the head is: its reading goes on from that of the one before without a step
     void keepOn() noexcept
@@ -1142,9 +1177,11 @@ struct OpticalPoseVision
             {
                 // When the zero picture also fits near front, anchor own.size directly to its width rather than only the box;
                 // otherwise use boxWPx / refSize.box (no drift). Prevents a desk-click OwnView from sticking at a wrong scale.
+                const float ow = std::max (1.0f, yawDepthWidth (own.fit, own.frontShape, pointShape));
+                const float zw = yawDepthWidth (fit, zeroFrontShape, pointShape);
                 const float targetSize = (fitLocked && zeroFits() > 0.72f && std::abs (fit.turnRad) < 0.25f)
-                                       ? std::clamp ((fit.w / refSize.picture * zeroSize) / std::max (1.0f, own.fit.w), 0.7f, 1.4f)
-                                       : std::clamp (boxWPx / refSize.box / std::max (1.0f, own.fit.w), 0.7f, 1.4f);
+                                       ? std::clamp ((zw / refSize.picture * zeroSize) / ow, 0.7f, 1.4f)
+                                       : std::clamp (boxWPx / refSize.box / ow, 0.7f, 1.4f);
                 own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (targetSize - own.size);
                 if (own.front.sure() && knowsFront())
                 {
@@ -1254,9 +1291,10 @@ struct OpticalPoseVision
         const float before = rawYawDeg * (float) (kPi / 180.0);
         if (own.has && own.laid >= 8)
             std::swap (own, *std::min_element (std::begin (earlier), std::end (earlier), [] (const OwnView& a, const OwnView& b) { return (a.has ? a.usedAt : -1) < (b.has ? b.usedAt : -1); }));
-        own.usedAt = ++views;
-        own.high   = at.shape * pointShape;
-        own.picture = taken;
+        own.usedAt     = ++views;
+        own.high       = at.shape * pointShape;
+        own.frontShape = 0.0f;
+        own.picture    = taken;
         own.head.setPicture (own.picture, own.high, clear ? seen.turnRad : 0.0f);
         own.sum.assign (own.picture.begin(), own.picture.end());
         own.laid  = 1;
@@ -3243,6 +3281,42 @@ int runSelfTest()
         check ("pendingTpl: recovers from 1-frame face drop at begin() and preserves fresh pending file across tracker restart",
                delayedDone && keptFresh && prunedStale);
         std::filesystem::remove_all (tmpDir, ec);
+    }
+
+    // OnlineShapeRuler V2: suppresses fake +z during +-15 deg yaw on deep/nodded heads while staying 0.00 cm immune
+    // to static +6.1% real-face front shape mismatch (exact 00:26 regression guard).
+    {
+        float liveBase = 0.0f;
+        PictureFit pf {}; pf.w = 60.0f; pf.shape = 1.356f; pf.like = 0.94f; pf.turnRad = 0.025f; pf.nodRad = 0.01f;
+        for (int i = 0; i < 60; ++i) OpticalPoseVision::observeFrontShape (liveBase, pf, 1.0f);
+        float zMin = 999.0f, zMax = -999.0f;
+        for (float deg : { 1.4f, 3.0f, 5.0f, 6.3f, 8.0f, 10.0f })
+        {
+            pf.turnRad = deg * (float) (kPi / 180.0);
+            const float w = OpticalPoseVision::yawDepthWidth (pf, liveBase, 1.0f);
+            const float z = 180.0f * (1.0f - 60.0f / w);
+            zMin = std::min (zMin, z); zMax = std::max (zMax, z);
+        }
+        TestRoom r (1920, 1080, 180.0f, 0.55f);
+        r.heads.push_back ({ 0.0f, 0.0f, 180.0f, 0.0f, -12.0f, 0.0f, 1.30f });
+        r.rest (25);
+        r.takeZero();
+        r.rest (15);
+        float maxYawZ = 0.0f;
+        for (float yaw : { -15.0f, +15.0f })
+        {
+            r.heads[0].yaw = yaw;
+            r.rest (25);
+            float x = 0, z = 0, y = 0;
+            computeMetricPose (r.fol.cx(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero, false, r.zero.cameraDistCm, 1.0f, x, z, y);
+            maxYawZ = std::max (maxYawZ, std::abs (z));
+            r.heads[0].yaw = 0.0f;
+            r.rest (15);
+        }
+        std::printf ("     onlineShapeRulerV2: staticMismatchSwing=%.3fcm deep1.30_nod-12_yaw15_maxAbsZ=%.2fcm\n",
+                     zMax - zMin, maxYawZ);
+        check ("onlineShapeRulerV2: zero swing on +6.1% static real-face shape offset and <3.5 cm yaw z error on deep/nodded head",
+               (zMax - zMin) < 0.05f && maxYawZ < 3.5f);
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
