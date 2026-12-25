@@ -454,13 +454,12 @@ void ClearXtcProcessor::checkHeadTrackBridge()
                 const int64_t nowMs = xtc::ht::nowEpochMs();
                 const bool controlQuiet = (nowMs - ctrl.updatedMs > 1500);
                 const bool recenterSettled = (! poseOk || pose.appliedRecenterTok == ctrl.recenterToken || nowMs - ctrl.updatedMs > 3000);
-                const bool pendingInactive = (ctrl.pendingTplToken == 0u || (ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u);
                 const bool zeroDiff = std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 0.05f
                                    || std::abs (ctrl.zeroCx - pcfg.zeroCx) > 1.0e-4f
                                    || std::abs (ctrl.zeroCy - pcfg.zeroCy) > 1.0e-4f
                                    || std::abs (ctrl.zeroFaceW - pcfg.zeroFaceW) > 1.0e-4f
                                    || std::abs (ctrl.zeroYawDeg - pcfg.zeroYawDeg) > 0.05f;
-                if (controlQuiet && recenterSettled && pendingInactive && zeroDiff)
+                if (controlQuiet && recenterSettled && zeroDiff)
                 {
                     ctrl.cameraDistCm = pcfg.cameraDistCm;
                     ctrl.zeroCx       = pcfg.zeroCx;

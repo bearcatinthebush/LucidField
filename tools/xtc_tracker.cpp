@@ -2122,9 +2122,12 @@ private:
 // without disturbing the room map or seat-zero file.
 struct PendingZeroSnapshot
 {
-    bool  active      = false;
-    bool  capturing   = false;
-    float faceWScale  = 1.0f;
+    static constexpr int64_t kMaxPendingUs = 30LL * 60LL * 1000000LL;   // auto-revert after 30 min if editor exits abnormally
+
+    bool    active      = false;
+    bool    capturing   = false;
+    float   faceWScale  = 1.0f;
+    int64_t startedUs   = 0;
 
     xtc::ht::PersistedConfig backupPcfg;
     bool                     backupHadTpl = false;
@@ -2155,6 +2158,7 @@ struct PendingZeroSnapshot
         }
         active    = true;
         capturing = false;
+        startedUs = nowUs;
         capturedZero = {};
         if (following)
         {
@@ -2186,16 +2190,23 @@ struct PendingZeroSnapshot
         return true;
     }
 
-    void revert (FaceFollower& f, ZeroTaker& taker, xtc::ht::PersistedConfig& pcfg, const std::string& pendingTplPath)
+    bool revert (FaceFollower& f, ZeroTaker& taker, xtc::ht::PersistedConfig& pcfg,
+                 const std::string& pendingTplPath, const std::string& sigFolder = {})
     {
         if (! active)
-            return;
+            return false;
         if (capturing)
         {
             taker.busy     = false;
             f.vision.eager = false;
         }
-        pcfg              = backupPcfg;
+        // Restore zero/template fields while preserving any mirror/camera/enable toggles changed during measurement
+        pcfg.hasZero       = backupPcfg.hasZero;
+        pcfg.zeroCx        = backupPcfg.zeroCx;
+        pcfg.zeroCy        = backupPcfg.zeroCy;
+        pcfg.zeroFaceW     = backupPcfg.zeroFaceW;
+        pcfg.zeroYawDeg    = backupPcfg.zeroYawDeg;
+        pcfg.cameraDistCm  = backupPcfg.cameraDistCm;
         f.vision.hasRefTpl = backupHadTpl;
         f.vision.refSize   = backupRefSize;
         std::memcpy (f.vision.refTpl, backupTpl, sizeof (backupTpl));
@@ -2205,9 +2216,18 @@ struct PendingZeroSnapshot
             std::error_code ec;
             std::filesystem::remove (std::filesystem::u8path (pendingTplPath), ec);
         }
+        if (! sigFolder.empty())
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
         active     = false;
         capturing  = false;
         faceWScale = 1.0f;
+        startedUs  = 0;
+        return true;
+    }
+
+    bool expired (int64_t nowUs) const noexcept
+    {
+        return active && startedUs > 0 && nowUs - startedUs > kMaxPendingUs;
     }
 
     void commit() noexcept
@@ -2215,6 +2235,7 @@ struct PendingZeroSnapshot
         active     = false;
         capturing  = false;
         faceWScale = 1.0f;
+        startedUs  = 0;
     }
 };
 
@@ -3107,11 +3128,19 @@ int runSelfTest()
         const float freshDist = xtc::ht::distanceByFaceCm (freshFrontW);
         const float measuredFwdCm = freshDist - freshDist * (freshFrontW / freshFwdW);
 
-        // Now cancel -> must restore exact stale zero & template byte-for-byte and remove pending file
+        // Simulate mirror toggled twice during pending capture (which persists pcfg on disk), then cancel ->
+        // persisted config on disk must also revert to the exact old zero!
+        r.zero.mirrorX = ! r.zero.mirrorX; xtc::ht::savePersistedConfig (r.zero, tmpDir.u8string());
+        r.zero.mirrorX = ! r.zero.mirrorX; xtc::ht::savePersistedConfig (r.zero, tmpDir.u8string());
+
+        // Now cancel -> must restore exact stale zero & template byte-for-byte, rewrite persisted config, and remove pending file
         r.heads[0].away = 185.0f;
         r.rest (10);
-        pending.revert (r.fol, taker, r.zero, pendPath);
-        const bool restoredExact = ! pending.active && r.zero.zeroFaceW == staleFaceW && r.zero.zeroYawDeg == staleYaw
+        const bool didRevert = pending.revert (r.fol, taker, r.zero, pendPath, tmpDir.u8string());
+        const auto diskAfter = xtc::ht::loadPersistedConfig (tmpDir.u8string());
+        const bool restoredExact = didRevert && ! pending.active && r.zero.zeroFaceW == staleFaceW && r.zero.zeroYawDeg == staleYaw
+                                && std::abs (diskAfter.zeroFaceW - staleFaceW) < 1.0e-5f
+                                && std::abs (diskAfter.zeroYawDeg - staleYaw) < 1.0e-4f
                                 && r.fol.vision.refSize.picture == staleSize.picture
                                 && r.fol.vision.refSize.box == staleSize.box
                                 && std::memcmp (r.fol.vision.refTpl, staleTpl, sizeof (staleTpl)) == 0
@@ -3447,14 +3476,19 @@ int runTrackerDaemon()
             followedSinceMs = nowMs;
 
         // Step 3a: Capture a fresh frontal refTpl at Zone 0 lock (backing up the live zero/refTpl in memory),
-        // or revert to the exact backup if the measurement is cancelled / discarded (kPendingTplCancelBit).
+        // or revert to the exact backup if the measurement is cancelled / discarded (kPendingTplCancelBit) or timed out.
         if (ctrl.pendingTplToken != lastPendingTplTok && ctrl.pendingTplToken != 0)
         {
             lastPendingTplTok = ctrl.pendingTplToken;
             if ((ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u)
-                pending.revert (follower, taker, pcfg, pendingTplPath);
+                pending.revert (follower, taker, pcfg, pendingTplPath, sigFolder);
             else
                 pending.begin (follower, taker, pcfg, following, curTickUs);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+        }
+        else if (pending.expired (curTickUs))
+        {
+            pending.revert (follower, taker, pcfg, pendingTplPath, sigFolder);
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
         if (pending.step (follower, taker, following, pcfg, pendingTplPath, curTickUs))
