@@ -1888,11 +1888,14 @@ int main (int argc, char** argv)
                         oz[(size_t) k].rawYawDeg  = rYaw[k];
                     }
                     const auto calS = meas::applyOpticalPoseCalibration (anStale, oz, false, 1.29f, 185.0f);
-                    std::printf ("  Stale-scale deadlock regression: old=1.290 -> new=%.3f (refused=%d, want ~0.95)\n",
-                                 calS.newScale, calS.scaleRefused ? 1 : 0);
+                    const float z0Expected = std::clamp (16.4f / (1.498f * calS.zeroFaceW), 30.0f, 450.0f);
+                    const float zDeskExpected = (z0Expected - z0Expected * (calS.zeroFaceW / rFw[7])) * std::clamp (calS.newScale, 0.75f, 1.10f);
+                    std::printf ("  Stale-scale deadlock regression: old=1.290 -> new=%.3f (refused=%d, want ~0.95), Desk z=%.2f cm (want %.2f cm)\n",
+                                 calS.newScale, calS.scaleRefused ? 1 : 0, anStale.pos[7].camZCm, zDeskExpected);
                     check (calS.applied && calS.scaleCalibrated && ! calS.scaleRefused
-                           && calS.newScale > 0.80f && calS.newScale < 1.08f,
-                           "Stale acoustic_scale=1.29 recovers cleanly instead of deadlocking on yaw-biased Shift-R");
+                           && calS.newScale > 0.80f && calS.newScale < 1.08f
+                           && std::abs (anStale.pos[7].camZCm - zDeskExpected) < 0.05f,
+                           "Stale acoustic_scale=1.29 recovers cleanly and stamps Desk zCm 1:1 with runtime computeMetricPose");
                 }
             }
 

@@ -91,6 +91,9 @@ private:
         float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
         xtc::meas::BeforeAfter depth;                      // the filter in use and the new one, at the ears just measured
         bool old = false;                                  // a recording from another time: the webcam keeps its zero
+        juce::File tplFile;                                // archived frontal refTpl paired with calibration.zero*
+        int64_t playedSessionMs = 0;                       // createdEpochMs of a Job::play session owning pending-reftpl.bin
+        bool keepPendingTpl = false;                       // live pending-reftpl.bin matches this result; keep until use/cancel
     };
 
     void setMode (Mode m);
@@ -98,7 +101,7 @@ private:
     bool usbReady() const { return usbRecorder.load(); }
     void lookForRecorder();
     void start (Job, const juce::File& wav = {});
-    void work (Job, juce::File wav);
+    void work (Job, juce::File wav, int64_t playedSessionMs = 0);
     void timerCallback() override;
     void watchWebcam();
     void chooseRecording();
@@ -164,6 +167,7 @@ private:
     Finished handover;
     juce::File resultFile;
     bool applied = false;
+    int64_t lastPlayedSessionMs = 0;
     std::atomic<bool> pendingTplActive { false };
     void cancelPendingTplIfUnused();
 

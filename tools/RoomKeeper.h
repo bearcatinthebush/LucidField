@@ -41,7 +41,7 @@ public:
     }
 
     // Eight pictures within half a second, every two seconds
-    bool wantsPicture (int64_t nowUs) const noexcept { return zeroReady && nowUs >= nextUs && ! job.valid(); }
+    bool wantsPicture (int64_t nowUs) const noexcept { return (zeroReady || (holdZero && valid)) && nowUs >= nextUs && ! job.valid(); }
 
     // The picture in w x h points (0..255)
     void add (const std::vector<float>& points, int w, int h, const Sitter& who, int64_t nowUs)
@@ -61,7 +61,7 @@ public:
         const Sitter at = who.seen ? who : Sitter { false, shown.cx, shown.cy, shown.w, 1.25f * shown.w * (float) w / (float) h };
         const std::vector<Hide> hide { { at.cx - 1.7f * at.w, at.cy - 1.3f * at.h, at.cx + 1.7f * at.w, 1.0f },        // head and chest
                                        { at.cx - 3.2f * at.w, at.cy + 0.6f * at.h, at.cx + 3.2f * at.w, 1.0f } };      // shoulders and arms
-        const bool learn = valid && nowUs >= learnUs && (who.seen || nowUs - seenUs > 60000000);
+        const bool learn = valid && ! holdZero && nowUs >= learnUs && (who.seen || nowUs - seenUs > 60000000);
         auto work = [this, hide, learn, hour = hourNow(), note = ! valid, known = valid ? marks : first, minuteAgo = this->minuteAgo, turn = this->turn, focal = this->focal]
         {
             Done d;
@@ -81,11 +81,13 @@ public:
         job = std::async (here ? std::launch::deferred : std::launch::async, std::move (work));
     }
 
-    // Once per picture. zeroSettled: no zero is being taken. true: zero has been moved with the room, the caller saves it
-    bool step (xtc::ht::PersistedConfig& zero, const std::string& cameraName, bool zeroSettled, int64_t nowUs)
+    // Once per picture. zeroSettled: no zero is being taken. keepWatch: keep verifying the room (sureUs) while a measurement holds a pending zero.
+    // true: zero has been moved with the room, the caller saves it
+    bool step (xtc::ht::PersistedConfig& zero, const std::string& cameraName, bool zeroSettled, int64_t nowUs, bool keepWatch = false)
     {
         camera    = cameraName;
         zeroReady = zeroSettled && zero.hasZero;
+        holdZero  = ! zeroReady && keepWatch && valid;
         if (opened && zeroReady && same (spotOf (zero), shown))
             writeDown (zero);                               // read from the file, and nobody has taken another zero since
         opened = false;
@@ -107,9 +109,39 @@ public:
         if (! job.valid() || (! here && job.wait_for (std::chrono::seconds (0)) != std::future_status::ready))
             return false;
         const Done d = job.get();
-        if (! zeroReady || d.note == valid)                 // the zero changed while the picture was looked at
+        if ((! zeroReady && ! holdZero) || d.note == valid) // the zero changed while the picture was looked at
             return false;
         if (d.note) { noted (d, zero, nowUs); return false; }
+        if (holdZero)
+        {
+            // Keep room confidence fresh during a multi-minute ear measurement without mutating temporary pcfg
+            ++looks;
+            last = d.found;
+            if (! d.found.ok)
+            {
+                doubt = false;
+                if (++missed == 5) say ("not recognised", d.found.agree, d.found.visible, 0.0f);
+                if (d.found.moved && ++elsewhere == 4) say ("carried away", d.found.agree, d.found.visible, 0.0f);
+            }
+            else
+            {
+                if (elsewhere >= 4) say ("back at its place", d.found.agree, d.found.visible, 0.0f);
+                elsewhere = 0;
+                if (missed >= 5) say ("recognised again", d.found.agree, d.found.visible, 0.0f);
+                missed = 0;
+                share  = (float) d.found.agree / (float) std::max (1, d.found.visible);
+                if (shift (d.found.turn, d.found.focal, turn, focal) < kMoves)
+                {
+                    doubt  = false;
+                    sureUs = nowUs;
+                }
+                else
+                {
+                    doubt = true;   // webcam turned during measurement -> re-verify before preserving old room
+                }
+            }
+            return false;
+        }
         const bool moves = compared (d.found, zero, nowUs);
         if (d.learn) learn (d, moves, nowUs);
         return moves;
@@ -151,7 +183,7 @@ private:
     struct Done { bool note = false, learn = false; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
 
     std::string folder, camera, roomCamera;
-    bool  valid = false, still = true, zeroReady = false, doubt = false, hasSeat = false, opened = false;
+    bool  valid = false, still = true, zeroReady = false, holdZero = false, doubt = false, hasSeat = false, opened = false;
     int   roomW = 0, roomH = 0, sumW = 0, sumH = 0, count = 0, tries = 0, elsewhere = 0;
     std::shared_ptr<const std::vector<Mark>> marks, first;  // the noted room; what the first of two looks at a new one found
     std::shared_ptr<const std::vector<Mark>> minuteAgo;     // what a good look showed about a minute ago
@@ -183,7 +215,7 @@ private:
 
     void forget()
     {
-        valid = doubt = false; still = true; sureUs = 0; missed = 0; share = 0.0f;
+        valid = holdZero = doubt = false; still = true; sureUs = 0; missed = 0; share = 0.0f;
         turn = Turn(); marks.reset(); first.reset(); minuteAgo.reset();
         tries = elsewhere = 0;
     }

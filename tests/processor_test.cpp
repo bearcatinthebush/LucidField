@@ -2519,6 +2519,21 @@ int main()
                                      && pcfgUni.hasZero && std::abs (pcfgUni.zeroFaceW - 0.21f) < 0.005f
                                      && tplPromoted);
 
+            // Carbon 14th #1: applying scale/mirror with hasZero=false (when no matching refTpl exists) must update
+            // scale/mirror cleanly without overwriting existing zero*, customZeroToken, or live reftpl.bin!
+            const uint32_t tokBefore = cUni.customZeroToken;
+            cp2.applyUnifiedHeadTrackCalibration (false, true, 0.95f, false, 0.77f, 0.77f, 0.09f, -12.0f);
+            xtc::ht::ControlBlock cKeep {}; xtc::ht::PoseBlock pKeep {};
+            cp2.getHeadTrackState (cKeep, pKeep);
+            const auto pcfgKeep = xtc::ht::loadPersistedConfig (htDirUtf8);
+            const bool keepZeroOk = (cKeep.customZeroToken == tokBefore && cKeep.mirrorX == 1u
+                                     && std::abs (cKeep.acousticScaleFactor - 0.95f) < 0.01f
+                                     && std::abs (cKeep.zeroCx - 0.53f) < 0.005f
+                                     && std::abs (pcfgKeep.zeroFaceW - 0.21f) < 0.005f
+                                     && std::abs (pcfgKeep.zeroYawDeg - (-1.5f)) < 0.05f);
+            // Restore mirror/scale for subsequent seqlock test
+            cp2.applyUnifiedHeadTrackCalibration (false, false, 1.18f, false, 0.0f, 0.0f, 0.0f, 0.0f);
+
             xtc::ht::MeasurePoseSession ps1, ps2, psOut;
             ps1.createdEpochMs = 1797845000000LL;
             ps1.protocol = 1; ps1.webcamDriven = true; ps1.webcamUsed = true;
@@ -2624,7 +2639,7 @@ int main()
                              (long long) ts1, (long long) ts2, removedAtZero ? "yes" : "NO");
             }
 
-            shmCtrlOk = shmCtrlOk && uniApplyOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
+            shmCtrlOk = shmCtrlOk && uniApplyOk && keepZeroOk && psRoundTrip && histOk && lvHistOk && seqlockZeroOk && flagLeaseOk;
             p2.reset();
             SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
             htTmp.deleteRecursively();

@@ -940,6 +940,7 @@ struct OpticalPoseVision
             forgetViews();
             glideTurn = glideX = glideSize = 0.0f;
             zeroSize  = 1.0f;
+            zeroFrontShape = 0.0f;
             refSize       = {};
             refSize.shape = fit.shape * pointShape;   // the rulers follow with the mean of the zero (ZeroTaker)
             refSize.front = front;
@@ -3182,6 +3183,62 @@ int runSelfTest()
             const bool follows = watch (*after, wall, c, 1.0f, 0.0f, 0.0f, 3) && off (c, old, zero.zeroCx, zero.zeroCy) < 0.5f && std::abs (zero.zeroFaceW / (1.18f * old.w) - 1.0f) < 0.02f;
             check ("room: the zero of an older version is recounted and keeps its place in the room", noted && counted && same && follows);
         }
+
+        // Carbon 14th #2: during a multi-minute ear measurement (pending.active -> zeroSettled=false, keepWatch=true),
+        // RoomKeeper keeps sureUs fresh without mutating temporary pcfg, so applying the new measurement zero preserves
+        // the accumulated room landmarks instead of calling forget(); if the camera actually turned, doubt prevents stale reuse.
+        {
+            std::filesystem::remove (folder / "LucidField-room.bin", ec);
+            zero.zeroCx = 0.53f; zero.zeroCy = 0.48f; zero.zeroFaceW = 0.060f;
+            const auto rk = std::make_unique<RoomKeeper>();
+            start (*rk);
+            const bool initOk = ! watch (*rk, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && rk->knows();
+            // Simulate a 90-second measurement holding a temporarily scaled pending zero (keepWatch = true)
+            auto tempZero = zero;
+            tempZero.zeroFaceW = 0.063f;
+            std::vector<float> clean, picture;
+            Sitter who { true, zero.zeroCx, zero.zeroCy, 0.060f, 0.12f };
+            bool movedWhilePending = false;
+            for (int n = 0; n < 45; ++n)
+            {
+                wall.draw (Turn(), 1.0f, 0.0f, who, clean);
+                while (! rk->wantsPicture (t)) { movedWhilePending = rk->step (tempZero, "drawn", false, t, true) || movedWhilePending; t += 16667; }
+                for (int i = 0; i < 8; ++i, t += 60000)
+                {
+                    picture = clean;
+                    for (float& v : picture) v = std::clamp (v + noise (rng), 0.0f, 255.0f);
+                    rk->add (picture, 640, 360, who, t);
+                    movedWhilePending = rk->step (tempZero, "drawn", false, t, true) || movedWhilePending;
+                }
+            }
+            const bool unchangedWhilePending = ! movedWhilePending && std::abs (tempZero.zeroFaceW - 0.063f) < 1.0e-6f && rk->knows();
+            // Now user clicks [이 측정값 쓰기] with a new zero: room must stay valid (not forgotten!) and follow turns
+            zero.zeroCx = 0.54f; zero.zeroCy = 0.47f; zero.zeroFaceW = 0.061f;
+            const Spot newZero { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+            rk->step (zero, "drawn", true, t, false);
+            const bool keptRoom = rk->knows() && rk->stands (t);
+            const bool followsAfter = watch (*rk, wall, a, 1.0f, 0.0f, 0.0f, 3) && off (a, newZero, zero.zeroCx, zero.zeroCy) < 0.5f;
+
+            // Adversarial: if the camera physically turns during keepWatch=true, committing a new zero must forget the stale room
+            const Turn bumped = degrees (0.0f, 5.0f, 0.0f);
+            for (int n = 0; n < 3; ++n)
+            {
+                wall.draw (bumped, 1.0f, 0.0f, who, clean);
+                while (! rk->wantsPicture (t)) { rk->step (tempZero, "drawn", false, t, true); t += 16667; }
+                for (int i = 0; i < 8; ++i, t += 60000)
+                {
+                    picture = clean;
+                    for (float& v : picture) v = std::clamp (v + noise (rng), 0.0f, 255.0f);
+                    rk->add (picture, 640, 360, who, t);
+                    rk->step (tempZero, "drawn", false, t, true);
+                }
+            }
+            zero.zeroCx = 0.52f;
+            rk->step (zero, "drawn", true, t, false);
+            const bool forgotOnBump = ! rk->knows();
+            check ("room: preserves accumulated landmarks across a 90 s measurement and forgets if camera turned mid-measurement",
+                   initOk && unchangedWhilePending && keptRoom && followsAfter && forgotOnBump);
+        }
         std::filesystem::remove_all (folder, ec);
     }
 
@@ -3313,10 +3370,16 @@ int runSelfTest()
             r.heads[0].yaw = 0.0f;
             r.rest (15);
         }
-        std::printf ("     onlineShapeRulerV2: staticMismatchSwing=%.3fcm deep1.30_nod-12_yaw15_maxAbsZ=%.2fcm\n",
-                     zMax - zMin, maxYawZ);
-        check ("onlineShapeRulerV2: zero swing on +6.1% static real-face shape offset and <3.5 cm yaw z error on deep/nodded head",
-               (zMax - zMin) < 0.05f && maxYawZ < 3.5f);
+        r.heads[0].yaw = 0.0f;
+        r.rest (15);
+        // Carbon 14th #4: captureZeroReferenceTemplate() must reset stale zeroFrontShape immediately
+        r.fol.vision.zeroFrontShape = 1.48f;
+        r.fol.vision.captureZeroReferenceTemplate (r.fol.view().data());
+        const bool resetShapeOk = (r.fol.vision.zeroFrontShape == 0.0f);
+        std::printf ("     onlineShapeRulerV2: staticMismatchSwing=%.3fcm deep1.30_nod-12_yaw15_maxAbsZ=%.2fcm resetShape=%d\n",
+                     zMax - zMin, maxYawZ, resetShapeOk ? 1 : 0);
+        check ("onlineShapeRulerV2: zero swing on +6.1% static real-face shape offset, <3.5 cm yaw z error, and resets zeroFrontShape on re-zero",
+               (zMax - zMin) < 0.05f && maxYawZ < 3.5f && resetShapeOk);
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -3723,7 +3786,7 @@ int runTrackerDaemon()
             pic.shrink (0, 0, k, pic.width / k, pic.height / k, roomPicture);
             room.add (roomPicture, pic.width / k, pic.height / k, { following, follower.cx(), follower.cy(), follower.faceW(), follower.faceH() }, curTickUs);
         }
-        if (room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs))
+        if (room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
         {
             pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
             xtc::ht::savePersistedConfig (pcfg, sigFolder);

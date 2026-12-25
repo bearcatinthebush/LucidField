@@ -1588,19 +1588,50 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     }
 
     // 3) Stamp calibrated metric coordinates & stillness QC onto each Analysis::pos[k]
+    // When real per-zone raw optical observables (rawCx, rawFaceW) are present, evaluate the exact runtime computeMetricPose()
+    // equation directly from the finalized zero + newScale so XTPM anchors are a 1:1 identity with runtime tracker output
+    // (avoiding oldScale vs oldZScale mismatch and off-center camera parallax error). Synthetic tests with constant rawFaceW
+    // fall back to scaled meanXCm / meanZCm with the matching zScale cap [0.75, 1.10].
     // Clamp monocular webcam z to acoustic estZCm +- 6 cm (Carbon 13th #2, verified +1.06 dB on Desk and best overall
     // across 5 real 8-pose recordings) so yaw/nod width blowups never warp the 3D Kriging pose grid.
+    float minRawW = 1.0f, maxRawW = 0.0f, minRawY = 180.0f, maxRawY = -180.0f;
+    for (size_t k = 0; k < zones.size(); ++k)
+    {
+        if (! zones[k].camValid || ! a.pos[k].ok) continue;
+        minRawW = std::min (minRawW, zones[k].rawFaceW);
+        maxRawW = std::max (maxRawW, zones[k].rawFaceW);
+        minRawY = std::min (minRawY, zones[k].rawYawDeg);
+        maxRawY = std::max (maxRawY, zones[k].rawYawDeg);
+    }
+    const bool useRawMetric = useZCorr && (maxRawW - minRawW > 1.0e-4f);
+    const float newZScale   = std::clamp (cal.newScale, 0.75f, 1.10f);
+    const float zScaleMul   = newZScale / oldZScale;
+    const float signOut     = cal.mirrorX ? 1.0f : -1.0f;
+    const float yawSignOut  = cal.mirrorX ? -1.0f : 1.0f;
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         if (! zones[k].camValid || ! a.pos[k].ok) continue;
         a.pos[k].hasCamPose   = true;
-        const float xc        = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul * scaleMul;
-        float zc              = (zones[k].meanZCm - z0) * scaleMul;
+        float xc = 0.0f, zc = 0.0f, yawRel = 0.0f;
+        if (useRawMetric && zones[k].rawFaceW > 0.02f)
+        {
+            const float zCur = std::clamp (z0New * (cal.zeroFaceW / zones[k].rawFaceW), 25.0f, std::max (320.0f, z0New + 140.0f));
+            zc     = std::clamp ((z0New - zCur) * newZScale, -90.0f, 90.0f);
+            xc     = std::clamp (signOut * 1.498f * ((zones[k].rawCx - 0.5f) * zCur - (cal.zeroCx - 0.5f) * z0New) * cal.newScale, -65.0f, 65.0f);
+            yawRel = (maxRawY - minRawY > 1.0f) ? std::clamp (yawSignOut * (zones[k].rawYawDeg - cal.zeroYawDeg), -45.0f, 45.0f)
+                                                : (zones[k].meanYawDeg - yaw0) * signMul;
+        }
+        else
+        {
+            xc     = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul * scaleMul;
+            zc     = (zones[k].meanZCm - z0) * zScaleMul;
+            yawRel = (zones[k].meanYawDeg - yaw0) * signMul;
+        }
         if (a.commonTime)
             zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
         a.pos[k].camXCm       = std::clamp (xc, -45.0f, 45.0f);
         a.pos[k].camZCm       = std::clamp (zc, -60.0f, 90.0f);
-        a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
+        a.pos[k].camYawDeg    = std::clamp (yawRel, -35.0f, 35.0f)
                                 + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, z0New);
         a.pos[k].camStdXCm    = zones[k].stdXCm * zCorrFor (k) * scaleMul;
         a.pos[k].camStdYawDeg = zones[k].stdYawDeg;

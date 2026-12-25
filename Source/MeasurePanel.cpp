@@ -213,6 +213,7 @@ struct ZoneAccum
 };
 const char* kNoUsbRecorder   = "USB로 연결한 녹음기를 찾지 못했어요. 녹음기를 USB 마이크로 연결하거나, '시작'을 눌러 따로 녹음해 주세요.";
 const char* kSessionName     = "자세_세션.txt";            // beside a recording: when its sweeps were and where the webcam saw the head
+const char* kRefTplName      = "영점_얼굴.bin";            // beside a recording: frontal face template paired with that session's zero
 const char* kNothingRecorded = "소리가 녹음되지 않았어요. 녹음기가 USB 마이크로 연결됐는지 확인해 주세요.";
 } // namespace
 
@@ -313,6 +314,7 @@ MeasurePanel::~MeasurePanel()
 
 void MeasurePanel::cancelPendingTplIfUnused()
 {
+    lastPlayedSessionMs = 0;
     if (pendingTplActive.exchange (false))
         proc.cancelHeadTrackPendingTemplateSnapshot();
 }
@@ -331,7 +333,7 @@ void MeasurePanel::visibilityChanged()
     }
     else
     {
-        if (! worker.joinable() && pendingTplActive.load())
+        if (! worker.joinable() && pendingTplActive.load() && outcome != Outcome::played)
         {
             cancelPendingTplIfUnused();
             // Do not keep a zero calibration whose matching pending-reftpl.bin has been reverted/removed
@@ -588,8 +590,15 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 else if (shown == 0)
                     say (previewButton.isVisible() ? K ("바꾸기 전에 지금 쓰는 것과 번갈아 들어 볼 수 있어요.") : K ("쓰기를 누르면 바로 소리에 적용돼요."));
                 if (result.calibration.applied)
-                    say ((result.calibration.scaleCalibrated ? K ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요.") : K ("헤드트래킹의 영점도 함께 맞춰요."))
-                         + (result.calibration.mirrorFlipped ? K (" 좌우가 뒤집힌 웹캠도 바로잡아요.") : juce::String()));
+                {
+                    if (result.calibration.hasZero)
+                        say ((result.calibration.scaleCalibrated ? K ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요.") : K ("헤드트래킹의 영점도 함께 맞춰요."))
+                             + (result.calibration.mirrorFlipped ? K (" 좌우가 뒤집힌 웹캠도 바로잡아요.") : juce::String()));
+                    else if (result.calibration.scaleCalibrated || result.calibration.mirrorFlipped)
+                        say ((result.calibration.scaleCalibrated ? K ("헤드트래킹의 거리 배율도 함께 맞춰요.") : K ("좌우가 뒤집힌 웹캠도 바로잡아요."))
+                             + (result.calibration.scaleCalibrated && result.calibration.mirrorFlipped ? K (" 좌우가 뒤집힌 웹캠도 바로잡아요.") : juce::String())
+                             + K (" 영점은 그대로 둬요."));
+                }
                 break;
             }
 
@@ -620,7 +629,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 s.poses = s.pose = result.poses;
                 s.head = K ("새 측정값을 쓰고 있어요");
                 say (usedNote);
-                if (result.calibration.applied)
+                if (result.calibration.applied && result.calibration.hasZero)
                     say (K ("헤드트래킹도 이 자리에 맞춰 켰어요."));
                 else if (askForZero)
                     say (K ("웹캠에도 이 자리를 알려 주세요. 그대로 앉아 아래를 누르면 돼요."));
@@ -988,7 +997,13 @@ void MeasurePanel::analyzeFile (const juce::File& wav)
 void MeasurePanel::start (Job job, const juce::File& wav)
 {
     if (worker.joinable()) return;
-    cancelPendingTplIfUnused();
+    // Keep the live pending-reftpl.bin captured during Job::play alive when opening that recording via Job::analyze
+    const bool afterPlay = (job == Job::analyze && outcome == Outcome::played && pendingTplActive.load());
+    const int64_t playedMs = afterPlay ? lastPlayedSessionMs : 0;
+    if (! afterPlay)
+        cancelPendingTplIfUnused();
+    else
+        lastPlayedSessionMs = 0;
     setPreviewing (false);
     shownForPicture.reset();
     if (job != Job::analyze)
@@ -1005,7 +1020,7 @@ void MeasurePanel::start (Job job, const juce::File& wav)
     log.clear();
     if (job == Job::analyze)
         addLog (K ("녹음 파일: ") + wav.getFullPathName());
-    worker = std::thread ([this, job, wav] { work (job, wav); });
+    worker = std::thread ([this, job, wav, playedMs] { work (job, wav, playedMs); });
     updateButtons();
     refresh();
 }
@@ -1026,7 +1041,9 @@ bool MeasurePanel::pollJob()
     outcome = result.error.isNotEmpty() ? (cancel.load() ? Outcome::stopped : Outcome::failed)
             : result.checked            ? Outcome::checked
             : result.file != juce::File() ? Outcome::measured : Outcome::played;
-    if (outcome == Outcome::stopped || outcome == Outcome::failed || ! result.calibration.applied || ! result.calibration.hasZero)
+    if (outcome == Outcome::played)
+        lastPlayedSessionMs = result.playedSessionMs;
+    else if (outcome == Outcome::stopped || outcome == Outcome::failed || ! result.keepPendingTpl)
         cancelPendingTplIfUnused();
     updateButtons();
     refresh();
@@ -1059,22 +1076,46 @@ void MeasurePanel::useMeasurement()
         addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
                 + juce::String (juce::roundToInt (100.0 * how.match.similarity)) + K ("%, 좌우 도달 차이 ") + ui::number ((float) how.match.speakerLagUs, 0, true) + K (" us)."));
 
-    const auto& cal = result.calibration;
-    askForZero = ! cal.applied && ! result.old && proc.isHeadTrackingEnabled();     // measured without the webcam: the next zero tells it where this seat is
+    auto cal = result.calibration;
+    if (cal.applied && cal.hasZero)
+    {
+        // Only promote zeroFaceW/zeroYawDeg when its exact matching frontal refTpl is staged on disk
+        const std::string sigFolderUtf8 = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+        const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
+        std::vector<float> tmpTpl (48 * 36);
+        xtc::ht::RefFaceSize sz;
+        bool haveMatchingTpl = pendingTplActive.load()
+                            && xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &sz);
+        if (! haveMatchingTpl && result.tplFile.existsAsFile()
+            && xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (result.tplFile.getFullPathName()), &sz))
+        {
+            haveMatchingTpl = xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, sz);
+        }
+        if (! haveMatchingTpl)
+            cal.hasZero = false;
+    }
     if (cal.applied)
     {
-        if (cal.hasZero) pendingTplActive = false;
-        else cancelPendingTplIfUnused();
+        if (cal.hasZero)
+        {
+            pendingTplActive = false;
+            lastPlayedSessionMs = 0;
+        }
+        else
+            cancelPendingTplIfUnused();
         proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, cal.hasZero, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
-        addLog (K ("헤드트래킹의 영점을 맞추고 켰어요.") + (cal.scaleCalibrated ? K (" 거리 배율 ") + juce::String (cal.newScale, 2) : juce::String())
+        result.calibration.hasZero = cal.hasZero;
+        addLog ((cal.hasZero ? K ("헤드트래킹의 영점을 맞추고 켰어요.") : K ("헤드트래킹을 켰어요. 영점은 그대로 둬요."))
+                + (cal.scaleCalibrated ? K (" 거리 배율 ") + juce::String (cal.newScale, 2) : juce::String())
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
+    askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
     updateButtons();
     refresh();
 }
 
 //==============================================================================
-void MeasurePanel::work (Job job, juce::File wav)
+void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
 {
     using namespace xtc::meas;
     Sequence runSeq = seq;
@@ -1417,6 +1458,8 @@ void MeasurePanel::work (Job job, juce::File wav)
 
         if (job == Job::play)
         {
+            out.playedSessionMs = liveSession.createdEpochMs;
+            out.keepPendingTpl  = pendingTplActive.load();
             text << K ("재생이 끝났어요. 녹음을 멈추고 녹음 파일을 열면 계산을 시작해요.");
             finish();
             return;
@@ -1680,6 +1723,44 @@ void MeasurePanel::work (Job job, juce::File wav)
         if (out.calibration.applied)
             text << S (out.calibration.summaryLog);
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
+
+        // Pair zeroFaceW / zeroYawDeg strictly with its exact frontal refTpl (never overwrite live zero against another template)
+        if (out.calibration.hasZero)
+        {
+            const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
+            const auto dstTpl = recordDir.getChildFile (K (kRefTplName));
+            std::vector<float> tmpTpl (48 * 36);
+            xtc::ht::RefFaceSize sz;
+            const auto tryArchive = [&] (const std::string& srcPath) -> bool
+            {
+                if (! xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), srcPath, &sz))
+                    return false;
+                if (! xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (dstTpl.getFullPathName()), sz))
+                    return false;
+                out.tplFile = dstTpl;
+                return true;
+            };
+            bool pairedTpl = false;
+            if (job == Job::live)
+            {
+                pairedTpl = pendingTplActive.load() && tryArchive (pendPath);
+                out.keepPendingTpl = pairedTpl && out.calibration.applied;
+            }
+            else
+            {
+                const auto siblingTpl = wav.getSiblingFile (K (kRefTplName));
+                if (siblingTpl.existsAsFile() && tryArchive (U (siblingTpl.getFullPathName())))
+                    pairedTpl = true;
+                else if (playedSessionMs > 0 && liveSession.createdEpochMs == playedSessionMs
+                         && pendingTplActive.load() && tryArchive (pendPath))
+                {
+                    pairedTpl = true;
+                    out.keepPendingTpl = out.calibration.applied;
+                }
+            }
+            if (! pairedTpl)
+                out.calibration.hasZero = false;
+        }
     }
 
     const std::string existingPath = (baseFile != juce::File() && baseFile.existsAsFile()) ? U (baseFile.getFullPathName()) : std::string();
