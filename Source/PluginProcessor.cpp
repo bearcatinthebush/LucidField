@@ -13,6 +13,7 @@ constexpr const char* kMyEarsFileName        = "LucidField-my-ears.xtch";
 constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
+constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
@@ -126,6 +127,7 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkMyEarsFile();
     checkMeasuringFlag();
     checkCompareFlag();
+    checkPhaseGuardFlag();
     checkCandidateAbFile();
     if (engineStatusWriter)
         publishTelemetry (false, juce::Time::currentTimeMillis());
@@ -365,6 +367,7 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
+juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
 juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
@@ -1040,6 +1043,7 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (liveHtOn.load (std::memory_order_relaxed))      fl |= xtc::bridge::kFlagHeadTrackOn;
     if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
+    if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -1056,6 +1060,7 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
     t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
     t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
+    t.phaseGuardShare= meterGuardShare.load (std::memory_order_relaxed);
     engineTelemetryOut.publish (t);
 }
 
@@ -1078,6 +1083,7 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
                     ext.xtcDeltaRmsDb = -96.0f;
                     ext.outPeakDb     = -96.0f;
                     ext.limiterGrDb   = 0.0f;
+                    ext.phaseGuardShare = 1.0f;
                 }
                 fromExternalEngine = true;
                 return ext;
@@ -1122,6 +1128,7 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (liveHtOn.load (std::memory_order_relaxed))     fl |= xtc::bridge::kFlagHeadTrackOn;
     if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
+    if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -1139,6 +1146,7 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     t.trackFps       = liveTrackFps.load (std::memory_order_relaxed);
     t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
     t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
+    t.phaseGuardShare= activeAudio ? meterGuardShare.load (std::memory_order_relaxed) : 1.0f;
     return t;
 }
 
@@ -1181,6 +1189,25 @@ void ClearXtcProcessor::checkCompareFlag()
     else if (const auto t = f.loadFileAsString().trim(); t.isNotEmpty() && t.containsOnly ("0123456789"))
         compareUntil = t.getLargeIntValue();
     compareOff = compareUntil > juce::Time::currentTimeMillis();
+}
+
+void ClearXtcProcessor::checkPhaseGuardFlag()
+{
+    const auto f = getPhaseGuardFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        return;
+    const auto t = f.loadFileAsString().trim();
+    if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
+        phaseGuardEnabled.store (false, std::memory_order_relaxed);
+    else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
+        phaseGuardEnabled.store (true, std::memory_order_relaxed);
+}
+
+void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
+{
+    phaseGuardEnabled.store (enable, std::memory_order_relaxed);
+    if (persist)
+        writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
 }
 
 void ClearXtcProcessor::checkMeasuringFlag()
@@ -1281,7 +1308,7 @@ void ClearXtcProcessor::run()
     for (int tick = 0; ! threadShouldExit(); ++tick)
     {
         wait (40);
-        if (tick % 6 == 0)  checkMeasuringFlag();
+        if (tick % 6 == 0)  { checkMeasuringFlag(); checkPhaseGuardFlag(); }
         if (tick % 3 == 0)  checkCandidateAbFile();
         if (tick % 12 == 0)
         {
@@ -1339,6 +1366,10 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
+    guardLo.assign ((size_t) maxBlock, 1.0f);
+    guardMd.assign ((size_t) maxBlock, 1.0f);
+    phaseGuard.prepare (sampleRate);
+    meterGuardShare.store (1.0f, std::memory_order_relaxed);
     redesign (true);
     dynamicConvolver.reset();
     bassConvolver.reset();
@@ -1518,7 +1549,8 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDeltaSum2)
 {
     outDeltaSum2 = 0.0;
-    float minGain = 1.0f, minShare = 1.0f;
+    float minGain = 1.0f, minShare = 1.0f, minGuard = 1.0f;
+    const bool guardOn = phaseGuardEnabled.load (std::memory_order_relaxed);
 
     outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
     for (int pos = 0; pos < n; pos += maxBlock)
@@ -1533,6 +1565,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         {
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
+            phaseGuard.step (rawL, rawR, guardOn, guardLo[(size_t) i], guardMd[(size_t) i]);
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
@@ -1548,13 +1581,20 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             const float g    = outGain.getNextValue();
             const float s    = L[pos + i];
             const float dRef = R[pos + i];
-            const float dl = (sbL[i] - dRef) * g;
-            const float dr = (dRef - sbR[i]) * g;
-            outDeltaSum2 += 0.5 * ((double) dl * (double) dl + (double) dr * (double) dr);
-            L[pos + i] = (s + sbL[i]) * g;
-            R[pos + i] = (s - sbR[i]) * g;
-            addL[i] *= g;
-            addR[i] *= -g;
+            const float aLo  = guardLo[(size_t) i];
+            const float aMd  = guardMd[(size_t) i];
+            const float dLoL = addL[i];
+            const float dLoR = -addR[i];
+            const float dMdL = (sbL[i] - dRef) - dLoL;
+            const float dMdR = (dRef - sbR[i]) - dLoR;
+            const float dl   = aLo * dLoL + aMd * dMdL;
+            const float dr   = aLo * dLoR + aMd * dMdR;
+            outDeltaSum2 += 0.5 * ((double) (dl * g) * (double) (dl * g) + (double) (dr * g) * (double) (dr * g));
+            L[pos + i] = (s + dRef + dl) * g;
+            R[pos + i] = (s - dRef + dr) * g;
+            addL[i]    = aLo * dLoL * g;
+            addR[i]    = aLo * dLoR * g;
+            minGuard   = std::min (minGuard, std::min (aLo, aMd));
         }
         wavefrontTracker.processInPlace (L + pos, R + pos, m);
         bassTracker.processInPlace (addL, addR, m);
@@ -1563,6 +1603,9 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         minShare = std::min (minShare, limiter.getLowestBassShare());
     }
     bassShare.store (minShare, std::memory_order_relaxed);
+    const float prevG = meterGuardShare.load (std::memory_order_relaxed);
+    meterGuardShare.store (minGuard < prevG ? prevG + 0.55f * (minGuard - prevG) : prevG + 0.12f * (minGuard - prevG),
+                           std::memory_order_relaxed);
     return minGain;
 }
 

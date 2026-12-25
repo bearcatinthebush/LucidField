@@ -371,9 +371,18 @@ SidePanel::SidePanel (ClearXtcProcessor& processor)
             proc.setHeadTrackPreferredCamera (cameras[id - 2]);
     };
     mirrorSwitch.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
+    guardOn = proc.isPhaseGuardEnabled();
+    guardSwitch.onClick = [this]
+    {
+        guardOn = ! guardOn;
+        guardSwitchedAt = juce::Time::currentTimeMillis();
+        proc.setPhaseGuardEnabled (guardOn, true);
+        updateChildren();
+        repaint();
+    };
 
     for (juce::Component* c : { (juce::Component*) &checkButton, (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
-                                (juce::Component*) &mirrorSwitch, (juce::Component*) &aimPanel })
+                                (juce::Component*) &mirrorSwitch, (juce::Component*) &guardSwitch, (juce::Component*) &aimPanel })
         addChildComponent (c);
     setTab (Tab::position);
 }
@@ -430,9 +439,17 @@ void SidePanel::updateChildren()
     const bool aiming = aimPanel.isVisible();
     for (auto& b : tabs) b.setVisible (! aiming);
     checkButton.setVisible (tab == Tab::signal);
+    guardSwitch.setVisible (tab == Tab::signal);
     for (auto* b : { &zeroButton, &aimButton }) b->setVisible (tab == Tab::position && ! aiming);
     for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &mirrorSwitch })
         c->setVisible (tab == Tab::camera);
+    if (tab == Tab::signal)
+    {
+        const int gRow = monitorRows().size();
+        const int midY = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
+        guardSwitch.setBounds (right - 34, midY - 12, 34, 24);
+        guardSwitch.setOn (guardOn);
+    }
 
     const int count = zeroCountdown();
     const auto counting = K ("정면을 봐 주세요 ") + juce::String (count);
@@ -477,8 +494,8 @@ void SidePanel::resized()
     }
     else
     {
-        rowTop = 40.0f + 4.0f * meterHeight + 14.0f * scale;
-        rowHeight = 28.0f * scale;
+        rowTop = 40.0f + 4.0f * meterHeight + 12.0f * scale;
+        rowHeight = 25.0f * scale;
     }
     updateChildren();
 }
@@ -599,6 +616,10 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         webcamTurnedAtMs = ms;
     const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, xtc::ht::distanceByFaceCm (seat.zeroFaceW), ctrl.acousticScaleFactor) : 0.0f;
     upCm += 0.45f * (up - upCm);
+    if (juce::Time::currentTimeMillis() - guardSwitchedAt > 1200)
+        guardOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagPhaseGuardOn) != 0 : proc.isPhaseGuardEnabled();
+    const float gTarget = guardOn ? juce::jlimit (0.0f, 1.0f, tel.phaseGuardShare) : 1.0f;
+    guardShare += (gTarget < guardShare ? 0.55f : 0.25f) * (gTarget - guardShare);
     if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
     updateChildren();
@@ -616,10 +637,11 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     // A new picture only when something in it is different
     juce::String look;
     auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
-    look << (int) trackingOn << (int) headSeen << (int) seat.off << ' ';
+    look << (int) trackingOn << (int) headSeen << (int) seat.off << (int) guardOn << ' ';
     if (tab == Tab::signal)
     {
         for (const float v : { midDb, sideDb, cancelDb, limiterDb }) add (v, 0.1f);
+        add (guardShare, 0.02f);
         look << monitorRows().getAllValues().joinIntoString ("|") << monitorNote();
     }
     else if (tab == Tab::position)
@@ -760,8 +782,12 @@ juce::String SidePanel::getTooltip()
         case 1:  return K ("왼쪽과 오른쪽이 서로 다른 소리예요. 이 소리만 XTC를 거쳐요.");
         case 2:  return K ("반대쪽 귀로 새는 소리를 지우려고 XTC가 더하는 소리예요.");
         case 3:  return K ("소리가 넘칠 때만 잠깐 줄여요. 0이면 쉬고 있는 거예요.");
-        default: return {};
+        default: break;
     }
+    const float gy = rowTop + (float) monitorRows().size() * rowHeight;
+    if (at.y >= gy && at.y <= gy + rowHeight)
+        return K ("인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요. 일반 스테레오는 건드리지 않아요.");
+    return {};
 }
 
 //==============================================================================
@@ -821,6 +847,17 @@ void SidePanel::paintSignal (juce::Graphics& g)
         }
         ui::say (g, f, ui::sub(), rows.getAllKeys()[i], x0, base);
         ui::say (g, f, ui::ink(), rows.getAllValues()[i], x1, base, 1.0f);
+    }
+    {
+        const float gy = rowTop + (float) rows.size() * rowHeight, base = gy + 0.5f * rowHeight + 4.75f;
+        g.setColour (ui::line());
+        g.fillRect (x0, gy, x1 - x0, 1.0f);
+        ui::say (g, f, ui::sub(), K ("역위상 보호"), x0, base);
+        if (guardOn && guardShare < 0.96f)
+        {
+            const int pct = juce::jlimit (1, 99, (int) std::lround (100.0f * (1.0f - guardShare)));
+            ui::say (g, ui::font (11.5f), ui::accent(), K ("완화 ") + juce::String (pct) + "%", x1 - 44.0f, base, 1.0f);
+        }
     }
     ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 45.0f, x1 - x0);
 }

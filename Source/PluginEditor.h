@@ -109,6 +109,7 @@ private:
     juce::TextButton checkButton, zeroButton, aimButton;
     juce::ComboBox   cameraCombo;
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
+    ui::Switch       guardSwitch  { juce::String::fromUTF8 ("역위상 보호"), false };
     EarAimPanel      aimPanel;
     int left = 0, right = 0, bottom = 0;                            // of what is drawn; the panel itself is a little larger
     float rowTop = 0.0f, rowHeight = 0.0f, meterHeight = 0.0f;
@@ -125,7 +126,9 @@ private:
     bool   zeroIsSeat = false;
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;
-    float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f;
+    bool   guardOn = true;
+    int64_t guardSwitchedAt = 0;
+    float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;
     float  xCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f, upCm = 0.0f;
     static constexpr float kNearCm = 25.0f, kWideCm = 60.0f;
     float  radarCm = kNearCm;                                       // how far the picture from above reaches; wide while the listener is farther away

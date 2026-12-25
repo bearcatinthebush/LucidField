@@ -35,7 +35,8 @@ enum EngineFlags : uint32_t
     kFlagEngineNotRunning = 1u << 5,
     kFlagHeadTrackOn      = 1u << 6,
     kFlagHeadTrackLocked  = 1u << 7,
-    kFlagCandidateAbOn    = 1u << 8
+    kFlagCandidateAbOn    = 1u << 8,
+    kFlagPhaseGuardOn     = 1u << 9
 };
 
 struct EngineTelemetry
@@ -69,6 +70,7 @@ struct EngineTelemetry
     float    trackFps       = 0.0f;     // camera frame rate observed by engine
     uint32_t maxBlockUs     = 0;        // worst-case processBlock execution time in microseconds
     uint32_t overrunCount   = 0;        // count of processBlock calls exceeding block duration budget
+    float    phaseGuardShare= 1.0f;     // 1.0 = full XTC, < 1.0 = anti-phase guard softening excess delta
 };
 
 static_assert (sizeof (EngineTelemetry) <= 256, "EngineTelemetry fits in one 256-byte cache sector");

@@ -8,6 +8,7 @@
 #include "HeadTrackBridge.h"
 #include "EarAim.h"
 #include "DynamicConvolver.h"
+#include "ContentPhaseGuard.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -56,6 +57,10 @@ public:
     int getCurveVersion() const { return curveVersion.load(); }
     float getLimiterGainDb() const { return limiterGainDb.load(); }
     float getBassShare() const { return bassShare.load(); }   // of the bass XTC adds: the least let through in the last block
+    float getPhaseGuardShare() const { return meterGuardShare.load (std::memory_order_relaxed); }
+    bool isPhaseGuardEnabled() const { return phaseGuardEnabled.load (std::memory_order_relaxed); }
+    void setPhaseGuardEnabled (bool enable, bool persist = true);
+    static juce::File getPhaseGuardFile();
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -122,6 +127,7 @@ private:
     void run() override;
     void checkMeasuringFlag();
     void checkCompareFlag();
+    void checkPhaseGuardFlag();
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -139,6 +145,10 @@ private:
     juce::AudioBuffer<float> sideBuf;
     juce::AudioBuffer<float> dryBuf;
     std::vector<float> sideMonoIn;
+    std::vector<float> guardLo, guardMd;
+    xtc::dyn::ContentPhaseGuard phaseGuard;
+    std::atomic<bool> phaseGuardEnabled { true };
+    std::atomic<float> meterGuardShare { 1.0f };
 
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;
