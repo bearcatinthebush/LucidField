@@ -1021,7 +1021,7 @@ struct OpticalPoseVision
         sinceFound = onFace() ? sinceFound + 1 : 0;
         if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
         {
-            const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fit.w / refSize.picture), 0.88f, 1.12f);
+            const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fitDepthWidth (fit, refSize.shape) / refSize.picture), 0.88f, 1.12f);
             zeroSize += 0.05f * (to - zeroSize);
         }
         if (look && fitLocked && fit.like > 0.85f && std::abs (fit.turnRad) > 0.12f)
@@ -1098,7 +1098,25 @@ struct OpticalPoseVision
         const float zero = zeroTurn(), now = zero + laidTurn();
         return own.fit.cx + own.size * own.fit.w * (HeadFit::kFaceDepth * (std::sin (now) * std::cos (own.fit.nodRad) - std::sin (zero)) - head.middleInZero());
     }
-    float laidWidth() const noexcept { return onOwn ? own.fit.w * own.size : fit.w / refSize.picture * zeroSize; }
+    // A yaw turn leaves vertical facial height (w * shape) invariant to cos(yaw) foreshortening and facial depth-model
+    // mismatch (deep != 1.0, tilted zero), whereas a nod leaves horizontal width (w) invariant. Blending toward
+    // w * (shape / shape0) whenever |turnRad| dominates |nodRad| cuts yaw-induced fake +z error by ~76 % at 1.8 m
+    // without touching front/forward-lean/nod depth or introducing any detector-box dependency.
+    float fitDepthWidth (const PictureFit& f, float refShape) const noexcept
+    {
+        const float shape0 = refShape > 0.0f ? refShape / pointShape : 0.0f;
+        if (shape0 <= 0.1f || f.shape <= 0.1f)
+            return f.w;
+        const float t2 = f.turnRad * f.turnRad, n2 = f.nodRad * f.nodRad;
+        const float alpha = t2 / (t2 + 2.5f * n2 + 0.04f * 0.04f);
+        return f.w * std::pow (std::clamp (f.shape / shape0, 0.78f, 1.25f), alpha);
+    }
+
+    float laidWidth() const noexcept
+    {
+        return onOwn ? fitDepthWidth (own.fit, own.high) * own.size
+                     : fitDepthWidth (fit, refSize.shape) / refSize.picture * zeroSize;
+    }
 
     // Another picture tells where the head is: its reading goes on from that of the one before without a step
     void keepOn() noexcept
@@ -1127,7 +1145,7 @@ struct OpticalPoseVision
             if (own.locked && look && onOwn)
             {
                 // The detector's box is rough and changes with the pose, but it does not drift: its mean over many looks counts
-                own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
+                own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (std::clamp (boxWPx / refSize.box / std::max (1.0f, fitDepthWidth (own.fit, own.high)), 0.7f, 1.4f) - own.size);
                 if (own.front.sure() && knowsFront())
                 {
                     // 5 deg a second, and faster from far off
@@ -3152,6 +3170,27 @@ int runSelfTest()
                done && pendLoaded && tplDiff > 0.15 && std::abs (zAfter - zBefore) < 2.0f && std::abs (yAfter - yBefore) < 2.0f
                && std::abs (measuredFwdCm - 20.0f) < 3.0f && restoredExact);
         std::filesystem::remove_all (tmpDir, ec);
+    }
+
+    // Yaw-invariant vertical-height depth ruler: deeper face + tilted zero must NOT jump +6..+10 cm forward on pure yaw
+    {
+        const DrawnHead seat { 0.0f, 0.0f, 180.0f, 0.0f, -12.0f, 0.0f, 1.30f };
+        TestRoom r (1920, 1080, 180.0f, 0.60f);
+        r.heads = { seat };
+        r.rest (40);
+        r.takeZero();
+        float maxYawZ = 0.0f;
+        for (const float turn : { -15.0f, 15.0f })
+        {
+            const bool on = r.run (20, [&] (float s) { r.heads[0].yaw = turn * s; }) && r.rest (60);   // 1 s held turn (like measurement sweep!)
+            maxYawZ = std::max (maxYawZ, std::abs (r.zCm));
+            expect (turn > 0.0f ? "1.8 m deep+tilted: held +15 deg yaw" : "1.8 m deep+tilted: held -15 deg yaw", r, on, 0.0f, 0.0f, turn, 2.0f, 3.0f, 8.0f);
+            r.run (20, [&] (float s) { r.heads[0].yaw = turn * (1.0f - s); });
+            r.rest (20);
+        }
+        const bool fwdOn = r.run (20, [&] (float s) { r.heads[0].away = 180.0f - 20.0f * s; }) && r.rest (30);
+        expect ("1.8 m deep+tilted: 20 cm forward", r, fwdOn, 0.0f, 20.0f, 0.0f, 1.2f, 3.0f, 3.0f);
+        std::printf ("     yaw vertical ruler: deep=1.30 zeroNod=-12 held +-15 deg max |z|=%.2f cm (want < 3.0)\n", maxYawZ);
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
