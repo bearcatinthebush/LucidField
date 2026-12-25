@@ -513,6 +513,16 @@ static void cameraViewTest (const std::string& folder)
                && t2 == 2u && (t2 & xtc::ht::kPendingTplCancelBit) == 0u,
                "pendingTplToken: snapshot/cancel encoding preserves 200-byte ControlBlock ABI");
     }
+
+    // Super-Gaussian trustedDepthCm + yaw-coupled damping: suppresses yaw/nod z-jumps near seat while preserving desk & arm-length leans
+    {
+        const float zYawJump = xtc::ht::trustedDepthCm (12.5f, 176.0f, 14.0f);   // Yaw-L fake +12.5 cm jump at 176 cm -> damped < 2 cm
+        const float zSeatJit = xtc::ht::trustedDepthCm (8.0f,  176.0f, 0.0f);    // small nod/drift at 176 cm -> damped < 1 cm
+        const float zDesk    = xtc::ht::trustedDepthCm (28.0f, 176.0f, 2.0f);    // genuine desk lean (+28 cm) -> passes > 99 %
+        const float zNear    = xtc::ht::trustedDepthCm (12.0f, 70.0f,  0.0f);    // arm-length webcam (+12 cm real lean) -> passes > 99 %
+        check (zYawJump < 2.0f && zSeatJit < 1.0f && zDesk > 27.5f && zNear > 11.8f,
+               "trustedDepthCm: suppresses small/yaw-induced z-jumps near seat while passing genuine forward & desk leans");
+    }
 }
 
 // The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.

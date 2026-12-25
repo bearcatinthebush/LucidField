@@ -713,13 +713,14 @@ juce::String SidePanel::trackingState (bool& trouble) const
     return trackerAlive && pose.status == xtc::ht::kStatusSearchingFace ? K ("얼굴 찾는 중") : K ("웹캠 기다리는 중");
 }
 
-// "오른쪽 5 cm, 앞 6 cm": where the zero lies, seen from the measured seat
+// "오른쪽 3 cm, 뒤 6 cm, 위 4 cm": where the zero lies, seen from the measured seat
 static juce::String awayFromSeat (const ClearXtcProcessor::SeatZeroState& s)
 {
-    const int x = (int) std::lround (std::abs (s.xCm)), z = (int) std::lround (std::abs (s.zCm));
+    const int x = (int) std::lround (std::abs (s.xCm)), z = (int) std::lround (std::abs (s.zCm)), y = (int) std::lround (std::abs (s.yCm));
     juce::StringArray parts;
     if (x > 0) parts.add ((s.xCm > 0.0f ? K ("오른쪽 ") : K ("왼쪽 ")) + juce::String (x) + " cm");
     if (z > 0) parts.add ((s.zCm > 0.0f ? K ("앞 ") : K ("뒤 ")) + juce::String (z) + " cm");
+    if (y > 0) parts.add ((s.yCm > 0.0f ? K ("위 ") : K ("아래 ")) + juce::String (y) + " cm");
     return parts.joinIntoString (", ");
 }
 

@@ -74,7 +74,7 @@ public:
     void triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat = false);
     struct SeatZeroState
     {
-        bool known = false, off = false; float xCm = 0.0f, zCm = 0.0f;
+        bool known = false, off = false; float xCm = 0.0f, zCm = 0.0f, yCm = 0.0f;
         bool hasZero = false; float zeroCx = 0.5f, zeroCy = 0.5f, zeroFaceW = 0.18f;   // the present zero, for the height readout and the picture
         uint32_t followed = 0;                                                         // how often it was moved after a turned webcam
     };

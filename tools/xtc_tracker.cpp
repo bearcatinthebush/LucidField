@@ -3281,7 +3281,7 @@ int runTrackerDaemon()
         pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
     std::error_code noPicture;
     std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // of a measurement long past
-    OneEuroFilter filtX { 1.0f, 0.20f, 1.5f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 1.1f, 0.22f, 1.5f };
+    OneEuroFilter filtX { 2.2f, 0.55f, 2.0f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 2.0f, 0.45f, 2.0f };
 
     std::vector<CameraInfo> camList;
     bool lastOpenFailed = false;

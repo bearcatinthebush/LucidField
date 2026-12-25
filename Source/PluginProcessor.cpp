@@ -640,9 +640,10 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
     {
         seatState.known = true;
         xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
-        // What a wrong zero costs since the top is left alone (one side at 280-1000 Hz, the user's own ears): 4 cm sideways 3.4 dB
-        // right after measuring and 0.8 dB on another day, 8 cm forward 4.7 and 1.2 dB. The centre keeps its tone (0.3 dB).
-        seatState.off = std::abs (seatState.xCm) > 4.0f || std::abs (seatState.zCm) > 8.0f;
+        seatState.yCm = xtc::ht::computeHeightCm (cfg.zeroCy, cfg.zeroFaceW, seat.cy, seat.faceW, xtc::ht::distanceByFaceCm (seat.faceW), cfg.acousticScaleFactor);
+        // What a wrong zero costs on the user's own ears (250-1000 Hz, same day): 2.5 cm sideways ~-2.5 dB, 4 cm sideways -4.2 dB,
+        // 4 cm vertical height ~-5 dB (height is not tracked by the filters), and >6.5 cm depth pushes PoseBlend off the front filter.
+        seatState.off = std::abs (seatState.xCm) > 2.5f || std::abs (seatState.zCm) > 6.5f || std::abs (seatState.yCm) > 3.5f;
     }
     return seatState;
 }
@@ -982,7 +983,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
     if (freshLock)
     {
         heldXCm         = pose.xCm;
-        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm);
+        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, pose.yawDeg);
         heldYawDeg      = pose.yawDeg;
         lastValidPoseMs = nowMs;
         liveHtLocked.store (true, std::memory_order_relaxed);

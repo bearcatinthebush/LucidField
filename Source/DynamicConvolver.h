@@ -289,7 +289,7 @@ inline float roomYawDeg (float cameraYawDeg, float xCm, float zCm, float cameraD
 // beyond 14-16 dB (17 at the seat). Weights are never negative and sum to 1: no mix is louder than what it is made of.
 struct PoseBlend
 {
-    static constexpr double kReach[3] = { 9.0, 13.0, 20.0 };   // cm, cm, deg: how far a filter stays like itself
+    static constexpr double kReach[3] = { 9.0, 18.0, 20.0 };   // cm, cm, deg: how far a filter stays like itself
     static constexpr double kDoubt    = 0.01;                  // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
 
     int    points = 0;                                         // 0: not all poses are known, use computePoseWeights
@@ -443,8 +443,8 @@ public:
     void prepare (double sampleRate) noexcept
     {
         sr = std::max (8000.0, sampleRate);
-        // ~24 ms weight smoothing time constant across 64-sample sub-blocks
-        weightStepAlpha = 1.0f - std::exp (-64.0f / (0.024f * (float) sr));
+        // ~14 ms weight smoothing time constant across 64-sample sub-blocks (agile head sway tracking, click-free crossfade)
+        weightStepAlpha = 1.0f - std::exp (-64.0f / (0.014f * (float) sr));
         reset();
     }
 
@@ -1074,8 +1074,8 @@ public:
         baseDelaySamples = std::clamp (baseLookaheadSamples, 0, lowOnly ? 4096 : 64);
         if (lowOnly)
             buildLowAlign();
-        // 22 ms smooth per-sample delay glide + Doppler-free slew cap
-        alpha = 1.0f - std::exp (-1.0f / (0.022f * (float) sr));
+        // 12 ms smooth per-sample delay glide + Doppler-free slew cap (<= 48 cm/s)
+        alpha = 1.0f - std::exp (-1.0f / (0.012f * (float) sr));
         maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
         maxDelaySamples   = (float) (kRingSize - baseDelaySamples - kSincTaps - 8);
         reset();
