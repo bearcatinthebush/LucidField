@@ -982,8 +982,9 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
                         && pose.frameMs > 0 && (epochNow - pose.frameMs) < 650;
     if (freshLock)
     {
+        const float roomYawDeg = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, cameraDistCm);
         heldXCm         = pose.xCm;
-        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, pose.yawDeg);
+        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawDeg);
         heldYawDeg      = pose.yawDeg;
         lastValidPoseMs = nowMs;
         liveHtLocked.store (true, std::memory_order_relaxed);

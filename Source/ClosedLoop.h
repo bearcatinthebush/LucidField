@@ -1088,18 +1088,20 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     const char* bNames[6] = { "125–400 Hz ", "400–1k Hz  ", "1.0–1.6k Hz", "1.6–2.5k Hz", "2.5–3.5k Hz", "3.5–8.0k Hz" };
     for (int b = 0; b < 6; ++b)
         txt += meas::format ("    %s      %+6.1f dB           %+6.1f dB\n", bNames[b], rep.sep100Db[(size_t) b], rep.sep6Db[(size_t) b]);
-    const double mid100 = (rep.sep100Db[1] + rep.sep100Db[2] + rep.sep100Db[3]) / 3.0;
-    const double mid6   = (rep.sep6Db[1]   + rep.sep6Db[2]   + rep.sep6Db[3])   / 3.0;
+    // Grade active XTC over its operating band (125-1000 Hz): above kSideNaturalHz (1.25 kHz) the engine intentionally
+    // passes natural room sound to preserve timbre, so averaging 1.6-2.5 kHz into the verdict capped even a -17 dB filter at -9 dB.
+    const double xtc100 = 0.5 * (rep.sep100Db[0] + rep.sep100Db[1]);
+    const double xtc6   = rep.sep6Db[1];
     if (knownBypass)
-        txt += meas::format ("판정: 기준값. XTC를 껐을 때 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
-    else if (mid100 <= -10.0 || mid6 <= -13.0)
-        txt += meas::format ("판정: 좋음. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
-    else if (mid100 <= -6.0 || mid6 <= -8.0)
-        txt += meas::format ("판정: 보통. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB. 필터는 그대로예요.\n", mid100, mid6);
+        txt += meas::format ("판정: 기준값. XTC를 껐을 때 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
+    else if (xtc100 <= -11.0)
+        txt += meas::format ("판정: 좋음. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
+    else if (xtc100 <= -8.0)
+        txt += meas::format ("판정: 보통. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
     else
     {
         rep.weak = true;
-        txt += meas::format ("판정: 확인 필요. 400–2500 Hz에서 %.1f dB, 직접음만은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", mid100, mid6);
+        txt += meas::format ("판정: 확인 필요. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", xtc100, xtc6);
     }
     rep.summaryText = std::move (txt);
     return rep;

@@ -239,18 +239,15 @@ inline float closerThanCm (float faceW, float refFaceW, float cameraDistCm) noex
 // The part of a depth reading worth following. Two metres away a face-width change of 6-8 % during a slight nod or turn
 // reads as +8..+12 cm forward; letting that yank PoseBlend onto the Lean-Fwd filter collapses Front separation from 15.6 to
 // 8.1 dB (measured 2026-12-25). A 4th-order super-Gaussian gate scaled by camera distance (~14 cm at 176 cm, ~5.6 cm at 70 cm)
-// plus yaw-coupled damping suppresses small/yaw-induced depth noise near the seat while passing genuine forward leans and
-// desk distances (+28 cm -> 99.98 %) untouched.
-inline float trustedDepthCm (float zCm, float cameraDistCm, float yawDeg = 0.0f) noexcept
+// whose deadband widens with room-frame yaw suppresses small/yaw-induced depth noise near the seat while passing genuine
+// forward leans and desk distances (+28..41 cm) even while turning the head at the desk.
+inline float trustedDepthCm (float zCm, float cameraDistCm, float roomYawDeg = 0.0f) noexcept
 {
-    const float doubt = 0.08f * asDistanceCm (cameraDistCm);
+    const float exYaw = std::max (0.0f, std::abs (roomYawDeg) - 3.0f);
+    const float doubt = 0.08f * asDistanceCm (cameraDistCm) + 0.55f * exYaw;
     const float u     = zCm / std::max (1.0f, doubt);
     const float u2    = u * u;
-    float ze          = zCm * (1.0f - std::exp (-0.5f * u2 * u2));
-    const float exYaw = std::max (0.0f, std::abs (yawDeg) - 3.0f);
-    if (exYaw > 0.0f)
-        ze *= std::exp (-0.5f * (exYaw / 8.0f) * (exYaw / 8.0f));
-    return ze;
+    return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
 }
 
 // Height of the head against the zero, + = higher (cm). Only shown in the panel: no filter depends on it, but the part

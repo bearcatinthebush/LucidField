@@ -1021,7 +1021,20 @@ struct OpticalPoseVision
         sinceFound = onFace() ? sinceFound + 1 : 0;
         if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
         {
-            const float to = zeroFits() > 0.80f ? 1.0f : std::clamp (boxWPx / refSize.box / (fit.w / refSize.picture), 0.88f, 1.12f);
+            const float raw = boxWPx / refSize.box / (fit.w / refSize.picture);
+            float to = 1.0f;
+            if (zeroFits() > 0.80f)
+            {
+                // Keep an exact +-8 % deadband so evening/side-light detector box bias (-4..-6 %, boxlight.cpp) never drifts z,
+                // while pulling gross (>8 %) daytime/nighttime template mismatches (e.g. pic/box 1.14 -> 29 cm teleports).
+                constexpr float kDead = 0.08f;
+                if (raw < 1.0f - kDead)      to = std::clamp (raw / (1.0f - kDead), 0.85f, 1.0f);
+                else if (raw > 1.0f + kDead) to = std::clamp (raw / (1.0f + kDead), 1.0f, 1.18f);
+            }
+            else
+            {
+                to = std::clamp (raw, 0.88f, 1.12f);
+            }
             zeroSize += 0.05f * (to - zeroSize);
         }
         if (look && fitLocked && fit.like > 0.85f && std::abs (fit.turnRad) > 0.12f)
@@ -2124,10 +2137,11 @@ struct PendingZeroSnapshot
 {
     static constexpr int64_t kMaxPendingUs = 30LL * 60LL * 1000000LL;   // auto-revert after 30 min if editor exits abnormally
 
-    bool    active      = false;
-    bool    capturing   = false;
-    float   faceWScale  = 1.0f;
-    int64_t startedUs   = 0;
+    bool    active           = false;
+    bool    capturing        = false;
+    bool    waitingToCapture = false;
+    float   faceWScale       = 1.0f;
+    int64_t startedUs        = 0;
 
     xtc::ht::PersistedConfig backupPcfg;
     bool                     backupHadTpl = false;
@@ -2156,21 +2170,45 @@ struct PendingZeroSnapshot
             oldFaceW  = f.faceW() / std::max (0.5f, faceWScale);
             oldYawDeg = f.vision.rawYawDeg - (pcfg.zeroYawDeg - backupPcfg.zeroYawDeg);
         }
-        active    = true;
-        capturing = false;
-        startedUs = nowUs;
-        capturedZero = {};
+        active           = true;
+        capturing        = false;
+        waitingToCapture = false;
+        startedUs        = nowUs;
+        capturedZero     = {};
         if (following)
         {
             taker.start (f, capturedZero, nowUs);
             capturing = true;
+        }
+        else
+        {
+            // If face tracking dropped for a single frame at Zone 0 lock, catch the next frame it returns (up to 10 s)
+            waitingToCapture = true;
         }
     }
 
     bool step (FaceFollower& f, ZeroTaker& taker, bool following, xtc::ht::PersistedConfig& pcfg,
                const std::string& pendingTplPath, int64_t nowUs)
     {
-        if (! active || ! capturing)
+        if (! active)
+            return false;
+        if (waitingToCapture)
+        {
+            if (following)
+            {
+                oldFaceW         = f.faceW() / std::max (0.5f, faceWScale);
+                oldYawDeg        = f.vision.rawYawDeg - (pcfg.zeroYawDeg - backupPcfg.zeroYawDeg);
+                taker.start (f, capturedZero, nowUs);
+                capturing        = true;
+                waitingToCapture = false;
+            }
+            else if (nowUs - startedUs > 10'000'000LL)
+            {
+                waitingToCapture = false;
+            }
+            return false;
+        }
+        if (! capturing)
             return false;
         if (! taker.step (f, following, capturedZero, nowUs))
             return false;
@@ -2218,10 +2256,11 @@ struct PendingZeroSnapshot
         }
         if (! sigFolder.empty())
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
-        active     = false;
-        capturing  = false;
-        faceWScale = 1.0f;
-        startedUs  = 0;
+        active           = false;
+        capturing        = false;
+        waitingToCapture = false;
+        faceWScale       = 1.0f;
+        startedUs        = 0;
         return true;
     }
 
@@ -2232,12 +2271,37 @@ struct PendingZeroSnapshot
 
     void commit() noexcept
     {
-        active     = false;
-        capturing  = false;
-        faceWScale = 1.0f;
-        startedUs  = 0;
+        active           = false;
+        capturing        = false;
+        waitingToCapture = false;
+        faceWScale       = 1.0f;
+        startedUs        = 0;
     }
 };
+
+// Only discard an orphaned pending-reftpl.bin on tracker startup if it is older than maxAge (30 min).
+// Preserving fresh (<30 min) pending templates ensures a tracker restart or USB reconnect between recording end and
+// clicking [Apply measurement] never pairs the new zero_face_w with an older refTpl!
+static bool pruneStalePendingTemplate (const std::string& pendingTplPath,
+                                       std::chrono::seconds maxAge = std::chrono::seconds (1800))
+{
+    if (pendingTplPath.empty())
+        return false;
+    std::error_code ec;
+    const auto p = std::filesystem::u8path (pendingTplPath);
+    if (! std::filesystem::exists (p, ec) || ec)
+        return false;
+    const auto mtime = std::filesystem::last_write_time (p, ec);
+    if (ec)
+        return false;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    if (now > mtime && (now - mtime) > maxAge)
+    {
+        std::filesystem::remove (p, ec);
+        return true;
+    }
+    return false;
+}
 
 // Pure-numbers diagnostic log (zero images) appended to LucidField-room-log.txt every 10 minutes
 // when the listener sits near the front: tracks daily median seated x/z offset and picture/box ratio.
@@ -3151,6 +3215,26 @@ int runSelfTest()
         check ("pendingTpl: captures fresh Zone-0 photo, preserves live zero, measures depth cleanly, and reverts byte-for-byte on cancel",
                done && pendLoaded && tplDiff > 0.15 && std::abs (zAfter - zBefore) < 2.0f && std::abs (yAfter - yBefore) < 2.0f
                && std::abs (measuredFwdCm - 20.0f) < 3.0f && restoredExact);
+
+        // Carbon 12th #2b + startup preservation: begin() during a 1-frame face drop catches the next frame,
+        // and pruneStalePendingTemplate preserves fresh (<30 min) pending templates while pruning stale (>30 min) ones.
+        PendingZeroSnapshot delayed;
+        delayed.begin (r.fol, taker, r.zero, false, r.clockUs);
+        bool delayedDone = false;
+        for (int i = 0; i < 60 && ! delayedDone; ++i)
+        {
+            const bool ok = r.step();
+            delayedDone = delayed.step (r.fol, taker, ok, r.zero, pendPath, r.clockUs);
+        }
+        const bool keptFresh = ! pruneStalePendingTemplate (pendPath)
+                            && std::filesystem::exists (std::filesystem::u8path (pendPath), ec);
+        const auto oldTime = std::filesystem::file_time_type::clock::now() - std::chrono::minutes (45);
+        std::filesystem::last_write_time (std::filesystem::u8path (pendPath), oldTime, ec);
+        const bool prunedStale = pruneStalePendingTemplate (pendPath)
+                              && ! std::filesystem::exists (std::filesystem::u8path (pendPath), ec);
+        delayed.revert (r.fol, taker, r.zero, pendPath, tmpDir.u8string());
+        check ("pendingTpl: recovers from 1-frame face drop at begin() and preserves fresh pending file across tracker restart",
+               delayedDone && keptFresh && prunedStale);
         std::filesystem::remove_all (tmpDir, ec);
     }
 
@@ -3280,7 +3364,7 @@ int runTrackerDaemon()
     if (pcfg.hasZero)
         pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
     std::error_code noPicture;
-    std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // of a measurement long past
+    pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
     OneEuroFilter filtX { 2.2f, 0.55f, 2.0f }, filtZ { 0.8f, 0.14f, 1.2f }, filtYaw { 2.0f, 0.45f, 2.0f };
 
     std::vector<CameraInfo> camList;

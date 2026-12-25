@@ -538,26 +538,49 @@ inline const char* const kBothTheSame  = "왼쪽과 오른쪽 녹음이 똑같�
 // Hz. Over all frequencies the sweeps still stood 33 dB above it, so the recording was called good, and the filter made from
 // it separated 2 to 5 dB less. In the good poses of every recording read until then it was 11 to 60 dB.
 constexpr double kDrownedDb = 8.5;
-inline double overOtherSoundsDb (const std::vector<double>& fromLeft, size_t atLeft, const std::vector<double>& fromRight, size_t atRight, double fs)
+inline double overOtherSoundsDb (const std::vector<double>& fromLeft, size_t atLeft, const std::vector<double>& fromRight, size_t atRight, double fs, double sweepSec = 2.4)
 {
     const size_t len = (size_t) std::lround (0.150 * fs), early = (size_t) std::lround (0.205 * fs), pre = (size_t) std::lround (0.002 * fs);
     if (atLeft < early || atRight < early) return 99.0;
     size_t n = 1;
     while (n < len) n <<= 1;
+    // On short exponential sweeps (e.g. 1.2 s quick-front: 2nd harmonic at -120.4 ms, 3rd at -190.8 ms), loudspeaker
+    // harmonic impulses fall inside [-205 ms, -55 ms]. Mask +-10 ms around m=2..4 harmonic arrival times in the noise
+    // window and rescale by kept fraction so broadband room hum is unchanged while speaker THD cannot false-trigger.
+    std::vector<double> noiseMask (len, 1.0);
+    double kept = (double) len;
+    if (sweepSec > 0.1)
+    {
+        const double L = sweepSec / std::log (Sequence::f2 / Sequence::f1);
+        const double halfW = 0.010 * fs;
+        for (int m = 2; m <= 4; ++m)
+        {
+            const double hIdx = (double) early - L * std::log ((double) m) * fs;
+            const long i0 = std::max<long> (0, (long) std::floor (hIdx - halfW));
+            const long i1 = std::min<long> ((long) len - 1, (long) std::ceil (hIdx + halfW));
+            for (long i = i0; i <= i1; ++i)
+            {
+                if (noiseMask[(size_t) i] > 0.0) { noiseMask[(size_t) i] = 0.0; kept -= 1.0; }
+            }
+        }
+    }
+    const double noiseScale = (double) len / std::max (0.5 * (double) len, kept);
     std::array<double, 3> sound {}, others {};
-    auto add = [&] (const std::vector<double>& h, size_t from, std::array<double, 3>& to)
+    auto add = [&] (const std::vector<double>& h, size_t from, std::array<double, 3>& to, bool maskHarmonics)
     {
         std::vector<cd> b (n, 0.0);
-        for (size_t i = 0; i < len && from + i < h.size(); ++i) b[i] = h[from + i];
+        for (size_t i = 0; i < len && from + i < h.size(); ++i)
+            b[i] = maskHarmonics ? h[from + i] * noiseMask[i] : h[from + i];
         fft (b, false);
+        const double mul = maskHarmonics ? noiseScale : 1.0;
         for (size_t k = 1; k < n / 2; ++k)
             if (const double f = (double) k * fs / (double) n; f >= 250.0 && f < 2000.0)
-                to[f < 500.0 ? 0 : f < 1000.0 ? 1 : 2] += std::norm (b[k]);
+                to[f < 500.0 ? 0 : f < 1000.0 ? 1 : 2] += std::norm (b[k]) * mul;
     };
-    add (fromLeft,  atLeft  - pre,   sound);
-    add (fromRight, atRight - pre,   sound);
-    add (fromLeft,  atLeft  - early, others);
-    add (fromRight, atRight - early, others);
+    add (fromLeft,  atLeft  - pre,   sound,  false);
+    add (fromRight, atRight - pre,   sound,  false);
+    add (fromLeft,  atLeft  - early, others, true);
+    add (fromRight, atRight - early, others, true);
     double worst = 99.0;
     for (size_t b = 0; b < 3; ++b)
         worst = std::min (worst, 10.0 * std::log10 (std::max (sound[b] / (others[b] + 1.0e-30) - 1.0, 1.0e-3)));
@@ -987,7 +1010,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         const double noise = energyDb (rl.ear[0], rl.peak[0] - (size_t) (0.25 * fs), rl.peak[0] - (size_t) (0.05 * fs));
         pr.snr = sig - noise;
         pr.peakDb = 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12);
-        pr.overOthers = overOtherSoundsDb (rl.ear[1], rl.peak[0], rr.ear[0], rr.peak[1], fs);
+        pr.overOthers = overOtherSoundsDb (rl.ear[1], rl.peak[0], rr.ear[0], rr.peak[1], fs, s.sweepSec);
         a.pos.push_back (std::move (pr));
     }
 

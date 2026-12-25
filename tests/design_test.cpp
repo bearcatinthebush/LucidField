@@ -1904,9 +1904,40 @@ int main (int argc, char** argv)
                 }
                 const auto lvPoorRep = closedloop::analyzeLiveVerify (recLvPoor, fs, lv, posMeta);
 
-                std::printf ("  Live Active-XTC Verify: detected=%s (bump=%s closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB | swap=%s bypVerdict=%s poorVerdict=%s\n",
+                // Realistic LucidField natural-top profile: -16 dB below 1 kHz, natural -4 dB above 1.25 kHz -> must grade "좋음" (!weak)
+                std::vector<std::vector<float>> recLvNat (2, std::vector<float> (sL.size() + padLv + 2048, 0.0f));
+                const float gLo = std::pow (10.0f, -16.0f / 20.0f), gHi = std::pow (10.0f, -4.0f / 20.0f);
+                const float aLp = 1.0f - std::exp (-2.0f * (float) kPi * 1100.0f / (float) fs);
+                float lpL = 0.0f, lpR = 0.0f;
+                for (size_t i = 0; i < sL.size(); ++i)
+                {
+                    lpL += aLp * (sL[i] - lpL);
+                    lpR += aLp * (sR[i] - lpR);
+                    const float cFromR = gLo * lpR + gHi * (sR[i] - lpR);
+                    const float cFromL = gLo * lpL + gHi * (sL[i] - lpL);
+                    recLvNat[0][padLv + i]      += sL[i] + cFromR;
+                    recLvNat[1][padLv + i + 10] += cFromL + sR[i];
+                }
+                const auto lvNatRep = closedloop::analyzeLiveVerify (recLvNat, fs, lv, posMeta);
+
+                // Carbon 12th #3: 1.2 s quick-front sweep harmonic distortion impulses at -120.4 ms & -190.8 ms must NOT trigger drowned (<8.5 dB),
+                // while true broadband pre-sweep noise MUST still trigger <8.5 dB.
+                const size_t irN = (size_t) (0.5 * fs), pkAt = (size_t) (0.3 * fs);
+                std::vector<double> irThd (irN, 0.0), irHum (irN, 0.0);
+                irThd[pkAt] = 1.0; irHum[pkAt] = 1.0;
+                const double L12 = 1.2 / std::log (1000.0);
+                irThd[pkAt - (size_t) std::lround (L12 * std::log (2.0) * fs)] = 0.65;   // huge 2nd harmonic (-3.7 dB)
+                irThd[pkAt - (size_t) std::lround (L12 * std::log (3.0) * fs)] = 0.45;   // huge 3rd harmonic (-6.9 dB)
+                for (size_t i = 0; i < pkAt - 100; ++i)
+                    irHum[i] = 0.015 * std::sin (2.0 * kPi * 600.0 * (double) i / fs);   // loud 600 Hz hum
+                const double dbThd = meas::overOtherSoundsDb (irThd, pkAt, irThd, pkAt, fs, 1.2);
+                const double dbHum = meas::overOtherSoundsDb (irHum, pkAt, irHum, pkAt, fs, 1.2);
+
+                std::printf ("  Live Active-XTC Verify: detected=%s (bump=%s closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB | natGood=%s | thdDb=%.1f humDb=%.1f | swap=%s bypVerdict=%s poorVerdict=%s\n",
                              detLv ? "yes" : "NO", detBump ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
                              lvRep.sep100Db[1], lvRep.sep6Db[1],
+                             (lvNatRep.ok && ! lvNatRep.weak && lvNatRep.summaryText.find ("판정: 좋음") != std::string::npos) ? "yes" : "NO",
+                             dbThd, dbHum,
                              lvSwapRep.swapped ? "yes" : "NO",
                              lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos ? "yes" : "NO",
                              lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos ? "yes" : "NO");
@@ -1915,11 +1946,13 @@ int main (int argc, char** argv)
                        && std::abs (lvRep.sep6Db[1]   + 18.0) < 0.8
                        && lvRep.summaryText.find ("+4.1 cm") != std::string::npos
                        && lvRep.summaryText.find ("판정: 좋음") != std::string::npos
+                       && lvNatRep.ok && ! lvNatRep.weak && lvNatRep.summaryText.find ("판정: 좋음") != std::string::npos
+                       && dbThd > 30.0 && dbHum < meas::kDrownedDb
                        && lvSwapRep.ok && lvSwapRep.swapped && std::abs (lvSwapRep.sep100Db[1] + 18.0) < 0.8
                        && lvBypRep.ok && lvBypRep.summaryText.find ("XTC를 끄고 잰 값") != std::string::npos
                        && lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos && ! lvRep.weak && lvPoorRep.weak
                        && lvPoorRep.ok && lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos,
-                       "Live Active-XTC verification resists REC clicks, detects swapped mics, and reports honest XTC-on/bypass/poor verdicts");
+                       "Live Active-XTC verification resists REC clicks, grades 125-1000 Hz natural-top XTC accurately, and masks 1.2 s sweep harmonics");
             }
 
             // 7a) Weights between poses that are known whole (dyn::PoseBlend)

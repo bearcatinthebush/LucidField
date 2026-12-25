@@ -514,14 +514,17 @@ static void cameraViewTest (const std::string& folder)
                "pendingTplToken: snapshot/cancel encoding preserves 200-byte ControlBlock ABI");
     }
 
-    // Super-Gaussian trustedDepthCm + yaw-coupled damping: suppresses yaw/nod z-jumps near seat while preserving desk & arm-length leans
+    // Super-Gaussian trustedDepthCm with room-yaw deadband widening (Carbon 12th #1): suppresses yaw/nod z-jumps near seat
+    // while preserving genuine desk distances even when turning the head +-15..20 deg at the desk!
     {
-        const float zYawJump = xtc::ht::trustedDepthCm (12.5f, 176.0f, 14.0f);   // Yaw-L fake +12.5 cm jump at 176 cm -> damped < 2 cm
-        const float zSeatJit = xtc::ht::trustedDepthCm (8.0f,  176.0f, 0.0f);    // small nod/drift at 176 cm -> damped < 1 cm
-        const float zDesk    = xtc::ht::trustedDepthCm (28.0f, 176.0f, 2.0f);    // genuine desk lean (+28 cm) -> passes > 99 %
-        const float zNear    = xtc::ht::trustedDepthCm (12.0f, 70.0f,  0.0f);    // arm-length webcam (+12 cm real lean) -> passes > 99 %
-        check (zYawJump < 2.0f && zSeatJit < 1.0f && zDesk > 27.5f && zNear > 11.8f,
-               "trustedDepthCm: suppresses small/yaw-induced z-jumps near seat while passing genuine forward & desk leans");
+        const float zYawJump  = xtc::ht::trustedDepthCm (12.5f, 176.0f, 14.0f);   // Yaw-L fake +12.5 cm jump at 176 cm -> damped < 1.5 cm
+        const float zSeatJit  = xtc::ht::trustedDepthCm (8.0f,  176.0f, 0.0f);    // small nod/drift at 176 cm -> damped < 1 cm
+        const float zDesk     = xtc::ht::trustedDepthCm (28.0f, 176.0f, 2.0f);    // genuine desk lean (+28 cm) -> passes > 99 %
+        const float zDeskTurn = xtc::ht::trustedDepthCm (41.0f, 171.0f, 20.0f);   // turning head 20 deg at desk (+41 cm) -> stays > 40 cm!
+        const float zDesk28T  = xtc::ht::trustedDepthCm (28.0f, 171.0f, 15.0f);   // turning head 15 deg at near desk (+28 cm) -> stays > 22 cm!
+        const float zNear     = xtc::ht::trustedDepthCm (12.0f, 70.0f,  0.0f);    // arm-length webcam (+12 cm real lean) -> passes > 99 %
+        check (zYawJump < 1.5f && zSeatJit < 1.0f && zDesk > 27.5f && zDeskTurn > 40.0f && zDesk28T > 22.0f && zNear > 11.8f,
+               "trustedDepthCm: suppresses seat yaw z-jumps while preserving desk poses under head turns");
     }
 }
 
