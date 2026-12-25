@@ -58,16 +58,20 @@ struct Sequence
     // The eighth pose: as the listener sits at the desk, 15 to 35 cm in front of the seat. A filter measured 8 cm in front
     // of the seat leaves 7 dB of separation 17-26 cm in front of it, 5 dB farther on; one measured there 10 to 11 dB (model
     // rooms, 250-1000 Hz; the ears of the user, another day: 9.5 against 7.5 dB). Going there takes longer than the small moves before.
-    static constexpr int kDeskPose = 7;   // 0-based
-    double deskPauseSec = 0.0;            // on top of the pause before it
+    static constexpr int kDeskPose = 7;      // 0-based
+    // The ninth pose (since 2026-12-26): leaning back comfortably into the chair backrest (y < 0, z < 0).
+    static constexpr int kReclinePose = 8;   // 0-based
+    double deskPauseSec = 0.0;               // on top of the pause before Desk
+    double reclinePauseSec = 0.0;            // on top of the pause before Recline
 
-    // poses = 7: recordings made before 2026-12-24
-    static Sequence makeTracking7 (double waitSec = 15.0, int poses = 8)
+    // poses = 7 (before 2026-12-24), 8 (2026-12-24..25), 9 (since 2026-12-26: +Recline)
+    static Sequence makeTracking7 (double waitSec = 15.0, int poses = 9)
     {
         Sequence s;
         s.protocol = Protocol::tracking7;
         s.positions = poses;
         s.deskPauseSec = 3.0;
+        s.reclinePauseSec = 2.5;
         s.wait      = waitSec;
         s.leadSec   = 1.8;
         s.sweepSec  = 2.4;
@@ -120,7 +124,9 @@ struct Sequence
     double startL (int k) const
     {
         if (hasCustomSchedule() && k >= 0 && k < positions) return customStartL[(size_t) k];
-        return wait + leadSec + k * period() + (k >= kDeskPose ? deskPauseSec : 0.0);
+        return wait + leadSec + k * period()
+             + (k >= kDeskPose ? deskPauseSec : 0.0)
+             + (k >= kReclinePose ? reclinePauseSec : 0.0);
     }
     double startR (int k) const
     {
@@ -130,7 +136,10 @@ struct Sequence
     double length() const
     {
         if (hasCustomSchedule()) return customStartR.back() + sweepSec + tailSec;
-        return wait + leadSec + positions * period() + (positions > kDeskPose ? deskPauseSec : 0.0) + tailSec;
+        return wait + leadSec + positions * period()
+             + (positions > kDeskPose ? deskPauseSec : 0.0)
+             + (positions > kReclinePose ? reclinePauseSec : 0.0)
+             + tailSec;
     }
     // beeps / spoken prompt after position k: outside every analysis window (which ends 1 s after a
     // sweep and starts 0.3 s before one)
@@ -430,6 +439,7 @@ struct PositionResult
     // Calibrated optical webcam pose captured simultaneously during this zone's sweeps (when webcam active):
     bool   hasCamPose   = false;
     float  camXCm       = 0.0f;
+    float  camYCm       = 0.0f;   // + = higher, - = lower (reclined/slouched)
     float  camZCm       = 0.0f;
     float  camYawDeg    = 0.0f;   // in the room, like estYawDeg (the camera itself reads 0 when somebody beside the seat looks at it)
     float  camStdXCm    = 0.0f;
@@ -1111,10 +1121,12 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             const double dR = winR[q] - winR[p] + lagSamples (a.pos[p].rFromR, a.pos[q].rFromR, maxLag);
             return 0.5 * (dL + dR);
         };
-        // The other poses that stay as far from the loudspeakers: turned or beside the seat, not leaning forward
+        // The other poses that stay as far from the loudspeakers: turned or beside the seat, not leaning forward or reclining
         std::vector<size_t> others;
         for (size_t k = 0; k < a.pos.size(); ++k)
-            if (a.pos[k].ok && k != k0 && k != k1 && k != 3 && k != (size_t) Sequence::kDeskPose) others.push_back (k);
+            if (a.pos[k].ok && k != k0 && k != k1 && k != 3
+                && k != (size_t) Sequence::kDeskPose && k != (size_t) Sequence::kReclinePose)
+                others.push_back (k);
         double ratio = 0.0;
         if (k0 != k1)
             ratio = between (k0, k1) / planned (k0, k1);
@@ -1361,20 +1373,22 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     }
 
     const Sequence candidates[] = {
-        Sequence::makeTracking7 (0.0, 8),   // before the seven: their sweeps are the first seven of the eight
-        Sequence::makeTracking7 (0.0, 7),
+        Sequence::makeTracking7 (0.0, 9),   // 9-pose (+Recline, since 2026-12-26)
+        Sequence::makeTracking7 (0.0, 8),   // 8-pose (+Desk, 2026-12-24..25): prefix of 9
+        Sequence::makeTracking7 (0.0, 7),   // 7-pose (before 2026-12-24): prefix of 8
         Sequence {},
         Sequence::makeQuickFront2 (0.0)
     };
     Analysis lastErr;
-    std::string deskError;
+    std::string tailPoseError;
+    int tailPoseDropped = 0;
     for (const auto& seqCand : candidates)
     {
         auto res = analyze (rec, fs, seqCand, windowMs, cancel);
         if (res.error.empty())
         {
-            if (seqCand.protocol == Protocol::tracking7 && ! deskError.empty())
-                res.note = "주의: 책상 자세는 쓰지 못했어요. " + deskError;
+            if (seqCand.protocol == Protocol::tracking7 && ! tailPoseError.empty())
+                res.note = (tailPoseDropped >= 9 ? "주의: 기대기 자세는 쓰지 못했어요. " : "주의: 책상 자세는 쓰지 못했어요. ") + tailPoseError;
             return res;
         }
         if (cancel != nullptr && cancel->load())
@@ -1385,18 +1399,21 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
             break;
         }
         if (res.dropout)
-            deskError = res.error;          // of eight: if only the eighth is broken, the seven before it are still good
+        {
+            tailPoseError   = res.error;    // if only the trailing Desk/Recline pose broke, the poses before it are still good
+            tailPoseDropped = seqCand.positions;
+        }
         // Prefer specific diagnostic errors (silent, mono, missing sweeps) over "recording too short for this many poses"
         if (lastErr.error.empty() || lastErr.error.find ("너무 짧아요") != std::string::npos)
             lastErr = std::move (res);
     }
     // None of them is there whole: the poses that are may still be enough
-    for (const int poses : { Sequence::kDeskPose + 1, (int) Sequence::kDeskPose })
+    for (const int poses : { Sequence::kReclinePose + 1, Sequence::kDeskPose + 1, (int) Sequence::kDeskPose })
     {
         if (cancel != nullptr && cancel->load())
             break;
         auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true);
-        if (res.error.empty() && res.pos.back().ok)         // of eight without the last: read as seven
+        if (res.error.empty() && res.pos.back().ok)         // without the last pose: read as the shorter protocol
             return res;
         if (res.error.empty() && poses == Sequence::kDeskPose)
             return res;
@@ -1629,7 +1646,16 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         }
         if (a.commonTime)
             zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
+        float yc = 0.0f;
+        if (cal.hasZero && zones[k].rawFaceW > 0.02f)
+        {
+            const float zCurY = std::clamp (z0New * (std::max (0.02f, cal.zeroFaceW) / std::max (0.02f, zones[k].rawFaceW)),
+                                            25.0f, std::max (320.0f, z0New + 140.0f));
+            yc = std::clamp ((cal.zeroCy - zones[k].rawCy) * 1.498f * (9.0f / 16.0f) * zCurY * std::clamp (cal.newScale, 0.35f, 2.8f),
+                             -40.0f, 40.0f);
+        }
         a.pos[k].camXCm       = std::clamp (xc, -45.0f, 45.0f);
+        a.pos[k].camYCm       = yc;
         a.pos[k].camZCm       = std::clamp (zc, -60.0f, 90.0f);
         a.pos[k].camYawDeg    = std::clamp (yawRel, -35.0f, 35.0f)
                                 + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, z0New);
@@ -1675,13 +1701,14 @@ enum class PoseAxis : int
     yawRight   = 2,
     leanFwd    = 3,
     shiftLeft  = 4,
-    shiftRight = 5
+    shiftRight = 5,
+    recline    = 6
 };
 
 struct PoseTargetSpec
 {
     PoseAxis axis      = PoseAxis::front;
-    float    targetVal = 0.0f;    // target value along primary axis (deg for yaw, cm for shift/lean)
+    float    targetVal = 0.0f;    // target value along primary axis (deg for yaw, cm for shift/lean/recline)
     float    minVal    = -3.5f;   // lower bound of green target zone
     float    maxVal    = +3.5f;   // upper bound of green target zone
     float    maxCrossX = 5.5f;    // allowed lateral drift during non-shift poses (cm)
@@ -1705,6 +1732,8 @@ inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
             // Sequence::kDeskPose. Wide: it is wherever the listener really sits there, and the webcam reads that depth 5 to 12 cm off
             // The listener at whose desk this was tried worked 57 cm in front of the seat (2026-12-25)
             case 7:  return { PoseAxis::leanFwd,   +25.0f, +13.0f, +75.0f, 12.0f, 12.0f };
+            // Sequence::kReclinePose: leaning back into the backrest (vertical height drops -2.5..-22 cm and/or depth drops <= -5 cm)
+            case 8:  return { PoseAxis::recline,    -7.0f, -22.0f,  -2.5f, 10.0f, 10.0f };
             default: break;
         }
     }
@@ -1720,6 +1749,7 @@ struct PoseAutoTriggerState
     double maxWaitSec          = 10.0;   // safety timeout after prompt finishes (never deadlocks!)
     double noCamFallbackSec    = 3.5;    // natural pause wait when webcam is enabled but temporarily unlocked/absent
     float  maxVelXCmPerSec     = 2.6f;
+    float  maxVelYCmPerSec     = 2.6f;
     float  maxVelZCmPerSec     = 3.0f;
     float  maxVelYawDegPerSec  = 5.5f;
     // The speed is read over this long, not from one poll to the next (10 ms): with the webcam 2 m away its own noise of a few
@@ -1732,17 +1762,18 @@ struct PoseAutoTriggerState
     double holdStartSec  = -1.0;
     double oppStartSec   = -1.0;
 
-    struct Reading { double t = 0.0; float v[3] = {}; };          // x, z, yaw
+    struct Reading { double t = 0.0; float v[4] = {}; };          // x, y, z, yaw
     std::array<Reading, 64> recent {};
     int    numRecent = 0, nextRecent = 0;
     double newestSec = 0.0;
 
     // Did the head stay where it is now for the last kStillWindowSec (or since this pose began)?
-    bool heldStill (double nowSec, float xCm, float zCm, float yawDeg) noexcept
+    bool heldStill (double nowSec, float xCm, float yCm, float zCm, float yawDeg) noexcept
     {
-        const float now[3] = { xCm, zCm, yawDeg }, limit[3] = { maxVelXCmPerSec, maxVelZCmPerSec, maxVelYawDegPerSec };
+        const float now[4] = { xCm, yCm, zCm, yawDeg };
+        const float limit[4] = { maxVelXCmPerSec, maxVelYCmPerSec, maxVelZCmPerSec, maxVelYawDegPerSec };
         bool any = false, still = true;
-        for (int c = 0; c < 3; ++c)
+        for (int c = 0; c < 4; ++c)
         {
             float lo = now[c], hi = now[c];
             for (int i = 0; i < numRecent; ++i)
@@ -1756,7 +1787,7 @@ struct PoseAutoTriggerState
         }
         if (numRecent == 0 || nowSec - newestSec >= 0.007)       // 64 of them are always more than kStillWindowSec
         {
-            recent[(size_t) nextRecent] = { nowSec, { xCm, zCm, yawDeg } };
+            recent[(size_t) nextRecent] = { nowSec, { xCm, yCm, zCm, yawDeg } };
             nextRecent = (nextRecent + 1) % (int) recent.size();
             numRecent  = std::min (numRecent + 1, (int) recent.size());
             newestSec  = nowSec;
@@ -1766,7 +1797,7 @@ struct PoseAutoTriggerState
 
     bool   hasBaseZero   = false;
     bool   nearSeat      = true;     // the first front only counts where the zero says that the seat is (false: still at the desk)
-    float  baseX = 0.0f, baseZ = 0.0f, baseYaw = 0.0f;
+    float  baseX = 0.0f, baseY = 0.0f, baseZ = 0.0f, baseYaw = 0.0f;
     bool   signLocked    = false;
     float  inferredSign  = 1.0f;   // +1 normal, -1 if webcam pre-mirrored before acoustic calibration
 
@@ -1778,7 +1809,7 @@ struct PoseAutoTriggerState
         oppStartSec   = -1.0;
         numRecent     = nextRecent = 0;
         hasBaseZero   = false;
-        baseX = baseZ = baseYaw = 0.0f;
+        baseX = baseY = baseZ = baseYaw = 0.0f;
         signLocked    = false;
         inferredSign  = 1.0f;
     }
@@ -1792,10 +1823,11 @@ struct PoseAutoTriggerState
         numRecent     = nextRecent = 0;
     }
 
-    void setFrontBaseline (float xCm, float zCm, float yawDeg) noexcept
+    void setFrontBaseline (float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept
     {
         hasBaseZero = true;
         baseX       = xCm;
+        baseY       = yCm;
         baseZ       = zCm;
         baseYaw     = yawDeg;
     }
@@ -1808,12 +1840,13 @@ struct PoseAutoTriggerState
         bool  timedOut     = false;
         float holdProgress = 0.0f;   // 0..1 visual lock ring progress
         float relXCm       = 0.0f;
+        float relYCm       = 0.0f;
         float relZCm       = 0.0f;
         float relYawDeg    = 0.0f;
     };
 
     EvalResult update (Protocol proto, int zoneIndex, double nowSec,
-                       bool camLocked, float xCm, float zCm, float yawDeg) noexcept
+                       bool camLocked, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept
     {
         if (activeZone != zoneIndex)
             beginZone (zoneIndex, nowSec);
@@ -1833,14 +1866,16 @@ struct PoseAutoTriggerState
             return r;
         }
 
-        const float rx = hasBaseZero ? (xCm - baseX) * inferredSign : 0.0f;
-        const float rz = hasBaseZero ? (zCm - baseZ) : 0.0f;
-        const float ry = hasBaseZero ? (yawDeg - baseYaw) * inferredSign : 0.0f;
+        const float rx  = hasBaseZero ? (xCm - baseX) * inferredSign : 0.0f;
+        const float rUp = hasBaseZero ? (yCm - baseY) : 0.0f;
+        const float rz  = hasBaseZero ? (zCm - baseZ) : 0.0f;
+        const float ry  = hasBaseZero ? (yawDeg - baseYaw) * inferredSign : 0.0f;
         r.relXCm    = rx;
+        r.relYCm    = rUp;
         r.relZCm    = rz;
         r.relYawDeg = ry;
 
-        const bool still = heldStill (nowSec, xCm, zCm, yawDeg);
+        const bool still = heldStill (nowSec, xCm, yCm, zCm, yawDeg);
         r.isStill = still;
 
         const PoseTargetSpec spec = targetSpecForZone (proto, zoneIndex);
@@ -1884,6 +1919,11 @@ struct PoseAutoTriggerState
                     inZone = checkAxis (rx, 0.0f, ry);
                     if (! signLocked && spec.axis == PoseAxis::shiftLeft)
                         inOppositeZone = checkAxis (-rx, 0.0f, ry);
+                    break;
+                case PoseAxis::recline:
+                    inZone = ((rUp >= spec.minVal && rUp <= spec.maxVal)
+                              || (rz <= -5.0f && rz >= -45.0f && rUp <= -0.5f))
+                          && std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY;
                     break;
             }
         }
@@ -1942,16 +1982,20 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     uint32_t validCount = 0;
     bool truePoses = true;
+    bool hasHeight = false;
     for (const auto& cp : poses)
         if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 8)
         {
             ++validCount;
             truePoses = truePoses && cp.truePose;
+            if (std::abs (cp.yCm) > 0.01f || cp.kind == 8u)
+                hasHeight = true;
         }
     if (validCount == 0) return;
 
+    const uint32_t pver = truePoses ? (hasHeight ? 3u : 2u) : 1u;
     o.write ("XTPM", 4);
-    u32 (truePoses ? 2 : 1);
+    u32 (pver);
     u32 (kFineCacheTag);
     u32 (validCount);
     uint32_t written = 0;
@@ -1963,6 +2007,8 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
         f32 (cp.xCm);
         f32 (cp.zCm);
         f32 (cp.yawDeg);
+        if (pver >= 3u)
+            f32 (cp.yCm);
         const double binHz = cp.binHz;
         o.write ((const char*) &binHz, 8);
         u32 ((uint32_t) cp.hL.size());
@@ -2024,15 +2070,17 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     if (a.protocol != Protocol::tracking7 || ! a.commonTime || a.longTaps <= 0 || a.pos.size() < 7 || angle == 0.0)
         return out;
 
-    // Zone indices in tracking7: 1=YawLeft(k=1), 2=YawRight(k=2), 3=LeanFwd(k=3), 4=ShiftLeft(k=5), 5=ShiftRight(k=6), 7=Desk(k=7)
+    // Zone indices in tracking7: 1=YawLeft(k=1), 2=YawRight(k=2), 3=LeanFwd(k=3), 4=ShiftLeft(k=5), 5=ShiftRight(k=6), 7=Desk(k=7), 8=Recline(k=8)
     struct ZoneMap { size_t posIdx; uint32_t kind; };
-    const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u }, { (size_t) Sequence::kDeskPose, 7u } };
+    const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u },
+                              { (size_t) Sequence::kDeskPose, 7u }, { (size_t) Sequence::kReclinePose, 8u } };
 
     for (const auto& zm : zones)
     {
-        if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok) continue;   // seven poses: recorded before 2026-12-24
+        if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok) continue;   // 7/8-pose older recordings skip trailing zones cleanly
         PositionResult pr = a.pos[zm.posIdx];
         const float xCm    = std::clamp (pr.hasCamPose ? pr.camXCm    : pr.estXCm,    -60.0f, 60.0f);
+        const float yCm    = pr.hasCamPose ? std::clamp (pr.camYCm, -35.0f, 35.0f) : 0.0f;
         const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 90.0f);
         const float yawDeg = std::clamp (pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg, -45.0f, 45.0f);
 
@@ -2060,6 +2108,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             CachedPoseSpectrum cp;
             cp.kind   = zm.kind;
             cp.xCm    = xCm;
+            cp.yCm    = yCm;
             cp.zCm    = zCm;
             cp.yawDeg = yawDeg;
             cp.truePose = true;
@@ -2209,14 +2258,15 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         uint32_t pver = 0, ptag = 0, nPoses = 0;
                         if (rd (magic, 4) && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && (pver == 1 || pver == 2) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+                            && (pver == 1 || pver == 2 || pver == 3) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
                         {
                             for (uint32_t m = 0; m < nPoses; ++m)
                             {
                                 CachedPoseSpectrum cp;
-                                cp.truePose = pver == 2;
+                                cp.truePose = pver >= 2;
                                 uint32_t pBins = 0;
                                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
+                                    || (pver >= 3 && ! rd (&cp.yCm, 4))
                                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
                                     || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
                                     break;
@@ -2571,7 +2621,7 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     if (a.swapped) t += "왼쪽과 오른쪽 녹음이 바뀌어 있어서 바로잡았어요.\n";
     if (! a.note.empty()) t += a.note + "\n";
     static const char* kTrack7Names[] = {
-        "정면", "왼쪽 보기", "오른쪽 보기", "앞으로", "정면", "왼쪽으로", "오른쪽으로", "책상"
+        "정면", "왼쪽 보기", "오른쪽 보기", "앞으로", "정면", "왼쪽으로", "오른쪽으로", "책상", "기대기"
     };
     std::string without, drowned, still;                 // the names of the poses: the sound broke off, another one drowned it, it did and they are in
     for (size_t k = 0; k < a.pos.size(); ++k)

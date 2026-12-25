@@ -9,6 +9,7 @@
 #include "EarAim.h"
 #include "DynamicConvolver.h"
 #include "ContentPhaseGuard.h"
+#include "ListeningHabits.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -98,7 +99,7 @@ public:
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
     bool readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const;
     // Test / simulation injection hook (when no external webcam process is running in unit tests)
-    void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg) noexcept;
+    void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;
 
     // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
     static juce::File getCandidateAbFile();
@@ -114,6 +115,7 @@ public:
     static juce::File getEngineStatusFile();
     static juce::File getLiveTelemetryFile();
     static juce::File getHeadTrackMapFile();
+    static juce::File getHabitsFile();
 
     bool isMeasureBypassed() const { return measureBypass.load(); }
     void setCompareOff (bool off) { localCompareOff = off; }
@@ -131,6 +133,8 @@ private:
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
+    void stepListeningHabits (int64_t nowMs);
+    void flushListeningHabits();
     void publishTelemetry (bool fromAudioThread, int64_t nowMs) noexcept;
     void checkMyEarsFile();
 
@@ -205,21 +209,25 @@ private:
     SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<bool> simPoseEnabled { false };
-    std::atomic<float> simXCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
+    std::atomic<float> simXCm { 0.0f }, simYCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
 
     std::atomic<bool>  liveHtOn { false }, liveHtLocked { false };
-    std::atomic<float> liveTrackXCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
+    std::atomic<float> liveTrackXCm { 0.0f }, liveTrackYCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
-    float   heldXCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
+    float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
+
+    xtc::habits::ListeningHabits listeningHabits;
+    bool    habitsLoaded = false, habitsDirty = false;
+    int64_t lastHabitSampleMs = 0, lastHabitSaveMs = 0;
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
     xtc::dyn::DynamicSideConvolver bassConvolver;       // the bass XTC adds, alone: the limiter takes it back first (Limiter.h)
     xtc::dyn::SpeakerWavefrontTracker bassTracker;
     juce::AudioBuffer<float> bassBuf;
-    void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align) noexcept;
+    void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };

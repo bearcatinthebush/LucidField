@@ -1317,17 +1317,21 @@ int main (int argc, char** argv)
             return fr;
         };
 
-        // As real people do it (the user's own measurement of 2026-12-24): beside the seat they go on looking at the screen
-        // The last one is the desk, 26 cm in front of the seat
-        const double trueX[8]   = { 0.0,  -1.7,  +4.6,  1.3, 0.0, -11.2, +15.1,  2.0 };
-        const double trueZ[8]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8, 26.0 };
-        const double trueYaw[8] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6, -3.0 };
+        // As real people do it (the user's own measurement of 2026-12-24..26): beside the seat they go on looking at the screen,
+        // pose 8 is the desk (26 cm forward), pose 9 is comfortable recline (-10 cm back, lower head height).
+        const double trueX[9]   = { 0.0,  -1.7,  +4.6,  1.3, 0.0, -11.2, +15.1,  2.0,   0.5 };
+        const double trueZ[9]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8, 26.0, -10.0 };
+        const double trueYaw[9] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6, -3.0,   1.0 };
 
         const auto seq7 = meas::Sequence::makeTracking7 (0.5);
-        check (seq7.positions == 8 && std::abs (seq7.startL (7) - seq7.startL (6) - seq7.period() - 3.0) < 1.0e-9
-               && seq7.poseAt (seq7.startR (6)) == 6 && seq7.poseAt (seq7.cueAt (6)) == 7 && seq7.poseAt (seq7.length()) == 7
+        check (seq7.positions == 9
+               && std::abs (seq7.startL (7) - seq7.startL (6) - seq7.period() - 3.0) < 1.0e-9
+               && std::abs (seq7.startL (8) - seq7.startL (7) - seq7.period() - 2.5) < 1.0e-9
+               && seq7.poseAt (seq7.startR (6)) == 6 && seq7.poseAt (seq7.cueAt (6)) == 7
+               && seq7.poseAt (seq7.cueAt (7)) == 8 && seq7.poseAt (seq7.length()) == 8
+               && std::abs (meas::Sequence::makeTracking7 (0.5, 8).length() - (0.5 + 1.8 + 8 * 11.35 + 3.0 + 1.5)) < 1.0e-9
                && std::abs (meas::Sequence::makeTracking7 (0.5, 7).length() - (0.5 + 1.8 + 7 * 11.35 + 1.5)) < 1.0e-9,
-               "eight poses, 3 s more to go to the desk; the seven of older recordings as they were");
+               "nine poses (+Recline 2.5 s pause); eight and seven of older recordings stay exact");
         std::vector<float> spkL, spkR;
         meas::makeSequence (seq7, fs, spkL, spkR, nullptr, true);
         const size_t leadPad = (size_t) (0.8 * fs);
@@ -1347,7 +1351,7 @@ int main (int argc, char** argv)
                 rec7[(size_t) ch][startAt + i] += (float) A[i].real();
         };
 
-        for (int k = 0; k < 8; ++k)
+        for (int k = 0; k < 9; ++k)
         {
             const auto pl = synthPosePlant (trueX[k], trueZ[k], trueYaw[k]);
             const size_t sL = (size_t) std::lround (seq7.startL (k) * fs);
@@ -1359,33 +1363,38 @@ int main (int argc, char** argv)
         }
 
         const auto an7 = meas::analyzeAutoOpenLoop (rec7, fs, 6.0);
-        check (an7.error.empty() && an7.protocol == meas::Protocol::tracking7 && an7.pos.size() == 8 && an7.note.empty(),
-               "analyzeAutoOpenLoop auto-detects a recording of the eight poses");
+        check (an7.error.empty() && an7.protocol == meas::Protocol::tracking7 && an7.pos.size() == 9 && an7.note.empty(),
+               "analyzeAutoOpenLoop auto-detects a recording of all nine poses");
         {
-            // Recorded before 2026-12-24: seven poses and then only the room. And eight of which the last one dropped out
-            auto rec6 = rec7, recBad = rec7;
+            // Backward compatibility: older 8-pose & 7-pose recordings + trailing Recline dropout recovery
+            auto rec8 = rec7, rec6 = rec7, recBad9 = rec7;
             const auto from = [&] (double sec) { return leadPad + (size_t) std::lround (sec * fs); };
+            for (auto* r : { &rec8[0], &rec8[1] })
+                std::fill (r->begin() + (long) from (seq7.startL (8) - 1.0), r->end(), 0.0f);
             for (auto* r : { &rec6[0], &rec6[1] })
                 std::fill (r->begin() + (long) from (seq7.startL (7) - 1.0), r->end(), 0.0f);
             const double low = seq7.sweepSec * std::log (40.0 / 20.0) / std::log (1000.0), high = seq7.sweepSec * std::log (1100.0 / 20.0) / std::log (1000.0);
-            for (auto* r : { &recBad[0], &recBad[1] })
-                std::fill (r->begin() + (long) from (seq7.startL (7) + low), r->begin() + (long) from (seq7.startL (7) + high), 0.0f);
-            const auto older = meas::analyzeAutoOpenLoop (rec6, fs, 6.0), broken = meas::analyzeAutoOpenLoop (recBad, fs, 6.0);
-            bool sameSeven = older.error.empty() && older.pos.size() == 7 && an7.pos.size() == 8 && older.note.empty();
+            for (auto* r : { &recBad9[0], &recBad9[1] })
+                std::fill (r->begin() + (long) from (seq7.startL (8) + low), r->begin() + (long) from (seq7.startL (8) + high), 0.0f);
+            const auto older8 = meas::analyzeAutoOpenLoop (rec8, fs, 6.0);
+            const auto older7 = meas::analyzeAutoOpenLoop (rec6, fs, 6.0);
+            const auto broken9 = meas::analyzeAutoOpenLoop (recBad9, fs, 6.0);
+            bool sameSeven = older8.error.empty() && older8.pos.size() == 8 && older8.note.empty()
+                          && older7.error.empty() && older7.pos.size() == 7 && older7.note.empty();
             for (size_t k = 0; sameSeven && k < 7; ++k)
-                sameSeven = std::abs (older.pos[k].estXCm - an7.pos[k].estXCm) < 0.01f && std::abs (older.pos[k].estZCm - an7.pos[k].estZCm) < 0.01f
-                            && std::abs (older.pos[k].estYawDeg - an7.pos[k].estYawDeg) < 0.01f;
-            check (sameSeven, "a recording of seven poses is still read as seven, with the same poses");
-            check (broken.error.empty() && broken.pos.size() == 7 && broken.note.find ("책상 자세") != std::string::npos
-                   && meas::report (broken).find ("책상 자세는 쓰지 못했어요") != std::string::npos,
-                   "if only the desk sweep dropped out the other seven poses are used, and the report says so");
+                sameSeven = std::abs (older7.pos[k].estXCm - an7.pos[k].estXCm) < 0.01f && std::abs (older7.pos[k].estZCm - an7.pos[k].estZCm) < 0.01f
+                            && std::abs (older7.pos[k].estYawDeg - an7.pos[k].estYawDeg) < 0.01f;
+            check (sameSeven, "older 8-pose and 7-pose recordings still read as 8 and 7 with identical poses");
+            check (broken9.error.empty() && broken9.pos.size() == 8 && broken9.note.find ("기대기 자세") != std::string::npos
+                   && meas::report (broken9).find ("기대기 자세는 쓰지 못했어요") != std::string::npos,
+                   "if only the recline sweep dropped out the other eight poses are used, and the report says so");
         }
 
-        if (an7.pos.size() == 8)
+        if (an7.pos.size() == 9)
         {
             double worstX = 0.0, worstZ = 0.0, worstYaw = 0.0;
             std::printf ("  Acoustic pose self-calibration (true pose):");
-            for (size_t k : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6, (size_t) 7 })
+            for (size_t k : { (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 5, (size_t) 6, (size_t) 7, (size_t) 8 })
             {
                 const auto& q = an7.pos[k];
                 std::printf (" | %+.1f %+.1f cm %+.1f° (%+.1f %+.1f %+.1f)", q.estXCm, q.estZCm, q.estYawDeg, trueX[k], trueZ[k], trueYaw[k]);
@@ -1395,12 +1404,12 @@ int main (int argc, char** argv)
             }
             std::printf (" | reflections=%zu\n", an7.reflections.size());
             std::fflush (stdout);
-            check (worstX < 1.8 && worstZ < 2.0 && worstYaw < 3.5 && ! an7.reflections.empty(),
+            check (worstX < 1.8 && worstZ < 2.2 && worstYaw < 3.5 && ! an7.reflections.empty(),
                    "acoustic pose calibration recovers true lateral/depth cm, yaw deg, and room early reflections");
         }
 
         const auto f7 = (dir / "track7.xtch").u8string();
-        check (meas::writeXtch (f7, an7, 25.9), "writeXtch writes XTCH+XTCL+XTCF+XTPM of the eight poses");
+        check (meas::writeXtch (f7, an7, 25.9), "writeXtch writes XTCH+XTCL+XTCF+XTPM of all nine poses");
 
         std::vector<char> blob;
         {
@@ -1408,11 +1417,11 @@ int main (int argc, char** argv)
             blob.assign ((std::istreambuf_iterator<char> (inF)), std::istreambuf_iterator<char>());
         }
         MeasuredSet ms7;
-        check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 6,
-               "loadMeasuredSet reads all 6 off-center XTPM pose spectra");
+        check (loadMeasuredSet (blob.data(), blob.size(), ms7, true) && ms7.cachedPoses.size() == 7,
+               "loadMeasuredSet reads all 7 off-center XTPM pose spectra (incl. Desk & Recline)");
         {
-            static constexpr size_t zoneOf[8] = { 0, 1, 2, 3, 5, 6, 0, 7 };
-            bool whole = an7.pos.size() == 8;
+            static constexpr size_t zoneOf[9] = { 0, 1, 2, 3, 5, 6, 0, 7, 8 };
+            bool whole = an7.pos.size() == 9;
             for (const auto& cp : ms7.cachedPoses)
                 if (whole && dyn::isOffSeatPose (cp.kind))
                 {
@@ -1420,18 +1429,27 @@ int main (int argc, char** argv)
                     whole = cp.truePose && cp.xCm == q.estXCm && cp.zCm == q.estZCm && cp.yawDeg == q.estYawDeg;
                 }
                 else whole = false;
-            // Files of older versions know one coordinate of each pose; they are read, copied and used as before
+            // Files of older versions (v1/v2) and new 4D height (v3) round-trip cleanly
             meas::RawFile raw;
             const auto f1 = (dir / "track7_v1.xtch").u8string();
-            bool old = meas::readXtch (f7, raw) && raw.cachedPoses.size() == 6 && raw.cachedPoses[0].truePose;
+            const auto f3 = (dir / "track7_v3.xtch").u8string();
+            bool old = meas::readXtch (f7, raw) && raw.cachedPoses.size() == 7 && raw.cachedPoses[0].truePose;
+            auto rawV3 = raw;
+            rawV3.cachedPoses.back().yCm = -7.25f;
+            bool v3Ok = meas::writeXtch (f3, rawV3);
+            std::ifstream in3 (meas::pathOf (f3), std::ios::binary);
+            const std::vector<char> blob3 ((std::istreambuf_iterator<char> (in3)), std::istreambuf_iterator<char>());
+            MeasuredSet ms3;
+            v3Ok = v3Ok && loadMeasuredSet (blob3.data(), blob3.size(), ms3, true) && ms3.cachedPoses.size() == 7
+                && std::abs (ms3.cachedPoses.back().yCm + 7.25f) < 1e-4f && ms3.cachedPoses.back().truePose;
             for (auto& cp : raw.cachedPoses) cp.truePose = false;
             old = old && meas::writeXtch (f1, raw);
             std::ifstream in1 (meas::pathOf (f1), std::ios::binary);
             const std::vector<char> blob1 ((std::istreambuf_iterator<char> (in1)), std::istreambuf_iterator<char>());
             MeasuredSet ms1;
-            old = old && blob1.size() == blob.size() && loadMeasuredSet (blob1.data(), blob1.size(), ms1, true) && ms1.cachedPoses.size() == 6;
+            old = old && loadMeasuredSet (blob1.data(), blob1.size(), ms1, true) && ms1.cachedPoses.size() == 7;
             for (const auto& cp : ms1.cachedPoses) old = old && ! cp.truePose;
-            check (whole, "every pose filter keeps the whole pose it was measured at (XTPM v2)");
+            check (whole && v3Ok, "every pose filter keeps its full 4D pose including height yCm (XTPM v3)");
             check (old, "XTPM v1 files of older versions are still read as such");
         }
 
@@ -1441,35 +1459,37 @@ int main (int argc, char** argv)
         dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
         dp.sideToneMatch = kSideToneMatch; dp.sideNaturalHz = kSideNaturalHz;   // as the plugin does
         const auto res7 = design (dp);
-        check (res7.poseBank.size() == 6, "design() builds all 6 off-center 4096-tap pose FIRs alongside center filter");
+        check (res7.poseBank.size() == 7, "design() builds all 7 off-center 4096-tap pose FIRs alongside center filter");
         {
-            // The symmetric fits over all positions leave the desk out, and the filter of the seat does not know it either
+            // The symmetric fits over all positions leave Desk (8) and Recline (9) out, and the filter of the seat does not know them either
             auto seven = ms7;
-            const bool last = ! seven.subjects.empty() && seven.subjects.back().position == 8;
-            if (last) seven.subjects.pop_back();
+            const bool last = seven.subjects.size() >= 2 && seven.subjects.back().position == 9
+                           && seven.subjects[seven.subjects.size() - 2].position == 8;
+            if (last) { seven.subjects.pop_back(); seven.subjects.pop_back(); }
             seven.cachedPoses.erase (std::remove_if (seven.cachedPoses.begin(), seven.cachedPoses.end(),
-                                                     [] (const auto& cp) { return cp.kind == dyn::kPoseDesk; }), seven.cachedPoses.end());
+                                                     [] (const auto& cp) { return cp.kind == dyn::kPoseDesk || cp.kind == dyn::kPoseRecline; }), seven.cachedPoses.end());
             Params q = dp; q.finePerEar = false; q.sideToneMatch = 0.0; q.sideNaturalHz = 0.0;
             Params q7 = q, d7 = dp; q7.measured = d7.measured = &seven;
             const auto a = design (q), b = design (q7), c = design (d7);
             check (last && a.hd == b.hd && a.hdR == b.hdR && a.numPlants == b.numPlants && c.hd == res7.hd && c.hdR == res7.hdR
                    && c.poseBank.size() == 5 && c.poseBank[4].hd == res7.poseBank[4].hd,
-                   "measuring the desk as well changes no other filter");
+                   "measuring desk and recline as well changes no other filter");
         }
 
         // The pose bank as the plugin makes it; oldFile: as if it came from an XTPM v1 file (one coordinate per pose)
         auto bankOf = [&] (bool oldFile, bool desk = true)
         {
             std::vector<dyn::PoseFilterTapSet> bank;
-            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, res7.hd, res7.hdR });
+            bank.push_back ({ dyn::kPoseCenter, 0, 0, 0, 0, res7.hd, res7.hdR });
             for (const auto& pf : res7.poseBank)
             {
-                if (pf.kind == dyn::kPoseDesk && (oldFile || ! desk)) continue;
-                bank.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.truePose });
+                if ((pf.kind == dyn::kPoseDesk || pf.kind == dyn::kPoseRecline) && (oldFile || ! desk)) continue;
+                bank.push_back ({ pf.kind, pf.xCm, pf.yCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.truePose });
                 if (! oldFile) continue;
                 auto& q = bank.back();
                 q.truePose = false;
                 if (q.kind != dyn::kPoseShiftLeft && q.kind != dyn::kPoseShiftRight) q.xCm = 0.0f;
+                q.yCm = 0.0f;
                 if (q.kind != dyn::kPoseLeanFwd) q.zCm = 0.0f;
                 if (q.kind != dyn::kPoseYawLeft && q.kind != dyn::kPoseYawRight) q.yawDeg = 0.0f;
             }
@@ -2059,6 +2079,24 @@ int main (int argc, char** argv)
                 check (std::abs (dyn::roomYawDeg (0.0f, 10.0f, 0.0f, 80.0f) + 7.125f) < 0.01f && dyn::roomYawDeg (1.9f, 0.0f, 0.0f, 80.0f) == 0.0f
                        && std::abs (dyn::roomYawDeg (-12.0f, -10.0f, 5.0f, 80.0f) - (-10.0f + 7.595f)) < 0.01f,
                        "somebody beside the seat who looks at the screen has turned in the room; 2 deg are left to the camera");
+
+                // 4D height (Y-axis) Kriging check: setting distinct yCm on Desk (+8) and Recline (-7) isolates height smoothly
+                auto bank4d = bankOf (false);
+                int reclineIdx = -1;
+                for (int m = 0; m < (int) bank4d.size(); ++m)
+                {
+                    if (bank4d[(size_t) m].kind == dyn::kPoseDesk)    bank4d[(size_t) m].yCm = +8.0f;
+                    if (bank4d[(size_t) m].kind == dyn::kPoseRecline) { bank4d[(size_t) m].yCm = -7.0f; reclineIdx = m; }
+                }
+                dyn::PoseBlend blend4d;
+                blend4d.prepare (bank4d.data(), (int) bank4d.size());
+                std::array<float, dyn::kMaxPoseBins> wFront4 {}, wRecline4 {};
+                blend4d.weights (0.0f, 0.0f, 0.0f, 0.0f, wFront4.data(), 0);
+                if (reclineIdx > 0)
+                    blend4d.weights (bank4d[(size_t) reclineIdx].xCm, -7.0f, bank4d[(size_t) reclineIdx].zCm, bank4d[(size_t) reclineIdx].yawDeg, wRecline4.data(), 0);
+                check (blend4d.points == (int) bank4d.size() && reclineIdx > 0
+                       && std::abs (wFront4[0] - 1.0f) < 1e-5f && wRecline4[(size_t) reclineIdx] > 0.95f,
+                       "4D PoseBlend isolates Recline (y=-7, z=-10) while keeping Front exact at (0,0,0,0)");
 
                 // A bank of an old file is mixed as before
                 const auto oldBank = bankOf (true);

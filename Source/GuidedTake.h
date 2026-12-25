@@ -40,6 +40,7 @@ struct GuidedProgress
     bool        inTarget     = false;
     bool        camLocked    = false;
     float       relXCm       = 0.0f;
+    float       relYCm       = 0.0f;
     float       relZCm       = 0.0f;
     float       relYawDeg    = 0.0f;
     int         take         = 0;            // of this pose: 0 the first
@@ -51,6 +52,7 @@ struct GuidedPoseSample
 {
     bool  camLocked = false;
     float xCm       = 0.0f;
+    float yCm       = 0.0f;
     float zCm       = 0.0f;
     float yawDeg    = 0.0f;
     bool  nearSeat  = true;                  // false: far from the zero, a brisk session waits until the listener is back
@@ -155,6 +157,7 @@ public:
             {
                 trig.beginZone (zone, sec);
                 eval.relXCm    = trig.hasBaseZero ? (seen.xCm - trig.baseX) * trig.inferredSign : 0.0f;
+                eval.relYCm    = trig.hasBaseZero ? (seen.yCm - trig.baseY) : 0.0f;
                 eval.relZCm    = trig.hasBaseZero ? (seen.zCm - trig.baseZ) : 0.0f;
                 eval.relYawDeg = trig.hasBaseZero ? (seen.yawDeg - trig.baseYaw) * trig.inferredSign : 0.0f;
             }
@@ -163,7 +166,7 @@ public:
                 if (trig.activeZone != zone)
                     trig.beginZone (zone, sec);
                 trig.nearSeat = ! s.brisk || seen.nearSeat;
-                eval = trig.update (s.protocol, zone, sec, seen.camLocked, seen.xCm, seen.zCm, seen.yawDeg);
+                eval = trig.update (s.protocol, zone, sec, seen.camLocked, seen.xCm, seen.zCm, seen.yawDeg, seen.yCm);
                 if (eval.readyToFire)
                     playSweeps (audible);
             }
@@ -230,6 +233,7 @@ public:
         p.inTarget     = eval.inTarget;
         p.camLocked    = seen.camLocked;
         p.relXCm       = eval.relXCm;
+        p.relYCm       = eval.relYCm;
         p.relZCm       = eval.relZCm;
         p.relYawDeg    = eval.relYawDeg;
         p.take         = take;
@@ -341,7 +345,7 @@ private:
     void playSweeps (uint64_t audible)
     {
         if (zone == 0 && seen.camLocked && ! trig.hasBaseZero)
-            trig.setFrontBaseline (seen.xCm, seen.zCm, seen.yawDeg);
+            trig.setFrontBaseline (seen.xCm, seen.zCm, seen.yawDeg, seen.yCm);
         if (onLock)
             onLock (zone);
         both (beepLock);

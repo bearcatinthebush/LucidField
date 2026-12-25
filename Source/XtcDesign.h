@@ -287,12 +287,13 @@ struct FrontResponses { std::array<std::vector<float>, 4> h; };
 // (built from tracking ear measurements: Yaw-L, Yaw-R, Lean-Fwd, Shift-L, Shift-R, since 2026-12-24 also Desk).
 struct CachedPoseSpectrum
 {
-    uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight
-    float    xCm    = 0.0f;   // acoustically measured lateral offset (+right, -left)
-    float    zCm    = 0.0f;   // acoustically measured forward offset (+forward)
-    float    yawDeg = 0.0f;   // acoustically measured head rotation (+right, -left)
-    // XTPM v2 (2026-12-24): all three are where the head really was, and the filter was fitted to what the engine makes of
-    // the loudspeakers there (HeadAlign.h). v1 kept one of the three, set the others to 0 and moved whole loudspeakers.
+    uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight, 7 = Desk, 8 = Recline
+    float    xCm    = 0.0f;   // acoustically/optically measured lateral offset (+right, -left)
+    float    yCm    = 0.0f;   // optically measured vertical height offset (+up, -down; XTPM v3+)
+    float    zCm    = 0.0f;   // acoustically/optically measured forward offset (+forward)
+    float    yawDeg = 0.0f;   // acoustically/optically measured head rotation (+right, -left)
+    // XTPM v2/v3 (2026-12-24 / 2026-12-26): true measured pose coordinates fitted to what the engine makes of the
+    // loudspeakers there (HeadAlign.h). v3 adds vertical yCm for 4D Kriging + Recline pose (100% backward compatible).
     bool     truePose = false;
     double   binHz  = 0.0;
     std::vector<cd> hL, hR;
@@ -637,14 +638,15 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t pver = 0, ptag = 0, nPoses = 0;
         if (rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-            && (pver == 1 || pver == 2) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+            && (pver == 1 || pver == 2 || pver == 3) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
         {
             for (uint32_t m = 0; m < nPoses; ++m)
             {
                 CachedPoseSpectrum cp;
-                cp.truePose = pver == 2;
+                cp.truePose = pver >= 2;
                 uint32_t pBins = 0;
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
+                    || (pver >= 3 && ! rd (&cp.yCm, 4))
                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
                     || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536
                     || (size_t) (end - p) < (size_t) pBins * 16)
@@ -942,8 +944,9 @@ struct Result
 {
     struct OffCenterPoseFir
     {
-        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight, 7 = Desk (dyn::PoseKind)
+        uint32_t kind   = 0;      // 1 = YawLeft, 2 = YawRight, 3 = LeanFwd, 4 = ShiftLeft, 5 = ShiftRight, 7 = Desk, 8 = Recline (dyn::PoseKind)
         float    xCm    = 0.0f;
+        float    yCm    = 0.0f;
         float    zCm    = 0.0f;
         float    yawDeg = 0.0f;
         bool     truePose = false;   // see CachedPoseSpectrum
@@ -1001,8 +1004,8 @@ inline std::vector<Plant> buildPlants (const Params& p)
     };
     auto addMeasured = [&] (const MeasuredSubject& s, double targetRadius, double prio, const char* tag)
     {
-        // The pose at the desk (15 to 35 cm in front of the seat) is there for its own head-tracking filter only
-        if (p.measured != nullptr && p.measured->ownEars && s.position == 8) return;
+        // The desk (8) and recline (9) poses are far from the upright seat: used for their own head-tracking filters only
+        if (p.measured != nullptr && p.measured->ownEars && (s.position == 8 || s.position == 9)) return;
         // dummy heads (KEMAR/KU100) are less representative of real listeners than human subjects
         Plant pl; pl.measured = true; pl.subj = &s; pl.priority = prio * s.priority * (s.dummyHead ? 0.6 : 1.0);
         // BACCH style: fitted to the front posture alone (kExactSpotLambda)
@@ -2410,10 +2413,10 @@ inline Result design (const Params& p)
     auto matchPoseTone = [&] (const CachedPoseSpectrum& pose, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
     {
         const uint32_t kind = pose.kind;
-        static constexpr int zone[8] = { 0, 2, 3, 4, 6, 7, 0, 8 };   // MyEars-<n> of each kind
+        static constexpr int zone[9] = { 0, 2, 3, 4, 6, 7, 0, 8, 9 };   // MyEars-<n> of each kind
         const MeasuredSubject* s = nullptr;
         for (const auto& q : p.measured->subjects)
-            if (kind < 8u && zone[kind] > 0 && q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
+            if (kind < 9u && zone[kind] > 0 && q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
         if (s == nullptr) return;
         double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
         if (pose.truePose)
@@ -2486,7 +2489,7 @@ inline Result design (const Params& p)
         {
             for (const auto& cp : p.measured->cachedPoses)
             {
-                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 6)
+                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 7)
                     continue;
                 std::vector<cd> pHL, pHR;
                 resamplePoseSpec (cp.binHz, cp.hL, cp.hR, pHL, pHR);
@@ -2494,6 +2497,7 @@ inline Result design (const Params& p)
                 Result::OffCenterPoseFir pf;
                 pf.kind   = cp.kind;
                 pf.xCm    = cp.xCm;
+                pf.yCm    = cp.yCm;
                 pf.zCm    = cp.zCm;
                 pf.yawDeg = cp.yawDeg;
                 pf.truePose = cp.truePose;

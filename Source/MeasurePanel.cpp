@@ -36,7 +36,8 @@ const Pose kPoses[] = {
     { "정면",        "처음 자세로 돌아오세요",           "두 스피커 한가운데를 보세요." },
     { "왼쪽으로",    "몸을 왼쪽으로 조금 옮기세요",      "화면을 본 채로요." },
     { "오른쪽으로",  "몸을 오른쪽으로 조금 옮기세요",    "가운데를 지나 오른쪽으로요. 화면을 본 채로요." },
-    { "책상",        "책상에서 일할 때처럼 앉으세요",    "앞으로 나와 앉아 화면을 보세요." }
+    { "책상",        "책상에서 일할 때처럼 앉으세요",    "앞으로 나와 앉아 화면을 보세요." },
+    { "기대기",      "의자 등받이에 편하게 기대세요",    "등받이에 기댄 채로 정면을 보세요." }
 };
 
 juce::File recordsRoot()
@@ -243,7 +244,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     if (const auto wait = env ("CLEARXTC_MEASURE_WAIT"); wait.isNotEmpty())
         waitSec = juce::jlimit (0.0, 120.0, wait.getDoubleValue());
 
-    const char* names[] = { "8자세", "빠른 정면", "효과 확인" };
+    const char* names[] = { "9자세", "빠른 정면", "효과 확인" };
     for (int i = 0; i < 3; ++i)
     {
         modeButtons[i].setButtonText (K (names[i]));
@@ -497,6 +498,10 @@ MeasurePanel::Scene::Note MeasurePanel::poseHint (int k) const
             if (x < t.minVal)                     return { K ("조금 더 오른쪽으로 가세요.") };
             if (x > t.maxVal)                     return { K ("조금 더 왼쪽으로 가세요.") };
             return { K ("고개는 정면을 보세요.") };
+        case Axis::recline:
+            if (std::abs (x) > t.maxCrossX)       return { sideways() };
+            if (std::abs (turn) > t.maxCrossY)    return { K ("고개는 정면을 보세요.") };
+            return { K ("등받이에 조금 더 편하게 기대어 앉으세요.") };
     }
     return {};
 }
@@ -752,6 +757,14 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             s.low = -6.0f;
             s.high = k == xtc::meas::Sequence::kDeskPose ? 80.0f : 26.0f;
             s.value = guidedZ.load();
+        }
+        else if (target.axis == Axis::recline)
+        {
+            s.lowEnd = K ("아래");
+            s.highEnd = K ("위");
+            s.low = -24.0f;
+            s.high = 6.0f;
+            s.value = guidedY.load();
         }
         else if (target.axis == Axis::front)
         {
@@ -1010,7 +1023,8 @@ void MeasurePanel::start (Job job, const juce::File& wav)
         seq = sequenceFor (mode, job == Job::live);
     cancel = false; finished = false; elapsed = -1.0;
     guided = false; guidedStage = -1; guidedZone = -1; guidedStageSec = 0.0;
-    guidedHeld = 0.0f; guidedOnTarget = false; guidedSeen = false; camMissing = false;
+    guidedHeld = 0.0f; guidedX = 0.0f; guidedY = 0.0f; guidedZ = 0.0f; guidedYaw = 0.0f;
+    guidedOnTarget = false; guidedSeen = false; camMissing = false;
     guidedByCam = false; guidedAgain = 0; guidedStopped = false;
     running = job;
     outcome = Outcome::none;
@@ -1070,7 +1084,7 @@ void MeasurePanel::useMeasurement()
     applied = true;
     outcome = Outcome::inUse;
     usedNote = how.keptPoses  ? K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
-             : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 8자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
+             : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
     addLog (K ("귀 측정 파일을 바꿨어요: ") + target.getFullPathName());
     if (how.keptPoses || how.otherSetup)
         addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
@@ -1285,7 +1299,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             if (inName.empty())
                 return fail (K (kNoUsbRecorder));
         }
-        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t8"
+        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t9"
                                    : runSeq.brisk                             ? "clearxtc_voice_qfu"
                                    : runSeq.protocol == Protocol::quickFront2 ? "clearxtc_voice_qf2"
                                                                               : "clearxtc_voice";
@@ -1341,6 +1355,10 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         {
                             sOut.camLocked = true;
                             sOut.xCm       = p.xCm;
+                            const float refCy = c.zeroFaceW > 0.02f ? c.zeroCy : 0.5f;
+                            const float refFw = c.zeroFaceW > 0.02f ? c.zeroFaceW : std::max (0.02f, p.rawFaceW);
+                            sOut.yCm       = xtc::ht::computeHeightCm (p.rawCy, p.rawFaceW, refCy, refFw,
+                                                                       xtc::ht::distanceByFaceCm (refFw), c.acousticScaleFactor);
                             sOut.zCm       = p.zCm;
                             sOut.yawDeg    = p.yawDeg;
                             sOut.nearSeat  = (p.zeroCalibrated != xtc::ht::kZeroFits && p.zeroCalibrated != xtc::ht::kZeroInRoom)
@@ -1376,6 +1394,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         guidedOnTarget  = gp.inTarget;
                         guidedSeen      = gp.camLocked;
                         guidedX         = gp.relXCm;
+                        guidedY         = gp.relYCm;
                         guidedZ         = gp.relZCm;
                         guidedYaw       = gp.relYawDeg;
                         guidedAgain     = (int) gp.again;

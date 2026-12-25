@@ -620,6 +620,13 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         guardOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagPhaseGuardOn) != 0 : proc.isPhaseGuardEnabled();
     const float gTarget = guardOn ? juce::jlimit (0.0f, 1.0f, tel.phaseGuardShare) : 1.0f;
     guardShare += (gTarget < guardShare ? 0.55f : 0.25f) * (gTarget - guardShare);
+    if ((tab == Tab::position || tab == Tab::signal) && (lastHabitsReadMs == 0 || juce::Time::currentTimeMillis() - lastHabitsReadMs > 4000))
+    {
+        lastHabitsReadMs = juce::Time::currentTimeMillis();
+        const auto hf = ClearXtcProcessor::getHabitsFile();
+        if (hf.existsAsFile())
+            xtc::habits::ListeningHabits::parse (hf.loadFileAsString().toStdString(), habits);
+    }
     if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
     updateChildren();
@@ -648,7 +655,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
-        look << m.text << m.more << (int) m.warn;
+        look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60);
     }
     else
         look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' '
@@ -775,7 +782,21 @@ SidePanel::Message SidePanel::positionMessage() const
 juce::String SidePanel::getTooltip()
 {
     const auto at = getMouseXYRelative();
-    if (tab != Tab::signal || aimPanel.isVisible() || at.y < 40) return {};
+    if (aimPanel.isVisible() || at.y < 40) return {};
+    if (tab == Tab::position)
+    {
+        if (habits.totalSec >= 60 && at.y >= bottom - 108)
+        {
+            const int mins = (int) (habits.totalSec / 60);
+            juce::String tip = K ("누적 청취 자세 (") + juce::String (mins) + K ("분): 정면 ") + juce::String (habits.sweetPct())
+                             + K ("%, 기대기 ") + juce::String (habits.reclinePct()) + K ("%, 책상 ") + juce::String (habits.deskPct()) + "%";
+            if (habits.guardActiveSec > 0)
+                tip << K (" · 역위상 보호 작동 ") << juce::String ((int) habits.guardActiveSec) << K ("초");
+            return tip;
+        }
+        return {};
+    }
+    if (tab != Tab::signal) return {};
     switch ((int) (((float) at.y - 40.0f) / meterHeight))
     {
         case 0:  return K ("두 스피커에서 똑같이 나는 소리예요. XTC가 건드리지 않아요.");
@@ -786,7 +807,12 @@ juce::String SidePanel::getTooltip()
     }
     const float gy = rowTop + (float) monitorRows().size() * rowHeight;
     if (at.y >= gy && at.y <= gy + rowHeight)
-        return K ("인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요. 일반 스테레오는 건드리지 않아요.");
+    {
+        juce::String tip = K ("인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요. 일반 스테레오는 건드리지 않아요.");
+        if (habits.guardActiveSec > 0)
+            tip << K (" (누적 작동 ") << juce::String ((int) habits.guardActiveSec) << K ("초)");
+        return tip;
+    }
     return {};
 }
 
@@ -924,6 +950,14 @@ void SidePanel::paintPosition (juce::Graphics& g)
     {
         paintMessage (g, message, (float) bottom - 72.0f);
         return;
+    }
+    if (habits.totalSec >= 60)
+    {
+        const juce::String summary = K ("평소 평균: 가로 ") + ui::number (habits.meanXCm(), 1, true)
+                                   + K (", 위아래 ") + ui::number (habits.meanYCm(), 1, true)
+                                   + K (", 앞뒤 ") + ui::number (habits.meanZCm(), 1, true)
+                                   + K (" cm · 정면 ") + juce::String (habits.sweetPct()) + "%";
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), summary, (float) left, (float) bottom - 95.0f, width);
     }
     struct Value { const char* name; float v; int decimals; const char* unit; };
     std::vector<Value> values { { "가로", xCm, 1, "cm" }, { "앞뒤", zCm, 1, "cm" } };
@@ -1137,7 +1171,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     addAndMakeVisible (side);
     view.onMeasure = [this] { showMeasurement (true); };
 
-    auditionButton.setButtonText (K ("좌·우 체감음"));
+    auditionButton.setButtonText (K ("입체 체감음"));
     auditionButton.onClick = [this] { toggleAudition(); };
     measureButton.setButtonText (K ("귀 측정"));
     measureButton.onClick = [this] { showMeasurement (! measurePanel.isVisible()); };
@@ -1256,7 +1290,7 @@ void ClearXtcEditor::stopHelper()
     helperDone = false;
     auditionPhase = -1;
     helperResult = {};
-    auditionButton.setButtonText (K ("좌·우 체감음"));
+    auditionButton.setButtonText (K ("입체 체감음"));
     resized();
 }
 
@@ -1354,8 +1388,16 @@ void ClearXtcEditor::timerCallback()
     if (activeHelper == HelperTask::audition && ! helperDone.load())
     {
         const int phase = auditionPhase.load();
-        tell ((phase == 1 ? K ("가운데에서 나는 소리예요.") : (phase == 0 ? K ("왼쪽") : K ("오른쪽")) + K (" 스피커에서만 나는 소리예요."))
-              + (! hasFileNow ? juce::String() : phase == 1 ? K (" 켜고 꺼도 음색이 같아요.") : K (" 아래에서 XTC를 껐다 켜며 비교해 보세요.")));
+        juce::String msg;
+        if (phase == 0)      msg = K ("왼쪽 스피커에서만 나는 소리예요.");
+        else if (phase == 1) msg = K ("가운데에서 나는 소리예요.");
+        else if (phase == 2) msg = K ("오른쪽 스피커에서만 나는 소리예요.");
+        else if (phase == 3) msg = K ("360° 입체 회전 중: 소리가 오른쪽·뒤로 돌아요.");
+        else if (phase == 4) msg = K ("360° 입체 회전 중: 소리가 머리 뒤쪽을 지나가요.");
+        else                 msg = K ("360° 입체 회전 중: 소리가 왼쪽·앞으로 돌아와요.");
+        if (hasFileNow)
+            msg += (phase == 1 ? K (" 켜고 꺼도 음색이 같아요.") : K (" 아래에서 XTC를 껐다 켜며 비교해 보세요."));
+        tell (msg);
     }
     if (helperDone.load())
     {

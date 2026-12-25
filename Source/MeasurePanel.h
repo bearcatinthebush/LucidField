@@ -11,7 +11,7 @@
 #include <thread>
 
 // The ear measurement, in place of the main screen while it is open. One instruction at a time at the left, the webcam at the right.
-//   8자세       front, head turned left and right, leaning forward, front, moved left and right, at the desk
+//   9자세       front, head turned left and right, leaning forward, front, moved left and right, at the desk, reclined
 //   빠른 정면    the front twice
 //   효과 확인    sweeps through the filter as it runs: how much really still reaches the far ear. Changes nothing
 // With the webcam each pose is waited for, and the sweep starts by itself once the head has been still for 0.8 s; without it a voice
@@ -63,7 +63,7 @@ public:
         struct Note { juce::String text; bool warn = false; };
         juce::String head;                                 // the instruction, large
         std::vector<Note> notes;                           // under it
-        int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
+        int   poses = 9, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
         float poseDone = 0.0f;                             // 0..1 of that one
         int   numbers = 0;                                 // so many large ones: 효과 확인 has three, a new measurement two
         juce::String numberName[3];
@@ -156,7 +156,7 @@ private:
     std::atomic<double> elapsed { -1.0 };                  // seconds, -1 before the first sound, -2 while computing
     std::atomic<int>    guidedStage { -1 }, guidedZone { -1 }, guidedAgain { 0 };
     std::atomic<double> guidedStageSec { 0.0 };
-    std::atomic<float>  guidedHeld { 0.0f }, guidedX { 0.0f }, guidedZ { 0.0f }, guidedYaw { 0.0f };
+    std::atomic<float>  guidedHeld { 0.0f }, guidedX { 0.0f }, guidedY { 0.0f }, guidedZ { 0.0f }, guidedYaw { 0.0f };
     std::atomic<bool>   guided { false };                  // pose by pose, each when it is ready: guidedStage tells how far it is
     std::atomic<bool>   guidedByCam { false }, guidedOnTarget { false }, guidedSeen { false }, guidedStopped { false }, camMissing { false };
 

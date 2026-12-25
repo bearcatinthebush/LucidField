@@ -575,6 +575,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
             { "pos6",  "화면을 본 채로, 상체를 왼쪽으로 살짝만 옮기세요." },
             { "pos7",  "화면을 보고, 이번엔 가운데에서 오른쪽으로 살짝만 옮기세요." },
             { "pos8",  "이제 평소 책상에서 하듯, 앞으로 나와 앉아 화면을 보세요." },
+            { "pos9",  "이제 의자 등받이에 편하게 기대어 앉아 정면을 보세요." },
             { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
         };
     }
@@ -713,7 +714,11 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     const int chOut = out.wf->nChannels;
     if (chOut < 2) { error = "스테레오 출력 장치가 아니에요."; return false; }
 
-    // Build one smooth cycle: Left (1.5 s) -> gap (0.15 s) -> Centre (1.2 s) -> gap (0.15 s) -> Right (1.5 s) -> gap (0.20 s)
+    // Build one smooth cycle:
+    //   Phase 0: Left (1.45 s) -> gap (0.16 s)
+    //   Phase 1: Centre (1.05 s) -> gap (0.16 s)
+    //   Phase 2: Right (1.45 s) -> gap (0.22 s)
+    //   Phases 3-5: 6.40 s continuous 360 deg horizontal binaural orbit (0 -> +90R -> 180Back -> -90L -> 0) -> gap (0.30 s)
     auto makeBurst = [fs] (double durSec, uint32_t seed)
     {
         const size_t n = (size_t) std::lround (durSec * fs);
@@ -747,36 +752,124 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
         return buf;
     };
 
-    const auto bL = makeBurst (1.55, 0x13579BDFu);
-    const auto bC = makeBurst (1.20, 0x2468ACE1u);
-    const auto bR = makeBurst (1.55, 0x97531ECAu);
-    const size_t gap = (size_t) std::lround (0.16 * fs);
-    const size_t cycleLen = bL.size() + gap + bC.size() + gap + bR.size() + gap;
+    const auto bL = makeBurst (1.45, 0x13579BDFu);
+    const auto bC = makeBurst (1.05, 0x2468ACE1u);
+    const auto bR = makeBurst (1.45, 0x97531ECAu);
+    const auto bO = makeBurst (6.40, 0x5A3C91E7u);
+    const size_t gap  = (size_t) std::lround (0.16 * fs);
+    const size_t gap2 = (size_t) std::lround (0.22 * fs);
+    const size_t gap3 = (size_t) std::lround (0.30 * fs);
+    const size_t cStart = bL.size() + gap;
+    const size_t rStart = cStart + bC.size() + gap;
+    const size_t oStart = rStart + bR.size() + gap2;
+    const size_t oLen   = bO.size();
+    const size_t cycleLen = oStart + oLen + gap3;
     std::vector<float> L (cycleLen, 0.0f), R (cycleLen, 0.0f);
-    size_t p0 = 0;
-    std::copy (bL.begin(), bL.end(), L.begin() + (long) p0);
-    const size_t cStart = p0 + bL.size() + gap;
+    std::copy (bL.begin(), bL.end(), L.begin());
     for (size_t i = 0; i < bC.size(); ++i)
         L[cStart + i] = R[cStart + i] = bC[i] * 0.70710678f;
-    const size_t rStart = cStart + bC.size() + gap;
-    std::copy (bR.begin(), bR.end(), R.begin() + (long) rStart);
+    std::copy (bR.begin(), bR.end(), R.begin() + (ptrdiff_t) rStart);
+
+    // Synthesize physically grounded 360-deg horizontal binaural orbit:
+    //   Woodworth spherical ITD (4-point cubic Lagrange) + Brown-Duda head shadow (1-pole/zero) + rear pinna shelf
+    {
+        constexpr double kHeadA = 0.092, kC = 343.0, kW0 = kC / kHeadA;
+        constexpr double kThetaMin = 150.0 * kPi / 180.0;
+        const double kT = 1.0 / fs;
+        const double kRearAlpha = 1.0 - std::exp (-2.0 * kPi * 1800.0 / fs);
+        constexpr int kDlyMask = 255;
+        double dlyBuf[256] = {};
+        int dlyW = 0;
+        double hsPrevX[2] = {}, hsPrevY[2] = {}, rearLp = 0.0;
+
+        auto readCubic = [&] (double delaySmp) -> double
+        {
+            const double d = std::clamp (delaySmp, 1.0, 220.0);
+            const int i0 = (int) std::floor (d);
+            const double u = d - (double) i0;
+            const double y0 = dlyBuf[(dlyW - i0 + 1) & kDlyMask];
+            const double y1 = dlyBuf[(dlyW - i0)     & kDlyMask];
+            const double y2 = dlyBuf[(dlyW - i0 - 1) & kDlyMask];
+            const double y3 = dlyBuf[(dlyW - i0 - 2) & kDlyMask];
+            const double c0 = y1;
+            const double c1 = -y0 / 3.0 - 0.5 * y1 + y2 - y3 / 6.0;
+            const double c2 = 0.5 * y0 - y1 + 0.5 * y2;
+            const double c3 = -y0 / 6.0 + 0.5 * y1 - 0.5 * y2 + y3 / 6.0;
+            return ((c3 * u + c2) * u + c1) * u + c0;
+        };
+        auto earIncidence = [] (double az, double earAz) -> double
+        {
+            double d = std::fmod (az - earAz + 3.0 * kPi, 2.0 * kPi) - kPi;
+            return std::abs (d);   // [0, pi]: 0 = directly facing that ear, pi = opposite side
+        };
+        auto woodworthDelaySec = [kHeadA, kC] (double th) -> double
+        {
+            return (kHeadA / kC) * (th < 0.5 * kPi ? (1.0 - std::cos (th)) : (1.0 + (th - 0.5 * kPi)));
+        };
+
+        for (size_t i = 0; i < oLen; ++i)
+        {
+            const double frac = (double) i / (double) std::max<size_t> (1, oLen - 1);
+            const double az   = 2.0 * kPi * frac;   // 0 (Front) -> +pi/2 (Right) -> pi (Back) -> 3pi/2 (Left) -> 2pi (Front)
+            const double rear = std::max (0.0, -std::cos (az));
+            const double xIn  = (double) bO[i];
+            rearLp += kRearAlpha * (xIn - rearLp);
+            // Gentle rear-hemisphere pinna darkening (-3.5 dB above 1.8 kHz directly behind)
+            const double src = xIn - 0.34 * rear * (xIn - rearLp);
+
+            dlyW = (dlyW + 1) & kDlyMask;
+            dlyBuf[dlyW] = src;
+
+            const double th[2] = { earIncidence (az, -0.5 * kPi), earIncidence (az, +0.5 * kPi) };
+            double earOut[2] = {};
+            for (int e = 0; e < 2; ++e)
+            {
+                const double dSmp = 4.0 + woodworthDelaySec (th[e]) * fs;
+                const double xDel = readCubic (dSmp);
+                const double thCl = std::min (th[e], kThetaMin);
+                const double al   = 1.05 + 0.95 * std::cos (thCl / kThetaMin * kPi);
+                // Bilinear transform of H(s) = (1 + al * s / (2*w0)) / (1 + s / (2*w0))
+                const double k    = 1.0 / (kW0 * kT);
+                const double inv  = 1.0 / (1.0 + k);
+                const double b0   = (1.0 + al * k) * inv;
+                const double b1   = (1.0 - al * k) * inv;
+                const double a1   = (1.0 - k) * inv;
+                const double y    = b0 * xDel + b1 * hsPrevX[e] - a1 * hsPrevY[e];
+                hsPrevX[e] = xDel;
+                hsPrevY[e] = y;
+                earOut[e]  = y * 0.78;
+            }
+            L[oStart + i] = (float) earOut[0];
+            R[oStart + i] = (float) earOut[1];
+        }
+    }
+
+    auto phaseOf = [&] (size_t inCycle) -> int
+    {
+        if (inCycle < cStart) return 0;
+        if (inCycle < rStart) return 1;
+        if (inCycle < oStart) return 2;
+        const size_t rel = inCycle - oStart;
+        if (rel < oLen / 3)       return 3;   // Front -> Right -> Back-Right
+        if (rel < (2 * oLen) / 3) return 4;   // Back arc
+        return 5;                             // Back-Left -> Left -> Front
+    };
 
     Ptr<IAudioRenderClient> rr;
     if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
-    const size_t totalSamples = cycleLen * 4;   // 4 cycles (~19 s max), user can stop anytime
+    const size_t totalSamples = cycleLen * 3;   // 3 full cycles (~33 s max), user can stop anytime
     size_t written = 0;
     int lastPhase = -1;
     out.client->Start();
     const ULONGLONG tStart = GetTickCount64();
-    while (written < totalSamples && GetTickCount64() - tStart < 25000)
+    while (written < totalSamples && GetTickCount64() - tStart < 40000)
     {
         if (cancel != nullptr && cancel->load()) break;
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼어요."; break; }
         const size_t played = written > pad ? written - pad : 0;
-        const size_t inCycle = played % cycleLen;
-        const int phase = inCycle < cStart ? 0 : (inCycle < rStart ? 1 : 2);
+        const int phase = phaseOf (played % cycleLen);
         if (phase != lastPhase)
         {
             lastPhase = phase;
@@ -804,8 +897,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)) || pad == 0) break;
         const size_t played = written > pad ? written - pad : 0;
-        const size_t inCycle = played % cycleLen;
-        const int phase = inCycle < cStart ? 0 : (inCycle < rStart ? 1 : 2);
+        const int phase = phaseOf (played % cycleLen);
         if (phase != lastPhase) { lastPhase = phase; if (phaseCallback) phaseCallback (phase); }
         Sleep (10);
     }

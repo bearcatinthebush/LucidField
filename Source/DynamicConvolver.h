@@ -23,7 +23,7 @@
 
 namespace xtc::dyn
 {
-constexpr int kMaxPoseBins = 7;   // the front and six more
+constexpr int kMaxPoseBins = 8;   // the front and up to seven measured off-seat poses (incl. Desk & Recline)
 
 enum PoseKind : uint32_t
 {
@@ -34,23 +34,25 @@ enum PoseKind : uint32_t
     kPoseShiftLeft     = 4,
     kPoseShiftRight    = 5,
     kPoseCenterTracked = 6,  // 120 Hz head-tracking locked center (6.0-9.0 kHz pinna band, 0.000 dB centre pure delay)
-    kPoseDesk          = 7   // sitting at the desk, 15 to 35 cm in front of the seat (measured since 2026-12-24)
+    kPoseDesk          = 7,  // sitting at the desk, 15 to 35 cm in front of the seat (measured since 2026-12-24)
+    kPoseRecline       = 8   // leaning back comfortably into the chair backrest (y < 0, z < 0; measured since 2026-12-26)
 };
 
 inline bool isOffSeatPose (uint32_t kind) noexcept
 {
-    return (kind >= kPoseYawLeft && kind <= kPoseShiftRight) || kind == kPoseDesk;
+    return (kind >= kPoseYawLeft && kind <= kPoseShiftRight) || kind == kPoseDesk || kind == kPoseRecline;
 }
 
 struct PoseFilterTapSet
 {
     uint32_t           kind   = kPoseCenter;
     float              xCm    = 0.0f;
+    float              yCm    = 0.0f;
     float              zCm    = 0.0f;
     float              yawDeg = 0.0f;
     std::vector<float> hd;
     std::vector<float> hdR;
-    bool               truePose = false;   // xCm, zCm and yawDeg are all three where this filter was measured, see PoseBlend
+    bool               truePose = false;   // xCm, yCm, zCm and yawDeg are where this filter was measured, see PoseBlend
 };
 
 //------------------------------------------------------------------------------
@@ -289,18 +291,18 @@ inline float roomYawDeg (float cameraYawDeg, float xCm, float zCm, float cameraD
 // beyond 14-16 dB (17 at the seat). Weights are never negative and sum to 1: no mix is louder than what it is made of.
 struct PoseBlend
 {
-    static constexpr double kReach[3] = { 9.0, 18.0, 20.0 };   // cm, cm, deg: how far a filter stays like itself
-    static constexpr double kDoubt    = 0.01;                  // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
+    static constexpr double kReach[4] = { 9.0, 11.0, 18.0, 20.0 };   // x cm, y cm, z cm, yaw deg: how far a filter stays like itself
+    static constexpr double kDoubt    = 0.01;                        // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
 
-    int    points = 0;                                         // 0: not all poses are known, use computePoseWeights
+    int    points = 0;                                               // 0: not all poses are known, use computePoseWeights
     int    index[kMaxPoseBins] = {};
-    double at[kMaxPoseBins][3] = {}, lowest[3] = {}, highest[3] = {};
+    double at[kMaxPoseBins][4] = {}, lowest[4] = {}, highest[4] = {};
     double solved[kMaxPoseBins + 1][kMaxPoseBins + 1] = {};
 
     static double likeness (const double* a, const double* b) noexcept
     {
         double d2 = 0.0;
-        for (int c = 0; c < 3; ++c)
+        for (int c = 0; c < 4; ++c)
             d2 += (a[c] - b[c]) * (a[c] - b[c]) / (kReach[c] * kReach[c]);
         const double r = std::sqrt (3.0 * d2);
         return (1.0 + r) * std::exp (-r);
@@ -316,9 +318,10 @@ struct PoseBlend
             if (m > 0 && ! poses[m].truePose) return;
             index[n] = m;
             at[n][0] = m == 0 ? 0.0 : (double) poses[m].xCm;
-            at[n][1] = m == 0 ? 0.0 : (double) poses[m].zCm;
-            at[n][2] = m == 0 ? 0.0 : (double) poses[m].yawDeg;
-            for (int c = 0; c < 3; ++c)
+            at[n][1] = m == 0 ? 0.0 : (double) poses[m].yCm;
+            at[n][2] = m == 0 ? 0.0 : (double) poses[m].zCm;
+            at[n][3] = m == 0 ? 0.0 : (double) poses[m].yawDeg;
+            for (int c = 0; c < 4; ++c)
             {
                 lowest[c]  = n == 0 ? at[n][c] : std::min (lowest[c],  at[n][c]);
                 highest[c] = n == 0 ? at[n][c] : std::max (highest[c], at[n][c]);
@@ -354,13 +357,13 @@ struct PoseBlend
         points = n;
     }
 
-    // yawInRoomDeg: against the front of the measurement, not against the camera (roomYawDeg)
-    // outWeights[kMaxPoseBins]; the weight of the front goes to centreIdx
-    void weights (float xCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
+    // 4D ordinary kriging weights for (xCm, yCm, zCm, yawInRoomDeg); for legacy files with yCm == 0 on all poses,
+    // head[1] clamps to [0, 0] and gives bit-identical 3D weights.
+    void weights (float xCm, float yCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
     {
         for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
-        double head[3] = { xCm, zCm, yawInRoomDeg };
-        for (int c = 0; c < 3; ++c) head[c] = std::clamp (head[c], lowest[c], highest[c]);   // outside: as at the edge
+        double head[4] = { xCm, yCm, zCm, yawInRoomDeg };
+        for (int c = 0; c < 4; ++c) head[c] = std::clamp (head[c], lowest[c], highest[c]);   // outside: as at the edge
         double like[kMaxPoseBins + 1], w[kMaxPoseBins], sum = 0.0;
         for (int i = 0; i < points; ++i) like[i] = likeness (head, at[i]);
         like[points] = 1.0;
@@ -373,6 +376,12 @@ struct PoseBlend
         }
         for (int i = 0; i < points; ++i)
             outWeights[index[i] == 0 ? centreIdx : index[i]] = (float) (w[i] / sum);
+    }
+
+    // 3D compatibility overload (yCm = 0)
+    void weights (float xCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
+    {
+        weights (xCm, 0.0f, zCm, yawInRoomDeg, outWeights, centreIdx);
     }
 };
 
@@ -509,6 +518,7 @@ public:
         {
             b.meta[(size_t) m].kind   = poses[(size_t) m].kind;
             b.meta[(size_t) m].xCm    = poses[(size_t) m].xCm;
+            b.meta[(size_t) m].yCm    = poses[(size_t) m].yCm;
             b.meta[(size_t) m].zCm    = poses[(size_t) m].zCm;
             b.meta[(size_t) m].yawDeg = poses[(size_t) m].yawDeg;
             b.meta[(size_t) m].truePose = poses[(size_t) m].truePose;
@@ -649,7 +659,7 @@ public:
     }
 
     // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
-    void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f) noexcept
+    void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f, float yCm = 0.0f) noexcept
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
@@ -658,7 +668,7 @@ public:
             int centre = 0;
             for (int m = 1; trackedHiBand && m < b.numPoses; ++m)
                 if (b.meta[(size_t) m].kind == kPoseCenterTracked) { centre = m; break; }
-            b.blend.weights (xCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
+            b.blend.weights (xCm, yCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
         }
         else
             computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);

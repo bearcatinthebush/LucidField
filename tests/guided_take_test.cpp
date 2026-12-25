@@ -16,11 +16,12 @@ namespace
 constexpr double kFs = 48000.0;
 constexpr int    kTaps = 640, kTick = 480;               // of the room, and 10 ms
 
-struct Pose { double x = 0.0, z = 0.0, yaw = 0.0; };     // cm to the right, cm forward, deg to the right
+struct Pose { double x = 0.0, y = 0.0, z = 0.0, yaw = 0.0; };   // cm right, cm up, cm forward, deg right
 
-// As the user really sat (2026-12-24), the sideways ones a little less far, the desk where the listener works
-const Pose kTrue[8] = { { 0.1, 0.0, 0.2 }, { -1.7, 0.4, -11.7 }, { 2.6, 0.6, 12.3 }, { 1.3, 8.8, 1.9 },
-                        { -0.1, 0.0, -0.2 }, { -9.6, 1.6, 4.0 }, { 10.4, 1.8, -5.6 }, { 2.0, 26.0, -3.0 } };
+// As the user really sat (2026-12-24..26), the sideways ones a little less far, the desk forward, and recline back/lower
+const Pose kTrue[9] = { { 0.1, 0.0, 0.0, 0.2 }, { -1.7, 0.0, 0.4, -11.7 }, { 2.6, 0.0, 0.6, 12.3 }, { 1.3, 0.5, 8.8, 1.9 },
+                        { -0.1, 0.0, 0.0, -0.2 }, { -9.6, 0.0, 1.6, 4.0 }, { 10.4, 0.0, 1.8, -5.6 }, { 2.0, 6.0, 26.0, -3.0 },
+                        { 0.4, -7.0, -10.0, 0.5 } };
 
 // Four paths (left speaker to both ears, right speaker to both ears) around a sphere, each with one reflection
 // (later: the reflection comes so many ms later, another day)
@@ -94,7 +95,7 @@ struct Result
     Sequence seq;
 };
 
-struct Reading { double x = 0, z = 0, yaw = 0, cx = 0; int n = 0; };
+struct Reading { double x = 0, z = 0, yaw = 0, cx = 0, cy = 0; int n = 0; };
 
 Result run (const Setting& set)
 {
@@ -105,11 +106,11 @@ Result run (const Setting& set)
     prompts.start = word (set.quick ? 2.3 : 0.6);
     prompts.end = prompts.again = prompts.stop = word (1.5);
     if (set.quick) prompts.end = word (0.75);
-    prompts.move.assign (8, word (set.sayEverySec));
+    prompts.move.assign (9, word (set.sayEverySec));
 
     std::mt19937 rng (7);
     std::normal_distribution<double> gauss;
-    Pose at = set.atDeskUntil >= 0.0 ? Pose { 2.0, 57.0, -3.0 } : kTrue[0];
+    Pose at = set.atDeskUntil >= 0.0 ? Pose { 2.0, 6.0, 57.0, -3.0 } : kTrue[0];
     Pose from = at;
     int  goingTo = 0;
     double leftAt = std::max (0.0, set.atDeskUntil), now = 0.0, aside = 0.0, off[3] = {}, offAt = 0.0;
@@ -122,6 +123,7 @@ Result run (const Setting& set)
         GuidedPoseSample p;
         p.camLocked = set.webcam;
         p.xCm    = (float) ((at.x + aside + 0.08 * off[0]) * set.camScale + 0.6);          // the old zero is a little off
+        p.yCm    = (float) ((at.y + 0.08 * off[0]) * set.camScale);
         p.zCm    = (float) ((at.z + 0.4 * off[1]) * set.camScale - 0.8);
         p.yawDeg = (float) (at.yaw - lookingAtCameraDeg (at.x, at.z, 184.0) + 0.3 * off[2] + 0.7);
         p.nearSeat = std::abs (p.xCm) < 12.0f && std::abs (p.zCm) < 15.0f;
@@ -131,8 +133,8 @@ Result run (const Setting& set)
     GuidedSession session (seq, &prompts, kFs, set.usb ? kFs : 0.0, set.webcam, look, [&] (int) { ++locks; });
     session.patient = true;
 
-    std::vector<std::array<Reading, 3>> seen (8);
-    std::array<std::array<std::vector<float>, 4>, 8> rooms;
+    std::vector<std::array<Reading, 3>> seen (9);
+    std::array<std::array<std::vector<float>, 4>, 9> rooms;
     for (int k = 0; k < seq.positions; ++k) rooms[(size_t) k] = roomAt (seatOf (set, k), set.later);
     std::array<std::vector<float>, 4> between;                  // the room while the head is 2 cm aside
 
@@ -184,11 +186,11 @@ Result run (const Setting& set)
         if (progress.stage == GuidedStage::guidingPose && progress.zoneIndex != goingTo) { goingTo = progress.zoneIndex; from = at; leftAt = now + 1.0; }
         const double way = std::clamp ((now - leftAt) / 1.2, 0.0, 1.0), ease = way * way * (3.0 - 2.0 * way);
         const auto& to = seatOf (set, goingTo);
-        at = { from.x + ease * (to.x - from.x), from.z + ease * (to.z - from.z), from.yaw + ease * (to.yaw - from.yaw) };
+        at = { from.x + ease * (to.x - from.x), from.y + ease * (to.y - from.y), from.z + ease * (to.z - from.z), from.yaw + ease * (to.yaw - from.yaw) };
         bool movesNow = false;
         for (const auto& [zone, take] : set.moves)
             movesNow = movesNow || (progress.zoneIndex == zone && progress.take == take && progress.stage >= GuidedStage::gapLR && progress.stage <= GuidedStage::sweepingR);
-        if (movesNow && aside == 0.0) { aside = 2.0; between = roomAt ({ at.x + aside, at.z, at.yaw }, set.later); }
+        if (movesNow && aside == 0.0) { aside = 2.0; between = roomAt ({ at.x + aside, at.y, at.z, at.yaw }, set.later); }
         if (! movesNow) aside = 0.0;
 
         // The room
@@ -256,7 +258,10 @@ Result run (const Setting& set)
         {
             const auto p = look();
             auto& r = seen[(size_t) progress.zoneIndex][(size_t) progress.take];
-            r.x += p.xCm; r.z += p.zCm; r.yaw += p.yawDeg; r.cx += 0.52 - (at.x + aside) / (1.498 * 184.0); ++r.n;
+            r.x += p.xCm; r.z += p.zCm; r.yaw += p.yawDeg;
+            r.cx += 0.52 - (at.x + aside) / (1.498 * 184.0);
+            r.cy += 0.60 - at.y / (1.498 * (9.0 / 16.0) * 184.0);
+            ++r.n;
         }
         if (progress.stage == GuidedStage::guidingPose && progress.again != Again::no && (progress.take != lastTake || progress.zoneIndex != lastZone))
         {
@@ -291,7 +296,7 @@ Result run (const Setting& set)
         {
             o.camValid = true;
             o.meanXCm = (float) (r.x / r.n); o.meanZCm = (float) (r.z / r.n); o.meanYawDeg = (float) (r.yaw / r.n);
-            o.rawCx = (float) (r.cx / r.n); o.rawCy = 0.6f; o.rawFaceW = 0.0595f;
+            o.rawCx = (float) (r.cx / r.n); o.rawCy = (float) (r.cy / r.n); o.rawFaceW = 0.0595f;
         }
         out.cam.push_back (o);
     }
@@ -366,8 +371,8 @@ int main()
         const bool same = samePoses (a, strict);
         const auto e = errorsOf (a, r, set);
         tell ("nothing goes wrong", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 8 && std::abs (a.clockPpm - 17.0) < 4.0 && r.seconds < 130.0,
-               "a quiet session: no pose is asked for twice, eight are good");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 9 && std::abs (a.clockPpm - 17.0) < 4.0 && r.seconds < 150.0,
+               "a quiet session: no pose is asked for twice, nine are good");
         check (same, "leaving nothing out gives exactly what the strict reading gives");
         check (close (e), "webcam and sound together: 1 cm, 1.5 deg, 5 % and 0.3 cm");
     });
@@ -379,9 +384,9 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         const auto e = errorsOf (a, r, set);
         tell ("the sound breaks off as on 12-23", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.error.empty() && a.numOk() == 8 && close (e)
+        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.error.empty() && a.numOk() == 9 && close (e)
                && std::all_of (r.reasons.begin(), r.reasons.end(), [] (Again w) { return w == Again::broken; }),
-               "every pose whose sound broke off is measured again at once, and all eight are good");
+               "every pose whose sound broke off is measured again at once, and all nine are good");
     });
     all.emplace_back ([]
     {
@@ -393,8 +398,8 @@ int main()
         tell ("one pose never succeeds", r, &a, &e);
         bool good = false;
         const auto text = a.error.empty() ? report (a, &good) : a.error;
-        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.numOk() == 7 && ! a.pos[6].ok && r.schedule.take[2] == 2 && e.x < 1.0 && e.yaw < 1.5
-               && buildOffCenterPoseSpectra (a, 25.9).size() == 5 && good && text.find ("빼고 만들었어요") != std::string::npos,
+        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.numOk() == 8 && ! a.pos[6].ok && r.schedule.take[2] == 2 && e.x < 1.0 && e.yaw < 1.5
+               && buildOffCenterPoseSpectra (a, 25.9).size() == 6 && good && text.find ("빼고 만들었어요") != std::string::npos,
                "after three takes it goes on without that pose, and the rest makes a file");
     });
     all.emplace_back ([]
@@ -405,7 +410,7 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         const auto e = errorsOf (a, r, set);
         tell ("the head moves between the sweeps", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 2 && a.numOk() == 8 && close (e)
+        check (r.ended && r.error.empty() && r.schedule.repeats == 2 && a.numOk() == 9 && close (e)
                && r.reasons == std::vector<Again> { Again::moved, Again::moved }, "who moves between the loudspeakers is asked once more");
     });
     all.emplace_back ([]
@@ -416,7 +421,7 @@ int main()
         auto r = run (set);
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         tell ("without a webcam", r, &a);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && a.numOk() == 8 && r.seconds < 160.0, "without a webcam the words set the pace, and a broken pose is still asked for again");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && a.numOk() == 9 && r.seconds < 185.0, "without a webcam the words set the pace, and a broken pose is still asked for again");
     });
     all.emplace_back ([]
     {
@@ -427,7 +432,7 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq);
         const auto e = errorsOf (a, r, set);
         tell ("a recorder on its own", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && r.schedule.heardAfterSec < 0.0 && a.error.empty() && a.numOk() == 8 && close (e),
+        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && r.schedule.heardAfterSec < 0.0 && a.error.empty() && a.numOk() == 9 && close (e),
                "its recording is read by the times that count, the take before the repeated one is passed over");
     });
     all.emplace_back ([]
@@ -444,7 +449,7 @@ int main()
         for (size_t i = 0; i < 3; ++i)
             each.emplace_back ([&, i] { r[i] = run (*what[i]); a[i] = analyze (r[i].rec, kFs, r[i].seq, 6.0, nullptr, true); });
         for (auto& t : each) t.join();
-        const char* names[] = { "something goes by at four poses", "a machine starts and stays", "the same, a recorder on its own" };
+        const char* names[] = { "something goes by at five poses", "a machine starts and stays", "the same, a recorder on its own" };
         for (size_t i = 0; i < 3; ++i)
         {
             tell (names[i], r[i], &a[i]);
@@ -452,13 +457,13 @@ int main()
             for (const auto& p : a[i].pos) std::printf (" %.0f", p.overOthers);
             std::printf (" dB\n");
         }
-        check (r[0].ended && r[0].error.empty() && r[0].reasons == std::vector<Again> (4, Again::drowned) && a[0].numOk() == 8, "a pose that another sound has drowned is measured again at once");
+        check (r[0].ended && r[0].error.empty() && r[0].reasons == std::vector<Again> (5, Again::drowned) && a[0].numOk() == 9, "a pose that another sound has drowned is measured again at once");
         check (r[1].ended && r[1].error.find ("묻혀요") != std::string::npos && r[1].schedule.repeats == 2 && r[1].seconds < 110.0, "if the sound stays, it stops there and says so");
         bool good = true;
         const auto text = a[2].error.empty() ? report (a[2], &good) : a[2].error;
         bool left = a[2].error.empty() && a[2].numOk() == 4;
-        for (size_t k = 0; left && k < 8; ++k) left = a[2].pos[k].ok == (k < 4) && a[2].pos[k].drowned == (k >= 4);
-        check (left && ! good && text.find ("다른 소리가 섞인 자세는 빼고") != std::string::npos, "read afterwards, the four drowned poses are left out and the listener is told");
+        for (size_t k = 0; left && k < 9; ++k) left = a[2].pos[k].ok == (k < 4) && a[2].pos[k].drowned == (k >= 4);
+        check (left && ! good && text.find ("다른 소리가 섞인 자세는 빼고") != std::string::npos, "read afterwards, the five drowned poses are left out and the listener is told");
     });
     all.emplace_back ([]
     {
@@ -499,7 +504,7 @@ int main()
         const auto r = run (quiet);
         const auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         tell ("very quiet", r, &a);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 8, "a very quiet measurement is still one");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 9, "a very quiet measurement is still one");
     });
     all.emplace_back ([]
     {

@@ -1628,7 +1628,7 @@ int main()
                         if (! read) std::printf ("%s\n", panel->getLogText().toRawUTF8());
                         check (read && noted, "panel: a guided recording is read without the pose that is silent, and keeps its times");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세"))) t7->onClick();
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세"))) t7->onClick();
                     for (const auto& d : tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false))
                         if (! before.contains (d)) d.deleteRecursively();
                 }
@@ -1654,7 +1654,7 @@ int main()
                         vb->onClick();
                         snapshot ("panel_measure_verify.png");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세")))
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세")))
                         t7->onClick();
                     {
                         // a running measurement, which a test has neither ears nor a webcam for
@@ -1697,16 +1697,16 @@ int main()
                         s.head = u ("새 측정값을 쓰고 있어요"); s.poses = s.pose = 2;
                         s.notes = { { u ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
                         panel->showScene (s); snapshot ("measure_kept_poses.png");
-                        s.notes = { { u ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 8자세로 재 주세요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
+                        s.notes = { { u ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
                         panel->showScene (s); snapshot ("measure_other_setup.png");
-                        if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
+                        if (auto* t7 = findButton (*panel, u ("9자세"))) t7->onClick();
                     }
                     // a recorder on USB: it starts with that one, and the quick front takes half a minute less
                     panel->pretendUsbRecorder (true);
                     snapshot ("measure_usb.png");
                     if (auto* q = findButton (*panel, juce::String::fromUTF8 ("빠른 정면"))) q->onClick();
                     snapshot ("measure_usb_quick.png");
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세"))) t7->onClick();
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세"))) t7->onClick();
                     panel->pretendUsbRecorder (false);
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("어둡게")))
                     {
@@ -1733,7 +1733,7 @@ int main()
                                     { u ("소리가 끊긴 자세는 빼고 만들었어요(왼쪽으로, 오른쪽으로)."), true },
                                     { u ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요. 좌우가 뒤집힌 웹캠도 바로잡아요.") } };
                         panel->showScene (s); snapshot ("small_measure_compared.png");
-                        if (auto* t7 = findButton (*panel, u ("8자세"))) t7->onClick();
+                        if (auto* t7 = findButton (*panel, u ("9자세"))) t7->onClick();
                     }
                     panel->setVisible (false);
                     snapshot ("small_closed.png");
@@ -2511,19 +2511,73 @@ int main()
             const double antiBloatCutDb  = 20.0 * std::log10 (std::max (1e-9, rAntiOff)  / std::max (1e-9, rAntiOn));
             const double nightBloatCutDb = 20.0 * std::log10 (std::max (1e-9, rNightOff) / std::max (1e-9, rNightOn));
             const double bassBloatCutDb  = 10.0 * std::log10 (std::max (1e-12, sideOff2) / std::max (1e-12, sideOn2));
-            std::printf ("[phase guard] defaultOff=%d | natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e flute720=%.1e ab330=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | "
-                         "anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e\n",
-                         defaultOff ? 1 : 0, dMono, dPan, dPan95, dBin, dFlute, dAb, dDiff, dBeat, dBurst,
-                         shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr);
-            check (defaultOff
+            // Carbon 16th #2 counterexamples: 45 cm AB 435+1305 Hz odd-harmonic clarinet, binaural 2-inst duet 560L+1140R,
+            // 3-cent 146.8 Hz double-tracked guitar (full beat cycle), and 300-1500 Hz anti-phase pad + loud -10 dBFS 65 Hz mono kick!
+            float shCl = 0, shDuet = 0, shKickPad = 0, shDt147 = 1.0f;
+            double dCl = 0, dDuet = 0, dKickPad = 0;
+            const float ild20 = (float) std::pow (10.0, -2.0 / 20.0);
+            runPair (bufOf ([&] (int i, float& l, float& r)
+            {
+                const double t = (double) i / 48000.0;
+                l = (float) (0.20 * (std::sin (twoPi * 435.0 * t) + 0.6 * std::sin (twoPi * 1305.0 * t)));
+                r = (float) (0.20 * ild10 * (std::sin (twoPi * 435.0 * (t - 0.00115)) + 0.6 * std::sin (twoPi * 1305.0 * (t - 0.00115))));
+            }), shCl, dCl, rOff, rOn);
+            runPair (bufOf ([&] (int i, float& l, float& r)
+            {
+                const double t = (double) i / 48000.0;
+                l = (float) (0.20 * std::sin (twoPi * 560.0 * t) + 0.20 * ild20 * std::sin (twoPi * 1140.0 * (t - 0.00044)));
+                r = (float) (0.20 * ild20 * std::sin (twoPi * 560.0 * (t - 0.00068)) + 0.20 * std::sin (twoPi * 1140.0 * t));
+            }), shDuet, dDuet, rOff, rOn);
+            runPair (bufOf ([&] (int i, float& l, float& r)
+            {
+                const double t = (double) i / 48000.0;
+                double padV = 0.0;
+                for (int m = 0; m < 25; ++m)
+                    padV += 0.02 * std::sin (twoPi * (300.0 * std::pow (5.0, (double) m / 24.0)) * t + 1.9 * m);
+                const double kick = 0.316 * std::sin (twoPi * 65.0 * t);   // -10 dBFS loud mono kick
+                l = (float) (padV + kick);
+                r = (float) (-padV + kick);
+            }), shKickPad, dKickPad, rOff, rOn);
+            {
+                xtc::dyn::ContentPhaseGuard gDt;
+                gDt.prepare (48000.0);
+                float lo = 1.0f, md = 1.0f;
+                const double f2 = 146.8 * std::pow (2.0, 3.0 / 1200.0);
+                for (int i = 0; i < 48000 * 7; ++i)
+                {
+                    const double t = (double) i / 48000.0;
+                    gDt.step ((float) (0.20 * std::sin (twoPi * 146.8 * t)), (float) (0.20 * std::sin (twoPi * f2 * t)), true, lo, md);
+                    shDt147 = std::min (shDt147, std::min (lo, md));
+                }
+            }
+            // ListeningHabits privacy-safe numeric serialization & stats check
+            bool habitsOk = false;
+            {
+                xtc::habits::ListeningHabits h, parsed;
+                for (int i = 0; i < 60; ++i) h.recordSecond (1.0f, 0.0f, 0.0f, false);
+                for (int i = 0; i < 20; ++i) h.recordSecond (0.0f, -7.0f, -10.0f, true);
+                for (int i = 0; i < 20; ++i) h.recordSecond (2.0f, 5.0f, 22.0f, false);
+                habitsOk = xtc::habits::ListeningHabits::parse (h.serialize(), parsed)
+                        && parsed.totalSec == 100 && parsed.sweetPct() == 60
+                        && parsed.reclinePct() == 20 && parsed.deskPct() == 20
+                        && parsed.guardActiveSec == 20
+                        && std::abs (parsed.meanYCm() - (-0.4f)) < 0.05f;
+            }
+            std::printf ("[phase guard] defaultOff=%d | natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e flute720=%.1e ab330=%.1e cl435=%.1e duet=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | "
+                         "dt147=%.3f kick+pad=%.2f | anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e | habits=%s\n",
+                         defaultOff ? 1 : 0, dMono, dPan, dPan95, dBin, dFlute, dAb, dCl, dDuet, dDiff, dBeat, dBurst,
+                         shDt147, shKickPad, shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr, habitsOk ? "ok" : "FAIL");
+            check (defaultOff && habitsOk
                    && dMono == 0.0 && dPan < 1e-5 && dPan95 < 1e-5 && dBin < 1e-5 && dFlute < 1e-5 && dAb < 1e-5
+                   && dCl < 1e-5 && dDuet < 1e-5 && shCl > 0.999f && shDuet > 0.999f && shDt147 > 0.999f
                    && dDiff < 1e-5 && dBeat < 1e-5 && dBurst < 1e-5
                    && shMono > 0.999f && shPan > 0.999f && shPan95 > 0.999f && shBin > 0.999f && shFlute > 0.999f && shAb > 0.999f
                    && shDiff > 0.999f && shBeat > 0.999f && shBurst > 0.999f
+                   && shKickPad < 0.35f
                    && shAnti < 0.30f && antiBloatCutDb > 2.5
                    && shNight < 0.30f && nightBloatCutDb > 2.5
                    && shMix < 0.30f && bassBloatCutDb > 4.0 && midErr < 1e-6,
-                   "ContentPhaseGuard V3 defaults OFF, passes all natural/binaural/AB/beating/transient stereo bit-identical, and tames 0/-30 dB anti-phase");
+                   "ContentPhaseGuard V4 defaults OFF, passes all natural/binaural/AB/clarinet/duet/3-cent-beat stereo, catches kick+pad & 0/-30 dB anti-phase");
         }
     }
 
@@ -2562,7 +2616,7 @@ int main()
         for (int pos = 0; pos < totalSmp; pos += 128)
         {
             const float ph = 2.0f * 3.14159265f * (float) pos / (float) totalSmp;
-            cp.setSimulatedHeadPose (true, 18.0f * std::sin (ph), 8.0f * std::cos (ph), 15.0f * std::sin (2.0f * ph));
+            cp.setSimulatedHeadPose (true, 18.0f * std::sin (ph), 8.0f * std::cos (ph), 15.0f * std::sin (2.0f * ph), -7.0f * std::sin (ph));
             const int m = juce::jmin (128, totalSmp - pos);
             juce::AudioBuffer<float> blk (tone.getArrayOfWritePointers(), 2, pos, m);
             p->processBlock (blk, midi);

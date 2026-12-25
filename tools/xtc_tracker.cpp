@@ -143,7 +143,7 @@ struct OneEuroFilter
             const float gate = u * u * (3.0f - 2.0f * u);
             tgt = std::clamp (gate * leadSec * vEff, -maxLead, maxLead);
             const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
-            const bool reversedNow = (v1 * leadPrev < 0.0f);
+            const bool reversedNow = (v1 * leadPrev < 0.0f) && (std::abs (v1) > vDead);
             if (std::abs (tgt) < std::abs (leadPrev))
                 tau = (reversedNow || ! notSpikeJump) ? 0.015f : std::max (0.042f, 1.25f * tauX);
             else
@@ -151,8 +151,8 @@ struct OneEuroFilter
         }
         leadPrev += (1.0f - std::exp (-dt / tau)) * (tgt - leadPrev);
         float out = xHat + leadPrev;
-        // Strict monotonic non-retreat only while predictive lead is active (leaves stationary/glitch bit-identical to plain 1-Euro)
-        if (std::abs (leadPrev) > 1.0e-5f && v1 * dxHat >= 0.0f)
+        // Strict monotonic non-retreat only while predictive lead is active; ignore sub-vDead pixel jitter reversals
+        if (std::abs (leadPrev) > 1.0e-5f && (v1 * dxHat >= 0.0f || std::abs (v1) <= vDead))
         {
             if (dxHat > 0.0f && out < outPrev && outPrev <= x + 0.02f)
             {
@@ -3502,8 +3502,9 @@ int runSelfTest()
         evalMotion ([] (float t) { const float u = std::clamp ((t - 0.8f) / 0.4f, 0.0f, 1.0f); return 18.0f * u * u * (3.0f - 2.0f * u); },
                     true, false, rBy, rPy, pBy, pPy, oBy, oPy);
 
-        // Carbon 15th #3 adversarial checks: (1A) abrupt 25 cm/s stop whiplash, (1B) 30 cm/s glide with 1-frame UVC duplicate every 5 frames
-        float stopOv = 0.0f, stopMinStep = 0.0f, dupMinStep = 99.0f;
+        // Carbon 15th #3 & 16th #3 adversarial checks:
+        //   (1A) abrupt 25 cm/s stop whiplash, (1B) 30 cm/s glide with 1-frame UVC duplicate / -0.02 cm anchor jitter every 5 frames
+        float stopOv = 0.0f, stopMinStep = 0.0f, dupMinStep = 99.0f, jitterMinStep = 99.0f;
         {
             OneEuroFilter f1a { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
             float prev = 0.0f;
@@ -3527,6 +3528,16 @@ int runSelfTest()
                 if (k >= 5) dupMinStep = std::min (dupMinStep, y - p1b);
                 p1b = y;
             }
+            OneEuroFilter f1c { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
+            float valC = 0.0f, p1c = 0.0f;
+            for (int k = 0; k < 60; ++k)
+            {
+                if (k > 0 && k % 5 == 0) valC -= 0.02f;   // 0.2 mm sub-pixel anchor() jitter during smooth glide
+                else valC += 30.0f * dt;
+                const float y = f1c.filter (valC, dt);
+                if (k >= 5) jitterMinStep = std::min (jitterMinStep, y - p1c);
+                p1c = y;
+            }
         }
         const bool c0 = std::abs (rP0 - rB0) < 5.0e-4f;
         const bool c1 = std::abs (pPg - pBg) < 1.0e-4f;
@@ -3536,9 +3547,9 @@ int runSelfTest()
         const bool c5 = rPy < 0.72f * rBy;
         const bool c6 = stopOv < 0.65f;
         const bool c7 = stopMinStep > -0.22f;
-        const bool c8 = dupMinStep > 0.0f;
-        std::printf ("     predictiveHeadTrack: still=(%.4f->%.4f d=%.1e) glitchPk=(%.4f->%.4f d=%.1e) step=(%.3f->%.3f ov=%.2f->%.2f) sway=(%.3f->%.3f) yaw=(%.3f->%.3f) | 1A(ov=%.3f min=%.3f) 1B(min=%+.3f) [%d%d%d%d%d%d%d%d%d]\n",
-                     rB0, rP0, std::abs (rP0 - rB0), pBg, pPg, std::abs (pPg - pBg), rBs, rPs, oBs, oPs, rBw, rPw, rBy, rPy, stopOv, stopMinStep, dupMinStep,
+        const bool c8 = dupMinStep > 0.0f && jitterMinStep >= -0.01f;
+        std::printf ("     predictiveHeadTrack: still=(%.4f->%.4f d=%.1e) glitchPk=(%.4f->%.4f d=%.1e) step=(%.3f->%.3f ov=%.2f->%.2f) sway=(%.3f->%.3f) yaw=(%.3f->%.3f) | 1A(ov=%.3f min=%.3f) 1B(dup=%+.3f jit=%+.3f) [%d%d%d%d%d%d%d%d%d]\n",
+                     rB0, rP0, std::abs (rP0 - rB0), pBg, pPg, std::abs (pPg - pBg), rBs, rPs, oBs, oPs, rBw, rPw, rBy, rPy, stopOv, stopMinStep, dupMinStep, jitterMinStep,
                      c0, c1, c2, c3, c4, c5, c6, c7, c8);
         check ("predictiveHeadTrack: zero stationary/glitch regression, >35% motion lag reduction, zero 1B backward snap, and gentle 1A stop",
                c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8);

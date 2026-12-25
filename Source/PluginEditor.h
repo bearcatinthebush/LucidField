@@ -7,6 +7,7 @@
 #include "MeasureAudio.h"
 #include "Look.h"
 #include "CameraView.h"
+#include "ListeningHabits.h"
 
 #include <atomic>
 #include <mutex>
@@ -126,9 +127,11 @@ private:
     bool   zeroIsSeat = false;
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;
-    bool   guardOn = true;
+    bool   guardOn = false;
     int64_t guardSwitchedAt = 0;
     float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;
+    xtc::habits::ListeningHabits habits {};
+    int64_t lastHabitsReadMs = 0;
     float  xCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f, upCm = 0.0f;
     static constexpr float kNearCm = 25.0f, kWideCm = 60.0f;
     float  radarCm = kNearCm;                                       // how far the picture from above reaches; wide while the listener is farther away
@@ -207,7 +210,7 @@ private:
     SidePanel side;
     std::unique_ptr<NumberField> output;
 
-    juce::TextButton auditionButton, measureButton;             // [좌·우 체감음], [귀 측정] or [닫기]
+    juce::TextButton auditionButton, measureButton;             // [입체 체감음], [귀 측정] or [닫기]
     ui::ThemeButton  themeButton;
     ui::CloseButton  noticeCloseButton;
     ui::Switch compareSwitch  { "XTC" };
@@ -221,11 +224,11 @@ private:
 
     MeasurePanel measurePanel;
 
-    // Works for [좌·우 체감음] and [출력 점검], only ever after a click
+    // Works for [입체 체감음] and [출력 점검], only ever after a click
     enum class HelperTask { none, audition, verify };
     std::thread helperThread;
     std::atomic<bool> helperCancel { false }, helperDone { false };
-    std::atomic<int> auditionPhase { -1 };                      // 0 left, 1 centre, 2 right
+    std::atomic<int> auditionPhase { -1 };                      // 0 left, 1 centre, 2 right, 3..5 360-deg binaural orbit
     HelperTask activeHelper = HelperTask::none;
     std::mutex resultLock;
     juce::String helperResult;                                  // what the thread has to say at its end
