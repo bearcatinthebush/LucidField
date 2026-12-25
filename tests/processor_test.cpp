@@ -2391,12 +2391,24 @@ int main()
                && gainDb[0] > -1.02 && gainDb[1] == 0.0 && gainDb[2] > -1.02,
                "at the ceiling everything gives a dB at most, the bass XTC adds the rest");
 
-        // Content-Aware Two-Band Psychoacoustic Phase Guard (#3):
-        //   - Natural stereo (mono, hard-pan, binaural +90 deg ITD+ILD, ORTF, diffuse reverb) -> exact 1.000 share & <1e-5 diff
-        //   - Artificial balanced anti-phase (L = -R) -> smoothly softens excess XTC boost (cutting >4.5 dB bloat) with <0.05% THD
+        // Content-Aware Two-Band Psychoacoustic Phase Guard (#3, V3 hardened per Carbon 15th + Claude 07:13):
+        //   - Default state is OFF (opt-in) so Blumlein and all audiophile formats stay 100% pure LTI XTC out of the box
+        //   - Natural stereo (mono, hard-pan, 9.5 dB pan, binaural +90 deg, binaural 720 Hz pure & harmonic flute,
+        //     50 cm AB 330 Hz cello, diffuse reverb, 110 vs 113 Hz beating, 5 ms click) -> exact 1.000 share & 0.0e+00 diff
+        //   - Artificial balanced anti-phase (L = -R) at BOTH 0 dB AND -30 dB night volume -> smoothly softens excess XTC boost
         //   - Simultaneous mono vocal + anti-phase bass -> tames anti-phase bass while leaving mono vocal 0.00e+00 untouched!
         {
-            const int N = 48000 * 2, blk = 480;
+            const auto tmpGuardDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_guard_default_test");
+            tmpGuardDir.deleteRecursively();
+            tmpGuardDir.createDirectory();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", tmpGuardDir.getFullPathName().toRawUTF8());
+            auto pDef = make (48000.0, 480);
+            const bool defaultOff = ! dynamic_cast<ClearXtcProcessor&> (*pDef).isPhaseGuardEnabled();
+            pDef.reset();
+            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+            tmpGuardDir.deleteRecursively();
+
+            const int N = 48000 * 3, blk = 480;
             const double twoPi = juce::MathConstants<double>::twoPi;
             auto runPair = [&] (const juce::AudioBuffer<float>& in, float& outShare, double& diffOffVsOn, double& rmsOff, double& rmsOn)
             {
@@ -2407,7 +2419,7 @@ int main()
                 const auto oOn  = run (*pOn,  in, blk);
                 outShare = dynamic_cast<ClearXtcProcessor&> (*pOn).getPhaseGuardShare();
                 double d = 0.0, eOff = 0.0, eOn = 0.0;
-                const int skip = 24000;
+                const int skip = 48000 * 2;
                 for (int c = 0; c < 2; ++c)
                     for (int i = skip; i < N; ++i)
                     {
@@ -2435,32 +2447,47 @@ int main()
                 }
             }
             auto bufOf = [&] (auto fn) { juce::AudioBuffer<float> b (2, N); for (int i = 0; i < N; ++i) { float l = 0, r = 0; fn (i, l, r); b.setSample (0, i, l); b.setSample (1, i, r); } return b; };
-            float shMono = 0, shPan = 0, shPan95 = 0, shBin = 0, shDiff = 0, shBeat = 0, shAnti = 0, shMix = 0;
-            double dMono = 0, dPan = 0, dPan95 = 0, dBin = 0, dDiff = 0, dBeat = 0, dAnti = 0, dMix = 0;
-            double rOff = 0, rOn = 0, rAntiOff = 0, rAntiOn = 0;
+            float shMono = 0, shPan = 0, shPan95 = 0, shBin = 0, shFlute = 0, shAb = 0, shDiff = 0, shBeat = 0, shBurst = 0, shAnti = 0, shNight = 0, shMix = 0;
+            double dMono = 0, dPan = 0, dPan95 = 0, dBin = 0, dFlute = 0, dAb = 0, dDiff = 0, dBeat = 0, dBurst = 0, dAnti = 0, dNight = 0, dMix = 0;
+            double rOff = 0, rOn = 0, rAntiOff = 0, rAntiOn = 0, rNightOff = 0, rNightOn = 0;
             runPair (bufOf ([&] (int i, float& l, float& r) { l = r = s1[(size_t) i]; }), shMono, dMono, rOff, rOn);
             runPair (bufOf ([&] (int i, float& l, float& r) { l = s1[(size_t) i]; r = 0.0f; }), shPan, dPan, rOff, rOn);
-            // 9.5 dB panned ratio (Claude 06:25 condition) + close beating uncorrelated notes (110 Hz L vs 113 Hz R)
             runPair (bufOf ([&] (int i, float& l, float& r) { l = s1[(size_t) i]; r = 0.335f * s1[(size_t) i]; }), shPan95, dPan95, rOff, rOn);
             runPair (bufOf ([&] (int i, float& l, float& r) { l = s1[(size_t) i]; r = i >= 31 ? 0.55f * s1[(size_t) (i - 31)] : 0.0f; }), shBin, dBin, rOff, rOn);
+            // Carbon 15th #1 counterexamples: binaural 720 Hz pure flute (ITD=0.67 ms, ILD=1.9 dB) & 50 cm AB 330 Hz cello (ITD=1.51 ms, ILD=1.0 dB)
+            const float ild19 = (float) std::pow (10.0, -1.9 / 20.0);
+            const float ild10 = (float) std::pow (10.0, -1.0 / 20.0);
+            runPair (bufOf ([&] (int i, float& l, float& r)
+            {
+                const double t = (double) i / 48000.0;
+                l = 0.20f * (float) std::sin (twoPi * 720.0 * t);
+                r = 0.20f * ild19 * (float) std::sin (twoPi * 720.0 * (t - 0.00067));
+            }), shFlute, dFlute, rOff, rOn);
+            runPair (bufOf ([&] (int i, float& l, float& r)
+            {
+                const double t = (double) i / 48000.0;
+                l = 0.20f * (float) std::sin (twoPi * 330.0 * t);
+                r = 0.20f * ild10 * (float) std::sin (twoPi * 330.0 * (t - 0.00151));
+            }), shAb, dAb, rOff, rOn);
             runPair (bufOf ([&] (int i, float& l, float& r) { l = s1[(size_t) i]; r = s2[(size_t) i]; }), shDiff, dDiff, rOff, rOn);
             runPair (bufOf ([&] (int i, float& l, float& r)
             {
                 l = 0.20f * (float) std::sin (twoPi * 110.0 * i / 48000.0);
                 r = 0.20f * (float) std::sin (twoPi * 113.0 * i / 48000.0);
             }), shBeat, dBeat, rOff, rOn);
-            // Short 5 ms anti-phase transient click followed by silence must NEVER trigger sustained anti-phase guard
-            float shBurst = 0.0f; double dBurst = 0.0;
             runPair (bufOf ([&] (int i, float& l, float& r)
             {
-                if (i >= 24000 && i < 24240)
+                if (i >= 96000 && i < 96240)
                 {
-                    const float v = 0.40f * (float) std::sin (twoPi * 700.0 * (i - 24000) / 48000.0);
+                    const float v = 0.40f * (float) std::sin (twoPi * 700.0 * (i - 96000) / 48000.0);
                     l = v; r = -v;
                 }
             }), shBurst, dBurst, rOff, rOn);
             runPair (bufOf ([&] (int i, float& l, float& r) { l = s1[(size_t) i]; r = -s1[(size_t) i]; }), shAnti, dAnti, rAntiOff, rAntiOn);
-            // Simultaneous 1200 Hz mono vocal + 110 Hz anti-phase bass (allow 1.2 s for 400 ms low window to settle)
+            // Carbon 15th #2: -30 dB quiet night volume must behave identically to 0 dB!
+            const float nightGain = (float) std::pow (10.0, -30.0 / 20.0);
+            runPair (bufOf ([&] (int i, float& l, float& r) { l = nightGain * s1[(size_t) i]; r = -nightGain * s1[(size_t) i]; }), shNight, dNight, rNightOff, rNightOn);
+            // Simultaneous 1200 Hz mono vocal + 110 Hz anti-phase bass
             const auto mixIn = bufOf ([&] (int i, float& l, float& r)
             {
                 const float voc = 0.15f * (float) std::sin (twoPi * 1200.0 * i / 48000.0);
@@ -2468,12 +2495,11 @@ int main()
                 l = voc + sub; r = voc - sub;
             });
             const auto mixOn = runPair (mixIn, shMix, dMix, rOff, rOn);
-            // Verify mono 1200 Hz center is 100% invariant (exact 0.00e+00 vs guard off) while anti-phase 110 Hz side drops!
             auto pOffCheck = make (48000.0, blk, [] (juce::AudioProcessor& a) { setParam (a, "output", -6.0f); dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (false, false); });
             settle (*pOffCheck, blk);
             const auto mixOff = run (*pOffCheck, mixIn, blk);
             double midErr = 0.0, sideOff2 = 0.0, sideOn2 = 0.0;
-            for (int i = 48000; i < N; ++i)
+            for (int i = 48000 * 2; i < N; ++i)
             {
                 const double mOff = 0.5 * (mixOff.getSample (0, i) + mixOff.getSample (1, i));
                 const double mOn  = 0.5 * (mixOn.getSample (0, i)  + mixOn.getSample (1, i));
@@ -2482,15 +2508,22 @@ int main()
                 midErr = std::max (midErr, std::abs (mOff - mOn));
                 sideOff2 += sOff * sOff; sideOn2 += sOn * sOn;
             }
-            const double antiBloatCutDb = 20.0 * std::log10 (std::max (1e-9, rAntiOff) / std::max (1e-9, rAntiOn));
-            const double bassBloatCutDb = 10.0 * std::log10 (std::max (1e-12, sideOff2) / std::max (1e-12, sideOn2));
-            std::printf ("[phase guard] natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | anti-phase share=%.2f cut=%.1f dB | bass+voc cut=%.1f dB monoErr=%.1e\n",
-                         dMono, dPan, dPan95, dBin, dDiff, dBeat, dBurst, shAnti, antiBloatCutDb, bassBloatCutDb, midErr);
-            check (dMono == 0.0 && dPan < 1e-5 && dPan95 < 1e-5 && dBin < 1e-5 && dDiff < 1e-5 && dBeat < 1e-5 && dBurst < 1e-5
-                   && shMono > 0.999f && shPan > 0.999f && shPan95 > 0.999f && shBin > 0.999f && shDiff > 0.999f && shBeat > 0.999f && shBurst > 0.999f
+            const double antiBloatCutDb  = 20.0 * std::log10 (std::max (1e-9, rAntiOff)  / std::max (1e-9, rAntiOn));
+            const double nightBloatCutDb = 20.0 * std::log10 (std::max (1e-9, rNightOff) / std::max (1e-9, rNightOn));
+            const double bassBloatCutDb  = 10.0 * std::log10 (std::max (1e-12, sideOff2) / std::max (1e-12, sideOn2));
+            std::printf ("[phase guard] defaultOff=%d | natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e flute720=%.1e ab330=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | "
+                         "anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e\n",
+                         defaultOff ? 1 : 0, dMono, dPan, dPan95, dBin, dFlute, dAb, dDiff, dBeat, dBurst,
+                         shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr);
+            check (defaultOff
+                   && dMono == 0.0 && dPan < 1e-5 && dPan95 < 1e-5 && dBin < 1e-5 && dFlute < 1e-5 && dAb < 1e-5
+                   && dDiff < 1e-5 && dBeat < 1e-5 && dBurst < 1e-5
+                   && shMono > 0.999f && shPan > 0.999f && shPan95 > 0.999f && shBin > 0.999f && shFlute > 0.999f && shAb > 0.999f
+                   && shDiff > 0.999f && shBeat > 0.999f && shBurst > 0.999f
                    && shAnti < 0.30f && antiBloatCutDb > 2.5
+                   && shNight < 0.30f && nightBloatCutDb > 2.5
                    && shMix < 0.30f && bassBloatCutDb > 4.0 && midErr < 1e-6,
-                   "ContentPhaseGuard leaves all natural/beating/transient stereo bit-identical while taming artificial anti-phase with zero mono error");
+                   "ContentPhaseGuard V3 defaults OFF, passes all natural/binaural/AB/beating/transient stereo bit-identical, and tames 0/-30 dB anti-phase");
         }
     }
 

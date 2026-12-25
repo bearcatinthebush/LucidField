@@ -1460,6 +1460,24 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         {
             out.playedSessionMs = liveSession.createdEpochMs;
             out.keepPendingTpl  = pendingTplActive.load();
+            // Archive pending-reftpl.bin keyed by session timestamp (ring of 10) so closing the window
+            // or opening another WAV while copying from an external recorder never loses this session's zero face photo.
+            if (out.keepPendingTpl && liveSession.createdEpochMs > 0)
+            {
+                std::vector<float> tmpTpl (48 * 36);
+                xtc::ht::RefFaceSize sz;
+                const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
+                if (xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &sz))
+                {
+                    const auto sigDir = ClearXtcProcessor::getSignalFolder();
+                    const auto ringFile = sigDir.getChildFile ("LucidField-tpl-" + juce::String (liveSession.createdEpochMs) + ".bin");
+                    xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (ringFile.getFullPathName()), sz);
+                    auto archived = sigDir.findChildFiles (juce::File::findFiles, false, "LucidField-tpl-*.bin");
+                    std::sort (archived.begin(), archived.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName() > b.getFileName(); });
+                    for (int k = 10; k < archived.size(); ++k)
+                        archived[k].deleteFile();
+                }
+            }
             text << K ("재생이 끝났어요. 녹음을 멈추고 녹음 파일을 열면 계산을 시작해요.");
             finish();
             return;
@@ -1720,8 +1738,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         }
         out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
                                                  liveSession.camDistAtCapture);
-        if (out.calibration.applied)
-            text << S (out.calibration.summaryLog);
+        const bool hadCalBeforeOld = out.calibration.applied;
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
 
         // Pair zeroFaceW / zeroYawDeg strictly with its exact frontal refTpl (never overwrite live zero against another template)
@@ -1749,6 +1766,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             else
             {
                 const auto siblingTpl = wav.getSiblingFile (K (kRefTplName));
+                const auto ringTpl = liveSession.createdEpochMs > 0
+                                   ? ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-tpl-" + juce::String (liveSession.createdEpochMs) + ".bin")
+                                   : juce::File();
                 if (siblingTpl.existsAsFile() && tryArchive (U (siblingTpl.getFullPathName())))
                     pairedTpl = true;
                 else if (playedSessionMs > 0 && liveSession.createdEpochMs == playedSessionMs
@@ -1757,9 +1777,22 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     pairedTpl = true;
                     out.keepPendingTpl = out.calibration.applied;
                 }
+                else if (ringTpl != juce::File() && ringTpl.existsAsFile() && tryArchive (U (ringTpl.getFullPathName())))
+                {
+                    pairedTpl = true;
+                }
             }
             if (! pairedTpl)
                 out.calibration.hasZero = false;
+        }
+        if (hadCalBeforeOld)
+        {
+            auto summary = S (out.calibration.summaryLog);
+            if (! out.calibration.applied)
+                summary = summary.replace (K (", 정면을 영점으로"), K (", 옛 녹음이라 영점은 지금 것 유지"));
+            else if (! out.calibration.hasZero)
+                summary = summary.replace (K (", 정면을 영점으로"), juce::String());
+            text << summary;
         }
     }
 

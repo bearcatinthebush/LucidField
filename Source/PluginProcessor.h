@@ -147,7 +147,7 @@ private:
     std::vector<float> sideMonoIn;
     std::vector<float> guardLo, guardMd;
     xtc::dyn::ContentPhaseGuard phaseGuard;
-    std::atomic<bool> phaseGuardEnabled { true };
+    std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<float> meterGuardShare { 1.0f };
 
     xtc::MeasuredSet myEars;

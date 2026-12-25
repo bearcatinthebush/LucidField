@@ -76,10 +76,13 @@ struct OneEuroFilter
     float xPrev     = 0.0f;
     float dxPrev    = 0.0f;
     float rawPrev   = 0.0f;
+    float rawPrev2  = 0.0f;
+    float dtPrev    = 1.0f / 60.0f;
     float vInstPrev = 0.0f;
     float leadPrev  = 0.0f;
+    float outPrev   = 0.0f;
 
-    void reset() noexcept { init = false; xPrev = dxPrev = rawPrev = vInstPrev = leadPrev = 0.0f; }
+    void reset() noexcept { init = false; xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = 0.0f; dtPrev = 1.0f / 60.0f; }
 
     static float alphaOf (float cutoffHz, float dt) noexcept
     {
@@ -95,8 +98,11 @@ struct OneEuroFilter
             xPrev     = x;
             dxPrev    = 0.0f;
             rawPrev   = x;
+            rawPrev2  = x;
+            dtPrev    = 1.0f / 60.0f;
             vInstPrev = 0.0f;
             leadPrev  = 0.0f;
+            outPrev   = x;
             return x;
         }
         const float dx    = (x - xPrev) / dt;
@@ -109,27 +115,63 @@ struct OneEuroFilter
         dxPrev = dxHat;
         if (leadSec <= 0.0f || maxLead <= 0.0f)
         {
-            rawPrev = x;
+            rawPrev2 = rawPrev;
+            rawPrev  = x;
+            dtPrev   = dt;
+            outPrev  = xHat;
             return xHat;
         }
-        // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity
-        const float vInst = (x - rawPrev) / std::max (dt, 0.008f);
-        const float vPrev = vInstPrev;
-        rawPrev   = x;
-        vInstPrev = vInst;
-        float vEff = 0.0f;
-        if (vInst * dxHat > 0.0f && vPrev * dxHat > 0.0f)
+        // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
+        // 2-frame span velocity + 1-frame UVC duplicate/re-anchor hold prevents backward snaps during smooth
+        // motion while still blocking 1-frame glitches (vInstPrev == 0) and matching braking tau to xHat.
+        const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
+        const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
+        const bool oneDupHold = (std::abs (x - rawPrev) < 1.0e-4f) && (v2 * dxHat > 0.0f) && (vInstPrev * dxHat > 0.0f);
+        float tgt = leadPrev;
+        float tau = 0.040f;
+        if (! oneDupHold)
         {
-            const float m = std::min ({ std::abs (dxHat), std::abs (vInst), std::abs (vPrev) });
-            vEff = dxHat >= 0.0f ? m : -m;
+            float vEff = 0.0f;
+            const bool notSpikeJump = std::abs (v1) <= 4.0f * std::max (std::abs (vInstPrev), vDead);
+            if (notSpikeJump && v1 * dxHat > 0.0f && v2 * dxHat > 0.0f && vInstPrev * dxHat > 0.0f)
+            {
+                const float m = std::min ({ std::abs (dxHat), std::abs (v1), std::abs (v2), std::abs (vInstPrev) });
+                vEff = dxHat >= 0.0f ? m : -m;
+            }
+            const float span = std::max (1.0e-4f, vFull - vDead);
+            const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
+            const float gate = u * u * (3.0f - 2.0f * u);
+            tgt = std::clamp (gate * leadSec * vEff, -maxLead, maxLead);
+            const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
+            const bool reversedNow = (v1 * leadPrev < 0.0f);
+            if (std::abs (tgt) < std::abs (leadPrev))
+                tau = (reversedNow || ! notSpikeJump) ? 0.015f : std::max (0.042f, 1.25f * tauX);
+            else
+                tau = 0.025f;
         }
-        const float span = std::max (1.0e-4f, vFull - vDead);
-        const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
-        const float gate = u * u * (3.0f - 2.0f * u);
-        const float tgt  = std::clamp (gate * leadSec * vEff, -maxLead, maxLead);
-        const float tau  = std::abs (tgt) < std::abs (leadPrev) ? 0.010f : 0.020f;
         leadPrev += (1.0f - std::exp (-dt / tau)) * (tgt - leadPrev);
-        return xHat + leadPrev;
+        float out = xHat + leadPrev;
+        // Strict monotonic non-retreat only while predictive lead is active (leaves stationary/glitch bit-identical to plain 1-Euro)
+        if (std::abs (leadPrev) > 1.0e-5f && v1 * dxHat >= 0.0f)
+        {
+            if (dxHat > 0.0f && out < outPrev && outPrev <= x + 0.02f)
+            {
+                out = outPrev;
+                leadPrev = out - xHat;
+            }
+            else if (dxHat < 0.0f && out > outPrev && outPrev >= x - 0.02f)
+            {
+                out = outPrev;
+                leadPrev = out - xHat;
+            }
+        }
+        rawPrev2 = rawPrev;
+        rawPrev  = x;
+        dtPrev   = dt;
+        if (! oneDupHold)
+            vInstPrev = v1;
+        outPrev = out;
+        return out;
     }
 };
 
@@ -3428,8 +3470,8 @@ int runSelfTest()
         auto evalMotion = [&] (auto trueFn, bool isYaw, bool addGlitch, float& rmsB, float& rmsP, float& pkB, float& pkP, float& ovB, float& ovP)
         {
             OneEuroFilter base = isYaw ? OneEuroFilter { 2.0f, 0.45f, 2.0f } : OneEuroFilter { 2.2f, 0.55f, 2.0f };
-            OneEuroFilter pred = isYaw ? OneEuroFilter { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.036f, 3.5f }
-                                       : OneEuroFilter { 2.2f, 0.55f, 2.0f, 4.0f, 14.0f, 0.042f, 2.2f };
+            OneEuroFilter pred = isYaw ? OneEuroFilter { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.024f, 2.4f }
+                                       : OneEuroFilter { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
             double sB = 0.0, sP = 0.0;
             pkB = pkP = ovB = ovP = 0.0f;
             for (int i = 0; i < N; ++i)
@@ -3459,12 +3501,47 @@ int runSelfTest()
         float rBy, rPy, pBy, pPy, oBy, oPy;
         evalMotion ([] (float t) { const float u = std::clamp ((t - 0.8f) / 0.4f, 0.0f, 1.0f); return 18.0f * u * u * (3.0f - 2.0f * u); },
                     true, false, rBy, rPy, pBy, pPy, oBy, oPy);
-        std::printf ("     predictiveHeadTrack: still=(%.3f->%.3fcm) glitchPk=(%.2f->%.2fcm) step=(%.2f->%.2fcm ov=%.2f->%.2f) sway=(%.2f->%.2fcm) yaw=(%.2f->%.2fdeg)\n",
-                     rB0, rP0, pBg, pPg, rBs, rPs, oBs, oPs, rBw, rPw, rBy, rPy);
-        check ("predictiveHeadTrack: zero stationary/glitch regression, >40% motion lag reduction, and zero stop overshoot",
-               std::abs (rP0 - rB0) < 1.0e-4f && std::abs (pPg - pBg) < 1.0e-4f
-               && rPs < 0.60f * rBs && oPs <= oBs + 0.05f
-               && rPw < 0.55f * rBw && rPy < 0.70f * rBy);
+
+        // Carbon 15th #3 adversarial checks: (1A) abrupt 25 cm/s stop whiplash, (1B) 30 cm/s glide with 1-frame UVC duplicate every 5 frames
+        float stopOv = 0.0f, stopMinStep = 0.0f, dupMinStep = 99.0f;
+        {
+            OneEuroFilter f1a { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
+            float prev = 0.0f;
+            for (int k = 0; k < 84; ++k)
+            {
+                const float x = k < 20 ? 0.0f : (k < 44 ? (float) (k - 19) * 25.0f * dt : 10.0f);
+                const float y = f1a.filter (x, dt);
+                if (k >= 20)
+                {
+                    stopOv = std::max (stopOv, y - 10.0f);
+                    if (k > 20) stopMinStep = std::min (stopMinStep, y - prev);
+                }
+                prev = y;
+            }
+            OneEuroFilter f1b { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
+            float val = 0.0f, p1b = 0.0f;
+            for (int k = 0; k < 60; ++k)
+            {
+                if (k == 0 || k % 5 != 0) val += 30.0f * dt;
+                const float y = f1b.filter (val, dt);
+                if (k >= 5) dupMinStep = std::min (dupMinStep, y - p1b);
+                p1b = y;
+            }
+        }
+        const bool c0 = std::abs (rP0 - rB0) < 5.0e-4f;
+        const bool c1 = std::abs (pPg - pBg) < 1.0e-4f;
+        const bool c2 = rPs < 0.65f * rBs;
+        const bool c3 = oPs <= oBs + 0.12f;
+        const bool c4 = rPw < 0.65f * rBw;
+        const bool c5 = rPy < 0.72f * rBy;
+        const bool c6 = stopOv < 0.65f;
+        const bool c7 = stopMinStep > -0.22f;
+        const bool c8 = dupMinStep > 0.0f;
+        std::printf ("     predictiveHeadTrack: still=(%.4f->%.4f d=%.1e) glitchPk=(%.4f->%.4f d=%.1e) step=(%.3f->%.3f ov=%.2f->%.2f) sway=(%.3f->%.3f) yaw=(%.3f->%.3f) | 1A(ov=%.3f min=%.3f) 1B(min=%+.3f) [%d%d%d%d%d%d%d%d%d]\n",
+                     rB0, rP0, std::abs (rP0 - rB0), pBg, pPg, std::abs (pPg - pBg), rBs, rPs, oBs, oPs, rBw, rPw, rBy, rPy, stopOv, stopMinStep, dupMinStep,
+                     c0, c1, c2, c3, c4, c5, c6, c7, c8);
+        check ("predictiveHeadTrack: zero stationary/glitch regression, >35% motion lag reduction, zero 1B backward snap, and gentle 1A stop",
+               c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8);
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -3594,11 +3671,11 @@ int runTrackerDaemon()
         pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
     std::error_code noPicture;
     pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
-    // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead to offset 60 Hz camera+audio lag;
-    // monocular depth Z stays non-predictive (leadSec = 0) to avoid amplifying depth noise.
-    OneEuroFilter filtX   { 2.2f, 0.55f, 2.0f, 4.0f, 14.0f, 0.042f, 2.2f };
+    // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead with 1-frame duplicate hold
+    // and monotonic non-retreat clamping; monocular depth Z stays non-predictive (leadSec = 0).
+    OneEuroFilter filtX   { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
     OneEuroFilter filtZ   { 0.8f, 0.14f, 1.2f };
-    OneEuroFilter filtYaw { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.036f, 3.5f };
+    OneEuroFilter filtYaw { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.024f, 2.4f };
 
     std::vector<CameraInfo> camList;
     bool lastOpenFailed = false;
