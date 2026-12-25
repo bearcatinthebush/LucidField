@@ -1497,7 +1497,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         out.good     = ! vRep.weak;
         out.xtcWasOn = ! verifyPosture.valid || verifyPosture.xtcActive;
         out.left[0]  = (float) left[0];               // 125-400 Hz (저음)
-        out.left[1]  = (float) left[1];               // 400-1000 Hz (중음, XTC 핵심 대역)
+        out.left[1]  = (float) vRep.sepCore100Db;     // 250-1000 Hz (중음, 귀 측정과 동일 핵심 대역)
         out.left[2]  = (float) left[2];               // 1.0-1.6 kHz (중고음 전환 대역)
         text << S (vRep.summaryText) << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
         logFile.replaceWithText (text);

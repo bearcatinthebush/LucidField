@@ -987,6 +987,7 @@ struct OpticalPoseVision
         if (head.setZeroPicture (refTpl, refSize.shape))
         {
             forgetViews();                     // they were measured against the zero before
+            zeroSize = 1.0f;                   // fresh zero template starts with exact unity scale
             zeroFront.forget();
             if (refSize.frontRead())
             {
@@ -1139,8 +1140,12 @@ struct OpticalPoseVision
             }
             if (own.locked && look && onOwn)
             {
-                // The detector's box is rough and changes with the pose, but it does not drift: its mean over many looks counts
-                own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (std::clamp (boxWPx / refSize.box / own.fit.w, 0.7f, 1.4f) - own.size);
+                // When the zero picture also fits near front, anchor own.size directly to its width rather than only the box;
+                // otherwise use boxWPx / refSize.box (no drift). Prevents a desk-click OwnView from sticking at a wrong scale.
+                const float targetSize = (fitLocked && zeroFits() > 0.72f && std::abs (fit.turnRad) < 0.25f)
+                                       ? std::clamp ((fit.w / refSize.picture * zeroSize) / std::max (1.0f, own.fit.w), 0.7f, 1.4f)
+                                       : std::clamp (boxWPx / refSize.box / std::max (1.0f, own.fit.w), 0.7f, 1.4f);
+                own.size += 1.0f / (float) (5 + std::min (own.looks++, 195)) * (targetSize - own.size);
                 if (own.front.sure() && knowsFront())
                 {
                     // 5 deg a second, and faster from far off
@@ -1259,7 +1264,9 @@ struct OpticalPoseVision
         own.fit  = { at.cx, at.cy, at.w, at.rollRad, at.shape, 1.0f };
         own.size = bwPx / std::max (1.0f, own.fit.w);
         if (poor)
-            own.size = 0.5f * (own.size + 1.0f / refSize.picture);      // the width so far may lag behind; the box is of this moment
+            own.size = boxWPx > 1.0f
+                     ? std::clamp (boxWPx / refSize.box / std::max (1.0f, own.fit.w), 0.75f, 1.35f)
+                     : 0.5f * (own.size + 1.0f / refSize.picture);      // use live detector box instead of lagged bwPx (e.g. desk click)
         own.has  = own.locked = true;
         own.front.forget();
         if (clear) own.front.add (seen.turnRad, seen.like, seen.turnRad);

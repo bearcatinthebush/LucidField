@@ -1467,12 +1467,62 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     float signMul  = 1.0f;
     float scaleMul = 1.0f;
 
-    // 1) Mirror polarity + speed-of-sound lateral scale check from tracking7 Shift-L (idx 5) & Shift-R (idx 6)
+    // 1) Refine exact optical zero-point first by averaging all valid Front poses (Zone 0 + Zone 4 for 7-zone, or Zone 0+1 for quickFront2)
+    std::vector<size_t> frontIdx = { 0 };
+    if (a.protocol == Protocol::tracking7 && zones.size() >= 5) frontIdx.push_back (4);
+    else if (a.protocol == Protocol::quickFront2 && zones.size() >= 2) frontIdx.push_back (1);
+
+    float sumCx = 0.0f, sumCy = 0.0f, sumFw = 0.0f, sumYaw = 0.0f;
+    float sumX0 = 0.0f, sumZ0 = 0.0f, sumY0 = 0.0f;
+    int nFront = 0;
+    for (size_t idx : frontIdx)
+    {
+        if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok)
+        {
+            sumCx  += zones[idx].rawCx;
+            sumCy  += zones[idx].rawCy;
+            sumFw  += zones[idx].rawFaceW;
+            sumYaw += zones[idx].rawYawDeg;
+            sumX0  += zones[idx].meanXCm;
+            sumZ0  += zones[idx].meanZCm;
+            sumY0  += zones[idx].meanYawDeg;
+            ++nFront;
+        }
+    }
+    float x0 = 0.0f, z0 = 0.0f, yaw0 = 0.0f;
+    if (nFront > 0)
+    {
+        cal.hasZero    = true;
+        cal.zeroCx     = sumCx  / (float) nFront;
+        cal.zeroCy     = sumCy  / (float) nFront;
+        cal.zeroFaceW  = sumFw  / (float) nFront;
+        cal.zeroYawDeg = sumYaw / (float) nFront;
+        x0   = sumX0 / (float) nFront;
+        z0   = sumZ0 / (float) nFront;
+        yaw0 = sumY0 / (float) nFront;
+    }
+
+    // Undo perspective shrinkage when capture ran on an outdated camera distance or fake +z jumps during off-center poses
+    // (only when real rawCx moved across Shift-L/Shift-R; synthetic tests that keep rawCx constant use zCorr = 1.0).
+    const bool useZCorr = cal.hasZero && cal.zeroFaceW > 0.02f && a.commonTime && zones.size() >= 7
+                       && std::abs (zones[6].rawCx - zones[5].rawCx) > 1.0e-3f;
+    const float z0New = useZCorr ? std::clamp (16.4f / (1.498f * cal.zeroFaceW), 30.0f, 450.0f) : camDistAtCapture;
+    auto zCorrFor = [&] (size_t k) -> float
+    {
+        if (! useZCorr) return 1.0f;
+        const float zCur  = std::clamp (camDistAtCapture - zones[k].meanZCm / cal.oldScale, 35.0f, 400.0f);
+        const float zTrue = std::max (35.0f, z0New - a.pos[k].estZCm);
+        return std::clamp (zTrue / zCur, 0.70f, 1.45f);
+    };
+
+    // 2) Mirror polarity + speed-of-sound lateral scale check from tracking7 Shift-L (idx 5) & Shift-R (idx 6)
     if (a.protocol == Protocol::tracking7 && a.commonTime && zones.size() >= 7
         && zones[5].camValid && zones[6].camValid && a.pos[5].ok && a.pos[6].ok)
     {
-        const float camSpan = zones[6].meanXCm - zones[5].meanXCm;
-        const float acSpan  = a.pos[6].estXCm  - a.pos[5].estXCm;
+        const float x5 = (zones[5].meanXCm - x0) * zCorrFor (5);
+        const float x6 = (zones[6].meanXCm - x0) * zCorrFor (6);
+        const float camSpan = x6 - x5;
+        const float acSpan  = a.pos[6].estXCm - a.pos[5].estXCm;
         cal.opticalSpanCm   = std::abs (camSpan);
         cal.acousticSpanCm  = std::abs (acSpan);
         if (std::abs (camSpan) > 3.0f && std::abs (acSpan) > 4.0f)
@@ -1509,51 +1559,22 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         }
     }
 
-    // 2) Refine exact optical zero-point by averaging all valid Front poses (Zone 0 + Zone 4 for 7-zone, or Zone 0+1 for quickFront2)
-    std::vector<size_t> frontIdx = { 0 };
-    if (a.protocol == Protocol::tracking7 && zones.size() >= 5) frontIdx.push_back (4);
-    else if (a.protocol == Protocol::quickFront2 && zones.size() >= 2) frontIdx.push_back (1);
-
-    float sumCx = 0.0f, sumCy = 0.0f, sumFw = 0.0f, sumYaw = 0.0f;
-    float sumX0 = 0.0f, sumZ0 = 0.0f, sumY0 = 0.0f;
-    int nFront = 0;
-    for (size_t idx : frontIdx)
-    {
-        if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok)
-        {
-            sumCx  += zones[idx].rawCx;
-            sumCy  += zones[idx].rawCy;
-            sumFw  += zones[idx].rawFaceW;
-            sumYaw += zones[idx].rawYawDeg;
-            sumX0  += zones[idx].meanXCm;
-            sumZ0  += zones[idx].meanZCm;
-            sumY0  += zones[idx].meanYawDeg;
-            ++nFront;
-        }
-    }
-    float x0 = 0.0f, z0 = 0.0f, yaw0 = 0.0f;
-    if (nFront > 0)
-    {
-        cal.hasZero    = true;
-        cal.zeroCx     = sumCx  / (float) nFront;
-        cal.zeroCy     = sumCy  / (float) nFront;
-        cal.zeroFaceW  = sumFw  / (float) nFront;
-        cal.zeroYawDeg = sumYaw / (float) nFront;
-        x0   = sumX0 / (float) nFront;
-        z0   = sumZ0 / (float) nFront;
-        yaw0 = sumY0 / (float) nFront;
-    }
-
     // 3) Stamp calibrated metric coordinates & stillness QC onto each Analysis::pos[k]
+    // Clamp monocular webcam z to acoustic estZCm +- 6 cm (Carbon 13th #2, verified +1.06 dB on Desk and best overall
+    // across 5 real 8-pose recordings) so yaw/nod width blowups never warp the 3D Kriging pose grid.
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         if (! zones[k].camValid || ! a.pos[k].ok) continue;
         a.pos[k].hasCamPose   = true;
-        a.pos[k].camXCm       = std::clamp ((zones[k].meanXCm - x0) * signMul * scaleMul, -45.0f, 45.0f);
-        a.pos[k].camZCm       = std::clamp ((zones[k].meanZCm - z0) * scaleMul, -60.0f, 90.0f);
+        const float xc        = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul * scaleMul;
+        float zc              = (zones[k].meanZCm - z0) * scaleMul;
+        if (a.commonTime)
+            zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
+        a.pos[k].camXCm       = std::clamp (xc, -45.0f, 45.0f);
+        a.pos[k].camZCm       = std::clamp (zc, -60.0f, 90.0f);
         a.pos[k].camYawDeg    = std::clamp ((zones[k].meanYawDeg - yaw0) * signMul, -35.0f, 35.0f)
-                                + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, camDistAtCapture);
-        a.pos[k].camStdXCm    = zones[k].stdXCm * scaleMul;
+                                + (float) lookingAtCameraDeg (a.pos[k].camXCm, a.pos[k].camZCm, z0New);
+        a.pos[k].camStdXCm    = zones[k].stdXCm * zCorrFor (k) * scaleMul;
         a.pos[k].camStdYawDeg = zones[k].stdYawDeg;
         if (a.pos[k].camStdXCm > 1.5f || a.pos[k].camStdYawDeg > 3.0f)
             ++cal.shakyZones;

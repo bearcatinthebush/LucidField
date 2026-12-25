@@ -1657,7 +1657,56 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     const ChirpDft dft2 ((size_t) N2);
 
     const auto& src = ! longFront.empty() ? longFront : front6;
-    const auto Ptd = windowedFrontSpectra (src, fs, N, kLongDesignMs);
+    auto Ptd = windowedFrontSpectra (src, fs, N, kLongDesignMs);
+    // Research B (Eq-only, verified across all 7 poses + cross-day + 1-2.6 kHz timbre + 6 ms precedence):
+    // Apply one common minimum-phase magnitude equalization across all 4 speaker-to-ear paths (keeping kFineLambda=0.02 and
+    // kLongTailRidge=0.85 unchanged). Inter-ear ratios are invariant while ridge weighting becomes uniform across room dips
+    // (+0.81/+0.97 dB recovery in the 185-262 Hz dip, lower timbre error in all 7 poses, 0 dB downside).
+    if (! Ptd.empty())
+    {
+        std::vector<double> meanP ((size_t) H, 0.0);
+        for (const auto& fr : Ptd)
+            for (size_t q = 0; q < 4; ++q)
+                for (int k = 0; k < H; ++k)
+                    meanP[(size_t) k] += std::norm (fr[q][(size_t) k]);
+        const double invC = 1.0 / double (Ptd.size() * 4);
+        std::vector<double> cumP ((size_t) H + 1, 0.0);
+        for (int k = 0; k < H; ++k) cumP[(size_t) k + 1] = cumP[(size_t) k] + meanP[(size_t) k] * invC;
+
+        std::vector<double> eqDb ((size_t) H, 0.0);
+        double midSum = 0.0; int midCnt = 0;
+        for (int k = 0; k < H; ++k)
+        {
+            const double fk = double (k) * binHz;
+            const int i0 = std::clamp ((int) std::floor ((fk / 1.15) / binHz), 0, H - 1);
+            const int i1 = std::clamp ((int) std::ceil  ((fk * 1.15) / binHz) + 1, i0 + 1, H);
+            const double s = (cumP[(size_t) i1] - cumP[(size_t) i0]) / double (i1 - i0);
+            eqDb[(size_t) k] = -10.0 * std::log10 (std::max (s, 1.0e-18));
+            if (fk > 100.0 && fk < 3000.0) { midSum += eqDb[(size_t) k]; ++midCnt; }
+        }
+        const double midMean = midCnt > 0 ? midSum / double (midCnt) : 0.0;
+        for (int k = 0; k < H; ++k) eqDb[(size_t) k] = std::clamp (eqDb[(size_t) k] - midMean, -12.0, 12.0);
+        const int kLo = std::clamp ((int) std::lround (90.0 / binHz), 0, H - 1);
+        const int kHi = std::clamp ((int) std::lround (3500.0 / binHz), 0, H - 1);
+        for (int k = 0; k < kLo; ++k) eqDb[(size_t) k] = eqDb[(size_t) kLo];
+        for (int k = kHi + 1; k < H; ++k) eqDb[(size_t) k] = eqDb[(size_t) kHi];
+
+        std::vector<cd> cep ((size_t) N, 0.0);
+        constexpr double kDbToNep = 8.685889638065037;   // 20 / ln(10)
+        for (int k = 0; k < H; ++k) cep[(size_t) k] = eqDb[(size_t) k] / kDbToNep;
+        for (int k = 1; k < N / 2; ++k) cep[(size_t) (N - k)] = cep[(size_t) k];
+        fft (cep, true);
+        for (int i = 1; i < N / 2; ++i) cep[(size_t) i] *= 2.0;
+        for (int i = N / 2 + 1; i < N; ++i) cep[(size_t) i] = 0.0;
+        fft (cep, false);
+        for (int k = 0; k < H; ++k)
+        {
+            const cd eq = std::exp (cep[(size_t) k]);
+            for (auto& fr : Ptd)
+                for (size_t q = 0; q < 4; ++q)
+                    fr[q][(size_t) k] *= eq;
+        }
+    }
 
     const int off = (int) std::lround (3.75e-3 * f2);   // 3.75 ms lead for zero-phase whitening
     const int LnMax = std::min (N2, (int) ((kLongDesignMs + 12.0) * f2 / 1e3) + T);

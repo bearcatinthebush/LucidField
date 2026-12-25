@@ -212,9 +212,11 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
 
     const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
-    // The scale tells how much larger this listener's face is than most: everything is farther away by as much
-    const float scale = std::clamp (acousticScale, 0.35f, 2.8f);
-    outZCm = std::clamp ((z0 - zCur) * scale, -kFarthestPoseCm, kFarthestPoseCm);   // + = leaned forward toward speakers
+    // The scale tells how much larger this listener's face is than most: lateral x uses the full acoustic scale, while
+    // monocular depth z caps upward amplification at 1.10x so a stale/high scale never magnifies depth noise into the desk zone.
+    const float scale  = std::clamp (acousticScale, 0.35f, 2.8f);
+    const float zScale = std::clamp (scale, 0.75f, 1.10f);
+    outZCm = std::clamp ((z0 - zCur) * zScale, -kFarthestPoseCm, kFarthestPoseCm);   // + = leaned forward toward speakers
 
     // Raw unmirrored UVC sensor facing listener: listener moving RIGHT (+x) moves face LEFT in raw sensor (rawCx < refCx)
     const float sign  = mirrorX ? 1.0f : -1.0f;

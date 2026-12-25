@@ -809,6 +809,9 @@ struct LiveVerifyReport
     // 6-band 1/6-oct median real-ear crosstalk (dB): 125-400, 400-1k, 1-1.6k, 1.6-2.5k, 2.5-3.5k, 3.5-8k Hz
     std::array<double, 6> sep100Db {};
     std::array<double, 6> sep6Db   {};
+    // Core operating band (250-1000 Hz): 1:1 comparable to ear-measurement summary ("250-1000 Hz")
+    double sepCore100Db = 0.0;
+    double sepCore6Db   = 0.0;
     LiveVerifyPosture posture {};
     bool weak = false;               // XTC was on, and yet much more is left than there should be
     std::string error;
@@ -990,14 +993,16 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         return pwr;
     };
 
-    const double kBands[6][2] = { { 125, 400 }, { 400, 1000 }, { 1000, 1600 }, { 1600, 2500 }, { 2500, 3500 }, { 3500, 8000 } };
+    const double kBands[7][2] = {
+        { 125, 400 }, { 400, 1000 }, { 1000, 1600 }, { 1600, 2500 }, { 2500, 3500 }, { 3500, 8000 }, { 250, 1000 }
+    };
     auto scoreBands = [&] (const std::vector<double>& pLL, const std::vector<double>& pRL,
                            const std::vector<double>& pLR, const std::vector<double>& pRR)
     {
         // 1/6-oct geometric-mean smoothed power ratio per ear, median across bins in each band
-        std::array<double, 6> out {};
+        std::array<double, 7> out {};
         const double halfOct = std::pow (2.0, 1.0 / 12.0);
-        for (int b = 0; b < 6; ++b)
+        for (int b = 0; b < 7; ++b)
         {
             std::vector<double> vals;
             const int k0 = std::max (1, (int) std::ceil (kBands[b][0] / binHz));
@@ -1027,7 +1032,7 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     };
 
     double sumSnr = 0.0, maxLvl = 0.0, ipsiLDb = 0.0, ipsiRDb = 0.0;
-    std::array<double, 6> acc100 {}, acc6 {};
+    std::array<double, 7> acc100 {}, acc6 {};
     for (int k = 0; k < spec.pairs; ++k)
     {
         if (cancelled()) return rep;
@@ -1048,7 +1053,7 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
                                       specPow (r0, sr, 100.0), specPow (r1, sr, 100.0));
         const auto b6   = scoreBands (specPow (l0, sl, 6.0),   specPow (l1, sl, 6.0),
                                       specPow (r0, sr, 6.0),   specPow (r1, sr, 6.0));
-        for (int b = 0; b < 6; ++b) { acc100[(size_t) b] += b100[(size_t) b]; acc6[(size_t) b] += b6[(size_t) b]; }
+        for (int b = 0; b < 7; ++b) { acc100[(size_t) b] += b100[(size_t) b]; acc6[(size_t) b] += b6[(size_t) b]; }
     }
     const double invP = 1.0 / (double) spec.pairs;
     ipsiLDb *= invP; ipsiRDb *= invP;
@@ -1065,6 +1070,8 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         rep.sep100Db[(size_t) b] = acc100[(size_t) b] * invP;
         rep.sep6Db[(size_t) b]   = acc6[(size_t) b] * invP;
     }
+    rep.sepCore100Db = acc100[6] * invP;
+    rep.sepCore6Db   = acc6[6] * invP;
     rep.ok = true;
 
     const bool knownBypass = posture.valid && ! posture.xtcActive;
@@ -1080,28 +1087,36 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
                              posture.htOn ? "켜짐" : "꺼짐",
                              posture.htOn ? (posture.htLocked ? " (추적 중)" : " (얼굴 못 찾음)") : "",
                              posture.xCm, posture.zCm, posture.yawDeg);
+        if (posture.xtcActive && posture.htOn && posture.htLocked)
+        {
+            if (std::abs (posture.zCm) >= 18.0f)
+                txt += meas::format ("주의: 웹캠이 앞뒤 %+.1f cm로 읽어 정면이 아닌 책상·움직임 필터로 쟀어요. 영점을 확인해 주세요.\n", posture.zCm);
+            else if (std::abs (posture.xCm) >= 5.0f)
+                txt += meas::format ("주의: 웹캠이 가로 %+.1f cm로 읽어 정면이 아닌 위치로 쟀어요. 영점을 확인해 주세요.\n", posture.xCm);
+        }
     }
     if (rep.swapped)
         txt += "왼쪽과 오른쪽 녹음이 바뀌어 있어서 바로잡았어요.\n";
     txt += "한쪽 스피커의 소리가 반대쪽 귀에 들리는 크기 (낮을수록 좋음):\n";
-    txt += "    대역          0–100 ms(방 포함)    0–6 ms(직접음)\n";
-    const char* bNames[6] = { "125–400 Hz ", "400–1k Hz  ", "1.0–1.6k Hz", "1.6–2.5k Hz", "2.5–3.5k Hz", "3.5–8.0k Hz" };
+    txt += "    대역            0–100 ms(방 포함)    0–6 ms(직접음)\n";
+    txt += meas::format ("    250–1k Hz(핵심) %+6.1f dB           %+6.1f dB\n", rep.sepCore100Db, rep.sepCore6Db);
+    const char* bNames[6] = { "125–400 Hz     ", "400–1k Hz      ", "1.0–1.6k Hz    ", "1.6–2.5k Hz    ", "2.5–3.5k Hz    ", "3.5–8.0k Hz    " };
     for (int b = 0; b < 6; ++b)
-        txt += meas::format ("    %s      %+6.1f dB           %+6.1f dB\n", bNames[b], rep.sep100Db[(size_t) b], rep.sep6Db[(size_t) b]);
-    // Grade active XTC over its operating band (125-1000 Hz): above kSideNaturalHz (1.25 kHz) the engine intentionally
-    // passes natural room sound to preserve timbre, so averaging 1.6-2.5 kHz into the verdict capped even a -17 dB filter at -9 dB.
-    const double xtc100 = 0.5 * (rep.sep100Db[0] + rep.sep100Db[1]);
-    const double xtc6   = rep.sep6Db[1];
+        txt += meas::format ("    %s %+6.1f dB           %+6.1f dB\n", bNames[b], rep.sep100Db[(size_t) b], rep.sep6Db[(size_t) b]);
+    // Grade active XTC over its 250-1000 Hz core band (1:1 comparable to ear-measurement's 250-1000 Hz readout):
+    // above kSideNaturalHz (1.25 kHz) the engine intentionally passes natural room sound to preserve timbre.
+    const double core100 = rep.sepCore100Db;
+    const double core6   = rep.sepCore6Db;
     if (knownBypass)
-        txt += meas::format ("판정: 기준값. XTC를 껐을 때 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
-    else if (xtc100 <= -11.0)
-        txt += meas::format ("판정: 좋음. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
-    else if (xtc100 <= -8.0)
-        txt += meas::format ("판정: 보통. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB. 필터는 그대로예요.\n", xtc100, xtc6);
+        txt += meas::format ("판정: 기준값. XTC를 껐을 때 250–1000 Hz에서 %.1f dB, 직접음은 %.1f dB. 필터는 그대로예요.\n", core100, core6);
+    else if (core100 <= -11.0)
+        txt += meas::format ("판정: 좋음. 250–1000 Hz에서 %.1f dB, 직접음은 %.1f dB. 필터는 그대로예요.\n", core100, core6);
+    else if (core100 <= -8.0)
+        txt += meas::format ("판정: 보통. 250–1000 Hz에서 %.1f dB, 직접음은 %.1f dB. 필터는 그대로예요.\n", core100, core6);
     else
     {
         rep.weak = true;
-        txt += meas::format ("판정: 확인 필요. 125–1000 Hz에서 %.1f dB, 400–1k 직접음은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", xtc100, xtc6);
+        txt += meas::format ("판정: 확인 필요. 250–1000 Hz에서 %.1f dB, 직접음은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", core100, core6);
     }
     rep.summaryText = std::move (txt);
     return rep;

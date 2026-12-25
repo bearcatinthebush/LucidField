@@ -1904,21 +1904,35 @@ int main (int argc, char** argv)
                 }
                 const auto lvPoorRep = closedloop::analyzeLiveVerify (recLvPoor, fs, lv, posMeta);
 
-                // Realistic LucidField natural-top profile: -16 dB below 1 kHz, natural -4 dB above 1.25 kHz -> must grade "좋음" (!weak)
+                // Realistic LucidField natural-top profile: -16 dB throughout 250-1000 Hz, natural -4 dB above 1.6 kHz -> must grade "좋음" (!weak)
                 std::vector<std::vector<float>> recLvNat (2, std::vector<float> (sL.size() + padLv + 2048, 0.0f));
                 const float gLo = std::pow (10.0f, -16.0f / 20.0f), gHi = std::pow (10.0f, -4.0f / 20.0f);
-                const float aLp = 1.0f - std::exp (-2.0f * (float) kPi * 1100.0f / (float) fs);
-                float lpL = 0.0f, lpR = 0.0f;
-                for (size_t i = 0; i < sL.size(); ++i)
+                constexpr int kHalf = 64, kLen = 2 * kHalf + 1;
+                double lpFir[kLen] {}, lpSum = 0.0;
+                const double fc = 1250.0 / fs;
+                for (int m = 0; m < kLen; ++m)
                 {
-                    lpL += aLp * (sL[i] - lpL);
-                    lpR += aLp * (sR[i] - lpR);
-                    const float cFromR = gLo * lpR + gHi * (sR[i] - lpR);
-                    const float cFromL = gLo * lpL + gHi * (sL[i] - lpL);
+                    const int d = m - kHalf;
+                    const double s = (d == 0) ? 2.0 * fc : std::sin (2.0 * kPi * fc * d) / (kPi * d);
+                    const double w = 0.54 - 0.46 * std::cos (2.0 * kPi * m / (kLen - 1));
+                    lpFir[m] = s * w;
+                    lpSum += lpFir[m];
+                }
+                for (double& v : lpFir) v /= lpSum;
+                for (size_t i = kHalf; i + kHalf < sL.size(); ++i)
+                {
+                    double loL = 0.0, loR = 0.0;
+                    for (int m = 0; m < kLen; ++m) { loL += lpFir[m] * sL[i + (size_t) m - kHalf]; loR += lpFir[m] * sR[i + (size_t) m - kHalf]; }
+                    const float cFromR = (float) (gLo * loR + gHi * (sR[i] - loR));
+                    const float cFromL = (float) (gLo * loL + gHi * (sL[i] - loL));
                     recLvNat[0][padLv + i]      += sL[i] + cFromR;
                     recLvNat[1][padLv + i + 10] += cFromL + sR[i];
                 }
                 const auto lvNatRep = closedloop::analyzeLiveVerify (recLvNat, fs, lv, posMeta);
+
+                // Carbon 13th #4: off-seat/desk webcam z (+36.4 cm) emits explicit warning banner in summaryText
+                const closedloop::LiveVerifyPosture deskWarnMeta { true, true, true, true, 4096, 1.0f, 36.4f, 4.7f, 60.0f };
+                const auto lvDeskWarnRep = closedloop::analyzeLiveVerify (recLvPoor, fs, lv, deskWarnMeta);
 
                 // Carbon 12th #3: 1.2 s quick-front sweep harmonic distortion impulses at -120.4 ms & -190.8 ms must NOT trigger drowned (<8.5 dB),
                 // while true broadband pre-sweep noise MUST still trigger <8.5 dB.
@@ -1933,26 +1947,29 @@ int main (int argc, char** argv)
                 const double dbThd = meas::overOtherSoundsDb (irThd, pkAt, irThd, pkAt, fs, 1.2);
                 const double dbHum = meas::overOtherSoundsDb (irHum, pkAt, irHum, pkAt, fs, 1.2);
 
-                std::printf ("  Live Active-XTC Verify: detected=%s (bump=%s closedLoop=%s) ok=%s mid100=%.1f dB mid6=%.1f dB | natGood=%s | thdDb=%.1f humDb=%.1f | swap=%s bypVerdict=%s poorVerdict=%s\n",
+                std::printf ("  Live Active-XTC Verify: detected=%s (bump=%s closedLoop=%s) ok=%s core250_1k=%.1f dB | natGood=%s deskWarn=%s | thdDb=%.1f humDb=%.1f | swap=%s bypVerdict=%s poorVerdict=%s\n",
                              detLv ? "yes" : "NO", detBump ? "yes" : "NO", detCl ? "YES" : "no", lvRep.ok ? "yes" : "NO",
-                             lvRep.sep100Db[1], lvRep.sep6Db[1],
+                             lvRep.sepCore100Db,
                              (lvNatRep.ok && ! lvNatRep.weak && lvNatRep.summaryText.find ("판정: 좋음") != std::string::npos) ? "yes" : "NO",
+                             lvDeskWarnRep.summaryText.find ("주의: 웹캠이 앞뒤 +36.4 cm") != std::string::npos ? "yes" : "NO",
                              dbThd, dbHum,
                              lvSwapRep.swapped ? "yes" : "NO",
                              lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos ? "yes" : "NO",
                              lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos ? "yes" : "NO");
                 check (detLv && detBump && ! detCl && lvRep.ok
-                       && std::abs (lvRep.sep100Db[1] + 18.0) < 0.8
-                       && std::abs (lvRep.sep6Db[1]   + 18.0) < 0.8
+                       && std::abs (lvRep.sepCore100Db + 18.0) < 0.8
+                       && std::abs (lvRep.sepCore6Db   + 18.0) < 0.8
+                       && lvRep.summaryText.find ("250–1k Hz(핵심)") != std::string::npos
                        && lvRep.summaryText.find ("+4.1 cm") != std::string::npos
                        && lvRep.summaryText.find ("판정: 좋음") != std::string::npos
                        && lvNatRep.ok && ! lvNatRep.weak && lvNatRep.summaryText.find ("판정: 좋음") != std::string::npos
+                       && lvDeskWarnRep.ok && lvDeskWarnRep.summaryText.find ("주의: 웹캠이 앞뒤 +36.4 cm") != std::string::npos
                        && dbThd > 30.0 && dbHum < meas::kDrownedDb
-                       && lvSwapRep.ok && lvSwapRep.swapped && std::abs (lvSwapRep.sep100Db[1] + 18.0) < 0.8
+                       && lvSwapRep.ok && lvSwapRep.swapped && std::abs (lvSwapRep.sepCore100Db + 18.0) < 0.8
                        && lvBypRep.ok && lvBypRep.summaryText.find ("XTC를 끄고 잰 값") != std::string::npos
                        && lvBypRep.summaryText.find ("판정: 기준값") != std::string::npos && ! lvRep.weak && lvPoorRep.weak
                        && lvPoorRep.ok && lvPoorRep.summaryText.find ("판정: 확인 필요") != std::string::npos,
-                       "Live Active-XTC verification resists REC clicks, grades 125-1000 Hz natural-top XTC accurately, and masks 1.2 s sweep harmonics");
+                       "Live Active-XTC verification grades 250-1000 Hz 1:1, warns on off-seat webcam depth, and masks 1.2 s sweep harmonics");
             }
 
             // 7a) Weights between poses that are known whole (dyn::PoseBlend)

@@ -526,6 +526,17 @@ static void cameraViewTest (const std::string& folder)
         check (zYawJump < 1.5f && zSeatJit < 1.0f && zDesk > 27.5f && zDeskTurn > 40.0f && zDesk28T > 22.0f && zNear > 11.8f,
                "trustedDepthCm: suppresses seat yaw z-jumps while preserving desk poses under head turns");
     }
+
+    // Carbon 13th #3b: high acousticScale scales lateral x fully, while capping monocular depth amplification at 1.10x
+    {
+        xtc::ht::PersistedConfig zc;
+        zc.hasZero = true; zc.zeroCx = 0.50f; zc.zeroCy = 0.55f; zc.zeroFaceW = 0.060f; zc.zeroYawDeg = 0.0f;
+        float x1 = 0, z1 = 0, y1 = 0, xH = 0, zH = 0, yH = 0;
+        xtc::ht::computeMetricPose (0.45f, 0.070f, 0.0f, zc, false, 180.0f, 1.00f, x1, z1, y1);
+        xtc::ht::computeMetricPose (0.45f, 0.070f, 0.0f, zc, false, 180.0f, 1.40f, xH, zH, yH);
+        check (std::abs (xH / x1 - 1.40f) < 0.01f && std::abs (zH / z1 - 1.10f) < 0.01f,
+               "computeMetricPose: scales lateral x cleanly while capping monocular z amplification at 1.10x");
+    }
 }
 
 // The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.
