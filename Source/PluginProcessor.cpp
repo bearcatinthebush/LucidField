@@ -422,12 +422,12 @@ void ClearXtcProcessor::checkHeadTrackBridge()
 {
     const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
-    const auto pcfg      = xtc::ht::loadPersistedConfig (sigFolder);
-    htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
 
     if (! engineStatusWriter)
     {
         const juce::ScopedLock sl (htCtrlLock);
+        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
         if (! headTrackCtrlShm.isOpenWritable())
             headTrackCtrlShm.open (mapFile, true);
         if (headTrackCtrlShm.isOpenWritable())
@@ -445,11 +445,41 @@ void ClearXtcProcessor::checkHeadTrackBridge()
                     ctrl.enabled = pcfg.enabled ? 1u : 0u;
                 }
             }
+            else if (pcfg.hasZero)
+            {
+                // Single-writer SHM sync: keep ControlBlock's zero & distance aligned with persisted config
+                // after the tracker updates it (e.g. room-anchor follow or recenter), without disturbing active tokens.
+                xtc::ht::PoseBlock pose {};
+                const bool poseOk = headTrackCtrlShm.readPose (pose);
+                const int64_t nowMs = xtc::ht::nowEpochMs();
+                const bool controlQuiet = (nowMs - ctrl.updatedMs > 1500);
+                const bool recenterSettled = (! poseOk || pose.appliedRecenterTok == ctrl.recenterToken || nowMs - ctrl.updatedMs > 3000);
+                const bool pendingInactive = (ctrl.pendingTplToken == 0u || (ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u);
+                const bool zeroDiff = std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 0.05f
+                                   || std::abs (ctrl.zeroCx - pcfg.zeroCx) > 1.0e-4f
+                                   || std::abs (ctrl.zeroCy - pcfg.zeroCy) > 1.0e-4f
+                                   || std::abs (ctrl.zeroFaceW - pcfg.zeroFaceW) > 1.0e-4f
+                                   || std::abs (ctrl.zeroYawDeg - pcfg.zeroYawDeg) > 0.05f;
+                if (controlQuiet && recenterSettled && pendingInactive && zeroDiff)
+                {
+                    ctrl.cameraDistCm = pcfg.cameraDistCm;
+                    ctrl.zeroCx       = pcfg.zeroCx;
+                    ctrl.zeroCy       = pcfg.zeroCy;
+                    ctrl.zeroFaceW    = pcfg.zeroFaceW;
+                    ctrl.zeroYawDeg   = pcfg.zeroYawDeg;
+                    headTrackCtrlShm.writeControl (ctrl);
+                }
+            }
            #if JUCE_WINDOWS
             if (ctrl.enabled != 0)
                 xtc::ht::ensureTrackerProcessState (true, headTrackCtrlShm);
            #endif
         }
+    }
+    else
+    {
+        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
     }
 
     // Open dedicated read-only audio-thread mapping once (never closed/unmapped while processor lives!)
@@ -684,9 +714,24 @@ void ClearXtcProcessor::triggerHeadTrackPendingTemplateSnapshot()
     const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     xtc::ht::ControlBlock ctrl {};
     readOrInitControlBlock (pcfg, ctrl);
-    ctrl.updatedMs = xtc::ht::nowEpochMs();
-    ++ctrl.pendingTplToken;
-    if (ctrl.pendingTplToken == 0) ctrl.pendingTplToken = 1u;
+    ctrl.updatedMs       = xtc::ht::nowEpochMs();
+    ctrl.pendingTplToken = xtc::ht::nextPendingTplSnapshot (ctrl.pendingTplToken);
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::cancelHeadTrackPendingTemplateSnapshot()
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable()) headTrackCtrlShm.open (mapFile, true);
+    const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    if (ctrl.pendingTplToken == 0u || (ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u)
+        return;
+    ctrl.updatedMs       = xtc::ht::nowEpochMs();
+    ctrl.pendingTplToken = xtc::ht::cancelPendingTplValue (ctrl.pendingTplToken);
     headTrackCtrlShm.writeControl (ctrl);
 }
 

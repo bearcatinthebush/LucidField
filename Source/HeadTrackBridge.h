@@ -65,13 +65,26 @@ struct ControlBlock
     float    cameraDistCm        = 90.0f;    // how far away the webcam was at the last zero, as long as the tracker does not say (webcamDistanceCm)
     float    acousticScaleFactor = 1.0f;     // auto-calibrated ratio against in-ear speed-of-sound measurement
     uint32_t customZeroToken     = 0;        // increment to apply exact calibrated (zeroCx, zeroCy, zeroFaceW, zeroYawDeg) + promote pending refTpl
-    uint32_t pendingTplToken     = 0;        // increment at Zone 0 lock to snapshot frontal refTpl to pending-reftpl.bin without altering live zero
+    uint32_t pendingTplToken     = 0;        // bit 31 = 0: capture fresh frontal refTpl at Zone 0 (backing up current zero); bit 31 = 1: cancel & restore backup
     float    zeroCx              = 0.5f;
     float    zeroCy              = 0.5f;
     float    zeroFaceW           = 0.18f;
     float    zeroYawDeg          = 0.0f;
     char     preferredCamera[128]= {};       // "" = auto (real hardware UVC camera first), else exact/partial name
 };
+
+constexpr uint32_t kPendingTplCancelBit = 0x80000000u;
+
+inline uint32_t nextPendingTplSnapshot (uint32_t cur) noexcept
+{
+    const uint32_t n = (cur & ~kPendingTplCancelBit) + 1u;
+    return (n == 0u || (n & kPendingTplCancelBit) != 0u) ? 1u : n;
+}
+
+inline uint32_t cancelPendingTplValue (uint32_t cur) noexcept
+{
+    return cur != 0u ? (cur | kPendingTplCancelBit) : 0u;
+}
 
 // PoseBlock::zeroCalibrated
 enum ZeroState : uint32_t

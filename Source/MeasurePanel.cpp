@@ -308,6 +308,13 @@ MeasurePanel::~MeasurePanel()
     cancel = true;
     if (worker.joinable())
         worker.join();
+    cancelPendingTplIfUnused();
+}
+
+void MeasurePanel::cancelPendingTplIfUnused()
+{
+    if (pendingTplActive.exchange (false))
+        proc.cancelHeadTrackPendingTemplateSnapshot();
 }
 
 void MeasurePanel::visibilityChanged()
@@ -346,6 +353,7 @@ xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m, bool usb) const
 void MeasurePanel::setMode (Mode m)
 {
     if (worker.joinable()) return;
+    cancelPendingTplIfUnused();
     setPreviewing (false);
     mode = m;
     seq = sequenceFor (m, usbReady());
@@ -973,6 +981,7 @@ void MeasurePanel::analyzeFile (const juce::File& wav)
 void MeasurePanel::start (Job job, const juce::File& wav)
 {
     if (worker.joinable()) return;
+    cancelPendingTplIfUnused();
     setPreviewing (false);
     shownForPicture.reset();
     if (job != Job::analyze)
@@ -1010,6 +1019,8 @@ bool MeasurePanel::pollJob()
     outcome = result.error.isNotEmpty() ? (cancel.load() ? Outcome::stopped : Outcome::failed)
             : result.checked            ? Outcome::checked
             : result.file != juce::File() ? Outcome::measured : Outcome::played;
+    if (outcome == Outcome::stopped || outcome == Outcome::failed || ! result.calibration.applied || ! result.calibration.hasZero)
+        cancelPendingTplIfUnused();
     updateButtons();
     refresh();
     return true;
@@ -1045,6 +1056,8 @@ void MeasurePanel::useMeasurement()
     askForZero = ! cal.applied && ! result.old && proc.isHeadTrackingEnabled();     // measured without the webcam: the next zero tells it where this seat is
     if (cal.applied)
     {
+        if (cal.hasZero) pendingTplActive = false;
+        else cancelPendingTplIfUnused();
         proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, cal.hasZero, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
         addLog (K ("헤드트래킹의 영점을 맞추고 켰어요.") + (cal.scaleCalibrated ? K (" 거리 배율 ") + juce::String (cal.newScale, 2) : juce::String())
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
@@ -1299,6 +1312,7 @@ void MeasurePanel::work (Job job, juce::File wav)
                                 && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
                             {
                                 proc.triggerHeadTrackPendingTemplateSnapshot();
+                                pendingTplActive = true;
                                 tplCaptured = true;
                             }
                         }

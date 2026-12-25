@@ -164,6 +164,8 @@ private:
     Finished handover;
     juce::File resultFile;
     bool applied = false;
+    std::atomic<bool> pendingTplActive { false };
+    void cancelPendingTplIfUnused();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MeasurePanel)
 };

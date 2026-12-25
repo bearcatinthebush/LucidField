@@ -2117,6 +2117,169 @@ private:
     int     n = 0, withEdges = 0, withPicture = 0;
 };
 
+// Captures a fresh frontal face template when an ear measurement locks Zone 0 (or EarAim starts),
+// backing up the live zero/template in memory so a cancelled or discarded take restores it byte-for-byte
+// without disturbing the room map or seat-zero file.
+struct PendingZeroSnapshot
+{
+    bool  active      = false;
+    bool  capturing   = false;
+    float faceWScale  = 1.0f;
+
+    xtc::ht::PersistedConfig backupPcfg;
+    bool                     backupHadTpl = false;
+    float                    backupTpl[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH] = {};
+    xtc::ht::RefFaceSize     backupRefSize;
+
+    xtc::ht::PersistedConfig capturedZero;
+    float                    oldFaceW  = 0.0f;
+    float                    oldYawDeg = 0.0f;
+
+    void begin (FaceFollower& f, ZeroTaker& taker, xtc::ht::PersistedConfig& pcfg, bool following, int64_t nowUs)
+    {
+        if (! active)
+        {
+            backupPcfg    = pcfg;
+            backupHadTpl  = f.vision.hasRefTpl;
+            backupRefSize = f.vision.refSize;
+            std::memcpy (backupTpl, f.vision.refTpl, sizeof (backupTpl));
+            oldFaceW      = following ? f.faceW() : 0.0f;
+            oldYawDeg     = following ? f.vision.rawYawDeg : 0.0f;
+            faceWScale    = 1.0f;
+        }
+        else if (following)
+        {
+            // Retry of Zone 0 / Zone 4 while already active: refer live reading back to original backup scale
+            oldFaceW  = f.faceW() / std::max (0.5f, faceWScale);
+            oldYawDeg = f.vision.rawYawDeg - (pcfg.zeroYawDeg - backupPcfg.zeroYawDeg);
+        }
+        active    = true;
+        capturing = false;
+        capturedZero = {};
+        if (following)
+        {
+            taker.start (f, capturedZero, nowUs);
+            capturing = true;
+        }
+    }
+
+    bool step (FaceFollower& f, ZeroTaker& taker, bool following, xtc::ht::PersistedConfig& pcfg,
+               const std::string& pendingTplPath, int64_t nowUs)
+    {
+        if (! active || ! capturing)
+            return false;
+        if (! taker.step (f, following, capturedZero, nowUs))
+            return false;
+        capturing = false;
+        if (f.vision.hasRefTpl && ! pendingTplPath.empty())
+            xtc::ht::saveRefTemplateFile (f.vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, f.vision.refSize);
+        if (oldFaceW > 0.01f && capturedZero.zeroFaceW > 0.01f)
+            faceWScale = std::clamp (capturedZero.zeroFaceW / oldFaceW, 0.70f, 1.45f);
+        else
+            faceWScale = 1.0f;
+        if (backupPcfg.hasZero)
+        {
+            pcfg.zeroFaceW    = std::clamp (backupPcfg.zeroFaceW * faceWScale, 0.02f, 0.85f);
+            pcfg.zeroYawDeg   = std::clamp (backupPcfg.zeroYawDeg + (capturedZero.zeroYawDeg - oldYawDeg), -45.0f, 45.0f);
+            pcfg.cameraDistCm = backupPcfg.cameraDistCm;   // keep metric z0 identical during live measurement guidance
+        }
+        return true;
+    }
+
+    void revert (FaceFollower& f, ZeroTaker& taker, xtc::ht::PersistedConfig& pcfg, const std::string& pendingTplPath)
+    {
+        if (! active)
+            return;
+        if (capturing)
+        {
+            taker.busy     = false;
+            f.vision.eager = false;
+        }
+        pcfg              = backupPcfg;
+        f.vision.hasRefTpl = backupHadTpl;
+        f.vision.refSize   = backupRefSize;
+        std::memcpy (f.vision.refTpl, backupTpl, sizeof (backupTpl));
+        f.vision.letGo();
+        if (! pendingTplPath.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove (std::filesystem::u8path (pendingTplPath), ec);
+        }
+        active     = false;
+        capturing  = false;
+        faceWScale = 1.0f;
+    }
+
+    void commit() noexcept
+    {
+        active     = false;
+        capturing  = false;
+        faceWScale = 1.0f;
+    }
+};
+
+// Pure-numbers diagnostic log (zero images) appended to LucidField-room-log.txt every 10 minutes
+// when the listener sits near the front: tracks daily median seated x/z offset and picture/box ratio.
+struct SeatDailyStats
+{
+    int64_t lastSampleMs = 0;
+    int64_t lastLogMs    = 0;
+    std::vector<float> xs, zs, ratios;
+
+    static float medianOf (std::vector<float>& v) noexcept
+    {
+        const size_t n = v.size();
+        if (n == 0) return 0.0f;
+        const auto mid = v.begin() + (ptrdiff_t) (n / 2);
+        std::nth_element (v.begin(), mid, v.end());
+        if ((n & 1u) != 0u) return *mid;
+        const float hi = *mid;
+        const float lo = *std::max_element (v.begin(), mid);
+        return 0.5f * (lo + hi);
+    }
+
+    void record (const std::string& folder, bool following, const xtc::ht::PersistedConfig& pcfg,
+                 const FaceFollower& f, float xCm, float zCm, bool steadyZero, int64_t nowMs)
+    {
+        if (lastLogMs == 0) lastLogMs = nowMs;
+        if (following && pcfg.hasZero && steadyZero && ! f.dark.on
+            && f.vision.fitLocked && ! f.vision.onOwn && f.vision.fit.like > 0.78f
+            && std::abs (f.vision.fit.turnRad) < 0.105f && std::abs (f.vision.fit.nodRad) < 0.105f
+            && std::abs (zCm) < 15.0f && f.vision.boxWPx > 8.0f && nowMs - lastSampleMs >= 500)
+        {
+            lastSampleMs = nowMs;
+            if (xs.size() < 1200)
+            {
+                xs.push_back (xCm);
+                zs.push_back (zCm);
+                ratios.push_back (f.vision.fit.w / f.vision.boxWPx);
+            }
+        }
+        if (nowMs - lastLogMs >= 600000)
+        {
+            lastLogMs = nowMs;
+            if (xs.size() >= 20 && ! folder.empty())
+            {
+                const float mx = medianOf (xs), mz = medianOf (zs), mr = medianOf (ratios);
+                const float zr = f.vision.refSize.picture / std::max (0.1f, f.vision.refSize.box);
+                std::ofstream o (std::filesystem::u8path (folder) / "LucidField-room-log.txt", std::ios::app);
+                if (o)
+                {
+                    SYSTEMTIME t {};
+                    GetLocalTime (&t);
+                    char line[200];
+                    std::snprintf (line, sizeof (line),
+                                   "%04d-%02d-%02d %02d:%02d:%02d  %-16s x %+5.1f cm  z %+5.1f cm  pic/box %.3f (zero %.3f)  n=%zu\n",
+                                   t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                                   "seat", mx, mz, mr, zr, xs.size());
+                    o << line;
+                }
+            }
+            xs.clear(); zs.clear(); ratios.clear();
+        }
+    }
+};
+
 // The picture for the panel, never larger than the camera's own pixels: all of the camera's picture, or when the face is small
 // in it the part around the zero point in which the face looks as large as at arm's length.
 struct PanelPicture
@@ -2892,6 +3055,76 @@ int runSelfTest()
         std::filesystem::remove_all (folder, ec);
     }
 
+    // PendingZone0 fresh template capture + exact rollback on cancel + promotion on adopt (pendingTplToken fix)
+    {
+        TestRoom r (1920, 1080, 185.0f, 0.60f);
+        r.heads.push_back ({ 0.0f, 0.0f, 185.0f, 6.0f, -12.0f, 0.0f });   // stale earlier zero taken leaning back with face raised (like 03:15 AM)
+        r.rest (20);
+        r.takeZero();
+        const float staleFaceW = r.zero.zeroFaceW, staleYaw = r.zero.zeroYawDeg;
+        float staleTpl[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
+        std::memcpy (staleTpl, r.fol.vision.refTpl, sizeof (staleTpl));
+        const auto staleSize = r.fol.vision.refSize;
+
+        // Listener now sits upright at Zone 0 (different posture from stale zero)
+        r.heads[0].nod = 0.0f; r.heads[0].yaw = 0.0f;
+        r.rest (25);
+        float xBefore = 0, zBefore = 0, yBefore = 0;
+        computeMetricPose (r.fol.cx(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero, false, r.zero.cameraDistCm, 1.0f, xBefore, zBefore, yBefore);
+
+        std::error_code ec;
+        const auto tmpDir = std::filesystem::temp_directory_path() / "clearxtc_pending_tpl_test";
+        std::filesystem::create_directories (tmpDir, ec);
+        const std::string pendPath = (tmpDir / "pending.bin").u8string();
+
+        ZeroTaker taker;
+        PendingZeroSnapshot pending;
+        pending.begin (r.fol, taker, r.zero, true, r.clockUs);
+        bool done = false;
+        for (int i = 0; i < 60 && ! done; ++i)
+        {
+            const bool ok = r.step();
+            done = pending.step (r.fol, taker, ok, r.zero, pendPath, r.clockUs);
+        }
+        r.rest (15);
+        float xAfter = 0, zAfter = 0, yAfter = 0;
+        computeMetricPose (r.fol.cx(), r.fol.faceW(), r.fol.vision.rawYawDeg, r.zero, false, r.zero.cameraDistCm, 1.0f, xAfter, zAfter, yAfter);
+
+        // Fresh pending file must exist and differ from the stale 03:15 template
+        float loadedPend[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH] = {};
+        xtc::ht::RefFaceSize loadedSize;
+        const bool pendLoaded = xtc::ht::loadRefTemplateFile (loadedPend, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendPath, &loadedSize);
+        double tplDiff = 0.0;
+        for (size_t i = 0; i < OpticalPoseVision::kTplW * OpticalPoseVision::kTplH; ++i)
+            tplDiff += std::abs (loadedPend[i] - staleTpl[i]);
+        tplDiff /= (double) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH);
+
+        // Verify live zero continuity during measurement AND unbiased depth when leaning 20 cm forward on the fresh template
+        const float freshFrontW = r.fol.faceW();
+        r.heads[0].away = 165.0f;   // 20 cm forward
+        r.rest (25);
+        const float freshFwdW = r.fol.faceW();
+        const float freshDist = xtc::ht::distanceByFaceCm (freshFrontW);
+        const float measuredFwdCm = freshDist - freshDist * (freshFrontW / freshFwdW);
+
+        // Now cancel -> must restore exact stale zero & template byte-for-byte and remove pending file
+        r.heads[0].away = 185.0f;
+        r.rest (10);
+        pending.revert (r.fol, taker, r.zero, pendPath);
+        const bool restoredExact = ! pending.active && r.zero.zeroFaceW == staleFaceW && r.zero.zeroYawDeg == staleYaw
+                                && r.fol.vision.refSize.picture == staleSize.picture
+                                && r.fol.vision.refSize.box == staleSize.box
+                                && std::memcmp (r.fol.vision.refTpl, staleTpl, sizeof (staleTpl)) == 0
+                                && ! std::filesystem::exists (std::filesystem::u8path (pendPath), ec);
+
+        std::printf ("     pendingTpl: done=%d pendLoaded=%d tplDiff=%.3f liveCont=(dZ=%.2fcm dY=%.2fdeg) fwd20=%.1fcm restored=%d\n",
+                     done, pendLoaded, tplDiff, zAfter - zBefore, yAfter - yBefore, measuredFwdCm, restoredExact);
+        check ("pendingTpl: captures fresh Zone-0 photo, preserves live zero, measures depth cleanly, and reverts byte-for-byte on cancel",
+               done && pendLoaded && tplDiff > 0.15 && std::abs (zAfter - zBefore) < 2.0f && std::abs (yAfter - yBefore) < 2.0f
+               && std::abs (measuredFwdCm - 20.0f) < 3.0f && restoredExact);
+        std::filesystem::remove_all (tmpDir, ec);
+    }
+
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
     return failed == 0 ? 0 : 1;
 }
@@ -3030,6 +3263,8 @@ int runTrackerDaemon()
     int64_t  zeroAskedMs = 0, followedSinceMs = 0;
     ZeroReach reach;
     ZeroTaker taker;
+    PendingZeroSnapshot pending;
+    SeatDailyStats seatStats;
     xtc::room::RoomKeeper room;
     room.open (sigFolder);
     if (pcfg.zeroFaceW != widthBefore)
@@ -3211,18 +3446,27 @@ int runTrackerDaemon()
         else if (followedSinceMs == 0)
             followedSinceMs = nowMs;
 
-        // Step 3a: Snapshot frontal refTpl to pending-reftpl.bin on Zone 0 lock without disturbing live zero/refTpl!
+        // Step 3a: Capture a fresh frontal refTpl at Zone 0 lock (backing up the live zero/refTpl in memory),
+        // or revert to the exact backup if the measurement is cancelled / discarded (kPendingTplCancelBit).
         if (ctrl.pendingTplToken != lastPendingTplTok && ctrl.pendingTplToken != 0)
         {
             lastPendingTplTok = ctrl.pendingTplToken;
-            if (vision.hasRefTpl)
-                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, vision.refSize);
+            if ((ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u)
+                pending.revert (follower, taker, pcfg, pendingTplPath);
+            else
+                pending.begin (follower, taker, pcfg, following, curTickUs);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+        }
+        if (pending.step (follower, taker, following, pcfg, pendingTplPath, curTickUs))
+        {
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
 
         // Step 3b: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement & promote matching refTpl!
         if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
         {
             lastCustomZeroTok = ctrl.customZeroToken;
+            pending.commit();
             pcfg.hasZero      = true;
             pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
             pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
@@ -3258,11 +3502,12 @@ int runTrackerDaemon()
         if (following && (ctrl.recenterToken != lastRecenterTok || (! pcfg.hasZero && nowMs - followedSinceMs > 1000)))
         {
             lastRecenterTok = ctrl.recenterToken;
+            pending.commit();
             taker.start (follower, pcfg, curTickUs);
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
         }
-        else if (taker.step (follower, following, pcfg, curTickUs))
+        else if (! pending.capturing && taker.step (follower, following, pcfg, curTickUs))
         {
             // The panel reads the zero from the file as soon as it sees the token come back
             pcfg.recenterToken = lastRecenterTok;
@@ -3279,7 +3524,7 @@ int runTrackerDaemon()
             pic.shrink (0, 0, k, pic.width / k, pic.height / k, roomPicture);
             room.add (roomPicture, pic.width / k, pic.height / k, { following, follower.cx(), follower.cy(), follower.faceW(), follower.faceH() }, curTickUs);
         }
-        if (room.step (pcfg, cam.cameraName, ! taker.busy, curTickUs))
+        if (room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs))
         {
             pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
@@ -3317,9 +3562,14 @@ int runTrackerDaemon()
             // Counted in the room, so that forward and sideways stay what they were at the zero
             const bool inRoom = room.turned() && ! reach.out && ! room.carried() && ! taker.busy;
             const auto at = inRoom ? room.toRoom ({ rawCx, rawCy, rawFw }) : xtc::room::Spot { rawCx, rawCy, rawFw };
-            const auto& from = inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg;
-            outPose.cameraDistCm = from.hasZero ? xtc::ht::distanceByFaceCm (from.zeroFaceW) : away;
-            computeMetricPose (at.cx, at.w, vision.rawYawDeg, from, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
+            xtc::ht::PersistedConfig roomZero = inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg;
+            if (inRoom && pending.active)
+                roomZero.zeroFaceW = std::clamp (roomZero.zeroFaceW * pending.faceWScale, 0.02f, 0.85f);
+            outPose.cameraDistCm = pending.active && pcfg.hasZero ? pcfg.cameraDistCm
+                                 : roomZero.hasZero ? xtc::ht::distanceByFaceCm (roomZero.zeroFaceW) : away;
+            computeMetricPose (at.cx, at.w, vision.rawYawDeg, roomZero, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
+
+            seatStats.record (sigFolder, true, pcfg, follower, xRaw, zRaw, ! taker.busy && ! pending.active && ! reach.out && ! room.carried(), nowMs);
 
             outPose.status     = xtc::ht::kStatusTracking;
             outPose.xCm        = filtX.filter (xRaw, dtSec);

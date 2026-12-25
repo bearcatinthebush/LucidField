@@ -108,19 +108,34 @@ void EarAimPanel::work (std::string device)
     if (! probe.valid())
         return finish (Phase::failed, K ("먼저 귀를 재 주세요."));
 
-    // where the head is now: one second of steady pictures
+    // where the head is now: capture a fresh frontal template first, then average one second of steady pictures on it
     Webcam cam { proc };
     HeadReading ref, r;
+    bool pendingTplSent = false;
+    auto abortPending = [&] (Phase p, const juce::String& msg)
+    {
+        if (pendingTplSent) { proc.cancelHeadTrackPendingTemplateSnapshot(); pendingTplSent = false; }
+        finish (p, msg);
+    };
     {
         std::vector<HeadReading> seen;
         const auto t0 = juce::Time::getMillisecondCounter();
         auto from = t0;
         for (;;)
         {
-            if (cancel) return finish (Phase::failed, {});
+            if (cancel) return abortPending (Phase::failed, {});
             const auto now = juce::Time::getMillisecondCounter();
             if (cam.read (r))
             {
+                if (! pendingTplSent)
+                {
+                    proc.triggerHeadTrackPendingTemplateSnapshot();
+                    pendingTplSent = true;
+                    // Give the tracker's 0.5 s ZeroTaker time to lock the fresh frontal photo before averaging ref
+                    for (int w = 0; w < 65 && ! cancel; ++w) juce::Thread::sleep (10);
+                    seen.clear();
+                    continue;
+                }
                 if (! seen.empty() && std::abs (movedUs (seen.front(), r, false, cam.distCm, 1.0f)) > 30.0) seen.clear();
                 if (seen.empty()) from = now;
                 seen.push_back (r);
@@ -129,7 +144,7 @@ void EarAimPanel::work (std::string device)
                 seen.clear();
             if (seen.size() >= 8 && now - from >= 1000) break;
             if (now - t0 > 40000)
-                return finish (Phase::failed, K ("웹캠에서 얼굴을 찾지 못했어요. 카메라와 조명을 확인해 주세요."));
+                return abortPending (Phase::failed, K ("웹캠에서 얼굴을 찾지 못했어요. 카메라와 조명을 확인해 주세요."));
             juce::Thread::sleep (8);
         }
         ref = { 0.0, 0.0, 0.0, 0.0 };
@@ -138,7 +153,6 @@ void EarAimPanel::work (std::string device)
     }
     const auto ctrl = cam.ctrl;
     const bool mir = ctrl.mirrorX != 0;
-    proc.triggerHeadTrackPendingTemplateSnapshot();   // the zero applied at the end keeps the face picture its rotation refers to
 
     Run trials (probe, ref, mir, cam.distCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt());
     std::string error;
@@ -159,12 +173,12 @@ void EarAimPanel::work (std::string device)
         { const std::lock_guard<std::mutex> l (runLock); run = nullptr; }
     }
     const auto& est = trials.estimate();
-    if (cancel) return finish (Phase::failed, {});
-    if (! played) return finish (Phase::failed, juce::String::fromUTF8 (error.c_str()));
+    if (cancel) return abortPending (Phase::failed, {});
+    if (! played) return abortPending (Phase::failed, juce::String::fromUTF8 (error.c_str()));
     if (std::abs (est.mean()) > kMaxOffsetUs)
-        return finish (Phase::failed, K ("한가운데에서 많이 벗어난 자리 같아요. 두 스피커 가운데에 앉아 다시 해 주세요."));
+        return abortPending (Phase::failed, K ("한가운데에서 많이 벗어난 자리 같아요. 두 스피커 가운데에 앉아 다시 해 주세요."));
     if (! est.usable())
-        return finish (Phase::failed, K ("답이 서로 엇갈렸어요. 조용할 때 다시 해 보세요."));
+        return abortPending (Phase::failed, K ("답이 서로 엇갈렸어요. 조용할 때 다시 해 보세요."));
 
     {
         const std::lock_guard<std::mutex> l (resultLock);

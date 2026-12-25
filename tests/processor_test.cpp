@@ -501,6 +501,18 @@ static void cameraViewTest (const std::string& folder)
     file.deleteFile();
     check (readsOld && kept && passes, "shared file: an older, shorter one is lengthened and keeps control and pose");
     check (wiped, "shared file: the webcam picture is wiped when nobody looks at it any more");
+
+    // pendingTplToken bit-31 snapshot / cancel encoding preserves 200-byte ControlBlock ABI
+    {
+        const uint32_t t1 = xtc::ht::nextPendingTplSnapshot (0u);
+        const uint32_t c1 = xtc::ht::cancelPendingTplValue (t1);
+        const uint32_t t2 = xtc::ht::nextPendingTplSnapshot (c1);
+        check (sizeof (xtc::ht::ControlBlock) == 200
+               && t1 == 1u && (t1 & xtc::ht::kPendingTplCancelBit) == 0u
+               && (c1 & xtc::ht::kPendingTplCancelBit) != 0u && (c1 & ~xtc::ht::kPendingTplCancelBit) == 1u
+               && t2 == 2u && (t2 & xtc::ht::kPendingTplCancelBit) == 0u,
+               "pendingTplToken: snapshot/cancel encoding preserves 200-byte ControlBlock ABI");
+    }
 }
 
 // The panel remembers the webcam pose of the measured seat: a zero pressed elsewhere is noticed and can be put back.

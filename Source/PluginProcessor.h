@@ -83,6 +83,7 @@ public:
     void setHeadTrackMirrorX (bool mirror);
     void setHeadTrackAcousticScale (float scale);
     void triggerHeadTrackPendingTemplateSnapshot();
+    void cancelHeadTrackPendingTemplateSnapshot();
     // Twin probe for the ear-aimed webcam zero, through the filter used while tracking (invalid without own-ear data)
     xtc::aim::Probe makeAimProbe();
     void applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
