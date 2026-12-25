@@ -692,7 +692,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         const bool still = mode == Mode::front2 && k > 0;
         s.head = again != xtc::meas::Again::no ? K ("그대로 한 번 더 잴게요") : still ? K ("그대로 계세요") : K (kPoses[k].say);
         say (again == xtc::meas::Again::broken ? K ("소리가 잠깐 끊겼어요.") : again == xtc::meas::Again::moved ? K ("재는 사이에 머리가 움직였어요.")
-             : again == xtc::meas::Again::loud ? K ("소리가 너무 크게 담겼어요.") : still ? K ("같은 자세로 한 번 더 재요.") : K (kPoses[k].more));
+             : again == xtc::meas::Again::loud ? K ("소리가 너무 크게 담겼어요.") : again == xtc::meas::Again::drowned ? K ("다른 소리가 섞였어요.")
+             : still ? K ("같은 자세로 한 번 더 재요.") : K (kPoses[k].more));
         if (byWebcam)
         {
             const auto hint = poseHint (k);
@@ -1365,6 +1366,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         liveSession.scaleAtCapture   = startCtrl.acousticScaleFactor > 0.1f ? startCtrl.acousticScaleFactor : 1.0f;
         liveSession.sweepSec         = runSeq.sweepSec;
         liveSession.gapLRSec         = runSeq.gapLRSec;
+        liveSession.heardAfterSec    = liveSession.webcamDriven && job == Job::live ? gSched.heardAfterSec : -1.0;
         liveSession.zones.clear();
         int validCamCount = 0;
         for (int zk = 0; zk < runSeq.positions; ++zk)
@@ -1516,7 +1518,7 @@ void MeasurePanel::work (Job job, juce::File wav)
             const double spanSec = (s.zones.back().actualStartR + s.sweepSec) - s.zones.front().actualStartL;
             return recDurSec >= spanSec * 0.90;
         };
-        const auto readAs = [&] (const xtc::ht::MeasurePoseSession& s, bool partly)
+        const auto readAs = [&] (const xtc::ht::MeasurePoseSession& s, bool partly, bool itsOwn = false)
         {
             Sequence candSeq = (s.protocol == (int) Protocol::quickFront2)
                              ? Sequence::makeQuickFront2 (0.0)
@@ -1524,6 +1526,7 @@ void MeasurePanel::work (Job job, juce::File wav)
             candSeq.positions = (int) s.zones.size();
             candSeq.sweepSec  = s.sweepSec;
             candSeq.gapLRSec  = s.gapLRSec;
+            if (itsOwn) candSeq.heardAfterSec = s.heardAfterSec;
             for (const auto& z : s.zones)
             {
                 candSeq.customStartL.push_back (z.actualStartL);
@@ -1542,9 +1545,9 @@ void MeasurePanel::work (Job job, juce::File wav)
         // A recording that this panel has kept has its session beside it, however old it is
         if (xtc::ht::MeasurePoseSession beside; xtc::ht::loadMeasurePoseSession (U (wav.getSiblingFile (K (kSessionName)).getFullPathName()), beside) && beside.webcamDriven)
         {
-            auto cand = readAs (beside, false);
-            if (cand.dropout)
-                cand = readAs (beside, true);
+            auto cand = readAs (beside, false, true);
+            if (cand.dropout || cand.missing)       // the sound broke off, or was away for a whole pose: what is left of it
+                cand = readAs (beside, true, true);
             if (cand.error.empty())
             {
                 takeIt (std::move (cand), beside);
@@ -1623,6 +1626,10 @@ void MeasurePanel::work (Job job, juce::File wav)
         return;
     }
 
+    // When its sweeps were belongs beside every recording that is kept. The history on this PC knows the last ten only
+    if (hasLiveSession && job != Job::live)
+        xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));
+
     // 3) Pair with webcam pose session -> mirror polarity auto-check, speed-of-sound scale, Front-avg zero, webcam-grounded XTPM anchors!
     const bool sessionMatches = hasLiveSession && liveSession.webcamUsed
                              && liveSession.zones.size() == a.pos.size()
@@ -1650,10 +1657,7 @@ void MeasurePanel::work (Job job, juce::File wav)
         out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
                                                  liveSession.camDistAtCapture);
         if (out.calibration.applied)
-        {
             text << S (out.calibration.summaryLog);
-            xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));
-        }
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
     }
 

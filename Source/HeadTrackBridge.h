@@ -473,6 +473,7 @@ struct MeasurePoseSession
     float   scaleAtCapture   = 1.0f;
     double  sweepSec         = 2.4;
     double  gapLRSec         = 1.15;
+    double  heardAfterSec    = -1.0;  // the recording has its sweeps so much later than they were played. < 0: not known
     std::vector<RecordedZonePose> zones;
 };
 
@@ -496,6 +497,7 @@ inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::stri
           << "scale=" << s.scaleAtCapture << "\n"
           << "sweep_sec=" << s.sweepSec << "\n"
           << "gap_lr_sec=" << s.gapLRSec << "\n"
+          << "heard_after_sec=" << s.heardAfterSec << "\n"
           << "zone_count=" << s.zones.size() << "\n";
         for (const auto& z : s.zones)
         {
@@ -543,6 +545,7 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         else if (k == "scale")         out.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
         else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
         else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+        else if (k == "heard_after_sec") out.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
         else if (k == "zone")
         {
             RecordedZonePose z {};
@@ -592,6 +595,7 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
                     else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
                     else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                     else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+                    else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
                     else if (k == "zone")
                     {
                         RecordedZonePose z {};
@@ -640,6 +644,7 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
               << "scale=" << it.scaleAtCapture << "\n"
               << "sweep_sec=" << it.sweepSec << "\n"
               << "gap_lr_sec=" << it.gapLRSec << "\n"
+              << "heard_after_sec=" << it.heardAfterSec << "\n"
               << "zone_count=" << it.zones.size() << "\n";
             for (const auto& z : it.zones)
             {
@@ -694,6 +699,7 @@ inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string
                 else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
                 else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                 else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
+                else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
                 else if (k == "zone")
                 {
                     RecordedZonePose z {};

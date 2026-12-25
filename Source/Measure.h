@@ -416,10 +416,12 @@ inline double itdUs (const std::vector<float>& ipsi, const std::vector<float>& c
 
 struct PositionResult
 {
-    bool ok = true;                                      // false: the sound broke off, it is left out of everything
+    bool ok = true;                                      // false: the sound broke off or was drowned, it is left out of everything
+    bool drowned = false;                                // another sound was too loud
     std::vector<float> lFromL, rFromL, lFromR, rFromR;   // windowed IRs: <ear> from <speaker>
     std::array<std::vector<float>, 4> longIR;            // 150 ms windowed IRs: lFromL, rFromL, lFromR, rFromR
     double itdL = 0, itdR = 0, ildL = 0, ildR = 0, snr = 0, peakDb = 0;
+    double overOthers = 99.0;   // how far the sweeps stand above every other sound at the far ear, dB (overOtherSoundsDb)
     double spkLagUs = 0;   // right speaker at the right ear minus left speaker at the left ear (common time base)
     // Acoustically self-calibrated listener head pose relative to the Front center poses (1 & 5):
     float  estXCm    = 0.0f;   // + = shifted right, - = shifted left
@@ -530,6 +532,38 @@ inline const char* const kBothTheSame  = "왼쪽과 오른쪽 녹음이 똑같�
                                          "스테레오(링이 두 개)인지 확인하고 다시 재 주세요.";
 
 // cancel (optional): checked between the expensive steps; a cancelled analysis returns an error.
+// What a response holds before the direct sound is no part of it: a machine, a voice, the room itself. How far the sound of
+// both loudspeakers at the far ear stands above that, in the worst of the three octaves from 250 Hz in which the separation
+// is made (dB). On 2026-12-25 something in the room began to hum after the fourth of eight poses and left 2 to 5 dB at 500-1000
+// Hz. Over all frequencies the sweeps still stood 33 dB above it, so the recording was called good, and the filter made from
+// it separated 2 to 5 dB less. In the good poses of every recording read until then it was 11 to 60 dB.
+constexpr double kDrownedDb = 8.5;
+inline double overOtherSoundsDb (const std::vector<double>& fromLeft, size_t atLeft, const std::vector<double>& fromRight, size_t atRight, double fs)
+{
+    const size_t len = (size_t) std::lround (0.150 * fs), early = (size_t) std::lround (0.205 * fs), pre = (size_t) std::lround (0.002 * fs);
+    if (atLeft < early || atRight < early) return 99.0;
+    size_t n = 1;
+    while (n < len) n <<= 1;
+    std::array<double, 3> sound {}, others {};
+    auto add = [&] (const std::vector<double>& h, size_t from, std::array<double, 3>& to)
+    {
+        std::vector<cd> b (n, 0.0);
+        for (size_t i = 0; i < len && from + i < h.size(); ++i) b[i] = h[from + i];
+        fft (b, false);
+        for (size_t k = 1; k < n / 2; ++k)
+            if (const double f = (double) k * fs / (double) n; f >= 250.0 && f < 2000.0)
+                to[f < 500.0 ? 0 : f < 1000.0 ? 1 : 2] += std::norm (b[k]);
+    };
+    add (fromLeft,  atLeft  - pre,   sound);
+    add (fromRight, atRight - pre,   sound);
+    add (fromLeft,  atLeft  - early, others);
+    add (fromRight, atRight - early, others);
+    double worst = 99.0;
+    for (size_t b = 0; b < 3; ++b)
+        worst = std::min (worst, 10.0 * std::log10 (std::max (sound[b] / (others[b] + 1.0e-30) - 1.0, 1.0e-3)));
+    return worst;
+}
+
 // partly: a pose in which the sound broke off is left out (PositionResult::ok) instead of refusing the whole recording
 inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const Sequence& s, double windowMs = 6.0,
                          const std::atomic<bool>* cancel = nullptr, bool partly = false)
@@ -953,6 +987,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         const double noise = energyDb (rl.ear[0], rl.peak[0] - (size_t) (0.25 * fs), rl.peak[0] - (size_t) (0.05 * fs));
         pr.snr = sig - noise;
         pr.peakDb = 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12);
+        pr.overOthers = overOtherSoundsDb (rl.ear[1], rl.peak[0], rr.ear[0], rr.peak[1], fs);
         a.pos.push_back (std::move (pr));
     }
 
@@ -1016,6 +1051,16 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 a.dropout = true;
                 return a;
             }
+    }
+    // 2e) A pose that another sound has drowned is worse than none, as long as a front and two more are clean
+    if (s.positions >= 5)
+    {
+        auto clean = [&] (size_t k) { return a.pos[k].ok && a.pos[k].overOthers >= kDrownedDb; };
+        int n = 0;
+        for (size_t k = 0; k < a.pos.size(); ++k) n += clean (k) ? 1 : 0;
+        if (n >= 3 && (clean (0) || clean (4)))
+            for (size_t k = 0; k < a.pos.size(); ++k)
+                if (a.pos[k].ok && ! clean (k)) { a.pos[k].ok = false; a.pos[k].drowned = true; }
     }
     size_t front0 = 0, front1 = s.positions >= 5 ? 4 : (size_t) s.positions - 1;      // the front, twice
     if (! a.pos[front0].ok) front0 = front1;
@@ -1206,6 +1251,7 @@ struct TakeJudge
 {
     std::string why;                                    // of the last one that was not good, for the listener
     bool        tooLoud = false;                        // that was the reason
+    bool        drowned = false;                        // or that: another sound was too loud
 
     // cut: both channels, from half a second or more before the left sweep to the end of the silence after the right one
     Take judge (std::vector<std::vector<float>> cut, double fs, const Sequence& s, const std::atomic<bool>* cancel = nullptr)
@@ -1220,6 +1266,7 @@ struct TakeJudge
         const bool plug = a.error == kOneEarSilent || a.error == kBothTheSame;
         why = plug || a.dropout || a.error.empty() ? a.error : std::string ("측정음이 녹음되지 않아요. 스피커가 켜져 있는지, 마이크가 꽂혔는지 확인해 주세요.");
         tooLoud = a.error.empty() && a.pos[0].peakDb > -1.0 && apart.empty();     // later on somebody has only come nearer
+        drowned = a.error.empty() && ! tooLoud && a.pos[0].overOthers < kDrownedDb;
         if (! a.error.empty())
             return plug ? Take::hopeless : Take::again;
         if (tooLoud)                                    // once it may have been a bump against the microphone
@@ -1227,6 +1274,12 @@ struct TakeJudge
             why = "녹음이 너무 커요. 스피커 소리를 조금 줄이고 다시 시작해 주세요.";
             return ++loud >= 2 ? Take::hopeless : Take::again;
         }
+        if (drowned)                                    // a car goes by, a machine stays: then nothing that follows would be any good either
+        {
+            why = "다른 소리에 측정음이 묻혀요. 소리 나는 것을 끄거나 스피커 소리를 조금 키우고 다시 시작해 주세요.";
+            return ++inVain >= 3 ? Take::hopeless : Take::again;
+        }
+        inVain = 0;
         // Against the good ones before: a band that is far weaker is a hole too short to be seen in one sweep alone, and the
         // right sweep comes at the same distance after the left one every time
         bool same = true;
@@ -1261,7 +1314,7 @@ private:
     }
     std::vector<std::array<double, 9>> band[2];         // of the good ones
     std::vector<double> apart;
-    int loud = 0;
+    int loud = 0, inVain = 0;
 };
 
 // Automatic protocol-detecting open-loop analyzer: seamlessly recognizes webcam-guided variable timing (via optional
@@ -2417,17 +2470,20 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     static const char* kTrack7Names[] = {
         "정면", "왼쪽 보기", "오른쪽 보기", "앞으로", "정면", "왼쪽으로", "오른쪽으로", "책상"
     };
-    std::string without;
+    std::string without, drowned, still;                 // the names of the poses: the sound broke off, another one drowned it, it did and they are in
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const auto& p = a.pos[k];
         const bool named = a.protocol == Protocol::tracking7 && k < std::size (kTrack7Names);
         if (! p.ok)
         {
-            without += (without.empty() ? "" : ", ") + (named ? std::string (kTrack7Names[k]) : std::to_string (k + 1) + "번째");
-            t += format ("  %zu. ", k + 1) + (named ? std::string (kTrack7Names[k]) + ": " : std::string()) + "소리가 끊겨서 뺐어요\n";
+            auto& list = p.drowned ? drowned : without;
+            list += (list.empty() ? "" : ", ") + (named ? std::string (kTrack7Names[k]) : std::to_string (k + 1) + "번째");
+            t += format ("  %zu. ", k + 1) + (named ? std::string (kTrack7Names[k]) + ": " : std::string()) + (p.drowned ? "다른 소리가 섞여서 뺐어요\n" : "소리가 끊겨서 뺐어요\n");
             continue;
         }
+        if (p.overOthers < kDrownedDb)
+            still += (still.empty() ? "" : ", ") + (named ? std::string (kTrack7Names[k]) : std::to_string (k + 1) + "번째");
         if (named)
         {
             t += format ("  %zu. %s: 가로 %+.1f cm, 앞뒤 %+.1f cm, 회전 %+.1f°, 귀 사이 시간차 %.0f / %.0f us, 신호 대 잡음 %.0f dB\n",
@@ -2440,12 +2496,14 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
         }
     }
     int warnings = 0;
-    if (! without.empty())
+    if (! without.empty() || ! drowned.empty())
     {
         const int missing = (int) a.pos.size() - a.numOk();
         if (missing > 2 || ! a.pos[0].ok || ! a.pos[std::min<size_t> (4, a.pos.size() - 1)].ok) ++warnings;
-        t += "주의: 소리가 끊긴 자세는 빼고 만들었어요(" + without + ").\n";
+        if (! without.empty()) t += "주의: 소리가 끊긴 자세는 빼고 만들었어요(" + without + ").\n";
+        if (! drowned.empty()) t += "주의: 다른 소리가 섞인 자세는 빼고 만들었어요(" + drowned + "). 다시 재려면 소리 나는 것을 먼저 꺼 주세요.\n";
     }
+    if (! still.empty()) { ++warnings; t += "주의: 측정음에 다른 소리가 크게 섞였어요(" + still + "). 소리 나는 것을 끄고 다시 재 주세요.\n"; }
     auto isFrontPoseIndex = [&] (size_t k)
     {
         if (a.protocol == Protocol::quickFront2) return true;
@@ -2491,7 +2549,8 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
         }
     }
     t += format ("녹음 크기: 최대 %.1f dBFS\n", peak);
-    if (peak > -1.0) { ++warnings; t += format ("주의: 녹음이 너무 커요(최대 %.1f dBFS). 스피커 소리를 줄이고 다시 재 주세요.\n", peak); }
+    if (peak > -0.1) { ++warnings;      // at the end of the scale. On 2026-12-25 -0.5 dBFS at the desk was called too loud here: nothing was distorted, and it was all measured again for nothing
+                       t += format ("주의: 녹음이 너무 커요(최대 %.1f dBFS). 스피커 소리를 줄이고 다시 재 주세요.\n", peak); }
     if (snr < 30.0) { ++warnings; t += format ("주의: 주변 소리에 견줘 측정음이 작아요(%.0f dB). 스피커 소리를 키우거나 조용할 때 다시 재 주세요.\n", snr); }
     // 100 us: the head turned about 6 degrees (or sitting well off the middle)
     if (asym > 100.0)

@@ -1538,6 +1538,56 @@ int main()
                     std::printf ("[panel] a guided recording of yesterday: without its session %s, with it %s\n", without ? "not read" : "READ", with ? "read" : "NOT READ");
                     if (! with) std::printf ("%s\n", panel->getLogText().toRawUTF8());
                     check (without && with, "panel: a guided recording can be read again a day later");
+
+                    // The same with one pose of five missing altogether, and no webcam: the others are read, and the new folder knows
+                    // the times too
+                    {
+                        const auto q5 = xtc::meas::Sequence::makeTracking7 (0.0);
+                        const double at5[] = { 2.3, 9.9, 18.4, 25.1, 33.0 };
+                        std::vector<std::vector<float>> five (2, std::vector<float> ((size_t) (41.0 * fs)));
+                        for (auto& c : five) for (auto& v : c) v = 2.0e-4f * (hiss.nextFloat() - 0.5f);
+                        auto s5 = ses;
+                        s5.protocol = (int) xtc::meas::Protocol::tracking7;
+                        s5.sweepSec = q5.sweepSec;
+                        s5.gapLRSec = q5.gapLRSec;
+                        s5.heardAfterSec = 0.25;
+                        s5.zones.clear();
+                        const auto sweep5 = xtc::meas::makeSweep (fs, 0.18, q5.sweepSec);
+                        const int turned[] = { 0, 9, -9, 0, 0 };                    // samples between the ears: the head looks aside
+                        for (int k = 0; k < 5; ++k)
+                        {
+                            xtc::ht::RecordedZonePose z {};
+                            z.zoneIndex = k;
+                            z.actualStartL = at5[k];
+                            z.actualStartR = at5[k] + q5.sweepSec + q5.gapLRSec;
+                            s5.zones.push_back (z);
+                            if (k == 1) continue;
+                            for (size_t speaker = 0; speaker < 2; ++speaker)
+                                for (size_t ear = 0; ear < 2; ++ear)
+                                {
+                                    const bool across = ear != speaker;
+                                    const int late = (across ? 13 : 0) + (ear == 0 ? turned[k] : 0) + 9;
+                                    const size_t from = (size_t) std::lround (((speaker == 0 ? z.actualStartL : z.actualStartR) + 0.25 + 0.006) * fs) + (size_t) late;
+                                    for (size_t i = 0; i < sweep5.size(); ++i)
+                                    {
+                                        five[ear][from + i] += (float) ((across ? 0.4 : 0.8) * sweep5[i]);
+                                        five[ear][from + i + (across ? 210 : 70)] += (float) (0.2 * sweep5[i]);
+                                    }
+                                }
+                        }
+                        xtc::meas::writeWav (wav.getFullPathName().toStdString(), fs, five);
+                        xtc::ht::saveMeasurePoseSession (s5, beside.getFullPathName().toStdString());
+                        const auto old = tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false);
+                        runJob (wav);
+                        xtc::ht::MeasurePoseSession again;
+                        for (const auto& d : tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false))
+                            if (! old.contains (d)) xtc::ht::loadMeasurePoseSession (d.getChildFile (beside.getFileName()).getFullPathName().toStdString(), again);
+                        const bool read = panel->hasResultToUse(), noted = again.zones.size() == 5 && again.webcamDriven && std::abs (again.heardAfterSec - 0.25) < 1.0e-6
+                                                                      && std::abs (again.zones[2].actualStartL - at5[2]) < 1.0e-3;
+                        std::printf ("[panel] a guided recording with a silent pose: %s, its times %s\n", read ? "read" : "NOT READ", noted ? "kept" : "LOST");
+                        if (! read) std::printf ("%s\n", panel->getLogText().toRawUTF8());
+                        check (read && noted, "panel: a guided recording is read without the pose that is silent, and keeps its times");
+                    }
                     if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("8자세"))) t7->onClick();
                     for (const auto& d : tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false))
                         if (! before.contains (d)) d.deleteRecursively();

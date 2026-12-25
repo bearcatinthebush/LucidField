@@ -24,11 +24,20 @@ class RoomKeeper
 {
 public:
     bool here = false;                                      // the self test does without a second thread
+    int  hour = -1;                                         // and without a clock: the hour of the day, 0..23
 
     void open (const std::string& signalFolder)
     {
         folder = signalFolder;
         if (! load()) forget();
+    }
+
+    // The first pictures of a camera are too dark or too bright until it has found its exposure
+    void cameraOpened (int64_t nowUs) noexcept
+    {
+        count  = 0;
+        doubt  = false;
+        nextUs = std::max (nextUs, nowUs + 2000000);
     }
 
     // Eight pictures within half a second, every two seconds
@@ -47,14 +56,13 @@ public:
             forget();                                       // another camera or format: the zero in the picture is all there is
         if (! valid && ! who.seen) return;                  // without the listener's place he would be noted as part of the room
         for (float& v : sum) v *= 1.0f / (float) kPictures;
-        std::vector<Hide> hide;
-        if (who.seen)
-        {
-            hide.push_back ({ who.cx - 1.7f * who.w, who.cy - 1.3f * who.h, who.cx + 1.7f * who.w, 1.0f });      // head and chest
-            hide.push_back ({ who.cx - 3.2f * who.w, who.cy + 0.6f * who.h, who.cx + 3.2f * who.w, 1.0f });      // shoulders and arms
-        }
-        const bool learn = valid && who.seen && nowUs >= learnUs;
-        auto work = [this, hide, learn, note = ! valid, known = valid ? marks : first, minuteAgo = this->minuteAgo, turn = this->turn, focal = this->focal]
+        // The listener moves, and so does his chair. Where no face is seen he may sit at the zero and look away
+        if (who.seen || seenUs == 0) seenUs = nowUs;
+        const Sitter at = who.seen ? who : Sitter { false, shown.cx, shown.cy, shown.w, 1.25f * shown.w * (float) w / (float) h };
+        const std::vector<Hide> hide { { at.cx - 1.7f * at.w, at.cy - 1.3f * at.h, at.cx + 1.7f * at.w, 1.0f },        // head and chest
+                                       { at.cx - 3.2f * at.w, at.cy + 0.6f * at.h, at.cx + 3.2f * at.w, 1.0f } };      // shoulders and arms
+        const bool learn = valid && nowUs >= learnUs && (who.seen || nowUs - seenUs > 60000000);
+        auto work = [this, hide, learn, hour = hourNow(), note = ! valid, known = valid ? marks : first, minuteAgo = this->minuteAgo, turn = this->turn, focal = this->focal]
         {
             Done d;
             d.note = note;
@@ -66,7 +74,7 @@ public:
             if (note && known != nullptr)   d.lasting = RoomComparer::lasting (*known, d.marks, 220);
             else if (known != nullptr)      d.found = comparer.compare (*known, d.marks, turn, focal);
             if (learn && d.found.ok && minuteAgo != nullptr)
-                d.lasting = RoomComparer::learned (*known, RoomComparer::lasting (*minuteAgo, d.marks, 420), d.found.turn, d.found.focal, 600, d.fresh);
+                d.lasting = RoomComparer::learned (*known, RoomComparer::lasting (*minuteAgo, d.marks, 420), d.found.turn, d.found.focal, kKept, hour, d.fresh);
             SetThreadPriority (me, before);
             return d;
         };
@@ -137,6 +145,7 @@ public:
 
 private:
     static constexpr int   kPictures = 8;
+    static constexpr size_t kKept    = 1000;                // corners of all lights together, evening and day; about 300 show at a time
     static constexpr float kMoves = 0.0007f;                // a turn below this (picture widths; 2 mm at two metres) is left alone
 
     struct Done { bool note = false, learn = false; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
@@ -152,11 +161,19 @@ private:
     Spot  shown;                                            // the zero as it stands in the present picture
     xtc::ht::SeatZero seat;                                 // the seat's file as it was read or written last
     xtc::ht::PersistedConfig inRoom;
-    int64_t nextUs = 0, sureUs = 0, learnUs = 0, loggedMs = 0;
+    int64_t nextUs = 0, sureUs = 0, learnUs = 0, seenUs = 0, loggedMs = 0;
     std::vector<float> sum;
     MarkFinder   finder;
     RoomComparer comparer;
     std::future<Done> job;                                  // last: it ends before what it works on
+
+    int hourNow() const noexcept
+    {
+        if (hour >= 0) return hour % 24;
+        SYSTEMTIME t {};
+        GetLocalTime (&t);
+        return t.wHour;
+    }
 
     static Spot spotOf (const xtc::ht::PersistedConfig& z) noexcept { return { z.zeroCx, z.zeroCy, z.zeroFaceW }; }
     static bool same (const Spot& a, const Spot& b) noexcept
@@ -216,7 +233,9 @@ private:
             nextUs = nowUs + (bare ? 20000000 : 1000000);
             return;
         }
-        marks  = std::make_shared<const std::vector<Mark>> (d.lasting);
+        auto corners = d.lasting;
+        for (auto& m : corners) m.hour = (uint8_t) hourNow();
+        marks  = std::make_shared<const std::vector<Mark>> (std::move (corners));
         first.reset();
         tries  = 0;
         roomW  = sumW; roomH = sumH; roomCamera = camera;
@@ -235,12 +254,13 @@ private:
     }
 
     // The light changes in the course of a day, and with it what can be seen of the room. What has stayed at its place for a
-    // minute and is not known yet is noted too, as long as the webcam stands still
+    // minute and is not known yet is noted too, as long as the webcam stands still. Also in an empty room: otherwise the webcam
+    // would not know in the morning what it has seen all night
     void learn (const Done& d, bool moves, int64_t nowUs)
     {
         if (! d.found.ok || moves || doubt) { minuteAgo.reset(); return; }
         learnUs = nowUs + 60000000;
-        if (minuteAgo != nullptr && 8 * d.fresh > (int) marks->size())
+        if (minuteAgo != nullptr && 8 * d.fresh > std::min ((int) marks->size(), 600))
         {
             marks = std::make_shared<const std::vector<Mark>> (d.lasting);
             learnt += d.fresh;
@@ -346,14 +366,14 @@ private:
         {
             std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
             if (! o) return;
-            put (o, kMagic); put (o, (uint32_t) 1); put (o, (int32_t) roomW); put (o, (int32_t) roomH); put (o, focal);
+            put (o, kMagic); put (o, (uint32_t) 2); put (o, (int32_t) roomW); put (o, (int32_t) roomH); put (o, focal);
             for (float v : turn.m) put (o, v);
             for (const Spot* s : { &place, &shown }) { put (o, s->cx); put (o, s->cy); put (o, s->w); }
             char name[128] = {};
             std::snprintf (name, sizeof (name), "%s", roomCamera.c_str());
             o.write (name, sizeof (name));
             put (o, (uint32_t) marks->size());
-            for (const auto& m : *marks) { put (o, m.x); put (o, m.y); o.write ((const char*) m.look.data(), kLook); }
+            for (const auto& m : *marks) { put (o, m.x); put (o, m.y); put (o, m.hour); o.write ((const char*) m.look.data(), kLook); }
         }
         if (! MoveFileExW (tmp.wstring().c_str(), file ("LucidField-room.bin").wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
             DeleteFileW (tmp.wstring().c_str());
@@ -364,7 +384,7 @@ private:
         std::ifstream i (file ("LucidField-room.bin"), std::ios::binary);
         uint32_t magic = 0, version = 0, n = 0;
         int32_t w = 0, h = 0;
-        if (! i || ! get (i, magic) || ! get (i, version) || magic != kMagic || version != 1 || ! get (i, w) || ! get (i, h) || ! get (i, focal)
+        if (! i || ! get (i, magic) || ! get (i, version) || magic != kMagic || version < 1 || version > 2 || ! get (i, w) || ! get (i, h) || ! get (i, focal)
             || w < 80 || h < 60 || w > 8000 || h > 8000 || ! (focal > 0.3f && focal < 1.5f))
         {
             focal = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
@@ -380,7 +400,12 @@ private:
         name[127] = 0;
         roomCamera = name;
         auto m = std::make_shared<std::vector<Mark>> (n);
-        for (auto& k : *m) if (! get (i, k.x) || ! get (i, k.y) || ! i.read ((char*) k.look.data(), kLook)) return false;
+        for (auto& k : *m)
+        {
+            // Before 2026-12-25 the hour was not written
+            if (! get (i, k.x) || ! get (i, k.y) || (version > 1 && ! get (i, k.hour)) || ! i.read ((char*) k.look.data(), kLook)) return false;
+            k.hour = std::min (k.hour, kNoHour);
+        }
         marks  = std::move (m);
         valid  = true;
         still  = std::abs (turn.pan()) + std::abs (turn.tilt()) + std::abs (turn.roll()) < 1.0e-7f;

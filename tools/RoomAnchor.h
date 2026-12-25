@@ -19,11 +19,13 @@ namespace xtc
 namespace room
 {
 constexpr int kLook = 128;                      // 4 x 4 fields with 8 directions each
+constexpr uint8_t kNoHour = 24;
 
 // Places are measured from the middle of the picture in picture widths, so they do not depend on the format of the camera
 struct Mark
 {
     float x = 0.0f, y = 0.0f;
+    uint8_t hour = kNoHour;                     // of the day, when it was last seen as the room was learnt
     alignas (16) std::array<uint8_t, kLook> look {};
 };
 
@@ -350,24 +352,28 @@ public:
 
         const int asBefore = best.votes;
         best.ok = believed (best, false);
-        if (best.ok || pairs.size() < 6) return best;
+        if (best.ok) return best;
+        const bool faint = unmoved (best);                  // little is seen, but that at its old place
+        if (pairs.size() < 6) { best.ok = faint; return best; }
 
         // The camera is taken to see as wide as it is known to. Another width is tried only if that explains nothing, and
         // it needs much more agreement: with the width free, repeated patterns (blinds, rows of books) fit by chance
         Compared c = guessed (focal, stay);
         c.ok = believed (c, false);
-        if (! c.ok)
+        if (! c.ok && ! faint)
             for (float s : { 0.80f, 0.89f, 1.12f, 1.25f })
             {
                 Compared d = guessed (focal * s, stay);
                 d.ok = believed (d, true);
                 if (d.ok && (! c.ok || d.agree > c.agree)) c = d;
             }
-        if (c.ok || c.agree > best.agree) best = c;
-        if (best.ok && apart (best.turn, best.focal, known, focal) < 0.004f) return best;
+        if (c.ok || (! faint && c.agree > best.agree)) best = c;
+        else best.ok = faint;
+        const bool same = best.ok && apart (best.turn, best.focal, known, focal) < 0.004f;
+        if (same && ! faint) return best;
         // Something else than before. A turn explains nearly all that it explains roughly; after a step to the side it does not
         roughly (focal, asBefore, best);
-        if (best.ok && 10 * best.votes < 7 * best.loose) best.ok = false;
+        if (best.ok && (same ? best.moved : 10 * best.votes < 7 * best.loose)) best.ok = false;
         best.moved = best.moved && ! best.ok;
         return best;
     }
@@ -386,8 +392,10 @@ public:
     }
 
     // The noted room with what the present light shows of it: known corners that are seen now first, then those that lasting
-    // brings and nobody knew, then what is not seen now. The last ones give way when there are too many
-    static std::vector<Mark> learned (const std::vector<Mark>& noted, const std::vector<Mark>& lasting, const Turn& turn, float focal, size_t most, int& fresh)
+    // brings and nobody knew, then what is not seen now. hour: of the day, 0..23. If there are too many, the three hours of the
+    // day of which most is kept give up their oldest. The sun goes round the room all day and brings something new every few
+    // minutes; with the oldest of all going first, the lamplight of the evening before was forgotten by noon
+    static std::vector<Mark> learned (const std::vector<Mark>& noted, const std::vector<Mark>& lasting, const Turn& turn, float focal, size_t most, int hour, int& fresh)
     {
         std::vector<Mark> there;
         const Turn back = turn.back();
@@ -402,8 +410,19 @@ public:
         for (const auto& m : noted) (knows (there, m) ? seen : asleep).push_back (m);
         fresh = 0;
         for (const auto& m : there) if (! knows (noted, m)) { seen.push_back (m); ++fresh; }
-        seen.insert (seen.end(), asleep.begin(), asleep.end());
+        for (auto& m : seen) m.hour = (uint8_t) hour;
         if (seen.size() > most) seen.resize (most);
+        int kept[kNoHour / 3 + 1] = {};
+        for (const auto& m : asleep) ++kept[m.hour / 3];
+        while (seen.size() + asleep.size() > most)
+        {
+            const int full = (int) (std::max_element (std::begin (kept), std::end (kept)) - kept);
+            size_t i = asleep.size() - 1;
+            while (asleep[i].hour / 3 != full) --i;
+            asleep.erase (asleep.begin() + (std::ptrdiff_t) i);
+            --kept[full];
+        }
+        seen.insert (seen.end(), asleep.begin(), asleep.end());
         return seen;
     }
 
@@ -454,12 +473,40 @@ private:
     bool believed (const Compared& c, bool otherWidth) const
     {
         if (c.agree < 12 || c.fields < 5 || c.tight < (otherWidth ? 24 : 9) || (float) c.tight < (otherWidth ? 0.5f : 0.35f) * (float) c.agree
-            || (float) c.agree < 0.08f * (float) c.visible || 5 * c.rival > 3 * std::max (c.votes, 1))
+            || 5 * c.rival > 3 * std::max (c.votes, 1))
             return false;
+        // A room that is known by night and by day has many corners, and one light shows few of them
+        if ((float) c.agree < 0.08f * (float) c.visible && ! standsOut (c)) return false;
         // Repeated patterns agree by chance near any place; the pairs that were found without knowing the place do not
         if (c.pairs >= 20 && 4 * c.votes < c.pairs) return false;
         // When the camera has really been turned, hardly anything is left at its old place
         return apart (c.turn, c.focal, was, wasF) < 0.004f || c.agree >= 4 * stillThere();
+    }
+
+    // In another light little of the noted room shows, too little for the rules above. A camera that has not been touched still
+    // finds it at its old place, and hardly anything beside it. By day a real room showed 38 to 80 of 575 corners noted by
+    // night (2026-12-25), and 3 at wrong places, 7 at the worst
+    bool unmoved (const Compared& c) const
+    {
+        return c.agree >= 12 && c.fields >= 5 && c.tight >= 6 && 4 * c.tight >= c.agree && apart (c.turn, c.focal, was, wasF) < 0.004f && standsOut (c);
+    }
+
+    bool standsOut (const Compared& c) const
+    {
+        const int chance = byChance (c);
+        return c.agree > 2 * chance && c.agree >= chance + 8;
+    }
+
+    // How many corners agree a few centimetres beside the place, where none should: the most at 16 such places
+    int byChance (const Compared& c) const
+    {
+        int most = 0;
+        for (int i = 0; i < 16; ++i)
+        {
+            const float angle = 0.3927f * (float) i, away = (i & 1 ? 9.0f : 5.0f) * kNear;
+            most = std::max (most, found (c.turn, c.focal, away * std::cos (angle), away * std::sin (angle), kNear));
+        }
+        return most;
     }
 
     // A camera that was carried elsewhere sees near things shifted against far ones: one turn explains most pairs, but none well
@@ -494,15 +541,24 @@ private:
     static float between (const Mark& p, const Mark& q) noexcept { return std::max (std::abs (p.x - q.x), std::abs (p.y - q.y)); }
 
     // Noted corners that are still found where the turn known so far puts them
-    int stillThere() const
+    int stillThere() const { return found (was, wasF, 0.0f, 0.0f, kNear); }
+
+    // Corners of the present picture that are found where this turn, shifted by dx and dy, puts a noted one. A place that was
+    // noted in several lights counts once
+    int found (const Turn& t, float f, float dx, float dy, float within) const
     {
+        std::vector<char> taken (b->size(), 0);
         int n = 0;
         for (const auto& m : *a)
         {
             float x, y;
-            if (! was.move (m.x, m.y, wasF, x, y)) continue;
-            for (const auto& q : *b)
-                if (std::abs (q.x - x) < kNear && std::abs (q.y - y) < kNear && farApart (m, q) < kLoose) { ++n; break; }
+            if (! t.move (m.x, m.y, f, x, y)) continue;
+            x += dx; y += dy;
+            for (size_t j = 0; j < b->size(); ++j)
+            {
+                const Mark& q = (*b)[j];
+                if (! taken[j] && std::abs (q.x - x) < within && std::abs (q.y - y) < within && farApart (m, q) < kLoose) { taken[j] = 1; ++n; break; }
+            }
         }
         return n;
     }
@@ -587,9 +643,10 @@ private:
             t = Turn::about ((float) x, (float) y, (float) z).after (t);
         }
         c.turn = t;
-        // What agrees in the end
+        // What agrees in the end. A place that was noted in several lights counts once
         bool seen[40] = {};
         double sum = 0.0;
+        std::vector<char> taken (b->size(), 0);
         for (const auto& m : *a)
         {
             float x, y;
@@ -598,7 +655,8 @@ private:
             int least = kLoose; const Mark* k = nullptr;
             for (const auto& q : *b)
                 if (std::abs (q.x - x) < kNear && std::abs (q.y - y) < kNear) { const int d = farApart (m, q); if (d < least) { least = d; k = &q; } }
-            if (k == nullptr) continue;
+            if (k == nullptr || taken[(size_t) (k - b->data())]) continue;
+            taken[(size_t) (k - b->data())] = 1;
             ++c.agree;
             if ((k->x - x) * (k->x - x) + (k->y - y) * (k->y - y) < kNear * kNear / 9.0f) ++c.tight;
             sum += (k->x - x) * (k->x - x) + (k->y - y) * (k->y - y);

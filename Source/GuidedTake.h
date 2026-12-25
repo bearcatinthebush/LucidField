@@ -28,7 +28,7 @@ enum class GuidedStage : int
 };
 
 // Why a pose is measured once more
-enum class Again : int { no = 0, broken = 1, moved = 2, loud = 3 };
+enum class Again : int { no = 0, broken = 1, moved = 2, loud = 3, drowned = 4 };
 
 struct GuidedProgress
 {
@@ -391,7 +391,7 @@ private:
                 const Take t = verdict.get();
                 if (cancel != nullptr && cancel->load()) return;
                 if (t == Take::hopeless) { stopWith (judge.why); return; }
-                if (t == Take::again)    why = judge.tooLoud ? Again::loud : Again::broken;
+                if (t == Take::again)    why = judge.tooLoud ? Again::loud : judge.drowned ? Again::drowned : Again::broken;
             }
         }
         if (why == Again::no && dry)

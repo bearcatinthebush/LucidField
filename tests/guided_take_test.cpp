@@ -76,6 +76,8 @@ struct Setting
     double atDeskUntil = -1.0;              // the listener still sits at the desk, 57 cm in front of the seat, and goes at that second
     double harmonics = 0.0;                 // of the loudspeakers: the second one against the tone, half of it as the third
     double later = 0.0;                     // the reflections of the room, ms
+    int    humFrom = -1, humTakes = 99;     // a machine in the room: from this pose on, in that many takes of each
+    double hum = 1.6;                       // how loud: noise that falls off above 1.5 kHz
 };
 
 const Pose& seatOf (const Setting& set, int k) { return kTrue[set.quick ? 4 * k : k]; }
@@ -152,6 +154,8 @@ Result run (const Setting& set)
         }
     uint32_t noise = 1;
     auto hiss = [&] { noise = noise * 1664525u + 1013904223u; return (float) (((noise >> 8) / 16777216.0 - 0.5) * 1.6e-4); };
+    bool humming = false;
+    float machine[2] = {};
 
     const double tone = std::pow (10.0, seq.levelDb / 20.0);
     double level2[2] = {};
@@ -220,6 +224,8 @@ Result run (const Setting& set)
                 }
         }
 
+        humming = set.humFrom >= 0 && progress.zoneIndex >= set.humFrom && progress.take < set.humTakes;
+
         // The recorder, on its own clock
         for (;; ++recorded)
         {
@@ -230,6 +236,8 @@ Result run (const Setting& set)
             for (int e = 0; e < 2; ++e)
             {
                 float v = hiss();
+                if (set.humFrom >= 0) machine[e] += 0.178f * ((float) (set.hum / 1.6e-4) * hiss() - machine[e]);
+                if (humming) v += machine[e];
                 if (i0 >= 7)
                     for (int i = 0; i < 16; ++i) v += w[(size_t) i] * ear[e][i0 - 7 + (size_t) i];
                 if (e == 1 && set.rightDead) v = hiss() * 0.01f;
@@ -421,6 +429,36 @@ int main()
         tell ("a recorder on its own", r, &a, &e);
         check (r.ended && r.error.empty() && r.schedule.repeats == 1 && r.schedule.heardAfterSec < 0.0 && a.error.empty() && a.numOk() == 8 && close (e),
                "its recording is read by the times that count, the take before the repeated one is passed over");
+    });
+    all.emplace_back ([]
+    {
+        // A machine starts after the fourth pose, as on 2026-12-25
+        Setting car, stays, alone;
+        car.humFrom  = 4; car.humTakes = 1;
+        stays.humFrom = alone.humFrom = 4;
+        alone.usb = false;                     // the recorder is on its own: nobody notices until it is read
+        std::array<decltype (run (car)), 3> r;
+        std::array<Analysis, 3> a;
+        const Setting* what[] = { &car, &stays, &alone };
+        std::vector<std::thread> each;
+        for (size_t i = 0; i < 3; ++i)
+            each.emplace_back ([&, i] { r[i] = run (*what[i]); a[i] = analyze (r[i].rec, kFs, r[i].seq, 6.0, nullptr, true); });
+        for (auto& t : each) t.join();
+        const char* names[] = { "something goes by at four poses", "a machine starts and stays", "the same, a recorder on its own" };
+        for (size_t i = 0; i < 3; ++i)
+        {
+            tell (names[i], r[i], &a[i]);
+            std::printf ("    over other sounds:");
+            for (const auto& p : a[i].pos) std::printf (" %.0f", p.overOthers);
+            std::printf (" dB\n");
+        }
+        check (r[0].ended && r[0].error.empty() && r[0].reasons == std::vector<Again> (4, Again::drowned) && a[0].numOk() == 8, "a pose that another sound has drowned is measured again at once");
+        check (r[1].ended && r[1].error.find ("묻혀요") != std::string::npos && r[1].schedule.repeats == 2 && r[1].seconds < 110.0, "if the sound stays, it stops there and says so");
+        bool good = true;
+        const auto text = a[2].error.empty() ? report (a[2], &good) : a[2].error;
+        bool left = a[2].error.empty() && a[2].numOk() == 4;
+        for (size_t k = 0; left && k < 8; ++k) left = a[2].pos[k].ok == (k < 4) && a[2].pos[k].drowned == (k >= 4);
+        check (left && ! good && text.find ("다른 소리가 섞인 자세는 빼고") != std::string::npos, "read afterwards, the four drowned poses are left out and the listener is told");
     });
     all.emplace_back ([]
     {

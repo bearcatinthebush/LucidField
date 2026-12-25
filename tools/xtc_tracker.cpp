@@ -2670,11 +2670,12 @@ int runSelfTest()
         const Spot seatAt { 0.53f, 0.47f, 0.056f };
         const auto keeper = std::make_unique<RoomKeeper>();
         int64_t t = 1000000;
+        bool somebody = true;                               // nobody: an empty room, or a face that is not found
         const auto start = [&] (RoomKeeper& k) { k.here = true; k.open (folder.u8string()); };
         const auto watch = [&] (RoomKeeper& k, const TestWall& w, const Turn& camera, float lamp, float side, float aside, int looks)
         {
             std::vector<float> clean, picture;
-            Sitter who { true, zero.zeroCx + aside, zero.zeroCy, 0.055f, 0.12f };
+            Sitter who { somebody, zero.zeroCx + aside, zero.zeroCy, 0.055f, 0.12f };
             bool moved = false;
             for (int n = 0; n < looks; ++n)
             {
@@ -2747,7 +2748,100 @@ int runSelfTest()
         const Spot thirdInRoom = [&] { Spot s = third; const float f = 1.0f / xtc::ht::kDefaultTanHalfHfov2; float x, y; a.back().move (s.cx - 0.5f, (s.cy - 0.5f) * 0.5625f, f, x, y); s.cx = x + 0.5f; s.cy = y / 0.5625f + 0.5f; return s; }();
         std::printf ("     light of another time of day: %d corners learnt, the zero is %.2f cm off after a turn\n", later->learnt, off (c, thirdInRoom, zero.zeroCx, zero.zeroCy));
         check ("room: known by day and by night", calm && byDay && later->learnt > 30 && off (c, thirdInRoom, zero.zeroCx, zero.zeroCy) < 0.5f);
+        // The same while nobody is there: the zero was taken by night, he sits down again when it is day, and turns the webcam
+        {
+            wall.day = 0.0f;
+            zero.zeroCx -= 0.015f;
+            std::filesystem::remove (folder / "LucidField-room.bin", ec);
+            const auto alone = std::make_unique<RoomKeeper>();
+            start (*alone);
+            const Spot night { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+            bool still = ! watch (*alone, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && alone->knows();
+            somebody = false;
+            for (int minute = 1; minute <= 40; ++minute)
+            {
+                wall.day = std::min (1.0f, (float) minute / 34.0f);
+                t += 58000000;
+                still = ! watch (*alone, wall, Turn(), 1.0f - 0.3f * wall.day, 0.3f * wall.day, 0.0f, 1) && still;
+            }
+            const int byItself = alone->learnt;
+            somebody = true;
+            t += 3600000000;                                // an hour later he comes back
+            still = ! watch (*alone, wall, Turn(), 0.7f, 0.3f, 0.02f, 2) && still && alone->stands (t);
+            const bool found = watch (*alone, wall, c, 0.7f, 0.3f, 0.0f, 3);
+            std::printf ("     day breaks in an empty room: %d corners learnt, the zero is %.2f cm off after a turn\n", byItself, off (c, night, zero.zeroCx, zero.zeroCy));
+            check ("room: known by day although nobody was there when it dawned", still && found && byItself > 100 && off (c, night, zero.zeroCx, zero.zeroCy) < 0.5f);
+
+            // Another light shows few of many noted corners. At their old places and hardly any beside them: the webcam stands.
+            // As many beside them: a pattern that repeats itself, which tells nothing
+            const auto dots = [&] (size_t n) { std::vector<Mark> m (n); for (auto& k : m) { k.x = wall.in (-0.48f, 0.48f); k.y = wall.in (-0.27f, 0.27f); for (auto& v : k.look) v = (uint8_t) wall.in (0.0f, 120.0f); } return m; };
+            const auto noted = dots (575);
+            auto few = dots (420);
+            for (size_t i = 0; i < 40; ++i) { few[i] = noted[i]; few[i].x += wall.in (-0.0004f, 0.0004f); few[i].y += wall.in (-0.0004f, 0.0004f); }
+            const auto twice = [&] { auto m = few; for (size_t i = 0; i < 40; ++i) { m[40 + i] = few[i]; m[40 + i].x += 0.0125f; } return m; }();
+            RoomComparer comparer;
+            const float f = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+            const auto stands = comparer.compare (noted, few, Turn(), f), pattern = comparer.compare (noted, twice, Turn(), f), elsewhere = comparer.compare (noted, dots (420), Turn(), f);
+            check ("room: 40 of 575 corners at their places tell that the webcam stands, a pattern does not", stands.ok && std::abs (stands.turn.pan()) < 0.0003f && ! pattern.ok && ! elsewhere.ok);
+
+            // The same few, and the webcam has been turned (Gemini, 2026-12-25: 40 of 40 were missed). Of a room noted in several
+            // lights 6 % is all that one light shows. In the picture of a pattern as many agree beside the place: hands off
+            {
+                auto all = dots (1000), shown = dots (420);
+                const Turn by = degrees (-1.0f, 3.5f, 0.6f);
+                for (size_t i = 0; i < 60; ++i)
+                {
+                    shown[i] = all[i];
+                    by.move (all[i].x, all[i].y, f, shown[i].x, shown[i].y);
+                    shown[i].x += wall.in (-0.0004f, 0.0004f); shown[i].y += wall.in (-0.0004f, 0.0004f);
+                }
+                auto twice = shown;
+                for (size_t i = 0; i < 60; ++i) { twice[60 + i] = shown[i]; twice[60 + i].x += 0.0125f; }
+                const auto follows = comparer.compare (all, shown, Turn(), f), torn = comparer.compare (all, twice, Turn(), f);
+                std::printf ("     webcam turned while 60 of 1000 corners show: %d agree, pan %.2f of %.2f deg\n", follows.agree, follows.turn.pan() * 57.2958f, by.pan() * 57.2958f);
+                check ("room: 60 of 1000 corners are enough to follow a turned webcam, a pattern is not", follows.ok && std::abs (follows.turn.pan() - by.pan()) < 0.0005f && std::abs (follows.turn.tilt() - by.tilt()) < 0.0005f && ! torn.ok);
+            }
+
+            // Every 20 minutes of a sunny day some 80 other corners show (a real room, 2026-12-25), and 1000 is the most that is
+            // kept. The evening before must not be forgotten for that
+            {
+                const auto evening = dots (300);
+                auto known = evening, day = dots (340);
+                for (auto& m : known) m.hour = 22;
+                for (int step = 0; step < 30; ++step)
+                {
+                    const auto others = dots (80);
+                    for (size_t i = 0; i < others.size(); ++i) day[((size_t) step * 80 + i) % day.size()] = others[i];
+                    int fresh = 0;
+                    known = RoomComparer::learned (known, day, Turn(), f, 1000, 7 + step / 3, fresh);
+                }
+                const auto dark = comparer.compare (known, evening, Turn(), f), light = comparer.compare (known, day, Turn(), f);
+                std::printf ("     ten hours of day later: %d of 300 corners of the evening are left, %d of 340 of the present\n", dark.agree, light.agree);
+                check ("room: after a long day it still knows the evening", known.size() == 1000 && dark.ok && dark.agree > 110 && light.agree > 300);
+            }
+
+            // The file of the version before has no hours in it
+            {
+                std::ifstream i (folder / "LucidField-room.bin", std::ios::binary);
+                std::string now ((std::istreambuf_iterator<char> (i)), {});
+                i.close();
+                constexpr size_t head = 212, one = 9 + kLook;
+                std::string before = now.substr (0, head);
+                before[4] = 1;
+                for (size_t at = head; at + one <= now.size(); at += one) before += now.substr (at, 8) + now.substr (at + 9, kLook);
+                { std::ofstream o (folder / "LucidField-room.bin", std::ios::binary | std::ios::trunc); o << before; }
+                const auto older = std::make_unique<RoomKeeper>();
+                start (*older);
+                const bool knows = older->knows() && (now.size() - head) % one == 0 && now.size() > head + 40 * one;
+                const bool sees = ! watch (*older, wall, c, 0.7f, 0.3f, 0.0f, 3) && older->last.ok && older->stands (t);
+                check ("room: the notes of the version before are read", knows && sees);
+            }
+        }
         wall.day = 0.5f;
+        std::filesystem::remove (folder / "LucidField-room.bin", ec);
+        start (*later);                                     // the room as it was before
+        zero.zeroCx = 0.55f; zero.zeroCy = 0.45f;
+        watch (*later, wall, c, 1.0f, 0.0f, 0.0f, 3);
 
         // Carried 30 cm to the side: said, and taken back when it stands where it stood. A new zero there counts at once
         const auto stood = zero;
@@ -3051,6 +3145,7 @@ int runTrackerDaemon()
                 {
                     lastOpenFailed = false;
                     follower.forget();
+                    room.cameraOpened (qpcUs());
                     if (! vision.hasRefTpl && pcfg.hasZero
                         && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize))
                         vision.hasRefTpl = true;
