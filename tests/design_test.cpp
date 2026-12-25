@@ -1856,6 +1856,44 @@ int main (int argc, char** argv)
                        && offP.size() == 5
                        && anVar.pos[6].hasCamPose && anVar.pos[6].camXCm > 8.0f && camYawOff < 2.0,
                        "Variable-schedule WAV analysis auto-matches hint, fixes inverted mirrorX, recovers acoustic scale, averages Front zero, and anchors XTPM");
+
+                // Synthetic regression: stale oldScale=1.29 + yaw-contaminated Shift-R must recover (~0.95) instead of deadlocking at 1.29
+                {
+                    meas::Analysis anStale;
+                    anStale.protocol   = meas::Protocol::tracking7;
+                    anStale.commonTime = true;
+                    anStale.pos.resize (8);
+                    const float acX[8]   = { 0.0f, -6.0f,  6.5f, 1.5f, 0.0f, -10.0f,   5.5f,  1.0f };
+                    const float acZ[8]   = { 0.0f,  1.5f, -1.5f, 2.5f, 0.0f,   3.0f,   1.0f, 17.0f };
+                    const float acYaw[8] = { 0.0f, -8.5f, 15.0f, 1.0f, 0.0f,   8.5f,  -3.5f,  2.0f };
+                    const float rCx[8]   = { 0.530f, 0.553f, 0.502f, 0.526f, 0.530f, 0.570f, 0.495f, 0.530f };
+                    const float rFw[8]   = { 0.061f, 0.066f, 0.061f, 0.067f, 0.061f, 0.067f, 0.068f, 0.068f };
+                    const float rYaw[8]  = {  0.0f, -13.5f,  8.5f, -4.0f, -2.0f,  7.0f, -15.5f,  0.0f };
+                    const float mX[8]    = { -0.5f,  -7.5f,  8.5f,  1.2f, -0.5f, -12.5f,  11.0f,  0.5f };
+                    const float mZ[8]    = { 10.0f,  24.0f, 10.0f, 27.0f, 12.0f,  28.0f,  30.0f, 31.0f };
+                    std::vector<meas::OpticalZoneSample> oz (8);
+                    for (int k = 0; k < 8; ++k)
+                    {
+                        anStale.pos[(size_t) k].ok        = true;
+                        anStale.pos[(size_t) k].estXCm    = acX[k];
+                        anStale.pos[(size_t) k].estZCm    = acZ[k];
+                        anStale.pos[(size_t) k].estYawDeg = acYaw[k];
+                        oz[(size_t) k].camValid   = true;
+                        oz[(size_t) k].meanXCm    = mX[k];
+                        oz[(size_t) k].meanZCm    = mZ[k];
+                        oz[(size_t) k].meanYawDeg = rYaw[k];
+                        oz[(size_t) k].rawCx      = rCx[k];
+                        oz[(size_t) k].rawCy      = 0.60f;
+                        oz[(size_t) k].rawFaceW   = rFw[k];
+                        oz[(size_t) k].rawYawDeg  = rYaw[k];
+                    }
+                    const auto calS = meas::applyOpticalPoseCalibration (anStale, oz, false, 1.29f, 185.0f);
+                    std::printf ("  Stale-scale deadlock regression: old=1.290 -> new=%.3f (refused=%d, want ~0.95)\n",
+                                 calS.newScale, calS.scaleRefused ? 1 : 0);
+                    check (calS.applied && calS.scaleCalibrated && ! calS.scaleRefused
+                           && calS.newScale > 0.80f && calS.newScale < 1.08f,
+                           "Stale acoustic_scale=1.29 recovers cleanly instead of deadlocking on yaw-biased Shift-R");
+                }
             }
 
             // 7) Live Active-XTC Real-Ear Verification (read-only): distinct cadence + accurate -18 dB active separation readout

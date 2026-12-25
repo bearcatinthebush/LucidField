@@ -1506,11 +1506,12 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     // (only when real rawCx moved across Shift-L/Shift-R; synthetic tests that keep rawCx constant use zCorr = 1.0).
     const bool useZCorr = cal.hasZero && cal.zeroFaceW > 0.02f && a.commonTime && zones.size() >= 7
                        && std::abs (zones[6].rawCx - zones[5].rawCx) > 1.0e-3f;
-    const float z0New = useZCorr ? std::clamp (16.4f / (1.498f * cal.zeroFaceW), 30.0f, 450.0f) : camDistAtCapture;
+    const float z0New     = useZCorr ? std::clamp (16.4f / (1.498f * cal.zeroFaceW), 30.0f, 450.0f) : camDistAtCapture;
+    const float oldZScale = std::clamp (cal.oldScale, 0.75f, 1.10f);   // matches HeadTrackBridge.h::computeMetricPose zScale cap
     auto zCorrFor = [&] (size_t k) -> float
     {
         if (! useZCorr) return 1.0f;
-        const float zCur  = std::clamp (camDistAtCapture - zones[k].meanZCm / cal.oldScale, 35.0f, 400.0f);
+        const float zCur  = std::clamp (camDistAtCapture - zones[k].meanZCm / oldZScale, 35.0f, 400.0f);
         const float zTrue = std::max (35.0f, z0New - a.pos[k].estZCm);
         return std::clamp (zTrue / zCur, 0.70f, 1.45f);
     };
@@ -1533,13 +1534,40 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 cal.mirrorX       = ! mirrorXAtCapture;
                 signMul           = -1.0f;
             }
-            // The size of the face tells the distance to within some percent. If the sound says something quite different, one of
-            // the two is wrong about this measurement, and a wrong scale would stay
-            const float ratio   = std::abs (acSpan / camSpan);
-            cal.scaleRefused    = ratio < 0.65f || ratio > 1.5f;
+            // Check the resulting ABSOLUTE scale (not step ratio vs a potentially stale oldScale!) so a stale 1.29 scale
+            // from an older build is never deadlocked forever. Fit across all 4 lateral poses (Yaw-L/R, Shift-L/R) weighted
+            // by room-yaw consistency against acoustic estYawDeg so a large screen-glancing yaw during Shift-L/R does not
+            // bias the scale.
+            float ratio = std::abs (acSpan / camSpan);
+            {
+                double num = 0.0, den = 0.0;
+                for (size_t k : { size_t (1), size_t (2), size_t (5), size_t (6) })
+                {
+                    if (k >= zones.size() || ! zones[k].camValid || ! a.pos[k].ok) continue;
+                    const float xCam   = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul;
+                    const float ry     = (zones[k].meanYawDeg - yaw0) * signMul;
+                    const float roomRy = ry + (float) lookingAtCameraDeg (a.pos[k].estXCm, a.pos[k].estZCm, z0New);
+                    const float yerr   = std::abs (roomRy - a.pos[k].estYawDeg);
+                    const double w     = 1.0 / (1.0 + (double) yerr * (double) yerr / 16.0);
+                    num += w * (double) xCam * (double) a.pos[k].estXCm;
+                    den += w * (double) xCam * (double) xCam;
+                }
+                if (den > 9.0 && num > 0.0)
+                    ratio = (float) (num / den);
+            }
+            const float candidateScale = cal.oldScale * ratio;
+            cal.scaleRefused = candidateScale < 0.65f || candidateScale > 1.50f;
             if (! cal.scaleRefused)
             {
-                cal.newScale        = std::clamp (cal.oldScale * ratio, 0.45f, 2.40f);
+                cal.newScale        = std::clamp (candidateScale, 0.65f, 1.50f);
+                scaleMul            = cal.newScale / cal.oldScale;
+                cal.scaleCalibrated = true;
+            }
+            else if (cal.oldScale < 0.75f || cal.oldScale > 1.25f)
+            {
+                // Never leave an out-of-range stale scale (e.g. 1.29) stuck when a take's span is refused
+                cal.scaleRefused    = false;
+                cal.newScale        = 1.0f;
                 scaleMul            = cal.newScale / cal.oldScale;
                 cal.scaleCalibrated = true;
             }
