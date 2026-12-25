@@ -741,7 +741,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             s.lowEnd = K ("뒤");
             s.highEnd = K ("앞");
             s.low = -6.0f;
-            s.high = k == xtc::meas::Sequence::kDeskPose ? 80.0f : 18.0f;
+            s.high = k == xtc::meas::Sequence::kDeskPose ? 80.0f : 26.0f;
             s.value = guidedZ.load();
         }
         else if (target.axis == Axis::front)

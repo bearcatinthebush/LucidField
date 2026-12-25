@@ -1638,7 +1638,7 @@ inline PoseTargetSpec targetSpecForZone (Protocol proto, int zoneIndex) noexcept
             case 0:  return { PoseAxis::front,       0.0f,  -4.0f,  +4.0f, 6.0f, 8.0f };
             case 1:  return { PoseAxis::yawLeft,   -12.0f, -22.0f,  -6.5f, 6.0f, 99.0f };
             case 2:  return { PoseAxis::yawRight,  +12.0f,  +6.5f, +22.0f, 6.0f, 99.0f };
-            case 3:  return { PoseAxis::leanFwd,    +8.0f,  +4.5f, +16.0f, 6.0f, 8.0f };
+            case 3:  return { PoseAxis::leanFwd,   +10.0f,  +4.5f, +24.0f, 6.0f, 8.0f };
             case 4:  return { PoseAxis::front,       0.0f,  -3.0f,  +3.0f, 3.0f, 5.0f };
             // Asked for 10 cm the user moved 8 to 19 (13 on average); 8 leave the smallest gaps to the seat (see PoseBlend)
             case 5:  return { PoseAxis::shiftLeft,  -8.0f, -13.0f,  -5.0f, 99.0f, 8.5f };
@@ -1809,7 +1809,7 @@ struct PoseAutoTriggerState
             switch (spec.axis)
             {
                 case PoseAxis::front:
-                    inZone = (std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY && std::abs (rz) <= 4.5f);
+                    inZone = (std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY && std::abs (rz) <= 7.5f);
                     break;
                 case PoseAxis::yawLeft:
                 case PoseAxis::yawRight:
