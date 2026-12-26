@@ -2089,6 +2089,24 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
         const float zCm    = std::clamp (pr.hasCamPose ? pr.camZCm    : pr.estZCm,    -60.0f, 90.0f);
         const float yawDeg = std::clamp (pr.hasCamPose ? pr.camYawDeg : pr.estYawDeg, -45.0f, 45.0f);
 
+        // Skip timed-out webcam poses that stayed on top of Front or a previously saved anchor (prevents 4D Kriging ill-conditioning)
+        if (pr.hasCamPose)
+        {
+            auto poseLike = [] (double ax, double ay, double az, double ayaw, double bx, double by, double bz, double byaw) noexcept
+            {
+                const double d2 = ((ax - bx) / 9.0) * ((ax - bx) / 9.0) + ((ay - by) / 11.0) * ((ay - by) / 11.0)
+                                + ((az - bz) / 18.0) * ((az - bz) / 18.0) + ((ayaw - byaw) / 20.0) * ((ayaw - byaw) / 20.0);
+                const double r  = std::sqrt (3.0 * d2);
+                return (1.0 + r) * std::exp (-r);
+            };
+            double maxLike = poseLike (xCm, yCm, zCm, yawDeg, 0.0, 0.0, 0.0, 0.0);
+            for (const auto& prev : out)
+                if (prev.truePose)
+                    maxLike = std::max (maxLike, poseLike (xCm, yCm, zCm, yawDeg, prev.xCm, prev.yCm, prev.zCm, prev.yawDeg));
+            if (maxLike >= 0.948)
+                continue;
+        }
+
         const double lag = std::clamp (headDelaySeconds (xCm, zCm, 200.0, std::abs (angle)),
                                        -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
         const bool rightIsNear = lag > 0.0;

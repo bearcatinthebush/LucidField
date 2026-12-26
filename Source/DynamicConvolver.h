@@ -293,6 +293,7 @@ struct PoseBlend
 {
     static constexpr double kReach[4] = { 9.0, 11.0, 18.0, 20.0 };   // x cm, y cm, z cm, yaw deg: how far a filter stays like itself
     static constexpr double kDoubt    = 0.01;                        // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
+    static constexpr double kMaxAnchorLikeness = 0.948;              // rejects timed-out duplicate anchors sitting inside the Front sweet-spot bubble
 
     int    points = 0;                                               // 0: not all poses are known, use computePoseWeights
     int    index[kMaxPoseBins] = {};
@@ -312,23 +313,38 @@ struct PoseBlend
     {
         points = 0;
         int n = 0;
+        bool rejectedDup = false;
         for (int m = 0; m < std::min (numPoses, kMaxPoseBins); ++m)
         {
             if (m > 0 && poses[m].kind == kPoseCenterTracked) continue;
             if (m > 0 && ! poses[m].truePose) return;
+            const double cand[4] = {
+                m == 0 ? 0.0 : (double) poses[m].xCm,
+                m == 0 ? 0.0 : (double) poses[m].yCm,
+                m == 0 ? 0.0 : (double) poses[m].zCm,
+                m == 0 ? 0.0 : (double) poses[m].yawDeg
+            };
+            if (m > 0)
+            {
+                double maxLike = 0.0;
+                for (int j = 0; j < n; ++j)
+                    maxLike = std::max (maxLike, likeness (cand, at[j]));
+                if (maxLike >= kMaxAnchorLikeness)
+                {
+                    rejectedDup = true;
+                    continue;
+                }
+            }
             index[n] = m;
-            at[n][0] = m == 0 ? 0.0 : (double) poses[m].xCm;
-            at[n][1] = m == 0 ? 0.0 : (double) poses[m].yCm;
-            at[n][2] = m == 0 ? 0.0 : (double) poses[m].zCm;
-            at[n][3] = m == 0 ? 0.0 : (double) poses[m].yawDeg;
             for (int c = 0; c < 4; ++c)
             {
-                lowest[c]  = n == 0 ? at[n][c] : std::min (lowest[c],  at[n][c]);
-                highest[c] = n == 0 ? at[n][c] : std::max (highest[c], at[n][c]);
+                at[n][c]   = cand[c];
+                lowest[c]  = n == 0 ? cand[c] : std::min (lowest[c],  cand[c]);
+                highest[c] = n == 0 ? cand[c] : std::max (highest[c], cand[c]);
             }
             ++n;
         }
-        if (n < 2) return;
+        if (n < 1 || (n < 2 && ! rejectedDup)) return;
 
         const int N = n + 1;                                   // the last row makes the weights sum to 1
         double a[kMaxPoseBins + 1][2 * (kMaxPoseBins + 1)] = {};
@@ -675,7 +691,7 @@ public:
     {
         const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
         float w[kMaxPoseBins];
-        if (b.blend.points > 1)
+        if (b.blend.points >= 1)
         {
             int centre = 0;
             for (int m = 1; trackedHiBand && m < b.numPoses; ++m)

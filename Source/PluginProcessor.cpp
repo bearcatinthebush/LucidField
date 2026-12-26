@@ -435,6 +435,10 @@ void ClearXtcProcessor::checkHeadTrackBridge()
         const juce::ScopedLock sl (htCtrlLock);
         const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+        cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+        cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+        cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+        cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
         if (! headTrackCtrlShm.isOpenWritable())
             headTrackCtrlShm.open (mapFile, true);
         if (headTrackCtrlShm.isOpenWritable())
@@ -1489,7 +1493,7 @@ void ClearXtcProcessor::run()
                 cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
                 cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
             }
-            else if (activeEditors.load (std::memory_order_relaxed) > 0)
+            else if (! eqApoGuiHost || activeEditors.load (std::memory_order_relaxed) > 0)
             {
                 checkHeadTrackBridge();
             }
@@ -1500,7 +1504,7 @@ void ClearXtcProcessor::run()
                 checkCandidateAbFile();
             if (tick % 20 == 0)
                 checkMyEarsFile();   // catches direct external edits to .xtch outside the signal folder within 300 ms
-            if (! engineStatusWriter && activeEditors.load (std::memory_order_relaxed) > 0 && tick % 32 == 0)
+            if (! engineStatusWriter && (! eqApoGuiHost || activeEditors.load (std::memory_order_relaxed) > 0) && tick % 32 == 0)
                 checkHeadTrackBridge();
             if (engineStatusWriter && ! headTrackAudioShm.isOpen() && tick % 32 == 0)
                 headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);

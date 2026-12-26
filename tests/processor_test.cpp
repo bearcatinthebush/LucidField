@@ -3237,6 +3237,124 @@ int main()
                 engDir.deleteRecursively();
             }
             check (closedUiYOk, "AUDIODG syncs persisted zeroCy when UI is closed (eliminates -7.38 cm stuck tilt offset)");
+
+            // Carbon 23rd #1: timed-out Recline duplicate sitting inside Front bubble must be rejected from 4D Kriging
+            {
+                std::array<xtc::dyn::PoseFilterTapSet, 8> poses {};
+                auto setP = [&] (int idx, uint32_t kind, float x, float y, float z, float yaw)
+                {
+                    poses[(size_t) idx].kind = kind;
+                    poses[(size_t) idx].xCm = x;
+                    poses[(size_t) idx].yCm = y;
+                    poses[(size_t) idx].zCm = z;
+                    poses[(size_t) idx].yawDeg = yaw;
+                    poses[(size_t) idx].truePose = true;
+                };
+                setP (0, 0,   0.00f,  0.00f,  0.00f,   0.00f);
+                setP (1, 1,  -4.51f, -0.74f,  5.40f, -11.17f);
+                setP (2, 2,   5.09f, -1.16f,  5.23f,  17.40f);
+                setP (3, 3,  -0.75f, -0.98f, 14.82f,   3.22f);
+                setP (4, 4, -11.24f, -0.47f,  6.93f,  24.41f);
+                setP (5, 5,   9.40f, -0.62f,  2.31f,  -4.73f);
+                setP (6, 7,   1.64f,  9.59f, 31.81f,   5.51f);
+                setP (7, 8,   1.25f, -0.06f, -1.41f,  -1.09f);   // real 23:10 timed-out Recline (like=0.9647)
+
+                xtc::dyn::PoseBlend pb;
+                pb.prepare (poses.data(), 8);
+                float wNear[xtc::dyn::kMaxPoseBins] = {}, wRight[xtc::dyn::kMaxPoseBins] = {};
+                pb.weights (0.8f, 0.0f, -0.8f, 0.0f, wNear, 0);
+                pb.weights (1.5f, 0.0f,  0.0f, 0.0f, wRight, 0);
+                const bool dupRejected = (pb.points == 7 && wNear[0] > 0.90f && wRight[0] > 0.85f && wNear[7] == 0.0f && wRight[7] == 0.0f);
+
+                // Genuine Recline at y = -2.6 cm (like = 0.935 < 0.948) must be preserved
+                setP (7, 8, 0.0f, -2.6f, -1.0f, 0.0f);
+                xtc::dyn::PoseBlend pbValid;
+                pbValid.prepare (poses.data(), 8);
+                const bool validKept = (pbValid.points == 8);
+
+                // 2-pose bank with a single duplicate of Front must keep wCenter == 1.0 instead of falling back
+                std::array<xtc::dyn::PoseFilterTapSet, 2> dupOnly {};
+                dupOnly[0] = poses[0];
+                dupOnly[1] = poses[7];
+                dupOnly[1].xCm = 0.5f; dupOnly[1].yCm = 0.0f; dupOnly[1].zCm = -0.5f; dupOnly[1].yawDeg = 0.0f;
+                xtc::dyn::PoseBlend pbTwo;
+                pbTwo.prepare (dupOnly.data(), 2);
+                float wTwo[xtc::dyn::kMaxPoseBins] = {};
+                pbTwo.weights (0.5f, 0.0f, -0.5f, 0.0f, wTwo, 0);
+                const bool twoPoseSafe = (pbTwo.points == 1 && std::abs (wTwo[0] - 1.0f) < 1.0e-5f && wTwo[1] == 0.0f);
+
+                std::printf ("[kriging dup guard] pts=%d wNearC=%.3f wRightC=%.3f | validReclinePts=%d | twoPose=(pts=%d wC=%.3f)\n",
+                             pb.points, wNear[0], wRight[0], pbValid.points, pbTwo.points, wTwo[0]);
+                check (dupRejected && validKept && twoPoseSafe,
+                       "4D Kriging rejects timed-out duplicate anchors (>=0.948) while preserving valid Recline poses");
+            }
+
+            // Carbon 23rd #3: DAW / Standalone (!engineStatusWriter && !eqApoGuiHost) keeps syncing zeroCy while editor is closed
+            bool dawClosedUiYOk = false;
+            {
+                const auto dawDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                        .getChildFile ("ClearXTC_daw_ysync_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                dawDir.createDirectory();
+                const std::string dawDirStr = dawDir.getFullPathName().toStdString();
+                xtc::ht::PersistedConfig cfg;
+                cfg.enabled = true; cfg.hasZero = true;
+                cfg.zeroCx = 0.50f; cfg.zeroCy = 0.5000f; cfg.zeroFaceW = 0.0614f;
+                cfg.cameraDistCm = 178.25f; cfg.acousticScaleFactor = 0.95f;
+                xtc::ht::savePersistedConfig (cfg, dawDirStr);
+
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", dawDir.getFullPathName().toRawUTF8());
+                SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                xtc::ht::HeadTrackSharedMap shm;
+                if (shm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true))
+                {
+                    xtc::ht::ControlBlock c {};
+                    c.enabled = 1; c.updatedMs = 1000;
+                    c.cameraDistCm = 178.25f; c.acousticScaleFactor = 0.95f;
+                    c.zeroCx = 0.50f; c.zeroCy = 0.5000f; c.zeroFaceW = 0.0614f;
+                    shm.writeControl (c);
+
+                    xtc::ht::PoseBlock pb {};
+                    pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
+                    pb.status = xtc::ht::kStatusTracking; pb.zeroCalibrated = xtc::ht::kZeroInRoom;
+                    pb.cameraDistCm = 178.25f; pb.rawCx = 0.50f; pb.rawCy = 0.5518f; pb.rawFaceW = 0.0614f;
+                    pb.xCm = 0.0f; pb.zCm = 0.0f; pb.yawDeg = 0.0f; pb.fps = 60.0f;
+                    shm.writePose (pb);
+
+                    auto pDaw = make (48000.0, 256);   // activeEditors == 0 (closed DAW window!)
+                    auto& cpDaw = dynamic_cast<ClearXtcProcessor&> (*pDaw);
+
+                    // Simulate RoomKeeper tilt update to LucidField-headtrack.cfg while DAW window remains closed
+                    cfg.zeroCy = 0.5518f;
+                    xtc::ht::savePersistedConfig (cfg, dawDirStr);
+                    for (int wait = 0; wait < 25; ++wait)
+                    {
+                        pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
+                        shm.writePose (pb);
+                        juce::Thread::sleep (25);
+                        run (*pDaw, noise (256, true, 0.1f, wait), 256);
+                        if (std::abs (cpDaw.getLiveTrackYCm()) < 0.25f && wait >= 6)
+                            break;
+                    }
+                    for (int k = 0; k < 30; ++k)
+                    {
+                        pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
+                        shm.writePose (pb);
+                        run (*pDaw, noise (256, true, 0.1f, 100 + k), 256);
+                    }
+                    bool extDaw = false;
+                    const auto dawTel = cpDaw.getLiveTelemetry (extDaw);
+                    const float trackY = cpDaw.getLiveTrackYCm();
+                    dawClosedUiYOk = (dawTel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0
+                                  && std::abs (trackY) < 0.25f;
+                    std::printf ("[daw closed-ui y-sync] cfgZeroCy=0.5518 poseRawCy=0.5518 -> trackY=%.2f cm (want ~0.00)\n",
+                                 trackY);
+                    pDaw.reset();
+                    shm.close();
+                }
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                dawDir.deleteRecursively();
+            }
+            check (dawClosedUiYOk, "DAW/Standalone syncs persisted zeroCy when plugin editor window is closed");
         });
 
     mine (true);
