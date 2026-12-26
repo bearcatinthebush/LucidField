@@ -3472,6 +3472,129 @@ int main()
                        && precShmOk && fineWaveDeltaUs > 1.2f && leadDeltaUs > 3.5f,
                        "Dual-ruler depth concordance, PosePrecisionBlock SHM, split wavefront hysteresis, and audio micro-lead + stale fade");
             }
+
+            // v1.0.4 regression: 384 kHz SpeakerWavefrontTracker & 32768-tap DynamicSideConvolver + adversarial readWav bounds
+            {
+                // 1) 384 kHz SpeakerWavefrontTracker: baseDelay = 16 + 1024 = 1040 must NOT underflow maxDelaySamples
+                xtc::dyn::SpeakerWavefrontTracker wf384;
+                const int la384 = xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (384000.0);
+                wf384.prepare (384000.0, 16 + la384, true);
+                std::vector<float> bufL (512, 0.0f), bufR (512, 0.0f);
+                wf384.setHeadOffset (true, 0.0f, 0.0f);
+                for (int b = 0; b < 8; ++b) wf384.processInPlace (bufL.data(), bufR.data(), 512);
+                const float zeroUs384 = wf384.getAppliedDelayDiffUs();
+                wf384.setHeadOffset (true, 10.0f, 0.0f);
+                for (int b = 0; b < 40; ++b) wf384.processInPlace (bufL.data(), bufR.data(), 512);
+                const float rightUs384 = wf384.getAppliedDelayDiffUs();
+
+                // 2) 384 kHz 32768-tap DynamicSideConvolver: tap 30000 (past old 16896 limit) must survive intact + dynamic envN
+                xtc::dyn::DynamicSideConvolver conv384;
+                conv384.prepare (384000.0);
+                std::vector<xtc::dyn::PoseFilterTapSet> poses384 (3);
+                poses384[0].kind = xtc::dyn::kPoseCenter;
+                poses384[1].kind = xtc::dyn::kPoseYawLeft;    poses384[1].yawDeg = -18.0f;
+                poses384[2].kind = xtc::dyn::kPoseShiftRight; poses384[2].xCm = 12.0f;
+                for (auto& ps : poses384)
+                {
+                    ps.hd.assign (32768, 0.0f);
+                    ps.hdR.assign (32768, 0.0f);
+                    ps.hd[0] = 0.25f; ps.hdR[0] = 0.25f;
+                    ps.hd[30000] = 1.0f; ps.hdR[30000] = -0.5f;
+                }
+                conv384.loadPoseBank (poses384);
+                conv384.reset();
+                float tap30kL = 0.0f, tap30kR = 0.0f;
+                for (int pos = 0; pos < 32768; pos += 512)
+                {
+                    std::vector<float> inM (512, 0.0f), oL (512, 0.0f), oR (512, 0.0f);
+                    if (pos == 0) inM[0] = 1.0f;
+                    conv384.process (inM.data(), oL.data(), oR.data(), 512);
+                    if (pos <= 30000 && 30000 < pos + 512)
+                    {
+                        tap30kL = oL[(size_t) (30000 - pos)];
+                        tap30kR = oR[(size_t) (30000 - pos)];
+                    }
+                }
+
+                // 3) Adversarial malformed WAV chunk headers (32-bit wrap infinite loop, truncated fmt, unclosed 0xFFFFFFFF data)
+                auto writeRawBytes = [] (const juce::File& f, const std::vector<unsigned char>& bytes)
+                {
+                    f.replaceWithData (bytes.data(), bytes.size());
+                };
+                auto put32 = [] (std::vector<unsigned char>& v, size_t off, uint32_t x)
+                {
+                    v[off] = (unsigned char) (x & 0xFFu); v[off + 1] = (unsigned char) ((x >> 8) & 0xFFu);
+                    v[off + 2] = (unsigned char) ((x >> 16) & 0xFFu); v[off + 3] = (unsigned char) ((x >> 24) & 0xFFu);
+                };
+                auto put16 = [] (std::vector<unsigned char>& v, size_t off, uint16_t x)
+                {
+                    v[off] = (unsigned char) (x & 0xFFu); v[off + 1] = (unsigned char) ((x >> 8) & 0xFFu);
+                };
+                const auto badWavDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                           .getChildFile ("ClearXTC_badwav_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                badWavDir.createDirectory();
+                auto makeRiffHeader = [&] (size_t totalBytes)
+                {
+                    std::vector<unsigned char> v (totalBytes, 0u);
+                    std::memcpy (v.data(), "RIFF", 4); put32 (v, 4, (uint32_t) (totalBytes - 8)); std::memcpy (v.data() + 8, "WAVE", 4);
+                    return v;
+                };
+                bool wavWrap7 = false, wavWrap8 = false, wavShortFmt = false, wavShortExt = false, wavUnclosedOk = false;
+                {
+                    auto v = makeRiffHeader (64);
+                    std::memcpy (v.data() + 12, "JUNK", 4); put32 (v, 16, 0xFFFFFFF7u);
+                    const auto f = badWavDir.getChildFile ("wrap7.wav");
+                    writeRawBytes (f, v);
+                    double fs = 0; std::vector<std::vector<float>> ch;
+                    wavWrap7 = ! xtc::meas::readWav (f.getFullPathName().toStdString(), fs, ch);
+                }
+                {
+                    auto v = makeRiffHeader (64);
+                    std::memcpy (v.data() + 12, "JUNK", 4); put32 (v, 16, 0xFFFFFFF8u);
+                    const auto f = badWavDir.getChildFile ("wrap8.wav");
+                    writeRawBytes (f, v);
+                    double fs = 0; std::vector<std::vector<float>> ch;
+                    wavWrap8 = ! xtc::meas::readWav (f.getFullPathName().toStdString(), fs, ch);
+                }
+                {
+                    auto v = makeRiffHeader (44);
+                    std::memcpy (v.data() + 12, "fmt ", 4); put32 (v, 16, 12u);
+                    const auto f = badWavDir.getChildFile ("shortfmt.wav");
+                    writeRawBytes (f, v);
+                    double fs = 0; std::vector<std::vector<float>> ch;
+                    wavShortFmt = ! xtc::meas::readWav (f.getFullPathName().toStdString(), fs, ch);
+                }
+                {
+                    auto v = makeRiffHeader (44);
+                    std::memcpy (v.data() + 12, "fmt ", 4); put32 (v, 16, 40u);
+                    put16 (v, 20, 0xFFFEu); put16 (v, 22, 2u); put32 (v, 24, 48000u); put16 (v, 34, 16u);
+                    const auto f = badWavDir.getChildFile ("shortext.wav");
+                    writeRawBytes (f, v);
+                    double fs = 0; std::vector<std::vector<float>> ch;
+                    wavShortExt = ! xtc::meas::readWav (f.getFullPathName().toStdString(), fs, ch);
+                }
+                {
+                    // Unclosed/streaming WAV (data len = 0xFFFFFFFF) with 16 valid stereo 16-bit PCM frames
+                    auto v = makeRiffHeader (44 + 16 * 4);
+                    std::memcpy (v.data() + 12, "fmt ", 4); put32 (v, 16, 16u);
+                    put16 (v, 20, 1u); put16 (v, 22, 2u); put32 (v, 24, 48000u); put32 (v, 28, 192000u); put16 (v, 32, 4u); put16 (v, 34, 16u);
+                    std::memcpy (v.data() + 36, "data", 4); put32 (v, 40, 0xFFFFFFFFu);
+                    const auto f = badWavDir.getChildFile ("unclosed.wav");
+                    writeRawBytes (f, v);
+                    double fs = 0; std::vector<std::vector<float>> ch;
+                    wavUnclosedOk = xtc::meas::readWav (f.getFullPathName().toStdString(), fs, ch)
+                                 && fs == 48000.0 && ch.size() == 2 && ch[0].size() == 16;
+                }
+                badWavDir.deleteRecursively();
+
+                std::printf ("[v1.0.4] wf384: zero=%+.2f us right10=%+.1f us | conv384 tap30k=(%.4f, %.4f) | readWav safe=(%d,%d,%d,%d,%d)\n",
+                             zeroUs384, rightUs384, tap30kL, tap30kR,
+                             wavWrap7 ? 1 : 0, wavWrap8 ? 1 : 0, wavShortFmt ? 1 : 0, wavShortExt ? 1 : 0, wavUnclosedOk ? 1 : 0);
+                check (la384 == 1024 && std::abs (zeroUs384) < 0.05f && rightUs384 > 150.0f
+                       && std::abs (tap30kL - 1.0f) < 1.0e-4f && std::abs (tap30kR + 0.5f) < 1.0e-4f
+                       && wavWrap7 && wavWrap8 && wavShortFmt && wavShortExt && wavUnclosedOk,
+                       "v1.0.4: 384 kHz wavefront tracker & 32768-tap convolver exactness + adversarial WAV chunk bounds");
+            }
         });
 
     mine (true);

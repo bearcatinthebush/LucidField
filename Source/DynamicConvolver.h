@@ -415,8 +415,8 @@ public:
     static constexpr int kB2   = 512;
     static constexpr int kN2   = 1024;
     static constexpr int kK2   = kN2 / 2 + 1;   // 513
-    static constexpr int kMaxP2= 32;            // up to 512 + 32*512 = 16896 taps (192 kHz!)
-    static constexpr int kRing2= 32;            // power of 2 >= kMaxP2
+    static constexpr int kMaxP2= 64;            // up to 512 + 64*512 = 33280 taps (352.8/384 kHz!)
+    static constexpr int kRing2= 64;            // power of 2 >= kMaxP2
 
     using cf = std::complex<float>;
 
@@ -597,31 +597,63 @@ public:
         }
         else if (M > 2 && maxLen > 0)
         {
-            constexpr int kEnvN = 4096;
-            constexpr int kEnvK = kEnvN / 2 + 1;
-            std::vector<std::vector<cf>> spL ((size_t) M, std::vector<cf> (kEnvK)), spR ((size_t) M, std::vector<cf> (kEnvK));
-            std::vector<float> padEnv (kEnvN, 0.0f);
-            std::vector<float> envLimL (kEnvK, 1.0e-6f), envLimR (kEnvK, 1.0e-6f);
+            int envN = 4096;
+            while (envN < maxLen && envN < 65536) envN <<= 1;
+            const int envK = envN / 2 + 1;
+            std::vector<std::vector<cf>> spL ((size_t) M, std::vector<cf> ((size_t) envK)), spR ((size_t) M, std::vector<cf> ((size_t) envK));
+            std::vector<cf> fftBuf ((size_t) envN);
+            auto rfftEnv = [&] (const std::vector<float>& src, std::vector<cf>& out)
+            {
+                constexpr double kEnvPi = 3.14159265358979323846;
+                for (int i = 0; i < envN; ++i)
+                    fftBuf[(size_t) i] = cf (i < (int) src.size() ? src[(size_t) i] : 0.0f, 0.0f);
+                for (int i = 1, j = 0; i < envN; ++i)
+                {
+                    int bit = envN >> 1;
+                    for (; j & bit; bit >>= 1) j ^= bit;
+                    j ^= bit;
+                    if (i < j) std::swap (fftBuf[(size_t) i], fftBuf[(size_t) j]);
+                }
+                for (int len = 2; len <= envN; len <<= 1)
+                {
+                    const int half = len >> 1;
+                    const double ang = -2.0 * kEnvPi / (double) len;
+                    const double wLenRe = std::cos (ang), wLenIm = std::sin (ang);
+                    for (int i = 0; i < envN; i += len)
+                    {
+                        double wRe = 1.0, wIm = 0.0;
+                        for (int j = 0; j < half; ++j)
+                        {
+                            const cf w ((float) wRe, (float) wIm);
+                            const cf u = fftBuf[(size_t) (i + j)];
+                            const cf v = fftBuf[(size_t) (i + j + half)] * w;
+                            fftBuf[(size_t) (i + j)]        = u + v;
+                            fftBuf[(size_t) (i + j + half)] = u - v;
+                            const double nextRe = wRe * wLenRe - wIm * wLenIm;
+                            wIm = wRe * wLenIm + wIm * wLenRe;
+                            wRe = nextRe;
+                        }
+                    }
+                }
+                for (int k = 0; k < envK; ++k)
+                    out[(size_t) k] = fftBuf[(size_t) k];
+            };
+            std::vector<float> envLimL ((size_t) envK, 1.0e-6f), envLimR ((size_t) envK, 1.0e-6f);
             for (int m = 0; m < M; ++m)
             {
                 const auto& srcL = poses[(size_t) m].hd;
                 const auto& srcR = poses[(size_t) m].hdR.empty() ? srcL : poses[(size_t) m].hdR;
-                std::fill (padEnv.begin(), padEnv.end(), 0.0f);
-                for (int k = 0; k < std::min (kEnvN, (int) srcL.size()); ++k) padEnv[(size_t) k] = srcL[(size_t) k];
-                FastRealFft<kEnvN>::rfft (padEnv.data(), spL[(size_t) m].data());
+                rfftEnv (srcL, spL[(size_t) m]);
+                rfftEnv (srcR, spR[(size_t) m]);
 
-                std::fill (padEnv.begin(), padEnv.end(), 0.0f);
-                for (int k = 0; k < std::min (kEnvN, (int) srcR.size()); ++k) padEnv[(size_t) k] = srcR[(size_t) k];
-                FastRealFft<kEnvN>::rfft (padEnv.data(), spR[(size_t) m].data());
-
-                for (int k = 0; k < kEnvK; ++k)
+                for (int k = 0; k < envK; ++k)
                 {
                     envLimL[(size_t) k] = std::max (envLimL[(size_t) k], std::abs (spL[(size_t) m][(size_t) k]));
                     envLimR[(size_t) k] = std::max (envLimR[(size_t) k], std::abs (spR[(size_t) m][(size_t) k]));
                 }
             }
             // Allow at most +0.5 dB (1.059x) envelope headroom over the individual poses' spectral envelope
-            for (int k = 0; k < kEnvK; ++k)
+            for (int k = 0; k < envK; ++k)
             {
                 envLimL[(size_t) k] *= 1.05925f;
                 envLimR[(size_t) k] *= 1.05925f;
@@ -648,7 +680,7 @@ public:
                 const float gFloor = 1.0f / (float) actIdx.size();
                 for (int cIdx : centerIndices)
                 {
-                    for (int k = 0; k < kEnvK; ++k)
+                    for (int k = 0; k < envK; ++k)
                     {
                         auto boundChannel = [&] (const std::vector<std::vector<cf>>& sp, float R)
                         {
@@ -1165,7 +1197,7 @@ private:
 class SpeakerWavefrontTracker
 {
 public:
-    static constexpr int kRingSize     = 1024;  // supports >900 samples (>4.5 ms = +-90 cm @ 192 kHz)
+    static constexpr int kRingSize     = 4096;  // supports up to 352.8/384 kHz (lowAlignLookahead=1024 + >3000 samples headroom)
     static constexpr int kRingMask     = kRingSize - 1;
     static constexpr int kSincTaps     = 32;
     static constexpr int kSincHalfTaps = 16;    // m in [-15 .. +16], causal whenever baseDelaySamples >= 15
@@ -1257,7 +1289,7 @@ public:
         // 4.5 ms smooth per-sample delay glide + Doppler-free slew cap (<= 48 cm/s)
         alpha = 1.0f - std::exp (-1.0f / (0.0045f * (float) sr));
         maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
-        maxDelaySamples   = (float) (kRingSize - baseDelaySamples - kSincTaps - 8);
+        maxDelaySamples   = std::max (0.0f, (float) (kRingSize - baseDelaySamples - kSincTaps - 8));
         reset();
     }
 

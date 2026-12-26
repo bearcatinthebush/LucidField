@@ -1461,9 +1461,11 @@ inline std::wstring findTrackerExePath()
     const std::filesystem::path here (modPath);
     const auto dir = here.parent_path();
 
-    // 1. Same directory as LucidField.vst3 / LucidField.exe (deployed bundle & Release build)
+    // 1. Same directory as LucidField.vst3 / LucidField.exe (deployed bundle, Release ZIP & Release build)
     const std::filesystem::path candidates[] = {
         dir / L"LucidFieldTracker.exe",
+        dir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe",
+        dir.parent_path() / L"VST3" / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe",
         dir.parent_path() / L"LucidFieldTracker.exe",
         dir.parent_path().parent_path() / L"Release" / L"LucidFieldTracker.exe",
         dir.parent_path().parent_path().parent_path() / L"Release" / L"LucidFieldTracker.exe",

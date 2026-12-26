@@ -258,15 +258,26 @@ inline bool readWav (const std::string& path, double& fs, std::vector<std::vecto
     size_t p = 12, dataPos = 0, dataLen = 0;
     while (p + 8 <= b.size())
     {
-        const unsigned id = u32 (p), len = u32 (p + 4);
+        const size_t len = (size_t) u32 (p + 4);
+        const size_t avail = b.size() - (p + 8);
         if (std::memcmp (&b[p], "fmt ", 4) == 0)
         {
+            if (len < 16 || avail < 16) return false;
             fmt = u16 (p + 8); nch = u16 (p + 10); rate = u32 (p + 12); bits = u16 (p + 22);
-            if (fmt == 0xFFFE && len >= 40) fmt = u16 (p + 8 + 24);   // sub-format GUID starts with the tag
+            if (fmt == 0xFFFE)
+            {
+                if (len < 40 || avail < 26) return false;
+                fmt = u16 (p + 8 + 24);   // sub-format GUID starts with the tag
+            }
         }
-        else if (std::memcmp (&b[p], "data", 4) == 0) { dataPos = p + 8; dataLen = std::min<size_t> (len, b.size() - dataPos); }
-        (void) id;
-        p += 8 + len + (len & 1);
+        else if (std::memcmp (&b[p], "data", 4) == 0)
+        {
+            dataPos = p + 8;
+            dataLen = std::min (len, avail);
+        }
+        const size_t pad = len & (size_t) 1;
+        if (len >= avail || pad > avail - len) break;
+        p += 8 + len + pad;
     }
     if (dataPos == 0 || nch == 0 || rate == 0 || ! ((fmt == 1 && (bits == 16 || bits == 24 || bits == 32)) || (fmt == 3 && bits == 32))) return false;
     fs = rate;

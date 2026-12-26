@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.0.3 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.0.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -126,4 +126,13 @@ if(TARGET ClearXTC_VST3)
             "$<TARGET_FILE:ClearXtcTracker>"
             "$<TARGET_FILE_DIR:ClearXTC_VST3>/LucidFieldTracker.exe"
         COMMENT "Bundling LucidFieldTracker.exe alongside LucidField.vst3")
+endif()
+
+if(TARGET ClearXTC_Standalone)
+    add_dependencies(ClearXTC_Standalone ClearXtcTracker)
+    add_custom_command(TARGET ClearXTC_Standalone POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:ClearXtcTracker>"
+            "$<TARGET_FILE_DIR:ClearXTC_Standalone>/LucidFieldTracker.exe"
+        COMMENT "Bundling LucidFieldTracker.exe alongside LucidField.exe")
 endif()

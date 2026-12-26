@@ -697,9 +697,9 @@ int main (int, char**)
     const std::string mode = argc > 1 ? argv[1] : "";
     auto hasFlag = [&] (const char* f) { for (int i = 2; i < argc; ++i) if (std::string (argv[i]) == f) return true; return false; };
     const bool explicitPositions = hasFlag ("--positions");
-    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "8").c_str()), 1, 20);
+    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "9").c_str()), 1, 20);
     const double reqWait = std::clamp (std::atof (arg (argc, argv, "--wait", "0").c_str()), 0.0, 120.0);
-    const bool tracking = reqPos == 7 || reqPos == 8;
+    const bool tracking = reqPos >= 7 && reqPos <= 9;
     Sequence s = tracking     ? Sequence::makeTracking7 (reqWait, reqPos)
                : reqPos == 2 ? Sequence::makeQuickFront2 (reqWait)
                : Sequence {};
@@ -713,7 +713,7 @@ int main (int, char**)
         GetTempPathA (MAX_PATH, tmp);
         promptDir = std::string (tmp) + "clearxtc_voice";
         std::string err;
-        if (makeVoicePrompts (promptDir, s.wait, s.positions, err) == 0) std::printf ("%s\n", err.c_str());
+        if (makeVoicePrompts (promptDir, s.wait, s.positions, err, s.protocol) == 0) std::printf ("%s\n", err.c_str());
     }
     if (! promptDir.empty())
         std::printf ("목소리 안내 %d개를 읽었습니다.\n", loadPrompts (promptDir, s.positions, prompts));
@@ -731,7 +731,7 @@ int main (int, char**)
     if (mode == "voice" && argc > 2)
     {
         std::string err;
-        const int n = makeVoicePrompts (argv[2], s.wait, s.positions, err);
+        const int n = makeVoicePrompts (argv[2], s.wait, s.positions, err, s.protocol);
         std::printf (n > 0 ? "목소리 안내 %d개를 만들었습니다: %s\n" : "%d개: %s\n", n, n > 0 ? argv[2] : err.c_str());
         return n > 0 ? 0 : 2;
     }
