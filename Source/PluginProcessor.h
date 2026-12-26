@@ -9,6 +9,7 @@
 #include "EarAim.h"
 #include "DynamicConvolver.h"
 #include "ContentPhaseGuard.h"
+#include "LucidStage.h"
 #include "ListeningHabits.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
@@ -62,6 +63,9 @@ public:
     bool isPhaseGuardEnabled() const { return phaseGuardEnabled.load (std::memory_order_relaxed); }
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
+    bool isStage3dEnabled() const { return stage3dEnabled.load (std::memory_order_relaxed); }
+    void setStage3dEnabled (bool enable, bool persist = true);
+    static juce::File getStage3dFile();
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -130,6 +134,7 @@ private:
     void checkMeasuringFlag();
     void checkCompareFlag();
     void checkPhaseGuardFlag();
+    void checkStage3dFlag();
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -153,6 +158,8 @@ private:
     xtc::dyn::ContentPhaseGuard phaseGuard;
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<float> meterGuardShare { 1.0f };
+    xtc::dyn::LucidStage lucidStage;
+    std::atomic<bool> stage3dEnabled { false };
 
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;
@@ -215,7 +222,7 @@ private:
     std::atomic<float> liveTrackXCm { 0.0f }, liveTrackYCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
-    float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
+    float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
     bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
