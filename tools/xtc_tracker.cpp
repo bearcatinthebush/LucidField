@@ -81,8 +81,9 @@ struct OneEuroFilter
     float vInstPrev = 0.0f;
     float leadPrev  = 0.0f;
     float outPrev   = 0.0f;
+    bool  heldPrev  = false;
 
-    void reset() noexcept { init = false; xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = 0.0f; dtPrev = 1.0f / 60.0f; }
+    void reset() noexcept { init = false; heldPrev = false; xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = 0.0f; dtPrev = 1.0f / 60.0f; }
 
     static float alphaOf (float cutoffHz, float dt) noexcept
     {
@@ -103,6 +104,7 @@ struct OneEuroFilter
             vInstPrev = 0.0f;
             leadPrev  = 0.0f;
             outPrev   = x;
+            heldPrev  = false;
             return x;
         }
         const float dx    = (x - xPrev) / dt;
@@ -122,11 +124,17 @@ struct OneEuroFilter
             return xHat;
         }
         // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
-        // 2-frame span velocity + 1-frame UVC duplicate/re-anchor hold prevents backward snaps during smooth
-        // motion while still blocking 1-frame glitches (vInstPrev == 0) and matching braking tau to xHat.
+        // 2-frame span velocity + strictly 1-frame UVC duplicate/sub-pixel jitter hold prevents backward snaps
+        // during sustained motion while blocking 1-frame glitches (vInstPrev == 0), gradual deceleration holds,
+        // and matching braking tau to xHat.
         const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
         const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
-        const bool oneDupHold = (std::abs (x - rawPrev) < 1.0e-4f) && (v2 * dxHat > 0.0f) && (vInstPrev * dxHat > 0.0f);
+        const bool oneDupHold = ! heldPrev
+                             && (std::abs (v1) <= vDead)
+                             && (std::abs (vInstPrev) > vDead)
+                             && (std::abs (v1) <= 0.25f * std::abs (vInstPrev))
+                             && (v2 * dxHat > 0.0f)
+                             && (vInstPrev * dxHat > 0.0f);
         float tgt = leadPrev;
         float tau = 0.040f;
         if (! oneDupHold)
@@ -168,6 +176,7 @@ struct OneEuroFilter
         rawPrev2 = rawPrev;
         rawPrev  = x;
         dtPrev   = dt;
+        heldPrev = oneDupHold;
         if (! oneDupHold)
             vInstPrev = v1;
         outPrev = out;
