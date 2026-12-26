@@ -4252,6 +4252,77 @@ int runTrackerDaemon()
             zeroAskedMs = nowMs;
         }
 
+        // Apply profile switch / calibrated zero BEFORE syncing preferences or waiting for a camera:
+        // otherwise a tracker in kStatusWaitingCamera / kStatusCameraError would overwrite the newly switched
+        // profile's headtrack.cfg with the previous listener's stale in-memory pcfg when acousticScale differs!
+        if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
+        {
+            lastCustomZeroTok = ctrl.customZeroToken;
+            allowFirstEverAutoZero = false;
+            pending.commit();
+            pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
+            bool promotedFromPending = false;
+            if (ctrl.zeroFaceW <= 0.0f)
+            {
+                pcfg.hasZero          = false;
+                pcfg.zeroYawDeg       = 0.0f;
+                vision.hasRefTpl      = false;
+                vision.zeroFrontShape = 0.0f;
+                vision.letGo();
+                follower.forget();
+                std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);
+                std::filesystem::remove (std::filesystem::u8path (refTplPath), noPicture);
+            }
+            else
+            {
+                pcfg.hasZero      = true;
+                pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
+                pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
+                pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
+                pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
+                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+                float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
+                xtc::ht::RefFaceSize loadedSz;
+                if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
+                {
+                    promotedFromPending = true;
+                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
+                    vision.refSize        = loadedSz;
+                    vision.hasRefTpl      = true;
+                    vision.zeroFrontShape = 0.0f;
+                    vision.letGo();             // another picture now: look for it anew
+                    if (vision.refSize.shape <= 0.0f)
+                        pcfg.zeroYawDeg = 0.0f;   // the picture is from an older build; otherwise the angle given was read on it
+                    std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only
+                    xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
+                }
+                else if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &loadedSz))
+                {
+                    const bool changed = ! vision.hasRefTpl || std::memcmp (vision.refTpl, promoted, sizeof (promoted)) != 0;
+                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
+                    vision.refSize   = loadedSz;
+                    vision.hasRefTpl = true;
+                    if (changed)
+                    {
+                        vision.zeroFrontShape = 0.0f;
+                        vision.letGo();
+                    }
+                }
+                else
+                {
+                    vision.hasRefTpl      = false;
+                    vision.zeroFrontShape = 0.0f;
+                    vision.letGo();
+                }
+            }
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+            reach.newZero();
+            taker.busy = false;
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            if (pcfg.hasZero && ! promotedFromPending)
+                room.adoptLoadedZero (pcfg);
+        }
+
         // Sync runtime preference changes to disk gently when changed
         const bool prefChanged = (activePrefCam != ctrl.preferredCamera);
         if (prefChanged || (pcfg.enabled != (ctrl.enabled != 0))
@@ -4432,67 +4503,7 @@ int runTrackerDaemon()
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
 
-        // Step 3b: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement or listener profile switch!
-        if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
-        {
-            lastCustomZeroTok = ctrl.customZeroToken;
-            allowFirstEverAutoZero = false;
-            pending.commit();
-            bool promotedFromPending = false;
-            if (ctrl.zeroFaceW <= 0.0f)
-            {
-                pcfg.hasZero      = false;
-                pcfg.zeroYawDeg   = 0.0f;
-                vision.hasRefTpl  = false;
-                vision.letGo();
-                follower.forget();
-                std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);
-                std::filesystem::remove (std::filesystem::u8path (refTplPath), noPicture);
-            }
-            else
-            {
-                pcfg.hasZero      = true;
-                pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
-                pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
-                pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
-                pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
-                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
-                float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
-                xtc::ht::RefFaceSize loadedSz;
-                if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
-                {
-                    promotedFromPending = true;
-                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
-                    vision.refSize   = loadedSz;
-                    vision.hasRefTpl = true;
-                    vision.letGo();             // another picture now: look for it anew
-                    if (vision.refSize.shape <= 0.0f)
-                        pcfg.zeroYawDeg = 0.0f;   // the picture is from an older build; otherwise the angle given was read on it
-                    std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only
-                    xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
-                }
-                else if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &loadedSz))
-                {
-                    const bool changed = ! vision.hasRefTpl || std::memcmp (vision.refTpl, promoted, sizeof (promoted)) != 0;
-                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
-                    vision.refSize   = loadedSz;
-                    vision.hasRefTpl = true;
-                    if (changed)
-                        vision.letGo();
-                }
-                else
-                {
-                    vision.hasRefTpl = false;
-                    vision.letGo();
-                }
-            }
-            filtX.reset(); filtZ.reset(); filtYaw.reset();
-            reach.newZero();
-            taker.busy = false;
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
-            if (pcfg.hasZero && ! promotedFromPending)
-                room.adoptLoadedZero (pcfg);
-        }
+        // Step 3b: customZeroToken is already handled at the top of the loop (including camera-unplugged / off states).
 
         // Step 3c: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization.
         // A zero is the pose at the moment it is asked for: without a face then, it must not be taken from whatever face

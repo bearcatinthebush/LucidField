@@ -732,6 +732,7 @@ void ClearXtcProcessor::setHeadTrackAcousticScale (float scale)
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.acousticScaleFactor = scale;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        cfgScale.store (scale, std::memory_order_relaxed);
 
         xtc::ht::ControlBlock ctrl {};
         readOrInitControlBlock (pcfg, ctrl);
@@ -773,13 +774,14 @@ void ClearXtcProcessor::cancelHeadTrackPendingTemplateSnapshot()
 }
 
 void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
-                                                          bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg)
+                                                          bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg,
+                                                          bool syncActiveProfileNow)
 {
     acousticScale = juce::jlimit (0.35f, 2.8f, acousticScale);
     bool shouldSyncProfile = false;
     {
         const juce::ScopedLock sl (htCtrlLock);
-        shouldSyncProfile = ! restoringSeat;
+        shouldSyncProfile = syncActiveProfileNow && ! restoringSeat;
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
         const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
         if (! headTrackCtrlShm.isOpenWritable())
@@ -815,12 +817,17 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
             seatCheckedMs = 0;
         }
         htConfigEnabled.store (enableTracking, std::memory_order_relaxed);
+        cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+        cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+        cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+        cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
 
         xtc::ht::ControlBlock ctrl {};
         readOrInitControlBlock (pcfg, ctrl);
         ctrl.updatedMs           = xtc::ht::nowEpochMs();
         ctrl.enabled             = enableTracking ? 1u : 0u;
         ctrl.mirrorX             = mirrorX ? 1u : 0u;
+        ctrl.cameraDistCm        = pcfg.cameraDistCm;
         ctrl.acousticScaleFactor = acousticScale;
         if (hasZero)
         {
@@ -993,6 +1000,7 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     xtc::ht::ControlBlock ctrl {};
     readOrInitControlBlock (pcfg, ctrl);
     ctrl.updatedMs           = xtc::ht::nowEpochMs();
+    ctrl.cameraDistCm        = pcfg.cameraDistCm;
     ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
     ++ctrl.customZeroToken;
     if (ctrl.customZeroToken == 0u) ctrl.customZeroToken = 1u;
@@ -1001,6 +1009,18 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     ctrl.zeroFaceW  = pcfg.hasZero ? pcfg.zeroFaceW : 0.0f;   // 0.0f signals tracker to clear zero + refTpl
     ctrl.zeroYawDeg = pcfg.hasZero ? pcfg.zeroYawDeg : 0.0f;
     headTrackCtrlShm.writeControl (ctrl);
+}
+
+void ClearXtcProcessor::notifyEarsFileReplaced()
+{
+    {
+        const juce::ScopedLock sl (htCtrlLock);
+        seatEarsStamp = 0;
+        seatEarsId.clear();
+        seatCheckedMs = 0;
+    }
+    bumpEarsStamp();
+    checkMyEarsFile();
 }
 
 xtc::profiles::ProfileStoreState ClearXtcProcessor::getEarProfiles() const
@@ -1561,7 +1581,6 @@ void ClearXtcProcessor::writeEngineStatus()
     }
     const auto n = blocksProcessed.load();
     const bool audio = n != blocksSeen;
-    blocksSeen = n;
     const juce::String state = juce::String ("compare_off=") + (compareOff.load() ? "1" : "0")
                              + "\nmeasuring=" + (measureBypass.load() ? "1" : "0")
                              + "\nears_loaded=" + juce::String (myEarsCount.load())
@@ -1572,6 +1591,7 @@ void ClearXtcProcessor::writeEngineStatus()
                              + "\noverruns=" + juce::String (blockOverruns.load (std::memory_order_relaxed));
     if (state == lastEngineStatus)
         return;
+    blocksSeen = n;
     if (writeSignalFile (getEngineStatusFile(), "host=" + exeName() + "\n" + state
                                                 + "\nmax_block_us=" + juce::String (maxBlockProcUs.load (std::memory_order_relaxed))
                                                 + "\naudio=" + (audio ? "1" : "0")
@@ -1611,11 +1631,23 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
 void ClearXtcProcessor::checkMeasuringFlag()
 {
     const auto f = getMeasuringFlagFile();
+    const int64_t now = juce::Time::currentTimeMillis();
     if (f == juce::File() || ! f.existsAsFile())
+    {
+        // Require 2 consecutive missing polls (15 ms apart) so a transient unlink/rename during
+        // non-atomic file replacement never drops measureBypass mid-sweep!
+        if (measureUntil > now && ++measureMissingCount < 2)
+            return;
         measureUntil = 0;
-    else if (const auto t = f.loadFileAsString().trim(); t.isNotEmpty() && t.containsOnly ("0123456789"))
-        measureUntil = t.getLargeIntValue();
-    measureBypass = measureUntil > juce::Time::currentTimeMillis();
+        measureMissingCount = 0;
+    }
+    else
+    {
+        measureMissingCount = 0;
+        if (const auto t = f.loadFileAsString().trim(); t.isNotEmpty() && t.containsOnly ("0123456789"))
+            measureUntil = t.getLargeIntValue();
+    }
+    measureBypass = measureUntil > now;
 }
 
 void ClearXtcProcessor::checkCandidateAbFile()
@@ -1782,7 +1814,7 @@ void ClearXtcProcessor::run()
        #endif
 
         const bool fallback2s = (tick % 133 == 0);
-        if (dirChanged || fallback2s)
+        if (dirChanged || fallback2s || measureMissingCount > 0)
         {
             checkCompareFlag();
             checkMeasuringFlag();

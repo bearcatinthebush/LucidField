@@ -94,7 +94,8 @@ public:
     // Twin probe for the ear-aimed webcam zero, through the filter used while tracking (invalid without own-ear data)
     xtc::aim::Probe makeAimProbe();
     void applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
-                                           bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg);
+                                           bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg,
+                                           bool syncActiveProfileNow = true);
     void setHeadTrackPreferredCamera (const juce::String& camName);
     void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
@@ -114,6 +115,7 @@ public:
     void syncActiveEarProfile();
     void clearHeadTrackZeroForProfile();
     bool registerCurrentAsNewProfile (const juce::String& name, juce::String& errOut);
+    void notifyEarsFileReplaced();
 
     // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
     static juce::File getCandidateAbFile();
@@ -183,6 +185,7 @@ private:
 
     std::atomic<bool> measureBypass { false };
     juce::int64 measureUntil = 0;
+    int measureMissingCount = 0;
     std::atomic<bool> compareOff { false }, localCompareOff { false };
     juce::int64 compareUntil = 0;
     float wetMix = 1.0f;

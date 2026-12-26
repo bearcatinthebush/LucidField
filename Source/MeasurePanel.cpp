@@ -1136,9 +1136,8 @@ void MeasurePanel::useMeasurement()
         return;
     }
     applied = true;
-    // Notify engine signal-folder watcher so .xtch outside the signal folder reloads in < 15 ms
-    ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-ears-stamp.txt"),
-                                        juce::String (juce::Time::currentTimeMillis()));
+    // Monotonic stamp bump + seat ears-id cache invalidation + immediate local reload
+    proc.notifyEarsFileReplaced();
     outcome = Outcome::inUse;
     usedNote = how.keptPoses  ? K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
              : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
@@ -1228,8 +1227,7 @@ void MeasurePanel::saveAsNewProfile()
         return;
     }
     applied = true;
-    ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-ears-stamp.txt"),
-                                        juce::String (juce::Time::currentTimeMillis()));
+    proc.notifyEarsFileReplaced();
 
     const std::string sigFolderUtf8 = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
     auto cal = result.calibration;
@@ -1252,7 +1250,8 @@ void MeasurePanel::saveAsNewProfile()
     {
         pendingTplActive = false;
         lastPlayedSessionMs = 0;
-        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
+        // Pass syncActiveProfileNow = false: profiles/index.txt still points at the previous listener until registerCurrentAsNewProfile()!
+        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg, false);
         result.calibration.hasZero = true;
     }
     else
@@ -1265,7 +1264,15 @@ void MeasurePanel::saveAsNewProfile()
     }
 
     juce::String profErr;
-    proc.registerCurrentAsNewProfile (desired, profErr);
+    if (! proc.registerCurrentAsNewProfile (desired, profErr))
+    {
+        result.error = profErr.isNotEmpty() ? profErr : K ("새 프로필을 저장하지 못했어요.");
+        addLog (result.error);
+        outcome = Outcome::failed;
+        updateButtons();
+        refresh();
+        return;
+    }
     if (onProfileChanged) onProfileChanged();
 
     outcome = Outcome::inUse;
@@ -1370,6 +1377,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                {
                                                    if (c.enabled != 0) sawHtOn = true;
                                                    const bool locked = (c.enabled != 0 && p.status == xtc::ht::kStatusTracking
+                                                                        && (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
                                                                         && (xtc::ht::nowEpochMs() - p.frameMs) < 700);
                                                    if (locked)
                                                    {

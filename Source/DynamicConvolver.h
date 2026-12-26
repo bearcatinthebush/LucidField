@@ -378,6 +378,12 @@ struct PoseBlend
     void weights (float xCm, float yCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
     {
         for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
+        const int safeCentre = std::clamp (centreIdx, 0, kMaxPoseBins - 1);
+        if (points <= 0 || ! std::isfinite (xCm) || ! std::isfinite (yCm) || ! std::isfinite (zCm) || ! std::isfinite (yawInRoomDeg))
+        {
+            outWeights[safeCentre] = 1.0f;
+            return;
+        }
         double head[4] = { xCm, yCm, zCm, yawInRoomDeg };
         for (int c = 0; c < 4; ++c) head[c] = std::clamp (head[c], lowest[c], highest[c]);   // outside: as at the edge
         double like[kMaxPoseBins + 1], w[kMaxPoseBins], sum = 0.0;
@@ -387,11 +393,16 @@ struct PoseBlend
         {
             double s = 0.0;
             for (int j = 0; j <= points; ++j) s += solved[i][j] * like[j];
-            w[i] = s > 1.0e-6 ? s : 0.0;
+            w[i] = (std::isfinite (s) && s > 1.0e-6) ? s : 0.0;
             sum += w[i];
         }
+        if (! std::isfinite (sum) || sum <= 1.0e-9)
+        {
+            outWeights[safeCentre] = 1.0f;
+            return;
+        }
         for (int i = 0; i < points; ++i)
-            outWeights[index[i] == 0 ? centreIdx : index[i]] = (float) (w[i] / sum);
+            outWeights[index[i] == 0 ? safeCentre : index[i]] = (float) (w[i] / sum);
     }
 
     // 3D compatibility overload (yCm = 0)

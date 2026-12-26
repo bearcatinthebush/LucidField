@@ -299,9 +299,15 @@ inline bool readWav (const std::string& path, double& fs, std::vector<std::vecto
 
 inline bool writeWav (const std::string& path, double fs, const std::vector<std::vector<float>>& ch)
 {
+    if (ch.empty() || ch[0].empty() || ! std::isfinite (fs) || fs <= 0.0) return false;
+    const uint64_t nch64 = (uint64_t) ch.size();
+    uint64_t frames64 = (uint64_t) ch[0].size();
+    for (size_t c = 1; c < ch.size(); ++c) frames64 = std::min<uint64_t> (frames64, (uint64_t) ch[c].size());
+    const uint64_t dataLen64 = frames64 * nch64 * 4ull;
+    if (frames64 == 0 || nch64 > 65535ull || dataLen64 > 0xFFFFFFFFull - 36ull) return false;
     std::ofstream f (pathOf (path), std::ios::binary);
     if (! f) return false;
-    const unsigned nch = (unsigned) ch.size(), frames = (unsigned) ch[0].size(), dataLen = frames * nch * 4;
+    const unsigned nch = (unsigned) nch64, frames = (unsigned) frames64, dataLen = (unsigned) dataLen64;
     auto w32 = [&] (unsigned v) { f.write ((const char*) &v, 4); };
     auto w16 = [&] (unsigned v) { const uint16_t x = (uint16_t) v; f.write ((const char*) &x, 2); };
     f.write ("RIFF", 4); w32 (36 + dataLen); f.write ("WAVE", 4);
@@ -697,7 +703,8 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         // Some are missing, perhaps the first ones: the place of the pattern that explains the most of the others. The true one
         // explains them all; with poses at equal distances one pose off leaves one out, unless a whole pose is missing at the
         // beginning or the end. Then the place has to be known (heardAfterSec)
-        const double lo = s.heardAfterSec < 0.0 ? 0.0 : (sched[0] + s.heardAfterSec - 0.6) * fs, hi = s.heardAfterSec < 0.0 ? 1.0e18 : (sched[0] + s.heardAfterSec + 1.0) * fs;
+        const double lo = s.heardAfterSec < 0.0 ? 0.0 : std::max (0.0, (sched[0] + s.heardAfterSec - 0.6) * fs);
+        const double hi = s.heardAfterSec < 0.0 ? 1.0e18 : std::max (lo, (sched[0] + s.heardAfterSec + 1.0) * fs);
         auto fits = [&] (double zero, std::vector<char>* which)
         {
             int n = 0;
@@ -753,15 +760,20 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         size_t at = (size_t) std::max (0.0, want);
         for (size_t p : peaks) if (std::abs ((double) p - want) < 0.12 * fs) { at = p; break; }
         Raw r;
-        r.seg = at - lead;
+        r.seg = at > lead ? at - lead : 0;
+        const size_t effLead = at - r.seg;
+        const size_t srchHalf = (size_t) (0.01 * fs);
         for (int c = 0; c < 2; ++c)
         {
             // recording level while this sweep plays (bumps before the start do not count)
-            for (size_t i = at > lead ? at - lead : 0; i < at + sweepN + after && i < rec[(size_t) c].size(); ++i)
+            for (size_t i = r.seg; i < at + sweepN + after && i < rec[(size_t) c].size(); ++i)
                 r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
-            r.ear[c] = deconvolve (rec[(size_t) c], at - lead, sweepN + after, Ss, fs);
-            size_t pk = lead; double m = 0;
-            for (size_t i = lead - (size_t) (0.01 * fs); i < lead + (size_t) (0.01 * fs); ++i)
+            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, sweepN + after, Ss, fs);
+            size_t pk = std::min (effLead, r.ear[c].size() > 0 ? r.ear[c].size() - 1 : 0);
+            double m = 0;
+            const size_t sLo = effLead > srchHalf ? effLead - srchHalf : 0;
+            const size_t sHi = std::min (r.ear[c].size(), effLead + srchHalf);
+            for (size_t i = sLo; i < sHi; ++i)
                 if (std::abs (r.ear[c][i]) > m) { m = std::abs (r.ear[c][i]); pk = i; }
             r.peak[c] = pk;
         }
@@ -1011,7 +1023,8 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             return a;
         }
         // window both ears from the ipsilateral direct sound (keeps the interaural delay)
-        const size_t sl = rl.peak[0] - (size_t) pre, sr = rr.peak[1] - (size_t) pre;
+        const size_t sl = rl.peak[0] >= (size_t) pre ? rl.peak[0] - (size_t) pre : 0;
+        const size_t sr = rr.peak[1] >= (size_t) pre ? rr.peak[1] - (size_t) pre : 0;
         // one level for both speakers (the left sweep's): the speaker level difference stays in the
         // file. Each ear's own ratio (right speaker / left speaker at that ear) is then free of the
         // microphone, which the per-ear design relies on. (Until 2026-12-17 each speaker was scaled
@@ -1028,7 +1041,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         pr.ildL = energyDb (rl.ear[1], sl, sl + (size_t) (pre + win)) - energyDb (rl.ear[0], sl, sl + (size_t) (pre + win));
         pr.ildR = energyDb (rr.ear[0], sr, sr + (size_t) (pre + win)) - energyDb (rr.ear[1], sr, sr + (size_t) (pre + win));
         const double sig = energyDb (rl.ear[0], sl, sl + (size_t) (pre + win));
-        const double noise = energyDb (rl.ear[0], rl.peak[0] - (size_t) (0.25 * fs), rl.peak[0] - (size_t) (0.05 * fs));
+        const size_t nHi = rl.peak[0] > (size_t) (0.05 * fs) ? rl.peak[0] - (size_t) (0.05 * fs) : 0;
+        const size_t nLo = rl.peak[0] > (size_t) (0.25 * fs) ? rl.peak[0] - (size_t) (0.25 * fs) : 0;
+        const double noise = nHi > nLo ? energyDb (rl.ear[0], nLo, nHi) : -120.0;
         pr.snr = sig - noise;
         pr.peakDb = 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12);
         pr.overOthers = overOtherSoundsDb (rl.ear[1], rl.peak[0], rr.ear[0], rr.peak[1], fs, s.sweepSec);
@@ -2687,7 +2702,7 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     if (! without.empty() || ! drowned.empty())
     {
         const int missing = (int) a.pos.size() - a.numOk();
-        if (missing > 2 || ! a.pos[0].ok || ! a.pos[std::min<size_t> (4, a.pos.size() - 1)].ok) ++warnings;
+        if (a.pos.empty() || missing > 2 || ! a.pos[0].ok || ! a.pos[std::min<size_t> (4, a.pos.size() - 1)].ok) ++warnings;
         if (! without.empty()) t += "주의: 소리가 끊긴 자세는 빼고 만들었어요(" + without + ").\n";
         if (! drowned.empty()) t += "주의: 다른 소리가 섞인 자세는 빼고 만들었어요(" + drowned + "). 다시 재려면 소리 나는 것을 먼저 꺼 주세요.\n";
     }

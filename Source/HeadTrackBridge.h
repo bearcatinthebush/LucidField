@@ -1517,6 +1517,14 @@ inline bool ensureTrackerProcessState (bool shouldRun, const HeadTrackSharedMap&
     if (! shouldRun)
         return true;   // tracker observes control.enabled == 0 in shared memory, releases camera, and exits cleanly
 
+    // Never spawn live background webcam tracker processes during isolated unit tests
+    char envBuf[64] = {};
+    if (GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("LUCIDFIELD_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
+        || GetEnvironmentVariableA ("LUCIDFIELD_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0)
+        return true;
+
     PoseBlock pose {};
     const int64_t now = nowEpochMs();
     if (shm.readPose (pose) && pose.heartbeatMs > 0 && (now - pose.heartbeatMs) < 1800 && pose.status != kStatusOff)

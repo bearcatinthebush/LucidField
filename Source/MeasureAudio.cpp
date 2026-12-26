@@ -777,14 +777,14 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
         constexpr double kThetaMin = 150.0 * kPi / 180.0;
         const double kT = 1.0 / fs;
         const double kRearAlpha = 1.0 - std::exp (-2.0 * kPi * 1800.0 / fs);
-        constexpr int kDlyMask = 255;
-        double dlyBuf[256] = {};
+        constexpr int kDlyMask = 511;
+        double dlyBuf[512] = {};
         int dlyW = 0;
         double hsPrevX[2] = {}, hsPrevY[2] = {}, rearLp = 0.0;
 
         auto readCubic = [&] (double delaySmp) -> double
         {
-            const double d = std::clamp (delaySmp, 1.0, 220.0);
+            const double d = std::clamp (delaySmp, 1.0, 500.0);
             const int i0 = (int) std::floor (d);
             const double u = d - (double) i0;
             const double y0 = dlyBuf[(dlyW - i0 + 1) & kDlyMask];

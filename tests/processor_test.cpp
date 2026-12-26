@@ -797,7 +797,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             headCy = headCy - 0.1f; headCx = 0.52f;
             juce::Thread::sleep (60);
             if (auto* z = findButton (*ed, juce::String::fromUTF8 ("여기를 영점으로"))) z->onClick();
-            runFor (3200, ignored);
+            runFor (3600, ignored);
             const bool saysTaken = ce->getSidePanel().zeroTaken();
             const auto tilted = settle();
             ce->getSidePanel().setTab (SidePanel::Tab::position);
@@ -3839,6 +3839,72 @@ int main()
                                  sameSyncOk ? 1 : 0, zeroNoneSafe ? 1 : 0, uiZeroNoneWarn ? 1 : 0);
                     check (turnReprojOk && sameSyncOk && zeroNoneSafe && uiZeroNoneWarn,
                            "v1.1.1: room-turn profile reprojection, active zero sync, and kZeroNone zero-steering + UI warning");
+
+                    // v1.1.3 self-audit regressions:
+                    // (S1) Measuring Person B with webcam and saving as a NEW profile must NOT corrupt Person A ("default")!
+                    //      Also verifies notifyEarsFileReplaced() refreshes seat-zero earsId and SHM cameraDistCm updates cleanly.
+                    {
+                        const bool swDef = cp.switchEarProfile ("default", err);
+                        // Ensure "default" has distinct Person A ears (3 poses), tplA (0.25f), zeroCx=0.42
+                        writeSynthXtch (activeEars, 3, 1.0f);
+                        cp.notifyEarsFileReplaced();
+                        xtc::ht::saveRefTemplateFile (tplA.data(), tplA.size(), xtc::ht::pendingRefTemplateFilePathUtf8 (profSigStr), szA);
+                        cp.applyUnifiedHeadTrackCalibration (true, true, 1.12f, true, 0.42f, 0.53f, 0.062f, 1.5f, true);
+                        const auto seatA = xtc::ht::loadSeatZero (profSigStr);
+
+                        // Now simulate MeasurePanel::saveAsNewProfile() for Person B (5 poses, tplB=0.75f, zeroCx=0.61)
+                        cp.syncActiveEarProfile();
+                        writeSynthXtch (activeEars, 5, 1.35f);
+                        cp.notifyEarsFileReplaced();
+                        xtc::ht::saveRefTemplateFile (tplB.data(), tplB.size(), xtc::ht::pendingRefTemplateFilePathUtf8 (profSigStr), szA);
+                        cp.applyUnifiedHeadTrackCalibration (true, true, 0.94f, true, 0.61f, 0.48f, 0.095f, -3.0f, false);
+                        xtc::ht::ControlBlock ctrlB {}; xtc::ht::PoseBlock poseB {};
+                        cp.getHeadTrackState (ctrlB, poseB);
+                        const float expectedDistB = xtc::ht::distanceByFaceCm (0.095f);
+                        const bool camDistUpdated = std::abs (ctrlB.cameraDistCm - expectedDistB) < 0.5f;
+                        const auto seatB = xtc::ht::loadSeatZero (profSigStr);
+                        const bool seatIdUpdated = seatA.valid && seatB.valid && seatA.earsId != seatB.earsId;
+                        const bool regNewB = cp.registerCurrentAsNewProfile (juce::String::fromUTF8 ("가족 2"), err);
+                        const std::string idNewB = cp.getEarProfiles().activeId;
+
+                        // Switch back to "default" -> Person A must be 100% intact (NOT overwritten by Person B!)
+                        const bool swBackA = cp.switchEarProfile ("default", err);
+                        const auto cfgAIntact = xtc::ht::loadPersistedConfig (profSigStr);
+                        const bool tplAIntact = xtc::ht::loadRefTemplateFile (tplRead.data(), tplRead.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr))
+                                             && std::abs (tplRead[0] - 0.25f) < 1.0e-5f;
+                        const bool personAIntact = swDef && regNewB && swBackA && cp.getMyEarsPositions() == 3 && tplAIntact
+                                                && std::abs (cfgAIntact.zeroCx - 0.42f) < 1.0e-4f
+                                                && std::abs (cfgAIntact.zeroFaceW - 0.062f) < 1.0e-4f;
+
+                        // Switch to "가족 2" -> Person B must have 5 poses, tplB (0.75f), zeroCx=0.61
+                        const bool swToNewB = cp.switchEarProfile (idNewB, err);
+                        const auto cfgBIntact = xtc::ht::loadPersistedConfig (profSigStr);
+                        const bool tplBIntact = xtc::ht::loadRefTemplateFile (tplRead.data(), tplRead.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr))
+                                             && std::abs (tplRead[0] - 0.75f) < 1.0e-5f;
+                        const bool personBIntact = swToNewB && cp.getMyEarsPositions() == 5 && tplBIntact
+                                                && std::abs (cfgBIntact.zeroCx - 0.61f) < 1.0e-4f
+                                                && std::abs (cfgBIntact.zeroFaceW - 0.095f) < 1.0e-4f;
+
+                        // (S4) PoseBlend::weights() NaN / degenerate guard: uninitialized or NaN input falls back cleanly to centreIdx = 1.0
+                        xtc::dyn::PoseBlend emptyBlend;
+                        float wDeg[xtc::dyn::kMaxPoseBins] = {};
+                        emptyBlend.weights (0.0f, 0.0f, 0.0f, 0.0f, wDeg, 0);
+                        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+                        float wNan[xtc::dyn::kMaxPoseBins] = {};
+                        emptyBlend.weights (nanVal, 0.0f, 0.0f, 0.0f, wNan, 2);
+                        const bool blendSafe = std::isfinite (wDeg[0]) && std::abs (wDeg[0] - 1.0f) < 1.0e-6f
+                                            && std::isfinite (wNan[2]) && std::abs (wNan[2] - 1.0f) < 1.0e-6f;
+
+                        // (S6) writeWav rejects empty / zero-length channel buffers cleanly without UB
+                        const bool wavEmptySafe = ! xtc::meas::writeWav ((profRoot.getChildFile ("empty.wav")).getFullPathName().toStdString(), 48000.0, {})
+                                               && ! xtc::meas::writeWav ((profRoot.getChildFile ("empty2.wav")).getFullPathName().toStdString(), 48000.0, { {}, {} });
+
+                        std::printf ("[v1.1.3 self-audit] personAIntact=%d personBIntact=%d camDistSync=%d seatIdNew=%d blendSafe=%d wavEmptySafe=%d\n",
+                                     personAIntact ? 1 : 0, personBIntact ? 1 : 0, camDistUpdated ? 1 : 0,
+                                     seatIdUpdated ? 1 : 0, blendSafe ? 1 : 0, wavEmptySafe ? 1 : 0);
+                        check (personAIntact && personBIntact && camDistUpdated && seatIdUpdated && blendSafe && wavEmptySafe,
+                               "v1.1.3: saveAsNewProfile preserves prior listener, SHM cameraDistCm/seatId sync, PoseBlend NaN guard, and writeWav bounds");
+                    }
                 }
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());

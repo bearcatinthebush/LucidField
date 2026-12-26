@@ -594,6 +594,7 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
             reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
             seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW);
             xtc::ht::saveSeatZero (seat, sigFolder);
+            copyFileAtomic (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), targetDir / "seat-zero.txt", false);
         }
         outHt.roomTurn = liveTurn;
         saveProfileHeadTrack (targetDir, outHt);
