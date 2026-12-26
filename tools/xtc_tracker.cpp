@@ -2438,9 +2438,11 @@ private:
         AsyncFaceWorker::AnchorResult res;
         if (! asyncAnchor.pollAnchor (res) || ! vision.trackingLocked || ! (res.win == window))
             return;
-        // Compensate sub-pixel ZNCC head motion that occurred while WinRT FaceDetector ran in the background
-        const float dxSince = vision.cxPx - res.reqCxPx;
-        const float dySince = vision.cyPx - res.reqCyPx;
+        // Compensate 2D facial-surface ZNCC motion (not 3D ear-axis cxPx/cyPx!) during background FaceDetector latency
+        const float curFeatCx = vision.featCxPx;
+        const float curFeatCy = vision.onFace() ? vision.laid().cy : vision.cyPx;
+        const float dxSince   = curFeatCx - res.reqCxPx;
+        const float dySince   = curFeatCy - res.reqCyPx;
         FaceBox best;
         float bestScore = -1.0e9f;
         for (const auto& f : res.faces)
@@ -2472,8 +2474,8 @@ private:
         const float k = kShown[shown++ % 6];
         AsyncFaceWorker::AnchorJob job;
         job.win     = window;
-        job.reqCxPx = vision.cxPx;
-        job.reqCyPx = vision.cyPx;
+        job.reqCxPx = vision.featCxPx;
+        job.reqCyPx = vision.onFace() ? vision.laid().cy : vision.cyPx;
         if (k == 1.0f)
         {
             job.gray   = prepared;
@@ -4026,6 +4028,24 @@ int runSelfTest()
             check ("huberOneEuro: cuts 1-frame optical spike >60% with zero stationary velocity and valid moving velocity",
                    pkHuber < 0.40f * pkBase && std::abs (velAtRest) < 1.0e-5f && velMoving > 10.0f && velMoving < 18.0f);
         }
+
+        // Carbon 24th #1 selftest: fit -> own handoff must preserve picBoxRatio (1.109) instead of dropping to ~1.003 (+12 cm z jump)
+        {
+            const float refPic = 1.003f, refBox = 1.000f, boxWPx = 60.0f, fitW = 66.54f; // lighting drift pb = 1.109
+            const float zeroRatio = refPic / refBox;
+            const float boxNorm   = boxWPx / refBox;
+            const float pbFit     = ((fitW / refPic) / boxNorm) * zeroRatio;
+            // At fit -> own handoff: own.fit.w = boxWPx / refBox * refPic = 60.18, own.size = (fitW / refPic) / own.fit.w
+            const float ownFitW   = boxWPx / refBox * refPic;
+            const float ownSize   = (fitW / refPic) / ownFitW;
+            const float pbOwn     = ((ownFitW * ownSize) / boxNorm) * zeroRatio;
+            const float zFit      = xtc::ht::trustedDepthConcordantCm (13.5f, 192.3f, 0.0f, 0.0f, pbFit, zeroRatio, true);
+            const float zOwn      = xtc::ht::trustedDepthConcordantCm (13.5f, 192.3f, 0.0f, 0.0f, pbOwn, zeroRatio, true);
+            std::printf ("     ownRatioContinuity: pbFit=%.4f pbOwn=%.4f | zFit=%.2f zOwn=%.2f (jump=%+.2f cm)\n",
+                         pbFit, pbOwn, zFit, zOwn, zOwn - zFit);
+            check ("ownRatioContinuity: preserves picBoxRatio across fit->own handoff with 0.00 cm depth jump",
+                   std::abs (pbOwn - pbFit) < 1.0e-4f && std::abs (zOwn - zFit) < 0.01f && zOwn < 0.8f);
+        }
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -4522,13 +4542,18 @@ int runTrackerDaemon()
         prec.captureEpochMs = frameCaptureMs;
         if (following)
         {
-            prec.flags           = vision.onFace() ? 1u : 0u;
-            prec.vxCmPerSec      = filtX.lastVel;
-            prec.vyawDegPerSec   = filtYaw.lastVel;
-            prec.nodDeg          = vision.rawNodDeg;
-            prec.rollDeg         = vision.rawRollDeg;
-            prec.picBoxRatio     = (vision.onFace() && vision.boxWPx > 4.0f) ? (vision.laid().w / vision.boxWPx) : 1.0f;
-            prec.zeroPicBoxRatio = vision.refSize.picture / std::max (0.1f, vision.refSize.box);
+            const float zeroRatio = vision.refSize.picture / std::max (0.1f, vision.refSize.box);
+            const float picNorm   = vision.onOwn
+                                  ? (OpticalPoseVision::yawDepthWidth (vision.own.fit, vision.own.frontShape, vision.pointShape) * vision.own.size)
+                                  : (OpticalPoseVision::yawDepthWidth (vision.fit, vision.zeroFrontShape, vision.pointShape) / std::max (0.1f, vision.refSize.picture));
+            const float boxNorm   = vision.boxWPx / std::max (0.1f, vision.refSize.box);
+            prec.flags            = vision.onFace() ? 1u : 0u;
+            prec.vxCmPerSec       = filtX.lastVel;
+            prec.vyawDegPerSec    = filtYaw.lastVel;
+            prec.nodDeg           = vision.rawNodDeg;
+            prec.rollDeg          = vision.rawRollDeg;
+            prec.picBoxRatio      = (vision.onFace() && boxNorm > 4.0f) ? (picNorm / boxNorm) * zeroRatio : zeroRatio;
+            prec.zeroPicBoxRatio  = zeroRatio;
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);

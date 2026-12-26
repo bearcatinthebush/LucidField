@@ -97,7 +97,7 @@ public:
     void setHeadTrackPreferredCamera (const juce::String& camName);
     void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
-    bool getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const noexcept;
+    bool getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const;
     bool readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const;
     // Test / simulation injection hook (when no external webcam process is running in unit tests)
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;

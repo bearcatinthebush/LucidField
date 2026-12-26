@@ -1390,7 +1390,14 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                             const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
                             const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
                             const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
-                            const float tz      = xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                            xtc::ht::PosePrecisionBlock prec {};
+                            const bool  havePrec = proc.getHeadTrackPrecision (prec)
+                                                && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+                            const float tz      = havePrec
+                                                ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
+                                                                                     prec.picBoxRatio, prec.zeroPicBoxRatio,
+                                                                                     (prec.flags & 1u) != 0u)
+                                                : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
                             const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
                             const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
 

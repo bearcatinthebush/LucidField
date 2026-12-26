@@ -905,11 +905,16 @@ bool ClearXtcProcessor::getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::
     return cOk || pOk;
 }
 
-bool ClearXtcProcessor::getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const noexcept
+bool ClearXtcProcessor::getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const
 {
     if (headTrackAudioShm.isOpen() && headTrackAudioShm.readPrecision (outPrec))
         return true;
     const juce::ScopedLock sl (htCtrlLock);
+    if (! headTrackCtrlShm.isOpen())
+    {
+        const auto mapFile = getHeadTrackMapFile().getFullPathName().toStdString();
+        headTrackCtrlShm.open (mapFile, ! engineStatusWriter);
+    }
     return headTrackCtrlShm.isOpen() && headTrackCtrlShm.readPrecision (outPrec);
 }
 
@@ -1045,9 +1050,10 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         float poseYawNow = pose.yawDeg;
         if (havePrec)
         {
-            const float firSec = (float) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed)) / srNow;
-            const float shmAge = std::max (0.0f, (float) (epochNow - prec.captureEpochMs) * 1.0e-3f);
-            const float leadDt = std::clamp (shmAge + 0.5f * blkSec + firSec, 0.0f, 0.022f);
+            const float firSec   = (float) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed)) / srNow;
+            const float shmAge   = std::max (0.0f, (float) (epochNow - prec.captureEpochMs) * 1.0e-3f);
+            const float leadFade = std::clamp ((0.070f - shmAge) / 0.035f, 0.0f, 1.0f);   // 1.0 at <=35 ms -> 0.0 at >=70 ms
+            const float leadDt   = leadFade * std::clamp (shmAge + 0.5f * blkSec + firSec, 0.0f, 0.022f);
             poseXNow   += std::clamp (prec.vxCmPerSec    * leadDt, -0.65f, 0.65f);
             poseYawNow += std::clamp (prec.vyawDegPerSec * leadDt, -1.20f, 1.20f);
         }

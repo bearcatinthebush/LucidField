@@ -634,7 +634,11 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         const float z0          = xtc::ht::distanceByFaceCm (seat.zeroFaceW);
         const float roomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, z0);
-        const float trustedZ    = xtc::ht::trustedDepthCm (pose.zCm, z0, roomYawDeg);
+        const float trustedZ    = havePrec
+                                ? xtc::ht::trustedDepthConcordantCm (pose.zCm, z0, roomYawDeg, htPrec->nodDeg,
+                                                                     htPrec->picBoxRatio, htPrec->zeroPicBoxRatio,
+                                                                     (htPrec->flags & 1u) != 0u)
+                                : xtc::ht::trustedDepthCm (pose.zCm, z0, roomYawDeg);
         const float zScale      = std::clamp (std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
         const float zCurTrusted = std::clamp (z0 - trustedZ / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
         up = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, seat.zeroCy, z0, ctrl.acousticScaleFactor);

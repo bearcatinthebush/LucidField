@@ -3445,7 +3445,20 @@ int main()
                     }
                     leadDeltaUs = cpEng.getLiveTelemetry (ext).trackDelayUs - baseUs;
 
-                    precShmOk = precShmOk && telChair.trackZCm > 10.5f;
+                    // Carbon 24th #3: stalled camera frame (shmAge = 90 ms > 70 ms) must fade velocity lead smoothly to 0
+                    float staleLeadDeltaUs = 99.0f;
+                    for (int k = 0; k < 20; ++k)
+                    {
+                        const int64_t tStale = xtc::ht::nowEpochMs() - 90;
+                        pb.heartbeatMs = xtc::ht::nowEpochMs();
+                        pb.frameMs = pr.captureEpochMs = tStale;
+                        shm.writePose (pb);
+                        shm.writePrecision (pr);
+                        run (*pEng, noise (256, true, 0.1f, 120 + k), 256);
+                    }
+                    staleLeadDeltaUs = cpEng.getLiveTelemetry (ext).trackDelayUs - baseUs;
+
+                    precShmOk = precShmOk && telChair.trackZCm > 10.5f && std::abs (staleLeadDeltaUs) < 0.25f;
                     pEng.reset();
                     shm.close();
                 }
@@ -3457,7 +3470,7 @@ int main()
                              zChair, zBase, zDrift, precShmOk ? 1 : 0, fineWaveDeltaUs, leadDeltaUs);
                 check (zChair > 10.5f && zDrift < 1.2f && std::abs (zNo3d - zBase) < 1.0e-4f
                        && precShmOk && fineWaveDeltaUs > 1.2f && leadDeltaUs > 3.5f,
-                       "Dual-ruler depth concordance, PosePrecisionBlock SHM, split wavefront hysteresis, and audio micro-lead");
+                       "Dual-ruler depth concordance, PosePrecisionBlock SHM, split wavefront hysteresis, and audio micro-lead + stale fade");
             }
         });
 
