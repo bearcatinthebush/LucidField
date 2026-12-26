@@ -3743,6 +3743,102 @@ int main()
                     check (migratedOk && dupOk && backToAOk && backToBOk && noZeroLeakOk
                            && renOk && delActiveC && delB && lastProtected && traversalBlocked && uiFitOk,
                            "v1.1.0: Multi-listener profiles auto-migration, atomic swap, shared room/camera, zero-leak, and UI layout");
+
+                    // v1.1.1 (Carbon 26th) regressions:
+                    // (26-1) Room turn (+4 deg pan) reprojects inactive profile zero + seat-zero cleanly (0.00 cm vs 13.20 cm error)
+                    auto writeRoomBin = [&] (float panDeg)
+                    {
+                        const float rad = panDeg * (3.14159265358979323846f / 180.0f);
+                        const float cs = std::cos (rad), sn = std::sin (rad);
+                        const float m[9] = { cs, 0.0f, sn, 0.0f, 1.0f, 0.0f, -sn, 0.0f, cs };
+                        const uint32_t magic = 0x4D4F4F52u, ver = 2u, nMarks = 8u;
+                        const int32_t rw = 640, rh = 360;
+                        const float foc = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+                        const float spots[6] = { 0.5f, 0.5f, 0.06f, 0.5f, 0.5f, 0.06f };
+                        char cam[128] = {};
+                        std::snprintf (cam, sizeof (cam), "%s", "LogiRoomCam");
+                        std::ofstream ro (std::filesystem::u8path (profSigStr) / "LucidField-room.bin", std::ios::binary | std::ios::trunc);
+                        ro.write ((const char*) &magic, 4); ro.write ((const char*) &ver, 4);
+                        ro.write ((const char*) &rw, 4); ro.write ((const char*) &rh, 4); ro.write ((const char*) &foc, 4);
+                        ro.write ((const char*) m, sizeof (m)); ro.write ((const char*) spots, sizeof (spots));
+                        ro.write (cam, sizeof (cam)); ro.write ((const char*) &nMarks, 4);
+                    };
+                    writeRoomBin (0.0f);
+                    xtc::ht::SeatZero sDef {}; sDef.earsId = "e1"; sDef.camera = "LogiRoomCam";
+                    sDef.cx = 0.42f; sDef.cy = 0.53f; sDef.faceW = 0.062f; sDef.camDistCm = xtc::ht::distanceByFaceCm (0.062f); sDef.savedMs = 1000;
+                    xtc::ht::saveSeatZero (sDef, profSigStr);
+                    cp.syncActiveEarProfile();
+                    const bool dupTurn = cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("회전테스트"), err);
+                    const std::string idTurn = cp.getEarProfiles().activeId;
+                    // Switch to default, rotate room by +4.0 deg, then switch back to idTurn -> must reproject both zeroCx and seat.cx!
+                    const bool swBackDef = cp.switchEarProfile ("default", err);
+                    writeRoomBin (4.0f);
+                    const bool swToTurn = cp.switchEarProfile (idTurn, err);
+                    const auto cfgTurned = xtc::ht::loadPersistedConfig (profSigStr);
+                    const auto seatTurned = xtc::ht::loadSeatZero (profSigStr);
+                    const float foc = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+                    const float rad4 = 4.0f * (3.14159265358979323846f / 180.0f);
+                    const float x0 = 0.42f - 0.5f;
+                    const float expCx = 0.5f + foc * (std::cos (rad4) * x0 + std::sin (rad4) * foc) / (-std::sin (rad4) * x0 + std::cos (rad4) * foc);
+                    const bool turnReprojOk = dupTurn && swBackDef && swToTurn
+                                           && std::abs (cfgTurned.zeroCx - expCx) < 2.0e-4f
+                                           && seatTurned.valid && std::abs (seatTurned.cx - expCx) < 2.0e-4f;
+
+                    // (26-4) Live acoustic scale update syncs to active profile & activateProfile(activeId) keeps new scale
+                    cp.setHeadTrackAcousticScale (1.27f);
+                    xtc::profiles::ProfileHeadTrack htSame; bool hasSameTpl = false;
+                    const bool sameSyncOk = xtc::profiles::activateProfile (profSigStr, activeEars.getFullPathName().toStdString(),
+                                                                            idTurn, htSame, hasSameTpl)
+                                         && std::abs (htSame.acousticScaleFactor - 1.27f) < 1.0e-3f;
+
+                    // (26-2) kZeroNone must NOT steer AUDIODG off-center (-15.2 cm -> 0.00 cm) and SidePanel must warn "영점이 필요해요"
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                    bool zeroNoneSafe = false, uiZeroNoneWarn = false;
+                    {
+                        xtc::ht::HeadTrackSharedMap shmZ;
+                        if (shmZ.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true))
+                        {
+                            const int64_t tNow = xtc::ht::nowEpochMs();
+                            xtc::ht::ControlBlock cz {};
+                            cz.enabled = 1; cz.updatedMs = tNow; cz.cameraDistCm = 188.8f; cz.acousticScaleFactor = 1.0f;
+                            shmZ.writeControl (cz);
+                            xtc::ht::PoseBlock pz {};
+                            pz.heartbeatMs = pz.frameMs = tNow;
+                            pz.status = xtc::ht::kStatusTracking; pz.zeroCalibrated = xtc::ht::kZeroNone;
+                            pz.xCm = -15.2f; pz.zCm = 0.0f; pz.rawCx = 0.5681f; pz.rawFaceW = 0.060f; pz.fps = 60.0f;
+                            shmZ.writePose (pz);
+
+                            auto pNoZ = make (48000.0, 256);
+                            auto& cpNoZ = dynamic_cast<ClearXtcProcessor&> (*pNoZ);
+                            for (int k = 0; k < 12; ++k)
+                            {
+                                pz.heartbeatMs = pz.frameMs = xtc::ht::nowEpochMs();
+                                shmZ.writePose (pz);
+                                run (*pNoZ, noise (256, true, 0.1f, k), 256);
+                            }
+                            bool extZ = false;
+                            const auto telZ = cpNoZ.getLiveTelemetry (extZ);
+                            zeroNoneSafe = std::abs (telZ.trackXCm) < 1.0e-3f && std::abs (telZ.trackDelayUs) < 0.05f;
+
+                            std::unique_ptr<juce::AudioProcessorEditor> edZPtr (pNoZ->createEditor());
+                            if (auto* edZ = dynamic_cast<ClearXtcEditor*> (edZPtr.get()))
+                            {
+                                edZ->getSidePanel().update (telZ, false, false, cz, pz, nullptr);
+                                bool trb = false;
+                                const auto stTxt = edZ->getSidePanel().trackingState (trb);
+                                uiZeroNoneWarn = trb && stTxt == juce::String::fromUTF8 ("영점이 필요해요");
+                            }
+                            edZPtr.reset();
+                            pNoZ.reset();
+                            shmZ.close();
+                        }
+                    }
+                    SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                    std::printf ("[v1.1.1] turnReproj=%d (cx=%.4f exp=%.4f seat=%.4f) sameSync=%d zeroNoneSafe=%d uiWarn=%d\n",
+                                 turnReprojOk ? 1 : 0, cfgTurned.zeroCx, expCx, seatTurned.cx,
+                                 sameSyncOk ? 1 : 0, zeroNoneSafe ? 1 : 0, uiZeroNoneWarn ? 1 : 0);
+                    check (turnReprojOk && sameSyncOk && zeroNoneSafe && uiZeroNoneWarn,
+                           "v1.1.1: room-turn profile reprojection, active zero sync, and kZeroNone zero-steering + UI warning");
                 }
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());

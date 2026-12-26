@@ -3727,6 +3727,28 @@ int runSelfTest()
             const bool forgotOnBump = ! rk->knows();
             check ("room: preserves accumulated landmarks across a 90 s measurement and forgets if camera turned mid-measurement",
                    initOk && unchangedWhilePending && keptRoom && followsAfter && forgotOnBump);
+
+            // Carbon 26th #1: switching back from a zero-less profile (>5 s idle) via adoptLoadedZero must NOT forget the shared room map
+            {
+                std::filesystem::remove (folder / "LucidField-room.bin", ec);
+                auto rkProf = std::make_unique<RoomKeeper>();
+                start (*rkProf);
+                zero = {}; zero.hasZero = true; zero.zeroCx = 0.50f; zero.zeroCy = 0.50f; zero.zeroFaceW = 0.060f; zero.cameraDistCm = 190.0f;
+                const bool pInit = ! watch (*rkProf, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && rkProf->knows();
+                // Spend 60 s in a zero-less guest profile (sureUs becomes stale > 5 s)
+                zero.hasZero = false;
+                t += 60000000;
+                rkProf->step (zero, "drawn", true, t, false);
+                // Switch to Profile B with a different zero and adoptLoadedZero -> room map survives & tracks turns cleanly
+                zero.hasZero = true; zero.zeroCx = 0.44f; zero.zeroCy = 0.54f; zero.zeroFaceW = 0.064f;
+                const Spot spotB { zero.zeroCx, zero.zeroCy, zero.zeroFaceW };
+                rkProf->adoptLoadedZero (zero);
+                rkProf->step (zero, "drawn", true, t, false);
+                const bool keptAfterProfile = rkProf->knows();
+                const bool followsB = watch (*rkProf, wall, a, 1.0f, 0.0f, 0.0f, 3) && off (a, spotB, zero.zeroCx, zero.zeroCy) < 0.5f;
+                check ("room: adoptLoadedZero preserves shared room map after >5s zero-less profile and tracks turned webcam",
+                       pInit && keptAfterProfile && followsB);
+            }
         }
         std::filesystem::remove_all (folder, ec);
     }
@@ -4203,6 +4225,8 @@ int runTrackerDaemon()
     std::vector<float> roomPicture;
     uint32_t lastCustomZeroTok = ctrl.customZeroToken;
     uint32_t lastPendingTplTok = ctrl.pendingTplToken;
+    bool allowFirstEverAutoZero = ! pcfg.hasZero
+                               && ! std::filesystem::exists (std::filesystem::u8path (xtc::ht::configFilePathUtf8 (sigFolder)));
     std::string activePrefCam = ctrl.preferredCamera;
     PanelPicture panel;
     const auto preview = std::make_unique<xtc::ht::PreviewBlock>();
@@ -4412,7 +4436,9 @@ int runTrackerDaemon()
         if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
         {
             lastCustomZeroTok = ctrl.customZeroToken;
+            allowFirstEverAutoZero = false;
             pending.commit();
+            bool promotedFromPending = false;
             if (ctrl.zeroFaceW <= 0.0f)
             {
                 pcfg.hasZero      = false;
@@ -4435,6 +4461,7 @@ int runTrackerDaemon()
                 xtc::ht::RefFaceSize loadedSz;
                 if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
                 {
+                    promotedFromPending = true;
                     std::memcpy (vision.refTpl, promoted, sizeof (promoted));
                     vision.refSize   = loadedSz;
                     vision.hasRefTpl = true;
@@ -4463,6 +4490,8 @@ int runTrackerDaemon()
             reach.newZero();
             taker.busy = false;
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            if (pcfg.hasZero && ! promotedFromPending)
+                room.adoptLoadedZero (pcfg);
         }
 
         // Step 3c: Handle explicit [영점 맞춤] (recenterToken increment) or first-ever auto-zero initialization.
@@ -4470,8 +4499,9 @@ int runTrackerDaemon()
         // turns up minutes later (on 2026-12-24 that made a wrong zero while the webcam was being moved)
         if (ctrl.recenterToken != lastRecenterTok && nowMs - zeroAskedMs > 2500)
             lastRecenterTok = ctrl.recenterToken;
-        if (following && (ctrl.recenterToken != lastRecenterTok || (! pcfg.hasZero && nowMs - followedSinceMs > 1000)))
+        if (following && (ctrl.recenterToken != lastRecenterTok || (allowFirstEverAutoZero && ! pcfg.hasZero && nowMs - followedSinceMs > 1000)))
         {
+            allowFirstEverAutoZero = false;
             lastRecenterTok = ctrl.recenterToken;
             pending.commit();
             taker.start (follower, pcfg, curTickUs);

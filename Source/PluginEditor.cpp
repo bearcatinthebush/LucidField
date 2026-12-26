@@ -456,7 +456,7 @@ void SidePanel::updateChildren()
     const auto counting = K ("정면을 봐 주세요 ") + juce::String (count);
     zeroButton.setButtonText (count > 0 && ! zeroIsSeat ? counting : seat.off ? K ("잰 자리로 되돌리기") : K ("여기를 영점으로"));
     aimButton.setButtonText  (count > 0 && zeroIsSeat   ? counting : seat.off ? K ("여기가 잰 자리")     : K ("귀로 맞추기"));
-    ui::style (zeroButton, (count > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach) ? Kind::filled : Kind::quiet);
+    ui::style (zeroButton, (count > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach || zeroMissing) ? Kind::filled : Kind::quiet);
     ui::style (aimButton, count > 0 && zeroIsSeat ? Kind::filled : Kind::quiet);
     zeroButton.setEnabled (trackingOn);
     mirrorSwitch.setOn (ctrl.mirrorX != 0);
@@ -567,8 +567,9 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     const bool engineFollows = (t.flags & kFlagHeadTrackLocked) != 0;
     trackingOn     = ctrl.enabled != 0 || (t.flags & kFlagHeadTrackOn) != 0;
     trackerAlive   = pose.heartbeatMs > 0 && now - pose.heartbeatMs < 2000;
+    zeroMissing    = face && pose.zeroCalibrated == xtc::ht::kZeroNone;
     zeroOutOfReach = face && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
-    const bool fresh = face && ! zeroOutOfReach;
+    const bool fresh = face && ! zeroOutOfReach && ! zeroMissing;
     headSeen = face ? fresh : engineFollows;
 
     const float camDist = xtc::ht::webcamDistanceCm (pose, ctrl);
@@ -602,6 +603,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         zeroAskedAtMs = 0.0;
         zeroTakenAtMs = ms;
+        proc.syncActiveEarProfile();
     }
     else if (zeroAskedAtMs > 0.0 && ms > zeroAskedAtMs + 4000.0)   // the face went away just then: the tracker gives up after 2.5 s
     {
@@ -628,7 +630,10 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     seat = proc.getSeatZeroState();
     seat.off = seat.off && trackingOn;
     if (! firstLook && seat.followed > followedBefore)
+    {
         webcamTurnedAtMs = ms;
+        proc.syncActiveEarProfile();
+    }
     float up = 0.0f;
     if (fresh && seat.hasZero)
     {
@@ -761,7 +766,7 @@ juce::String SidePanel::trackingState (bool& trouble) const
     if (! trackingOn)        return {};
     if (zeroCountdown() > 0) return K ("정면을 봐 주세요");
     trouble = true;
-    if (zeroOutOfReach)      return K ("영점이 필요해요");
+    if (zeroOutOfReach || zeroMissing) return K ("영점이 필요해요");
     if (headSeen && seat.off) return K ("영점이 벗어났어요");
     if (! headSeen && trackerAlive && pose.status == xtc::ht::kStatusCameraError) return K ("카메라를 열 수 없어요");
     if (! headSeen && trackerAlive && xtc::ht::cameraSeesNothing (pose))          return K ("렌즈 덮개를 봐 주세요");
@@ -791,6 +796,8 @@ SidePanel::Message SidePanel::positionMessage() const
         return { K ("얼굴이 안 보여서 영점을 못 잡았어요"), K ("화면 쪽을 보고 다시 눌러 주세요"), true };
     if (zeroOutOfReach)
         return { K ("웹캠을 옮겼나요?"), K ("듣는 자리에서 영점을 다시 잡아 주세요"), true };
+    if (zeroMissing)
+        return { K ("이 프로필의 영점이 아직 없어요"), K ("듣는 자리에서 '여기를 영점으로'나 '귀로 맞추기'를 눌러 주세요"), true };
     if (headSeen)
         return seat.off    ? Message { K ("영점이 잰 자리에서 벗어났어요"), awayFromSeat (seat), true }
              : zeroTaken() ? Message { K ("영점을 잡았어요"), K ("웹캠을 다른 곳으로 옮길 때만 다시 눌러 주세요") }

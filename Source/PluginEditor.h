@@ -130,6 +130,7 @@ private:
     double zeroAskedAtMs = 0.0, zeroTakenAtMs = 0.0;                // when the tracker was asked for a zero (0: it has answered), when it had one
     double webcamTurnedAtMs = 0.0;                                  // when the tracker moved the zero because the webcam points elsewhere
     bool   zeroIsSeat = false;
+    bool   zeroMissing = false;                                     // this profile has no calibrated webcam zero yet
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;
     bool   guardOn = false;

@@ -156,6 +156,19 @@ public:
         save();
     }
 
+    // Adopts an already-reprojected zero loaded from another listener profile (or EarAim) without forgetting the shared room map
+    // even in the dark or after spending >5 s in a zero-less profile.
+    void adoptLoadedZero (const xtc::ht::PersistedConfig& zero)
+    {
+        if (! valid || ! zero.hasZero || carried()) return;
+        shown = spotOf (zero);
+        place = toRoom (shown);
+        hasSeat = false;
+        readSeat();
+        writeDown (zero);
+        save();
+    }
+
     // The webcam has been carried to another place: no turn explains what it sees, and the zero fits nothing until there is a new one
     bool carried() const noexcept { return valid && elsewhere >= 4; }
 

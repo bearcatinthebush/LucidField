@@ -838,15 +838,16 @@ void MeasurePanel::paint (juce::Graphics& g)
         float y = headBase + 22.0f * scale;
         if (s.numbers > 0)
         {
-            const float step = juce::jmin (132.0f, w / 3.0f), base = headBase + 34.0f;
+            const float step = juce::jmin (132.0f, w / 3.0f), base = headBase + 30.0f * scale;
+            const float numOff = 33.0f * scale;
             for (int b = 0; b < s.numbers; ++b)
             {
                 const float x = x0 + (float) b * step;
                 ui::say (g, ui::font (12.0f), ui::sub(), s.numberName[b], x, base);
-                const float nw = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (s.number[b], 1), x, base + 36.0f);
-                ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + nw + 4.0f, base + 36.0f);
+                const float nw = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (s.number[b], 1), x, base + numOff);
+                ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + nw + 4.0f, base + numOff);
             }
-            y = base + 54.0f;
+            y = base + numOff + 16.0f * scale;
         }
         for (const auto& n : s.notes)
         {

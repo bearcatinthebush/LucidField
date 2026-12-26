@@ -45,16 +45,75 @@ struct ProfileInfo
     int64_t     updatedMs = 0;
 };
 
+struct RoomTurnSnapshot
+{
+    bool        valid  = false;
+    int32_t     roomW  = 0, roomH = 0;
+    float       focal  = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+    float       m[9]   = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    std::string camera;
+};
+
 struct ProfileHeadTrack
 {
-    bool  hasZero             = false;
-    float zeroCx              = 0.5f;
-    float zeroCy              = 0.5f;
-    float zeroFaceW           = 0.18f;
-    float zeroYawDeg          = 0.0f;
-    float cameraDistCm        = 90.0f;
-    float acousticScaleFactor = 1.0f;
+    bool             hasZero             = false;
+    float            zeroCx              = 0.5f;
+    float            zeroCy              = 0.5f;
+    float            zeroFaceW           = 0.18f;
+    float            zeroYawDeg          = 0.0f;
+    float            cameraDistCm        = 90.0f;
+    float            acousticScaleFactor = 1.0f;
+    RoomTurnSnapshot roomTurn;
 };
+
+inline bool readRoomTurnSnapshot (const std::string& sigFolder, RoomTurnSnapshot& out)
+{
+    out = RoomTurnSnapshot {};
+    std::ifstream i (std::filesystem::u8path (sigFolder) / "LucidField-room.bin", std::ios::binary);
+    uint32_t magic = 0, ver = 0;
+    if (! i || ! i.read ((char*) &magic, 4) || ! i.read ((char*) &ver, 4) || magic != 0x4D4F4F52u || ver < 1 || ver > 2)
+        return false;
+    if (! i.read ((char*) &out.roomW, 4) || ! i.read ((char*) &out.roomH, 4) || ! i.read ((char*) &out.focal, 4)
+        || out.roomW < 80 || out.roomH < 60 || out.roomW > 8000 || out.roomH > 8000
+        || ! (out.focal > 0.3f && out.focal < 1.5f))
+        return false;
+    for (float& v : out.m)
+        if (! i.read ((char*) &v, 4) || std::abs (v) > 1.01f)
+            return false;
+    float skipSpot[6] = {};
+    char camBuf[128] = {};
+    if (! i.read ((char*) skipSpot, sizeof (skipSpot)) || ! i.read (camBuf, sizeof (camBuf)))
+        return false;
+    camBuf[127] = '\0';
+    out.camera = camBuf;
+    out.valid  = true;
+    return true;
+}
+
+inline void reprojectSpotBetweenTurns (const RoomTurnSnapshot& fromTurn, const RoomTurnSnapshot& toTurn,
+                                       float& ioCx, float& ioCy, float& ioW) noexcept
+{
+    if (! fromTurn.valid || ! toTurn.valid || fromTurn.camera != toTurn.camera
+        || fromTurn.roomW != toTurn.roomW || fromTurn.roomH != toTurn.roomH)
+        return;
+    const float high = (float) toTurn.roomH / (float) std::max (1, toTurn.roomW);
+    auto applyMat = [high] (const float (&r)[9], float f, bool inv, float cx, float cy, float w, float& ox, float& oy, float& ow) -> bool
+    {
+        const float x = cx - 0.5f, y = (cy - 0.5f) * high;
+        const float a = inv ? (r[0] * x + r[3] * y + r[6] * f) : (r[0] * x + r[1] * y + r[2] * f);
+        const float b = inv ? (r[1] * x + r[4] * y + r[7] * f) : (r[3] * x + r[4] * y + r[5] * f);
+        const float c = inv ? (r[2] * x + r[5] * y + r[8] * f) : (r[6] * x + r[7] * y + r[8] * f);
+        if (c < 0.2f * f) return false;
+        const float X = f * a / c, Y = f * b / c;
+        ox = std::clamp (X + 0.5f, 0.05f, 0.95f);
+        oy = std::clamp (Y / high + 0.5f, 0.05f, 0.95f);
+        ow = std::clamp (w * std::sqrt ((X * X + Y * Y + f * f) / (x * x + y * y + f * f)), 0.02f, 0.85f);
+        return true;
+    };
+    float rx = ioCx, ry = ioCy, rw = ioW;
+    if (applyMat (fromTurn.m, fromTurn.focal, true, ioCx, ioCy, ioW, rx, ry, rw))
+        applyMat (toTurn.m, toTurn.focal, false, rx, ry, rw, ioCx, ioCy, ioW);
+}
 
 struct ProfileStoreState
 {
@@ -296,6 +355,16 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
       << "zero_yaw_deg=" << ht.zeroYawDeg << "\n"
       << "camera_dist_cm=" << ht.cameraDistCm << "\n"
       << "acoustic_scale=" << ht.acousticScaleFactor << "\n";
+    if (ht.roomTurn.valid)
+    {
+        o << "room_valid=1\n"
+          << "room_w=" << ht.roomTurn.roomW << "\n"
+          << "room_h=" << ht.roomTurn.roomH << "\n"
+          << "room_focal=" << ht.roomTurn.focal << "\n"
+          << "room_cam=" << ht.roomTurn.camera << "\n";
+        for (int k = 0; k < 9; ++k)
+            o << "room_m" << k << "=" << ht.roomTurn.m[k] << "\n";
+    }
     return atomicWriteText (pDir / "headtrack-profile.cfg", o.str());
 }
 
@@ -305,6 +374,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     std::ifstream in (pDir / "headtrack-profile.cfg", std::ios::binary);
     if (! in) return false;
     std::string line;
+    int mCount = 0;
     while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
@@ -319,7 +389,20 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
         else if (k == "camera_dist_cm") out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
         else if (k == "acoustic_scale") out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
+        else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
+        else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
+        else if (k == "room_focal")     out.roomTurn.focal      = (float) std::atof (v.c_str());
+        else if (k == "room_cam")       out.roomTurn.camera     = v;
+        else if (k.size() == 7 && k.compare (0, 6, "room_m") == 0 && k[6] >= '0' && k[6] <= '8')
+        {
+            out.roomTurn.m[k[6] - '0'] = (float) std::atof (v.c_str());
+            ++mCount;
+        }
     }
+    if (! out.roomTurn.valid || mCount != 9 || out.roomTurn.roomW < 80 || out.roomTurn.roomH < 60
+        || ! (out.roomTurn.focal > 0.3f && out.roomTurn.focal < 1.5f))
+        out.roomTurn = RoomTurnSnapshot {};
     return true;
 }
 
@@ -380,6 +463,7 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     ht.zeroYawDeg          = pcfg.zeroYawDeg;
     ht.cameraDistCm        = pcfg.cameraDistCm;
     ht.acousticScaleFactor = pcfg.acousticScaleFactor;
+    readRoomTurnSnapshot (sigFolder, ht.roomTurn);
     return saveProfileHeadTrack (pDir, ht);
 }
 
@@ -465,6 +549,8 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
 
     if (st.activeId == targetId)
     {
+        if (fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
+            snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
         loadProfileHeadTrack (targetDir, outHt);
         outHasRefTpl = fileExistsNonEmpty (targetDir / "reftpl.bin");
         return true;
@@ -494,6 +580,25 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     restoreOptional (targetDir / "seat-zero.txt",   std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)));
 
     loadProfileHeadTrack (targetDir, outHt);
+
+    // Reproject the loaded profile's zero and measured-seat coordinates into the webcam's current room orientation
+    // so nudging/rotating the webcam while another profile was active never leaves a 10+ cm stale zero offset!
+    RoomTurnSnapshot liveTurn;
+    if (outHt.hasZero && outHt.roomTurn.valid && readRoomTurnSnapshot (sigFolder, liveTurn))
+    {
+        reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW);
+        outHt.cameraDistCm = xtc::ht::distanceByFaceCm (outHt.zeroFaceW);
+        auto seat = xtc::ht::loadSeatZero (sigFolder);
+        if (seat.valid)
+        {
+            reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
+            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW);
+            xtc::ht::saveSeatZero (seat, sigFolder);
+        }
+        outHt.roomTurn = liveTurn;
+        saveProfileHeadTrack (targetDir, outHt);
+    }
+
     st.activeId = targetId;
     return saveIndex (sigFolder, st);
 }
