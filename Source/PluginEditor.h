@@ -58,7 +58,8 @@ public:
     explicit SidePanel (ClearXtcProcessor& processor);
 
     void update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
-                 const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose);
+                 const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
+                 const xtc::ht::PosePrecisionBlock* htPrec = nullptr);
     Tab  getTab() const noexcept { return tab; }
     bool showsPicture() const noexcept { return cameraRuns(); }     // of the webcam
     float getDisplayedZCm() const noexcept { return zCm; }

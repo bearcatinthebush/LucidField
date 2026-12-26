@@ -1552,9 +1552,9 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 signMul           = -1.0f;
             }
             // Check the resulting ABSOLUTE scale (not step ratio vs a potentially stale oldScale!) so a stale 1.29 scale
-            // from an older build is never deadlocked forever. Fit across all 4 lateral poses (Yaw-L/R, Shift-L/R) weighted
-            // by room-yaw consistency against acoustic estYawDeg so a large screen-glancing yaw during Shift-L/R does not
-            // bias the scale.
+            // from an older build is never deadlocked forever. Fit across all 4 lateral poses (Yaw-L/R, Shift-L/R) using
+            // room-de-rotated meanXCm*zCorrFor, giving dedicated Shift-L/R translation poses 2.5x leverage over Yaw-L/R
+            // rotation poses and tolerating natural screen-glancing yaw (64 deg^2).
             float ratio = std::abs (acSpan / camSpan);
             {
                 double num = 0.0, den = 0.0;
@@ -1565,7 +1565,8 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                     const float ry     = (zones[k].meanYawDeg - yaw0) * signMul;
                     const float roomRy = ry + (float) lookingAtCameraDeg (a.pos[k].estXCm, a.pos[k].estZCm, z0New);
                     const float yerr   = std::abs (roomRy - a.pos[k].estYawDeg);
-                    const double w     = 1.0 / (1.0 + (double) yerr * (double) yerr / 16.0);
+                    const double wPose = (k == 5 || k == 6) ? 2.5 : 0.6;
+                    const double w     = wPose / (1.0 + (double) yerr * (double) yerr / 64.0);
                     num += w * (double) xCam * (double) a.pos[k].estXCm;
                     den += w * (double) xCam * (double) xCam;
                 }

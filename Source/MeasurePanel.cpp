@@ -1233,7 +1233,14 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                        {
                                                            const float camDist = xtc::ht::webcamDistanceCm (p, c);
                                                            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
-                                                           const float tz      = xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                                                           xtc::ht::PosePrecisionBlock prec {};
+                                                           const bool havePrec = proc.getHeadTrackPrecision (prec)
+                                                                              && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+                                                           const float tz      = havePrec
+                                                                               ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
+                                                                                                                    prec.picBoxRatio, prec.zeroPicBoxRatio,
+                                                                                                                    (prec.flags & 1u) != 0u)
+                                                                               : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
                                                            sumX += xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
                                                            sumZ += tz;
                                                            sumYaw += p.yawDeg;

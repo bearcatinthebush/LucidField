@@ -148,18 +148,40 @@ struct PreviewBlock
     uint8_t  luma[kPreviewBytes] = {};       // width x height 8-bit grayscale (unmirrored raw sensor frame)
 };
 
-// The preview comes last: it may grow without moving what the audio engine reads
+constexpr uint32_t kPrecisionMagic = 0x4C465052u;   // "LFPR"
+
+// Trailing precision telemetry block placed AFTER PreviewBlock so ControlBlock (200 B),
+// PoseBlock (1008 B), and kPreviewAt remain 100% ABI-compatible across hot-swapped builds.
+struct PosePrecisionBlock
+{
+    uint64_t seq             = 0;        // seqlock (even = valid, odd = writing)
+    uint32_t magic           = 0;        // kPrecisionMagic when populated by v1.0.2+ tracker
+    uint32_t flags           = 0;        // bit 0: onFace 3D template lock active
+    int64_t  captureEpochMs  = 0;        // exact post-UVC-arrival epoch timestamp (fixes pre-wait frameMs lag)
+    float    vxCmPerSec      = 0.0f;     // 2-frame-confirmed gated lateral velocity (cm/s)
+    float    vyawDegPerSec   = 0.0f;     // 2-frame-confirmed gated yaw velocity (deg/s)
+    float    nodDeg          = 0.0f;     // 3D HeadFit pitch angle (+ = nodded down, deg)
+    float    rollDeg         = 0.0f;     // 3D HeadFit roll angle (deg)
+    float    picBoxRatio     = 1.0f;     // live fit.w / boxWPx ratio
+    float    zeroPicBoxRatio = 1.0f;     // reference refSize.picture / refSize.box at zero
+    float    reserved[4]     = {};
+};
+static_assert (sizeof (PosePrecisionBlock) == 64, "PosePrecisionBlock stays 64-byte aligned");
+
+// The preview comes last before optional extensions: it may grow without moving what the audio engine reads
 struct SharedLayout
 {
-    uint32_t     magic   = kMagic;
-    uint32_t     version = kVersion;
-    ControlBlock control;
-    PoseBlock    pose;
-    PreviewBlock preview;
+    uint32_t           magic   = kMagic;
+    uint32_t           version = kVersion;
+    ControlBlock       control;
+    PoseBlock          pose;
+    PreviewBlock       preview;
+    PosePrecisionBlock precision;
 };
 
 constexpr size_t kSharedMapBytes = 262144;
 constexpr size_t kPreviewAt      = offsetof (SharedLayout, preview);
+constexpr size_t kPrecisionAt    = offsetof (SharedLayout, precision);
 static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 256 KB");
 static_assert (sizeof (ControlBlock) == 200 && sizeof (PoseBlock) == 1008, "a tracker and a plugin of two versions share this memory for a moment");
 
@@ -249,6 +271,29 @@ inline float trustedDepthCm (float zCm, float cameraDistCm, float roomYawDeg = 0
     const float doubt = 0.08f * asDistanceCm (cameraDistCm) + 0.55f * exYaw;
     const float u     = zCm / std::max (1.0f, doubt);
     const float u2    = u * u;
+    return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
+}
+
+// Dual-ruler concordance depth gate: distinguishes genuine rolling-chair / forward-lean shifts
+// (where 3D HeadFit width and multi-scale FaceDetector box width scale together: picBoxErr < 3.5%)
+// from monocular lighting / shadow / nod drift (where pic/box diverges from zeroPicBoxRatio).
+inline float trustedDepthConcordantCm (float zCm, float cameraDistCm, float roomYawDeg,
+                                       float nodDeg, float picBoxRatio, float zeroPicBoxRatio,
+                                       bool has3dTemplateLock) noexcept
+{
+    if (! has3dTemplateLock || picBoxRatio <= 0.2f || zeroPicBoxRatio <= 0.2f)
+        return trustedDepthCm (zCm, cameraDistCm, roomYawDeg);
+
+    const float pbErr    = std::abs (picBoxRatio - zeroPicBoxRatio) / std::max (0.25f, zeroPicBoxRatio);
+    const float exYaw    = std::max (0.0f, std::abs (roomYawDeg) - 3.0f);
+    const float exNod    = std::max (0.0f, std::abs (nodDeg) - 4.0f);
+    const float agree    = std::max (0.0f, 1.0f - pbErr / 0.035f)
+                         * std::exp (-(exYaw * exYaw + exNod * exNod) / 36.0f);
+    const float disagree = std::clamp ((pbErr - 0.045f) / 0.055f, 0.0f, 1.5f);
+    const float baseFrac = 0.080f - 0.048f * agree + 0.045f * disagree;
+    const float doubt    = baseFrac * asDistanceCm (cameraDistCm) + 0.55f * exYaw + 0.40f * exNod;
+    const float u        = zCm / std::max (1.0f, doubt);
+    const float u2       = u * u;
     return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
 }
 
@@ -1127,10 +1172,11 @@ public:
             ptrLayout->control.acousticScaleFactor = 1.0f;
             MemoryBarrier();
         }
-        mapHandle  = hm;
-        hasPreview = bytes >= sizeof (SharedLayout);
-        isWritable = writable;
-        path       = utf8File;
+        mapHandle    = hm;
+        hasPreview   = bytes >= kPrecisionAt;
+        hasPrecision = bytes >= sizeof (SharedLayout);
+        isWritable   = writable;
+        path         = utf8File;
         layout.store (ptrLayout, std::memory_order_release);
         return true;
        #else
@@ -1153,8 +1199,9 @@ public:
             mapHandle = nullptr;
         }
        #endif
-        isWritable = false;
-        hasPreview = false;
+        isWritable   = false;
+        hasPreview   = false;
+        hasPrecision = false;
         path.clear();
     }
 
@@ -1339,11 +1386,63 @@ public:
         return false;
     }
 
+    bool writePrecision (const PosePrecisionBlock& src) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable || ! hasPrecision) return false;
+       #ifdef _WIN32
+        volatile uint64_t* seqPtr = &lp->precision.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        PosePrecisionBlock copy = src;
+        copy.seq   = wseq;
+        copy.magic = kPrecisionMagic;
+        std::memcpy (&lp->precision, &copy, sizeof (PosePrecisionBlock));
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
+        return true;
+       #else
+        (void) src;
+        return false;
+       #endif
+    }
+
+    bool readPrecision (PosePrecisionBlock& dst) const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! hasPrecision || lp->magic != kMagic || lp->version != kVersion)
+            return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->precision.seq;
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            const uint64_t s1 = *seqPtr;
+            if (s1 == 0ull) return false;
+            if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
+            MemoryBarrier();
+            PosePrecisionBlock tmp;
+            std::memcpy (&tmp, &lp->precision, sizeof (PosePrecisionBlock));
+            MemoryBarrier();
+            if (*seqPtr == s1 && tmp.magic == kPrecisionMagic)
+            {
+                dst = tmp;
+                return true;
+            }
+            YieldProcessor();
+        }
+       #else
+        (void) dst;
+       #endif
+        return false;
+    }
+
 private:
-    void*                      mapHandle  = nullptr;
+    void*                      mapHandle    = nullptr;
     std::atomic<SharedLayout*> layout { nullptr };
-    bool                       isWritable = false;
-    bool                       hasPreview = false;   // the file is long enough for it
+    bool                       isWritable   = false;
+    bool                       hasPreview   = false;
+    bool                       hasPrecision = false;   // the file is long enough for it
     std::string                path;
 };
 

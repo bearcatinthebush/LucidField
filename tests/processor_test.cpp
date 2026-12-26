@@ -3355,6 +3355,110 @@ int main()
                 dawDir.deleteRecursively();
             }
             check (dawClosedUiYOk, "DAW/Standalone syncs persisted zeroCy when plugin editor window is closed");
+
+            // P1 + P4 regression: Dual-ruler concordance depth gate + PosePrecisionBlock SHM + audio micro-lead + split wavefront hysteresis
+            {
+                // Real 23:47 rolling-chair shift (z=+12.2 cm, pic/box=0.997 vs zero=1.003) vs 18:59 sunset drift (z=+14.6 cm, pic/box=1.128)
+                const float zChair = xtc::ht::trustedDepthConcordantCm (12.2f, 192.3f, 0.5f, 0.5f, 0.997f, 1.003f, true);
+                const float zDrift = xtc::ht::trustedDepthConcordantCm (14.6f, 192.3f, 0.5f, 0.5f, 1.128f, 1.002f, true);
+                const float zNo3d  = xtc::ht::trustedDepthConcordantCm (12.2f, 192.3f, 0.5f, 0.5f, 0.997f, 1.003f, false);
+                const float zBase  = xtc::ht::trustedDepthCm (12.2f, 192.3f, 0.5f);
+
+                bool precShmOk = false;
+                float leadDeltaUs = 0.0f, fineWaveDeltaUs = 0.0f;
+                const auto pDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                      .getChildFile ("ClearXTC_prec_v102_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                pDir.createDirectory();
+                const std::string pDirStr = pDir.getFullPathName().toStdString();
+                xtc::ht::PersistedConfig pcfg;
+                pcfg.enabled = true; pcfg.hasZero = true;
+                pcfg.zeroCx = 0.50f; pcfg.zeroCy = 0.55f; pcfg.zeroFaceW = 0.060f;
+                pcfg.cameraDistCm = 192.3f; pcfg.acousticScaleFactor = 1.0f;
+                xtc::ht::savePersistedConfig (pcfg, pDirStr);
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", pDir.getFullPathName().toRawUTF8());
+                SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                xtc::ht::HeadTrackSharedMap shm;
+                if (shm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true))
+                {
+                    const int64_t t0 = xtc::ht::nowEpochMs();
+                    xtc::ht::ControlBlock c {};
+                    c.enabled = 1; c.updatedMs = t0;
+                    c.cameraDistCm = 192.3f; c.acousticScaleFactor = 1.0f;
+                    c.zeroCx = 0.50f; c.zeroCy = 0.55f; c.zeroFaceW = 0.060f;
+                    shm.writeControl (c);
+
+                    xtc::ht::PoseBlock pb {};
+                    pb.heartbeatMs = pb.frameMs = t0;
+                    pb.status = xtc::ht::kStatusTracking; pb.zeroCalibrated = xtc::ht::kZeroInRoom;
+                    pb.cameraDistCm = 192.3f; pb.rawCx = 0.50f; pb.rawCy = 0.55f; pb.rawFaceW = 0.060f;
+                    pb.xCm = 0.0f; pb.zCm = 12.2f; pb.yawDeg = 0.0f; pb.fps = 60.0f;
+                    shm.writePose (pb);
+
+                    xtc::ht::PosePrecisionBlock pr {};
+                    pr.captureEpochMs = t0;
+                    pr.flags = 1u;
+                    pr.vxCmPerSec = 0.0f; pr.vyawDegPerSec = 0.0f;
+                    pr.nodDeg = 0.5f; pr.rollDeg = 0.0f;
+                    pr.picBoxRatio = 0.997f; pr.zeroPicBoxRatio = 1.003f;
+                    shm.writePrecision (pr);
+
+                    xtc::ht::PosePrecisionBlock prRead {};
+                    precShmOk = shm.readPrecision (prRead) && prRead.magic == xtc::ht::kPrecisionMagic
+                             && std::abs (prRead.picBoxRatio - 0.997f) < 1.0e-5f;
+
+                    auto pEng = make (48000.0, 256);
+                    auto& cpEng = dynamic_cast<ClearXtcProcessor&> (*pEng);
+                    for (int k = 0; k < 20; ++k)
+                    {
+                        const int64_t tNow = xtc::ht::nowEpochMs();
+                        pb.heartbeatMs = pb.frameMs = pr.captureEpochMs = tNow;
+                        shm.writePose (pb);
+                        shm.writePrecision (pr);
+                        run (*pEng, noise (256, true, 0.1f, k), 256);
+                    }
+                    bool ext = false;
+                    const auto telChair = cpEng.getLiveTelemetry (ext);
+                    const float baseUs  = telChair.trackDelayUs;
+
+                    // Test fine wavefront split hysteresis: +0.08 cm step (< 0.12 cm convolver deadband, > 0.025 cm wave threshold)
+                    pb.xCm = 0.08f;
+                    for (int k = 0; k < 20; ++k)
+                    {
+                        const int64_t tNow = xtc::ht::nowEpochMs();
+                        pb.heartbeatMs = pb.frameMs = pr.captureEpochMs = tNow;
+                        shm.writePose (pb);
+                        shm.writePrecision (pr);
+                        run (*pEng, noise (256, true, 0.1f, 40 + k), 256);
+                    }
+                    fineWaveDeltaUs = cpEng.getLiveTelemetry (ext).trackDelayUs - baseUs;
+
+                    // Test audio-thread SHM-age + FIR velocity micro-lead: vx = +20 cm/s -> shifts wavefront forward
+                    pb.xCm = 0.0f;
+                    pr.vxCmPerSec = 20.0f;
+                    for (int k = 0; k < 20; ++k)
+                    {
+                        const int64_t tNow = xtc::ht::nowEpochMs();
+                        pb.heartbeatMs = pb.frameMs = pr.captureEpochMs = tNow;
+                        shm.writePose (pb);
+                        shm.writePrecision (pr);
+                        run (*pEng, noise (256, true, 0.1f, 80 + k), 256);
+                    }
+                    leadDeltaUs = cpEng.getLiveTelemetry (ext).trackDelayUs - baseUs;
+
+                    precShmOk = precShmOk && telChair.trackZCm > 10.5f;
+                    pEng.reset();
+                    shm.close();
+                }
+                SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                pDir.deleteRecursively();
+
+                std::printf ("[precision v1.0.2] zChair=%.2f cm (base=%.2f) zDrift=%.2f cm | precShm=%d fineWave0.08cm=%+.2f us lead20=%+.2f us\n",
+                             zChair, zBase, zDrift, precShmOk ? 1 : 0, fineWaveDeltaUs, leadDeltaUs);
+                check (zChair > 10.5f && zDrift < 1.2f && std::abs (zNo3d - zBase) < 1.0e-4f
+                       && precShmOk && fineWaveDeltaUs > 1.2f && leadDeltaUs > 3.5f,
+                       "Dual-ruler depth concordance, PosePrecisionBlock SHM, split wavefront hysteresis, and audio micro-lead");
+            }
         });
 
     mine (true);

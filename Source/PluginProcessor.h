@@ -97,6 +97,7 @@ public:
     void setHeadTrackPreferredCamera (const juce::String& camName);
     void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
+    bool getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const noexcept;
     bool readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const;
     // Test / simulation injection hook (when no external webcam process is running in unit tests)
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;
@@ -221,6 +222,8 @@ private:
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
     bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
+    bool    hasSentWavefront = false;
+    float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
 
     xtc::habits::ListeningHabits listeningHabits;

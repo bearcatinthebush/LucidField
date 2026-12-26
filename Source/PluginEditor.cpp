@@ -545,7 +545,8 @@ void SidePanel::syncCameraList()
 }
 
 void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
-                        const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose)
+                        const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
+                        const xtc::ht::PosePrecisionBlock* htPrec)
 {
     using namespace xtc::bridge;
     tel = t;
@@ -576,9 +577,13 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     // The camera sees how far the head is turned away from itself; shown is the turn in the room, as the engine uses it
     const float yaw0    = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
                         + (float) xtc::lookingAtCameraDeg (rawX, rawZ, camDist);
-    // Match the audio engine's trustedDepthCm() + trustedLateralCm() gates so 6-8 % monocular/lighting face-width drift
-    // near the seat (or yaw-induced width stretch) never shows the radar dot drifting forward or sideways off-axis.
-    const float z       = fresh ? xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw0)
+    // Match the audio engine's trustedDepthConcordantCm() + trustedLateralCm() gates so radar and AUDIODG agree 1:1
+    const bool havePrec = fresh && htPrec != nullptr && std::abs (htPrec->captureEpochMs - pose.frameMs) <= 50;
+    const float z       = fresh ? (havePrec
+                                   ? xtc::ht::trustedDepthConcordantCm (pose.zCm, camDist, yaw0, htPrec->nodDeg,
+                                                                        htPrec->picBoxRatio, htPrec->zeroPicBoxRatio,
+                                                                        (htPrec->flags & 1u) != 0u)
+                                   : xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw0))
                                 : engineFollows ? t.trackZCm : 0.0f;
     const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, pose.rawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor)
                                 : engineFollows ? t.trackXCm : 0.0f;
@@ -1453,10 +1458,12 @@ void ClearXtcEditor::timerCallback()
     auto tel = proc.getLiveTelemetry (fromEngine);
     xtc::ht::ControlBlock control {};
     xtc::ht::PoseBlock pose {};
+    xtc::ht::PosePrecisionBlock prec {};
     proc.getHeadTrackState (control, pose);
+    const bool havePrec = proc.getHeadTrackPrecision (prec);
     if (control.enabled == 0 && juce::Time::currentTimeMillis() - trackingSwitchedAt < 1000)     // just switched off: the engine
         tel.flags &= ~(uint32_t) (xtc::bridge::kFlagHeadTrackOn | xtc::bridge::kFlagHeadTrackLocked);   // says so a moment later
-    side.update (tel, fromEngine, compareOffState, control, pose);
+    side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr);
 
     bool trouble = false;
     const auto state = side.trackingState (trouble);

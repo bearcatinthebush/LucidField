@@ -38,12 +38,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <emmintrin.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -72,6 +74,7 @@ struct OneEuroFilter
     float vFull     = 0.0f;   // velocity where predictive lead reaches full leadSec
     float leadSec   = 0.0f;   // 0 = pure 1-Euro (e.g. monocular depth z)
     float maxLead   = 0.0f;   // absolute clamp on predictive lead offset
+    float spikeKnee = 0.0f;   // >0: 2-frame-confirmed Huber clamp against 1-frame optical outliers
     bool  init      = false;
     float xPrev     = 0.0f;
     float dxPrev    = 0.0f;
@@ -81,9 +84,15 @@ struct OneEuroFilter
     float vInstPrev = 0.0f;
     float leadPrev  = 0.0f;
     float outPrev   = 0.0f;
+    float lastVel   = 0.0f;   // gated 2-frame-consistent velocity exported to audio thread
     bool  heldPrev  = false;
 
-    void reset() noexcept { init = false; heldPrev = false; xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = 0.0f; dtPrev = 1.0f / 60.0f; }
+    void reset() noexcept
+    {
+        init = false; heldPrev = false;
+        xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = lastVel = 0.0f;
+        dtPrev = 1.0f / 60.0f;
+    }
 
     static float alphaOf (float cutoffHz, float dt) noexcept
     {
@@ -104,15 +113,33 @@ struct OneEuroFilter
             vInstPrev = 0.0f;
             leadPrev  = 0.0f;
             outPrev   = x;
+            lastVel   = 0.0f;
             heldPrev  = false;
             return x;
         }
-        const float dx    = (x - xPrev) / dt;
-        const float aD    = alphaOf (dCutoff, dt);
-        const float dxHat = aD * dx + (1.0f - aD) * dxPrev;
-        const float cut   = minCutoff + beta * std::abs (dxHat);
-        const float aX    = alphaOf (cut, dt);
-        const float xHat  = aX * x + (1.0f - aX) * xPrev;
+        // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
+        const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
+        const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
+        const bool confirmedMove = (std::abs (vInstPrev) > vDead && v1 * vInstPrev > 0.0f)
+                                || (std::abs (dxPrev) > vDead && v2 * dxPrev > 0.0f);
+        float xIn = x;
+        if (spikeKnee > 0.0f && ! confirmedMove)
+        {
+            const float innov = x - xPrev;
+            if (std::abs (innov) > spikeKnee)
+            {
+                const float s = innov > 0.0f ? 1.0f : -1.0f;
+                xIn = xPrev + s * (spikeKnee + 0.12f * (std::abs (innov) - spikeKnee));
+            }
+        }
+        const float dx       = (xIn - xPrev) / dt;
+        const float aD       = alphaOf (dCutoff, dt);
+        const float dxHat    = aD * dx + (1.0f - aD) * dxPrev;
+        const float vForBeta = (spikeKnee <= 0.0f || confirmedMove) ? std::abs (dxHat)
+                                                                    : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
+        const float cut      = minCutoff + beta * vForBeta;
+        const float aX       = alphaOf (cut, dt);
+        const float xHat     = aX * xIn + (1.0f - aX) * xPrev;
         xPrev  = xHat;
         dxPrev = dxHat;
         if (leadSec <= 0.0f || maxLead <= 0.0f)
@@ -121,14 +148,12 @@ struct OneEuroFilter
             rawPrev  = x;
             dtPrev   = dt;
             outPrev  = xHat;
+            lastVel  = 0.0f;
             return xHat;
         }
-        // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
         // 2-frame span velocity + strictly 1-frame UVC duplicate/sub-pixel jitter hold prevents backward snaps
         // during sustained motion while blocking 1-frame glitches (vInstPrev == 0), gradual deceleration holds,
         // and matching braking tau to xHat.
-        const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
-        const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
         const bool oneDupHold = ! heldPrev
                              && (std::abs (v1) <= vDead)
                              && (std::abs (vInstPrev) > vDead)
@@ -149,7 +174,8 @@ struct OneEuroFilter
             const float span = std::max (1.0e-4f, vFull - vDead);
             const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
             const float gate = u * u * (3.0f - 2.0f * u);
-            tgt = std::clamp (gate * leadSec * vEff, -maxLead, maxLead);
+            lastVel = gate * vEff;
+            tgt = std::clamp (leadSec * lastVel, -maxLead, maxLead);
             const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
             const bool reversedNow = (v1 * leadPrev < 0.0f) && (std::abs (v1) > vDead);
             if (std::abs (tgt) < std::abs (leadPrev))
@@ -841,6 +867,7 @@ struct OpticalPoseVision
     float boxWPx   = kWorkW * 0.20f;  // slow average of the detector's box: rough (+-5 %), but it cannot drift
     float rawYawDeg  = 0.0f;
     float rawRollDeg = 0.0f;   // in-plane head roll (+ = clockwise in image) used strictly to de-rotate yaw template sampling
+    float rawNodDeg  = 0.0f;   // 3D HeadFit pitch angle (+ = nodded down, deg)
     float confidence = 0.0f;
     std::vector<uint8_t> prevLuma;
 
@@ -888,7 +915,7 @@ struct OpticalPoseVision
     int         sinceMirror = 0;          // looks of the detector since the last one in the mirror
     int         noMirror    = 0;          // and how many of those told nothing
     int         otherwise   = 0;          // ... or, one after the other, another turn than the picture on the face
-    float glideTurn = 0.0f, glideX = 0.0f, glideSize = 0.0f;   // what is left of the step from one picture to the other
+    float glideTurn = 0.0f, glideX = 0.0f, glideY = 0.0f, glideSize = 0.0f;   // what is left of the step from one picture to the other
     float zeroSize  = 1.0f;               // what the detector's box makes of the width where the zero picture does not fit well
     float zeroFrontShape = 0.0f;          // live front-adapted f.shape * pointShape for the zero picture
     std::vector<uint8_t> mirrored;
@@ -908,6 +935,7 @@ struct OpticalPoseVision
         framesSinceDetect = 0;
         missedDetects  = 0;
         rawRollDeg     = 0.0f;
+        rawNodDeg      = 0.0f;
         confidence     = 0.0f;
         letGo();
         sinceFit       = kNoFit;
@@ -932,7 +960,7 @@ struct OpticalPoseVision
         x (cxPx); x (featCxPx); x (fit.cx); x (own.fit.cx); x (seenX);
         y (cyPx); y (fit.cy); y (own.fit.cy); y (seenY); y (seenEnd);
         bwPx *= sx; boxWPx *= sx; widthThen *= sx; silWidthAvg *= sx; fit.w *= sx; own.fit.w *= sx; seenW *= sx; glideX *= sx;
-        bhPx *= sy;
+        bhPx *= sy; glideY *= sy;
         fit.shape *= sy / sx;
         own.fit.shape *= sy / sx;
         prevLuma = seen;
@@ -1031,7 +1059,7 @@ struct OpticalPoseVision
             fitLocked = true;
             sinceFit  = 0;
             forgetViews();
-            glideTurn = glideX = glideSize = 0.0f;
+            glideTurn = glideX = glideY = glideSize = 0.0f;
             zeroSize  = 1.0f;
             zeroFrontShape = 0.0f;
             refSize       = {};
@@ -1116,7 +1144,7 @@ struct OpticalPoseVision
         {
             onOwn = take;
             if (was) keepOn();
-            else     glideTurn = glideX = glideSize = 0.0f;
+            else     glideTurn = glideX = glideY = glideSize = 0.0f;
         }
         sinceFound = onFace() ? sinceFound + 1 : 0;
         if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
@@ -1152,6 +1180,7 @@ struct OpticalPoseVision
         sinceFit = onFace() ? 0 : std::min (kNoFit, sinceFit + 1);
         glideTurn *= 0.96f;
         glideX    *= 0.96f;
+        glideY    *= 0.96f;
         glideSize *= 0.97f;
         return onFace();
     }
@@ -1182,7 +1211,7 @@ struct OpticalPoseVision
         {
             onOwn     = mine;
             sinceFit  = 0;
-            glideTurn = glideX = glideSize = 0.0f;
+            glideTurn = glideX = glideY = glideSize = 0.0f;
         }
         return true;
     }
@@ -1203,14 +1232,30 @@ struct OpticalPoseVision
     bool  knowsFront() const noexcept { return zeroFront.sure() || ! zeroShowsFace; }
     float zeroTurn() const noexcept   { return zeroFront.sure() ? zeroFront.turn() : 0.0f; }
 
-    // Turn of the head from the zero (rad) and its middle, as the picture on it says
+    // Turn of the head from the zero (rad) and its middle (interaural axis), as the picture on it says
     float laidTurn() const noexcept { return onOwn ? own.fit.turnRad + own.turn : fit.turnRad; }
     float laidX() const noexcept
     {
         if (! onOwn)
-            return head.headX (fit);
+            return head.headX (fit, pointShape);
         const float zero = zeroTurn(), now = zero + laidTurn();
-        return own.fit.cx + own.size * own.fit.w * (HeadFit::kFaceDepth * (std::sin (now) * std::cos (own.fit.nodRad) - std::sin (zero)) - head.middleInZero());
+        const float c    = std::cos (own.fit.rollRad), s = std::sin (own.fit.rollRad);
+        const float ps   = std::max (0.25f, pointShape);
+        const float ux   = -HeadFit::kFaceDepth * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
+        const float uy   = +HeadFit::kFaceDepth * std::sin (own.fit.nodRad) / ps;
+        const float ux0  = -HeadFit::kFaceDepth * std::sin (zero);
+        return own.fit.cx - ((ux * c - uy * s) - ux0) * (own.size * own.fit.w);
+    }
+    float laidY() const noexcept
+    {
+        if (! onOwn)
+            return head.headY (fit, pointShape);
+        const float now = zeroTurn() + laidTurn();
+        const float c   = std::cos (own.fit.rollRad), s = std::sin (own.fit.rollRad);
+        const float ps  = std::max (0.25f, pointShape);
+        const float ux  = -HeadFit::kFaceDepth * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
+        const float uy  = +HeadFit::kFaceDepth * std::sin (own.fit.nodRad) / ps;
+        return own.fit.cy - (ux * s + uy * c) * (own.size * own.fit.w);
     }
     // Online front-adapted vertical-height distance ruler on yaw (V2, verified across 120 synthetic scenarios -67% yaw z error
     // AND 0.00 cm spurious swing on +6.1% real-face static shape offset): frontShape is learned strictly from live front frames
@@ -1248,6 +1293,7 @@ struct OpticalPoseVision
     {
         glideTurn = std::clamp (rawYawDeg * (float) (kPi / 180.0) - laidTurn(), -0.35f, 0.35f);
         glideX    = std::clamp (cxPx - laidX(), -0.12f * bwPx, 0.12f * bwPx);
+        glideY    = std::clamp (cyPx - laidY(), -0.12f * bhPx, 0.12f * bhPx);
         glideSize = std::clamp (bwPx / std::max (1.0f, laidWidth()) - 1.0f, -0.05f, 0.05f);
     }
 
@@ -1412,7 +1458,7 @@ struct OpticalPoseVision
         if (on)
             keepOn();
         else
-            glideTurn = glideX = glideSize = 0.0f;
+            glideTurn = glideX = glideY = glideSize = 0.0f;
     }
 
     // The same for the zero picture itself
@@ -1537,9 +1583,10 @@ struct OpticalPoseVision
             const PictureFit& f = laid();
             featCxPx   = f.cx;
             bhPx       = f.shape * f.w;
-            cyPx       = std::clamp (f.cy, bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
+            cyPx       = std::clamp (laidY() + glideY, bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
             cxPx       = std::clamp (laidX() + glideX, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
             rawRollDeg = f.rollRad * toDeg;
+            rawNodDeg  = f.nodRad  * toDeg;
             // Where little of the picture is left to see the turn is followed slowly
             const float sure = std::clamp ((f.like - 0.45f) / 0.20f, 0.05f, 1.0f);
             return rawYawDeg + sure * (std::clamp ((laidTurn() + glideTurn) * toDeg, -50.0f, 50.0f) - rawYawDeg);
@@ -1882,6 +1929,244 @@ struct OpticalPoseVision
 struct FaceBox { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; };   // upper left corner and size
 using FindFaces = std::function<std::vector<FaceBox> (const std::vector<uint8_t>& gray, int w, int h)>;
 
+// Non-blocking background WinRT FaceDetector worker owning its own dedicated FaceDetector instance
+// (zero concurrency race with main-thread search(), zero UVC capture stalls during tracking).
+class AsyncFaceWorker
+{
+public:
+    struct AnchorJob
+    {
+        uint64_t             gen = 0;
+        std::vector<uint8_t> gray;
+        std::vector<uint8_t> fallbackGray;   // kWorkW x kWorkH unscaled fallback when k != 1.0f
+        int                  w = 0, h = 0;
+        float                scaleX = 1.0f, scaleY = 1.0f;
+        Window               win {};
+        float                reqCxPx = 0.0f, reqCyPx = 0.0f;
+    };
+
+    struct AnchorResult
+    {
+        uint64_t             gen = 0;
+        std::vector<FaceBox> faces;
+        Window               win {};
+        float                reqCxPx = 0.0f, reqCyPx = 0.0f;
+    };
+
+    struct OthersJob
+    {
+        uint64_t             gen = 0;
+        std::vector<uint8_t> gray;
+        int                  w = 0, h = 0;
+        int64_t              nowUs = 0;
+    };
+
+    struct OthersResult
+    {
+        uint64_t             gen = 0;
+        std::vector<FaceBox> faces;
+        int                  w = 0, h = 0;
+        int64_t              nowUs = 0;
+    };
+
+    AsyncFaceWorker() = default;
+    ~AsyncFaceWorker() { stop(); }
+
+    void start()
+    {
+        stop();
+        stopping = false;
+        worker   = std::thread ([this] { loop(); });
+    }
+
+    void stop()
+    {
+        {
+            std::lock_guard<std::mutex> lk (mtx);
+            stopping      = true;
+            hasAnchorJob  = false;
+            hasOthersJob  = false;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void flush() noexcept
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        ++epochGen;
+        hasAnchorJob    = false;
+        hasAnchorResult = false;
+        hasOthersJob    = false;
+        hasOthersResult = false;
+    }
+
+    bool active() const noexcept { return worker.joinable(); }
+
+    void submitAnchor (AnchorJob job)
+    {
+        {
+            std::lock_guard<std::mutex> lk (mtx);
+            if (stopping) return;
+            job.gen          = epochGen;
+            pendingAnchorJob = std::move (job);
+            hasAnchorJob     = true;
+        }
+        cv.notify_one();
+    }
+
+    bool pollAnchor (AnchorResult& out)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        if (! hasAnchorResult) return false;
+        hasAnchorResult = false;
+        if (latestAnchorResult.gen != epochGen) return false;
+        out = std::move (latestAnchorResult);
+        return true;
+    }
+
+    void submitOthers (OthersJob job)
+    {
+        {
+            std::lock_guard<std::mutex> lk (mtx);
+            if (stopping) return;
+            job.gen          = epochGen;
+            pendingOthersJob = std::move (job);
+            hasOthersJob     = true;
+        }
+        cv.notify_one();
+    }
+
+    bool pollOthers (OthersResult& out)
+    {
+        std::lock_guard<std::mutex> lk (mtx);
+        if (! hasOthersResult) return false;
+        hasOthersResult = false;
+        if (latestOthersResult.gen != epochGen) return false;
+        out = std::move (latestOthersResult);
+        return true;
+    }
+
+private:
+    static std::vector<FaceBox> detectWith (winrt::Windows::Media::FaceAnalysis::FaceDetector& det,
+                                            const std::vector<uint8_t>& gray, int w, int h)
+    {
+        using namespace winrt::Windows::Graphics::Imaging;
+        std::vector<FaceBox> found;
+        if (det == nullptr || w < 24 || h < 24 || gray.size() < (size_t) w * (size_t) h)
+            return found;
+        try
+        {
+            SoftwareBitmap bmp (BitmapPixelFormat::Gray8, w, h);
+            {
+                BitmapBuffer bb = bmp.LockBuffer (BitmapBufferAccessMode::Write);
+                auto ref = bb.CreateReference();
+                const auto plane = bb.GetPlaneDescription (0);
+                for (int y = 0; y < h; ++y)
+                    std::memcpy (ref.data() + plane.StartIndex + (size_t) y * (size_t) plane.Stride,
+                                 gray.data() + (size_t) y * (size_t) w, (size_t) w);
+            }
+            const auto faces = det.DetectFacesAsync (bmp).get();
+            for (uint32_t i = 0; i < faces.Size(); ++i)
+            {
+                const auto b = faces.GetAt (i).FaceBox();
+                found.push_back ({ (float) b.X, (float) b.Y, (float) b.Width, (float) b.Height });
+            }
+        }
+        catch (...) {}
+        return found;
+    }
+
+    void loop()
+    {
+        using namespace winrt::Windows::Media::FaceAnalysis;
+        using namespace winrt::Windows::Graphics::Imaging;
+        winrt::init_apartment (winrt::apartment_type::multi_threaded);
+        FaceDetector workerDet { nullptr };
+        try
+        {
+            if (FaceDetector::IsSupported())
+            {
+                workerDet = FaceDetector::CreateAsync().get();
+                BitmapSize minSz {}; minSz.Width = 24; minSz.Height = 24;
+                workerDet.MinDetectableFaceSize (minSz);
+            }
+        }
+        catch (...) { workerDet = nullptr; }
+
+        while (true)
+        {
+            AnchorJob aJob;
+            OthersJob oJob;
+            bool runAnchor = false, runOthers = false;
+            {
+                std::unique_lock<std::mutex> lk (mtx);
+                cv.wait (lk, [this] { return stopping || hasAnchorJob || hasOthersJob; });
+                if (stopping) break;
+                if (hasAnchorJob)
+                {
+                    aJob         = std::move (pendingAnchorJob);
+                    hasAnchorJob = false;
+                    runAnchor    = true;
+                }
+                else if (hasOthersJob)
+                {
+                    oJob         = std::move (pendingOthersJob);
+                    hasOthersJob = false;
+                    runOthers    = true;
+                }
+            }
+
+            if (runAnchor)
+            {
+                auto found = detectWith (workerDet, aJob.gray, aJob.w, aJob.h);
+                if (found.empty() && ! aJob.fallbackGray.empty())
+                {
+                    found = detectWith (workerDet, aJob.fallbackGray, kWorkW, kWorkH);
+                }
+                else
+                {
+                    for (auto& f : found)
+                    {
+                        f.x *= aJob.scaleX; f.w *= aJob.scaleX;
+                        f.y *= aJob.scaleY; f.h *= aJob.scaleY;
+                    }
+                }
+                std::lock_guard<std::mutex> lk (mtx);
+                if (! stopping && aJob.gen == epochGen)
+                {
+                    latestAnchorResult = { aJob.gen, std::move (found), aJob.win, aJob.reqCxPx, aJob.reqCyPx };
+                    hasAnchorResult    = true;
+                }
+            }
+            else if (runOthers)
+            {
+                auto found = detectWith (workerDet, oJob.gray, oJob.w, oJob.h);
+                std::lock_guard<std::mutex> lk (mtx);
+                if (! stopping && oJob.gen == epochGen)
+                {
+                    latestOthersResult = { oJob.gen, std::move (found), oJob.w, oJob.h, oJob.nowUs };
+                    hasOthersResult    = true;
+                }
+            }
+        }
+    }
+
+    std::thread             worker;
+    std::mutex              mtx;
+    std::condition_variable cv;
+    AnchorJob               pendingAnchorJob;
+    AnchorResult            latestAnchorResult;
+    OthersJob               pendingOthersJob;
+    OthersResult            latestOthersResult;
+    uint64_t                epochGen        = 1;
+    bool                    hasAnchorJob    = false;
+    bool                    hasAnchorResult = false;
+    bool                    hasOthersJob    = false;
+    bool                    hasOthersResult = false;
+    bool                    stopping        = false;
+};
+
 //------------------------------------------------------------------------------
 // Finds a face anywhere in the camera's picture and follows it.
 // Two metres away a face is 5 % of the picture wide. That is 17 of 320 points: less than the detector can find (24), and too
@@ -1890,6 +2175,7 @@ using FindFaces = std::function<std::vector<FaceBox> (const std::vector<uint8_t>
 struct FaceFollower
 {
     FindFaces         findFaces;
+    AsyncFaceWorker   asyncAnchor;
     OpticalPoseVision vision;
     DarkRoom          dark;
     Window            window;
@@ -1909,6 +2195,7 @@ struct FaceFollower
 
     void forget()   // another camera, or none
     {
+        asyncAnchor.flush();
         vision.reset (vision.hasRefTpl);
         window  = window.all();
         tracked = false;
@@ -1935,6 +2222,15 @@ struct FaceFollower
         {
             if (! vision.trackingLocked)
                 search (pic, nowUs);
+            else if (asyncAnchor.active())
+            {
+                pollAsyncAnchor();
+                pollAsyncOthers (pic, nowUs);
+                if (! tracked || vision.framesSinceDetect >= (fps > 85.0f ? 7 : 4))
+                    submitAsyncAnchor();
+                if (vision.trackingLocked && nowUs - othersUs > 3000000)
+                    submitAsyncOthers (pic, nowUs);
+            }
             else
             {
                 if (! tracked || vision.framesSinceDetect >= (fps > 85.0f ? 7 : 4))
@@ -2135,6 +2431,104 @@ private:
             vision.trackingLocked = false;
             vision.confidence     = 0.0f;
         }
+    }
+
+    void pollAsyncAnchor()
+    {
+        AsyncFaceWorker::AnchorResult res;
+        if (! asyncAnchor.pollAnchor (res) || ! vision.trackingLocked || ! (res.win == window))
+            return;
+        // Compensate sub-pixel ZNCC head motion that occurred while WinRT FaceDetector ran in the background
+        const float dxSince = vision.cxPx - res.reqCxPx;
+        const float dySince = vision.cyPx - res.reqCyPx;
+        FaceBox best;
+        float bestScore = -1.0e9f;
+        for (const auto& f : res.faces)
+        {
+            const float score = f.w * f.h - 40.0f * std::hypot (f.x + 0.5f * f.w - res.reqCxPx, f.y + 0.5f * f.h - res.reqCyPx);
+            if (score > bestScore) { bestScore = score; best = f; }
+        }
+        if (bestScore > -1.0e9f)
+        {
+            vision.anchorWithDetectedBox (view(), best.x + dxSince, best.y + dySince, best.w, best.h);
+            tracked = true;
+        }
+        else if (vision.onFace() && vision.laid().like > 0.55f)
+        {
+        }
+        else if (++vision.missedDetects >= (vision.holding() ? 40 : 8))
+        {
+            vision.trackingLocked = false;
+            vision.confidence     = 0.0f;
+        }
+    }
+
+    void submitAsyncAnchor()
+    {
+        vision.framesSinceDetect = 0;
+        if (dark.on) dark.lookPicture (prepared);
+        else         OpticalPoseVision::normalizeLowLight (work, prepared);
+        static constexpr float kShown[6] = { 1.0f, 0.84f, 1.12f, 0.92f, 1.06f, 0.88f };
+        const float k = kShown[shown++ % 6];
+        AsyncFaceWorker::AnchorJob job;
+        job.win     = window;
+        job.reqCxPx = vision.cxPx;
+        job.reqCyPx = vision.cyPx;
+        if (k == 1.0f)
+        {
+            job.gray   = prepared;
+            job.w      = kWorkW;
+            job.h      = kWorkH;
+            job.scaleX = job.scaleY = 1.0f;
+        }
+        else
+        {
+            const int w = (int) std::lround (k * (float) kWorkW), h = (int) std::lround (k * (float) kWorkH);
+            const float sx = (float) kWorkW / (float) w, sy = (float) kWorkH / (float) h;
+            job.gray.resize ((size_t) (w * h));
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    job.gray[(size_t) (y * w + x)] = (uint8_t) (0.5f + OpticalPoseVision::sampleBilinear (
+                        prepared.data(), kWorkW, kWorkH, ((float) x + 0.5f) * sx - 0.5f, ((float) y + 0.5f) * sy - 0.5f));
+            job.fallbackGray = prepared;
+            job.w = w; job.h = h; job.scaleX = sx; job.scaleY = sy;
+        }
+        asyncAnchor.submitAnchor (std::move (job));
+    }
+
+    void submitAsyncOthers (const CameraPicture& pic, int64_t nowUs)
+    {
+        othersUs = nowUs;
+        const int k = pic.width > 960 ? 2 : 1, w = pic.width / k, h = pic.height / k;
+        if (w <= kWorkW)
+            return;
+        pic.shrink (0, 0, k, w, h, big);
+        if (dark.on)
+            dark.lookPicture (big, w, h, prepared);
+        else
+        {
+            toBytes (big, bytes);
+            OpticalPoseVision::normalizeLowLight (bytes, prepared);
+        }
+        AsyncFaceWorker::OthersJob job;
+        job.gray  = prepared;
+        job.w     = w;
+        job.h     = h;
+        job.nowUs = nowUs;
+        asyncAnchor.submitOthers (std::move (job));
+    }
+
+    void pollAsyncOthers (const CameraPicture& pic, int64_t nowUs)
+    {
+        AsyncFaceWorker::OthersResult res;
+        if (! asyncAnchor.pollOthers (res) || ! vision.trackingLocked)
+            return;
+        FaceBox b;
+        const FaceBox now { cx() - 0.5f * faceW(), cy() - 0.5f * faceH(), faceW(), faceH() };
+        if (! likeliest (res.faces, res.w, res.h, b) || unlikeSeat (b) > unlikeSeat (now) - 2.0f)
+            othersSeen = 0;
+        else if (++othersSeen >= 2)
+            takeFar (pic, b, nowUs);
     }
 
     // Something that only looks like a face (a picture, a pattern on the chair) must not hold the tracking while the listener
@@ -3568,6 +3962,70 @@ int runSelfTest()
                      c0, c1, c2, c3, c4, c5, c6, c7, c8);
         check ("predictiveHeadTrack: zero stationary/glitch regression, >35% motion lag reduction, zero 1B backward snap, and gentle 1A stop",
                c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8);
+
+        // P2 selftest: 3D ear-axis headX / headY removes nod & roll parallax while keeping middle intact at roll=0
+        {
+            HeadFit hf;
+            std::vector<float> zeroPic ((size_t) (HeadFit::kW * HeadFit::kH), 0.0f);
+            for (int j = 0; j < HeadFit::kH; ++j)
+                for (int i = 0; i < HeadFit::kW; ++i)
+                    zeroPic[(size_t) (j * HeadFit::kW + i)] = std::sin (0.4f * (float) i) * std::cos (0.3f * (float) j);
+            hf.setZeroPicture (zeroPic.data(), 1.2f);
+            const float mid = hf.middleInZero();
+            const float ps  = 1.0f, fw = 60.0f, earX = 160.0f, earY = 90.0f;
+            auto makeFit = [&] (float turnDeg, float nodDeg, float rollDeg)
+            {
+                PictureFit f {};
+                f.w = fw; f.shape = 1.2f;
+                f.turnRad = turnDeg * (float) (kPi / 180.0);
+                f.nodRad  = nodDeg  * (float) (kPi / 180.0);
+                f.rollRad = rollDeg * (float) (kPi / 180.0);
+                const float c = std::cos (f.rollRad), s = std::sin (f.rollRad);
+                const float ux = -HeadFit::kFaceDepth * std::sin (f.turnRad) * std::cos (f.nodRad) + mid;
+                const float uy = +HeadFit::kFaceDepth * std::sin (f.nodRad) / ps;
+                f.cx = earX + (ux * c - uy * s) * fw;
+                f.cy = earY + (ux * s + uy * c) * fw;
+                return f;
+            };
+            const auto fNodDn = makeFit (0.0f,  20.0f,  0.0f);
+            const auto fNodUp = makeFit (0.0f, -15.0f,  0.0f);
+            const auto fComp  = makeFit (-18.0f, 18.0f, -8.0f);
+            const float eDn   = std::abs (hf.headY (fNodDn, ps) - earY);
+            const float eUp   = std::abs (hf.headY (fNodUp, ps) - earY);
+            const float eCx   = std::abs (hf.headX (fComp, ps)  - earX);
+            const float eCy   = std::abs (hf.headY (fComp, ps)  - earY);
+            const auto fZero  = makeFit (0.0f, 0.0f, 0.0f);
+            const float eMid  = std::abs (hf.headX (fZero, ps)  - earX);
+            std::printf ("     headAxis3d: nod+20=%.1e nod-15=%.1e comp=(%.1e,%.1e) midCheck=%.1e (mid=%+.4f)\n",
+                         eDn, eUp, eCx, eCy, eMid, mid);
+            check ("headAxis3d: removes nod/roll interaural parallax cleanly while preserving zero middle offset",
+                   eDn < 1.0e-4f && eUp < 1.0e-4f && eCx < 1.0e-4f && eCy < 1.0e-4f && eMid < 1.0e-4f);
+        }
+
+        // P4 selftest: Huber spikeKnee cuts 1-frame +1.8 cm optical glitch peak >60% while keeping velocity export & motion intact
+        {
+            OneEuroFilter fBase  { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.0f };
+            OneEuroFilter fHuber { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
+            float pkBase = 0.0f, pkHuber = 0.0f;
+            for (int k = 0; k < 40; ++k)
+            {
+                const float x = (k == 15) ? 1.8f : 0.0f;
+                pkBase  = std::max (pkBase,  std::abs (fBase.filter  (x, 1.0f / 60.0f)));
+                pkHuber = std::max (pkHuber, std::abs (fHuber.filter (x, 1.0f / 60.0f)));
+            }
+            const float velAtRest = fHuber.lastVel;
+            fHuber.reset();
+            float velMoving = 0.0f;
+            for (int k = 0; k < 30; ++k)
+            {
+                fHuber.filter ((float) k * (15.0f / 60.0f), 1.0f / 60.0f);
+                if (k == 20) velMoving = fHuber.lastVel;
+            }
+            std::printf ("     huberOneEuro: spike1.8cm=(%.3f->%.3f cm, -%.0f%%) velRest=%.3f vel15=%.2f\n",
+                         pkBase, pkHuber, 100.0f * (1.0f - pkHuber / std::max (1.0e-4f, pkBase)), velAtRest, velMoving);
+            check ("huberOneEuro: cuts 1-frame optical spike >60% with zero stationary velocity and valid moving velocity",
+                   pkHuber < 0.40f * pkBase && std::abs (velAtRest) < 1.0e-5f && velMoving > 10.0f && velMoving < 18.0f);
+        }
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -3643,6 +4101,7 @@ int runTrackerDaemon()
     FaceFollower follower;
     OpticalPoseVision& vision = follower.vision;
     if (faceDetector != nullptr)
+    {
         follower.findFaces = [&faceDetector] (const std::vector<uint8_t>& gray, int w, int h)
         {
             std::vector<FaceBox> found;
@@ -3666,6 +4125,8 @@ int runTrackerDaemon()
             catch (...) {}
             return found;
         };
+        follower.asyncAnchor.start();
+    }
     const std::string refTplPath     = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
     const std::string pendingTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
     const float widthBefore = pcfg.zeroFaceW;
@@ -3699,9 +4160,9 @@ int runTrackerDaemon()
     pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
     // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead with 1-frame duplicate hold
     // and monotonic non-retreat clamping; monocular depth Z stays non-predictive (leadSec = 0).
-    OneEuroFilter filtX   { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f };
+    OneEuroFilter filtX   { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
     OneEuroFilter filtZ   { 0.8f, 0.14f, 1.2f };
-    OneEuroFilter filtYaw { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.024f, 2.4f };
+    OneEuroFilter filtYaw { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.024f, 2.4f, 0.65f };
 
     std::vector<CameraInfo> camList;
     bool lastOpenFailed = false;
@@ -3879,6 +4340,7 @@ int runTrackerDaemon()
         if (pic.top == nullptr)
             continue;
 
+        const int64_t frameCaptureMs = xtc::ht::nowEpochMs();
         const int64_t curTickUs = qpcUs();
         float dtSec = prevFrameTickUs > 0 ? std::clamp ((float) (curTickUs - prevFrameTickUs) * 1.0e-6f, 0.002f, 0.25f) : (1.0f / 60.0f);
         if (prevSampleTs100ns > 0 && pic.ts100ns > prevSampleTs100ns)
@@ -3995,10 +4457,10 @@ int runTrackerDaemon()
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
 
-        // Step 4: Publish smoothed metric pose + optional preview picture
+        // Step 4: Publish smoothed metric pose + precision block + optional preview picture
         xtc::ht::PoseBlock outPose {};
-        outPose.heartbeatMs        = nowMs;
-        outPose.frameMs            = nowMs;
+        outPose.heartbeatMs        = frameCaptureMs;
+        outPose.frameMs            = frameCaptureMs;
         outPose.trackerPid         = myPid;
         outPose.frameWidth         = cam.width;
         outPose.frameHeight        = cam.height;
@@ -4056,7 +4518,20 @@ int runTrackerDaemon()
         }
         outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out || room.carried() ? xtc::ht::kZeroOutOfReach
                                : room.stands (curTickUs) ? xtc::ht::kZeroInRoom : xtc::ht::kZeroFits;
+        xtc::ht::PosePrecisionBlock prec {};
+        prec.captureEpochMs = frameCaptureMs;
+        if (following)
+        {
+            prec.flags           = vision.onFace() ? 1u : 0u;
+            prec.vxCmPerSec      = filtX.lastVel;
+            prec.vyawDegPerSec   = filtYaw.lastVel;
+            prec.nodDeg          = vision.rawNodDeg;
+            prec.rollDeg         = vision.rawRollDeg;
+            prec.picBoxRatio     = (vision.onFace() && vision.boxWPx > 4.0f) ? (vision.laid().w / vision.boxWPx) : 1.0f;
+            prec.zeroPicBoxRatio = vision.refSize.picture / std::max (0.1f, vision.refSize.box);
+        }
         shm.writePose (outPose);
+        shm.writePrecision (prec);
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)
         {

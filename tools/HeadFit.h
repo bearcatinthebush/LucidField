@@ -27,9 +27,25 @@ public:
     static constexpr float kFaceDepth = 0.54f;     // the features lie this far in front of the line between the ears (face widths)
     static constexpr float kBoxShape  = 1.28f;     // height to width of a detector's high box
 
-    // Place of the head: where the centre of the zero picture lies if the head is only moved, not turned. A head turns about the
-    // middle between its ears, not about its face.
-    float headX (const PictureFit& f) const noexcept { return f.cx + (kFaceDepth * (std::sin (f.turnRad + front) * std::cos (f.nodRad) - std::sin (front)) - middle) * f.w; }
+    // Place of the head (interaural midpoint between the ears) in window pixels when the head is only moved,
+    // removing 3D facial-surface parallax across yaw (turnRad), pitch (nodRad), and tilt (rollRad).
+    // Note: ux0 excludes `middle` so roll==0 stays bit-identical to `f.cx + (kFaceDepth*(sin(turn+front)*cos(nod)-sin(front)) - middle)*f.w`.
+    float headX (const PictureFit& f, float shapeOfPoint = 1.0f) const noexcept
+    {
+        const float c   = std::cos (f.rollRad), s = std::sin (f.rollRad);
+        const float ux  = -kFaceDepth * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
+        const float uy  = +kFaceDepth * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
+        const float ux0 = -kFaceDepth * std::sin (front);
+        return f.cx - ((ux * c - uy * s) - ux0) * f.w;
+    }
+
+    float headY (const PictureFit& f, float shapeOfPoint = 1.0f) const noexcept
+    {
+        const float c  = std::cos (f.rollRad), s = std::sin (f.rollRad);
+        const float ux = -kFaceDepth * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
+        const float uy = +kFaceDepth * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
+        return f.cy - (ux * s + uy * c) * f.w;
+    }
 
     // How far the face in the picture was turned from the webcam when it was taken (rad): it is laid onto a head turned like that.
     // Taken for a face seen from the front, one that was turned by 12 deg made every nod of 15 deg a turn of 8 (drawn head)

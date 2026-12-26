@@ -905,6 +905,14 @@ bool ClearXtcProcessor::getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::
     return cOk || pOk;
 }
 
+bool ClearXtcProcessor::getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outPrec) const noexcept
+{
+    if (headTrackAudioShm.isOpen() && headTrackAudioShm.readPrecision (outPrec))
+        return true;
+    const juce::ScopedLock sl (htCtrlLock);
+    return headTrackCtrlShm.isOpen() && headTrackCtrlShm.readPrecision (outPrec);
+}
+
 bool ClearXtcProcessor::readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const
 {
     const juce::ScopedLock sl (htCtrlLock);
@@ -925,17 +933,32 @@ void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm,
 void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm, bool bypassHysteresis) noexcept
 {
     const bool returningToZero = (xCm == 0.0f && yCm == 0.0f && zCm == 0.0f && yawDeg == 0.0f)
-                              && (sentXCm != 0.0f || sentYCm != 0.0f || sentZCm != 0.0f || sentYawDeg != 0.0f);
-    if (! bypassHysteresis && hasSentPose && hiBand == sentHiBand && align == sentAlign && ! returningToZero
-        && std::abs (xCm - sentXCm) <= 0.15f && std::abs (yCm - sentYCm) <= 0.15f
-        && std::abs (zCm - sentZCm) <= 0.25f && std::abs (yawDeg - sentYawDeg) <= 0.35f)
-        return;
-    hasSentPose = true; sentHiBand = hiBand; sentAlign = align;
-    sentXCm = xCm; sentYCm = yCm; sentZCm = zCm; sentYawDeg = yawDeg;
-    dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
-    bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
-    wavefrontTracker.setHeadOffset (align, xCm, zCm);
-    bassTracker.setHeadOffset (align, xCm, zCm);
+                              && (sentXCm != 0.0f || sentYCm != 0.0f || sentZCm != 0.0f || sentYawDeg != 0.0f
+                                  || sentWaveXCm != 0.0f || sentWaveZCm != 0.0f);
+
+    // 1) Split hysteresis: 8-pose partitioned FFT convolver updates on 0.12 cm / 0.30 deg steps
+    const bool updateConv = bypassHysteresis || ! hasSentPose || hiBand != sentHiBand || returningToZero
+                         || std::abs (xCm - sentXCm) > 0.12f || std::abs (yCm - sentYCm) > 0.12f
+                         || std::abs (zCm - sentZCm) > 0.20f || std::abs (yawDeg - sentYawDeg) > 0.30f;
+    if (updateConv)
+    {
+        hasSentPose = true; sentHiBand = hiBand;
+        sentXCm = xCm; sentYCm = yCm; sentZCm = zCm; sentYawDeg = yawDeg;
+        dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
+        bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
+    }
+
+    // 2) SpeakerWavefrontTracker has its own click-free 64-sample linear phase interpolator:
+    //    feed continuous 0.025 cm (0.6 us) updates without 0.15 cm staircase quantization
+    const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign || returningToZero
+                         || std::abs (xCm - sentWaveXCm) > 0.025f || std::abs (zCm - sentWaveZCm) > 0.08f;
+    if (updateWave)
+    {
+        hasSentWavefront = true; sentAlign = align;
+        sentWaveXCm = xCm; sentWaveZCm = zCm;
+        wavefrontTracker.setHeadOffset (align, xCm, zCm);
+        bassTracker.setHeadOffset (align, xCm, zCm);
+    }
 }
 
 void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) noexcept
@@ -1009,29 +1032,49 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
     const int64_t epochNow = xtc::ht::nowEpochMs();
     const bool freshLock = havePose && pose.status == xtc::ht::kStatusTracking && pose.zeroCalibrated != xtc::ht::kZeroOutOfReach
                         && pose.frameMs > 0 && (epochNow - pose.frameMs) < 650;
+    xtc::ht::PosePrecisionBlock prec {};
+    const bool havePrec = havePose && headTrackAudioShm.readPrecision (prec)
+                       && std::abs (prec.captureEpochMs - pose.frameMs) <= 50;
     if (freshLock)
     {
-        const float roomYawRaw = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, cameraDistCm);
-        heldZCm                = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawRaw);
-        const bool useCfgZero  = cfgHasZero.load (std::memory_order_acquire)
-                              && (ctrl.updatedMs == 0 || (epochNow - ctrl.updatedMs) > 1500);
+        const float srNow  = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
+        const float blkSec = blockSamples > 0 ? std::clamp ((float) blockSamples / srNow, 0.0005f, 0.10f) : 0.010f;
+
+        // Compensate SHM frame age + half audio block + XTC FIR peak latency (clamped <= 22 ms, +-0.65 cm / +-1.2 deg)
+        float poseXNow   = pose.xCm;
+        float poseYawNow = pose.yawDeg;
+        if (havePrec)
+        {
+            const float firSec = (float) juce::jmax (0, reportedLatencySamples.load (std::memory_order_relaxed)) / srNow;
+            const float shmAge = std::max (0.0f, (float) (epochNow - prec.captureEpochMs) * 1.0e-3f);
+            const float leadDt = std::clamp (shmAge + 0.5f * blkSec + firSec, 0.0f, 0.022f);
+            poseXNow   += std::clamp (prec.vxCmPerSec    * leadDt, -0.65f, 0.65f);
+            poseYawNow += std::clamp (prec.vyawDegPerSec * leadDt, -1.20f, 1.20f);
+        }
+
+        const float roomYawRaw   = poseYawNow + (float) xtc::lookingAtCameraDeg (poseXNow, pose.zCm, cameraDistCm);
+        heldZCm = havePrec
+                ? xtc::ht::trustedDepthConcordantCm (pose.zCm, cameraDistCm, roomYawRaw, prec.nodDeg,
+                                                     prec.picBoxRatio, prec.zeroPicBoxRatio, (prec.flags & 1u) != 0u)
+                : xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawRaw);
+        const bool useCfgZero    = cfgHasZero.load (std::memory_order_acquire)
+                                && (ctrl.updatedMs == 0 || (epochNow - ctrl.updatedMs) > 1500);
         const float zeroCyNow    = useCfgZero ? cfgZeroCy.load (std::memory_order_relaxed) : ctrl.zeroCy;
         const float zeroFaceWNow = useCfgZero ? cfgZeroFaceW.load (std::memory_order_relaxed) : ctrl.zeroFaceW;
         const float scaleNow     = useCfgZero ? cfgScale.load (std::memory_order_relaxed) : ctrl.acousticScaleFactor;
-        heldXCm                  = xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, heldZCm, pose.rawCx, ctrl.mirrorX != 0, scaleNow);
+        heldXCm                  = xtc::ht::trustedLateralCm (poseXNow, pose.zCm, heldZCm, pose.rawCx, ctrl.mirrorX != 0, scaleNow);
         if (zeroFaceWNow > 0.02f && pose.rawFaceW > 0.02f)
         {
             const float zScale      = std::clamp (std::clamp (scaleNow, 0.35f, 2.8f), 0.75f, 1.10f);
             const float z0          = xtc::ht::asDistanceCm (cameraDistCm);
             const float zCurTrusted = std::clamp (z0 - heldZCm / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
             const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, zeroCyNow, z0, scaleNow);
-            const float srNow       = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
-            const float dtSec       = blockSamples > 0 ? std::clamp ((float) blockSamples / srNow, 0.0005f, 0.10f) : 0.030f;
+            const float dtSec       = blockSamples > 0 ? blkSec : 0.030f;
             const float alphaY      = 1.0f - std::exp (-dtSec / 0.022f);
             heldYCm += alphaY * (rawY - heldYCm);
         }
-        heldYawDeg      = pose.yawDeg;
-        heldRoomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (heldXCm, heldZCm, cameraDistCm);
+        heldYawDeg      = poseYawNow;
+        heldRoomYawDeg  = poseYawNow + (float) xtc::lookingAtCameraDeg (heldXCm, heldZCm, cameraDistCm);
         lastValidPoseMs = nowMs;
         liveHtLocked.store (true, std::memory_order_relaxed);
         liveTrackFps.store (pose.fps, std::memory_order_relaxed);
