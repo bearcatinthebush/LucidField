@@ -85,6 +85,10 @@ public:
     std::function<juce::String()> beforeAim;                        // makes room for the probe sound, returns the output device
     std::function<void()> onCheckOutput;
     void setCheckEnabled (bool on) { checkButton.setEnabled (on); }
+    float getDisplayedXCm() const noexcept { return xCm; }
+    juce::Rectangle<int> getGuardSwitchBounds() const noexcept { return guardSwitch.getBounds(); }
+    juce::Rectangle<int> getStageSwitchBounds() const noexcept { return stageSwitch.getBounds(); }
+    juce::Rectangle<int> getCheckButtonBounds() const noexcept { return checkButton.getBounds(); }
 
     void paint (juce::Graphics&) override;
     void resized() override;

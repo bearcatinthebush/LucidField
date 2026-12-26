@@ -275,7 +275,10 @@ inline double movedUs (const HeadReading& from, const HeadReading& now, bool mir
 {
     float x = 0.0f, z = 0.0f, yaw = 0.0f;
     xtc::ht::computeMetricPose ((float) now.cx, (float) now.width, (float) now.yaw, zeroAt (from), mirrorX, cameraDistCm, scale, x, z, yaw);
-    return delayUsAt (x, z);
+    const float roomYaw = yaw + (float) xtc::lookingAtCameraDeg (x, z, cameraDistCm);
+    const float tz      = xtc::ht::trustedDepthCm (z, cameraDistCm, roomYaw);
+    const float tx      = xtc::ht::trustedLateralCm (x, z, tz, (float) now.cx, mirrorX, scale);
+    return delayUsAt (tx, tz);
 }
 
 // The webcam zero for which a head at `ref` is reported offsetUs to the right (so the engine applies that delay there).

@@ -1233,8 +1233,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                        {
                                                            const float camDist = xtc::ht::webcamDistanceCm (p, c);
                                                            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
-                                                           sumX += p.xCm;
-                                                           sumZ += xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                                                           const float tz      = xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                                                           sumX += xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+                                                           sumZ += tz;
                                                            sumYaw += p.yawDeg;
                                                            sumFps += p.fps;
                                                            ++nPose;
@@ -1363,7 +1364,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 guidedByCam = byCam;
                 played = playGuidedAndRecord (
                     U (outputDevice()), inName, runSeq, &prompts, byCam,
-                    [&] () -> GuidedPoseSample
+                    [&, uncalRefCy = 0.5f, uncalRefFw = 0.0f] () mutable -> GuidedPoseSample
                     {
                         xtc::ht::ControlBlock c {};
                         xtc::ht::PoseBlock p {};
@@ -1371,16 +1372,27 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         if (proc.getHeadTrackState (c, p) && c.enabled != 0
                             && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
                         {
+                            const bool hasCalZero = (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
+                                                 && c.zeroFaceW > 0.02f;
+                            if (! hasCalZero && uncalRefFw <= 0.02f && p.rawFaceW > 0.02f)
+                            {
+                                uncalRefCy = p.rawCy;
+                                uncalRefFw = p.rawFaceW;
+                            }
+                            const float refCy   = hasCalZero ? c.zeroCy : uncalRefCy;
+                            const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
+                            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
+                            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
+                            const float tz      = xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                            const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+                            const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
+
                             sOut.camLocked = true;
-                            sOut.xCm       = p.xCm;
-                            const float refCy = c.zeroFaceW > 0.02f ? c.zeroCy : 0.5f;
-                            const float refFw = c.zeroFaceW > 0.02f ? c.zeroFaceW : std::max (0.02f, p.rawFaceW);
-                            sOut.yCm       = xtc::ht::computeHeightCm (p.rawCy, p.rawFaceW, refCy, refFw,
-                                                                       xtc::ht::distanceByFaceCm (refFw), c.acousticScaleFactor);
+                            sOut.xCm       = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+                            sOut.yCm       = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
                             sOut.zCm       = p.zCm;
                             sOut.yawDeg    = p.yawDeg;
-                            sOut.nearSeat  = (p.zeroCalibrated != xtc::ht::kZeroFits && p.zeroCalibrated != xtc::ht::kZeroInRoom)
-                                           || (std::abs (p.xCm) < 12.0f && std::abs (p.zCm) < 15.0f);
+                            sOut.nearSeat  = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
                         }
                         return sOut;
                     },

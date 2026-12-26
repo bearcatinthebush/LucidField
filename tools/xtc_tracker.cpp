@@ -3805,12 +3805,12 @@ int runTrackerDaemon()
             lastCamEnumMs = 0;
         }
 
-        // The webcam was moved near or away: another picture format may suit it better. 1080p at up to 60 fps does for both
+        // The webcam was moved near or away: another picture format may suit it better. 1080p at up to 150 fps does for both
         const bool farAway = pcfg.cameraDistCm >= 130.0f;
         if (cam.reader != nullptr && farAway != openedFar)
         {
             openedFar = farAway;
-            if (cam.height < 1080 || cam.nominalFps > 61.0f)
+            if (cam.height < 1080 || (cam.width < 1920 && cam.nominalFps > 61.0f))
             {
                 cam.close();
                 follower.forget();

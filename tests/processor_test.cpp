@@ -2663,6 +2663,52 @@ int main()
                 };
                 shBin58  = testItdBand (690.0, 1100.0, 0.00058, 1.8);
                 shOrtf80 = testItdBand (480.0,  780.0, 0.00080, 1.5);
+                // 21st review #3 (V7): low-band Decca cello (2.55 ms) + Haas bass (3.40 ms) + continuous-spectrum 740-1020 Hz 0.56 ms binaural
+                auto testLowItd = [&] (double fLo, double fHi, double tauSec, double ildDb)
+                {
+                    xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f, minLo = 1.0f;
+                    const double gain = std::pow (10.0, -ildDb / 20.0);
+                    for (int i = 0; i < 48000 * 4; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        double sL = 0.0, sR = 0.0;
+                        for (int m = 0; m < 24; ++m)
+                        {
+                            const double fm = fLo + (fHi - fLo) * (double) m / 23.0;
+                            const double ph = 1.37 * m * m + 0.5 * m;
+                            sL += 0.02 * std::sin (twoPi * fm * t + ph);
+                            sR += 0.02 * std::sin (twoPi * fm * (t - tauSec) + ph);
+                        }
+                        g.step ((float) sL, (float) (gain * sR), true, lo, md);
+                        minLo = std::min (minLo, lo);
+                    }
+                    return minLo;
+                };
+                const float shDeccaCello = testLowItd (130.0, 205.0, 0.00255, 1.0);
+                const float shHaasBass   = testLowItd ( 95.0, 155.0, 0.00340, 1.0);
+                float shContBin56 = 1.0f;
+                {
+                    xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f;
+                    const double gain = std::pow (10.0, -1.0 / 20.0);
+                    for (int i = 0; i < 48000 * 4; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        double sL = 0.0, sR = 0.0;
+                        for (int m = 0; m < 48; ++m)
+                        {
+                            const double fm = 740.0 + (1020.0 - 740.0) * (double) m / 47.0;
+                            const double ph = 2.13 * m * m + 0.7 * m;
+                            sL += 0.015 * std::sin (twoPi * fm * t + ph);
+                            sR += 0.015 * std::sin (twoPi * fm * (t - 0.00056) + ph);
+                        }
+                        g.step ((float) sL, (float) (gain * sR), true, lo, md);
+                        shContBin56 = std::min (shContBin56, md);
+                    }
+                }
+                check (shDeccaCello > 0.999f && shHaasBass > 0.999f && shContBin56 > 0.999f,
+                       "ContentPhaseGuard V7 passes Decca cello (2.55 ms), Haas bass (3.40 ms), and continuous-spectrum 740-1020 Hz 0.56 ms binaural");
                 {
                     xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
                     float lo = 1.0f, md = 1.0f;
@@ -2838,13 +2884,13 @@ int main()
                 const float itdYawPos = runPanItd (0.75f, 0.25f, +15.0f);
                 const float itdRight  = runPanItd (0.25f, 0.75f,   0.0f);
 
-                // (c) Real binaural 0.58 ms (1.8 dB ILD, 200-8000 Hz) auto-bypass check (ITD & HF untouched!)
-                float binItdDiff = 0.0f;
+                // (c) Real binaural 0.58 ms (1.8 dB ILD, 200-8000 Hz) AND 20-deg small-ITD binaural (180 us, 2.5 dB ILD) auto-bypass
+                auto runBinBypassErr = [&] (double tauSec, double ildDb) -> float
                 {
                     xtc::dyn::LucidStage s; s.prepare (48000.0);
                     const int binN = 48000 * 2;
                     std::vector<float> inL ((size_t) binN), inR ((size_t) binN), oL ((size_t) binN), oR ((size_t) binN);
-                    const double gain = std::pow (10.0, -1.8 / 20.0);
+                    const double gain = std::pow (10.0, -ildDb / 20.0);
                     for (int i = 0; i < binN; ++i)
                     {
                         const double t = (double) i / 48000.0;
@@ -2854,14 +2900,65 @@ int main()
                             const double fm = 200.0 * std::pow (40.0, (double) m / 23.0);
                             const double ph = 1.7 * m * m;
                             vL += 0.02 * std::sin (twoPi * fm * t + ph);
-                            vR += 0.02 * std::sin (twoPi * fm * (t - 0.00058) + ph);
+                            vR += 0.02 * std::sin (twoPi * fm * (t - tauSec) + ph);
                         }
                         inL[(size_t) i] = (float) vL; inR[(size_t) i] = (float) (gain * vR);
                         float l = inL[(size_t) i], r = inR[(size_t) i];
                         s.step (l, r, true, +15.0f);
                         oL[(size_t) i] = l; oR[(size_t) i] = r;
                     }
-                    binItdDiff = std::abs (measureItdUs (oL, oR) - measureItdUs (inL, inR));
+                    return std::abs (measureItdUs (oL, oR) - measureItdUs (inL, inR));
+                };
+                const float binItdDiff   = runBinBypassErr (0.00058, 1.8);
+                const float bin20ItdDiff = runBinBypassErr (0.00018, 2.5);
+
+                // (c2) 22-B: 95/5 and 65/35 pan-pot comb-ripple immunity (|betaSm| >= 1.0 invariant -> no polarity inversion!)
+                auto measurePanMaxDevDb = [&] (float gL, float gR) -> float
+                {
+                    xtc::dyn::LucidStage s; s.prepare (48000.0);
+                    const int n = 48000 * 2;
+                    double inEL = 0.0, inER = 0.0, outEL = 0.0, outER = 0.0;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        double v = 0.0;
+                        for (int m = 0; m < 20; ++m)
+                            v += 0.02 * std::sin (twoPi * (220.0 * std::pow (5.0, (double) m / 19.0)) * t + 1.1 * m * m);
+                        const float iL = (float) (gL * v), iR = (float) (gR * v);
+                        float l = iL, r = iR;
+                        s.step (l, r, true, 0.0f);
+                        if (i >= n / 2)
+                        {
+                            inEL += (double) iL * iL; inER += (double) iR * iR;
+                            outEL += (double) l * l;  outER += (double) r * r;
+                        }
+                    }
+                    const double dL = std::abs (10.0 * std::log10 ((outEL + 1e-18) / (inEL + 1e-18)));
+                    const double dR = std::abs (10.0 * std::log10 ((outER + 1e-18) / (inER + 1e-18)));
+                    return (float) std::max (dL, dR);
+                };
+                const float pan95DevDb = measurePanMaxDevDb (0.95f, 0.05f);
+                const float pan65DevDb = measurePanMaxDevDb (0.65f, 0.35f);
+
+                // (c3) 22-E: Live toggle OFF smoothly zeros ITD first then returns to 0-CPU bit-exact bypass
+                bool stageBypassClean = false;
+                {
+                    xtc::dyn::LucidStage s; s.prepare (48000.0);
+                    for (int i = 0; i < 24000; ++i)
+                    {
+                        const float v = 0.2f * std::sin ((float) (twoPi * 520.0 * (double) i / 48000.0));
+                        float l = 0.75f * v, r = 0.25f * v;
+                        s.step (l, r, true, 10.0f);
+                    }
+                    for (int i = 0; i < 24000; ++i)
+                    {
+                        const float v = 0.2f * std::sin ((float) (twoPi * 520.0 * (double) i / 48000.0));
+                        float l = 0.75f * v, r = 0.25f * v;
+                        s.step (l, r, false, 10.0f);
+                    }
+                    float l = 0.3125f, r = -0.1875f;
+                    s.step (l, r, false, 0.0f);
+                    stageBypassClean = (s.getActiveMix() == 0.0f && l == 0.3125f && r == -0.1875f);
                 }
 
                 // (d) End-to-end processor real-time check with Stage3D enabled
@@ -2881,14 +2978,17 @@ int main()
                         stPeak = std::max (stPeak, std::abs (v));
                     }
 
-                std::printf ("[lucid stage] defaultOff=%d monoDiff=%.1e | 75/25 ITD yaw(-15/0/+15)=(%+.1f / %+.1f / %+.1f us) right=%+.1f us | binBypassErr=%.1f us | e2ePeak=%.3f\n",
-                             stageDefaultOff ? 1 : 0, maxMonoDiff, itdYawNeg, itdYaw0, itdYawPos, itdRight, binItdDiff, stPeak);
+                std::printf ("[lucid stage] defaultOff=%d monoDiff=%.1e | 75/25 ITD yaw(-15/0/+15)=(%+.1f / %+.1f / %+.1f us) right=%+.1f us | "
+                             "bin58Err=%.1f us bin20Err=%.1f us | dev95=%.2f dB dev65=%.2f dB bypass=%d | e2ePeak=%.3f\n",
+                             stageDefaultOff ? 1 : 0, maxMonoDiff, itdYawNeg, itdYaw0, itdYawPos, itdRight,
+                             binItdDiff, bin20ItdDiff, pan95DevDb, pan65DevDb, stageBypassClean ? 1 : 0, stPeak);
                 check (stageDefaultOff && maxMonoDiff == 0.0f
                        && itdYaw0 > 180.0f && itdYawPos > itdYaw0 + 40.0f && itdYawNeg < itdYaw0 - 40.0f
                        && itdRight < -180.0f
-                       && binItdDiff < 12.0f
+                       && binItdDiff < 12.0f && bin20ItdDiff < 12.0f
+                       && pan95DevDb < 0.6f && pan65DevDb < 0.8f && stageBypassClean
                        && stFinite && stPeak <= std::pow (10.0, -0.3 / 20.0) + 1e-4,
-                       "LucidStage V1 defaults OFF, preserves mono bit-exactly, restores room-locked pan-pot ITD & head-yaw tracking, auto-bypasses binaural, and runs click-free");
+                       "LucidStage V2 defaults OFF, preserves mono bit-exactly, eliminates 95/5 & 65/35 comb ripple, restores room-locked ITD, auto-bypasses 20-deg/70-deg binaural, and toggles cleanly");
             }
         }
     }
@@ -3226,13 +3326,100 @@ int main()
                 const float expYaw     = xtc::ht::trustedDepthCm (+25.5f, 178.25f,
                                             -18.7f + (float) xtc::lookingAtCameraDeg (+9.5f, +25.5f, 178.25f));
                 const float zDeskLean  = settleRadar (0.0f, +35.0f, 0.0f);
+
+                // 21-1: trustedLateralCm off-axis parallax rejection (zeroCx=0.60, rawZ=+15 -> trueX=0) & EarAim parity
+                pose.rawCx = 0.60f;
+                const float rawXOffAxis = +2.25f;
+                pose.xCm = rawXOffAxis; pose.zCm = +15.0f; pose.yawDeg = 0.0f;
+                pose.heartbeatMs = pose.frameMs = xtc::ht::nowEpochMs();
+                for (int i = 0; i < 30; ++i)
+                    ce->getSidePanel().update (tel, false, false, ctrl, pose);
+                const float xOffAxisDisp = ce->getSidePanel().getDisplayedXCm();
+                const float zOffAxisTr   = xtc::ht::trustedDepthCm (+15.0f, 178.25f, (float) xtc::lookingAtCameraDeg (rawXOffAxis, +15.0f, 178.25f));
+                const float xOffAxisExp  = xtc::ht::trustedLateralCm (rawXOffAxis, +15.0f, zOffAxisTr, 0.60f, false, 0.95f);
+
+                // 22-A: Signal tab 7-row zero-overlap geometry at BOTH 820x510 min and 980x610 default window
+                ce->getSidePanel().setTab (SidePanel::Tab::signal);
+                auto checkSignalFit = [&] (int w, int h)
+                {
+                    ed->setSize (w, h);
+                    const auto gb = ce->getSidePanel().getGuardSwitchBounds();
+                    const auto sb = ce->getSidePanel().getStageSwitchBounds();
+                    const auto cb = ce->getSidePanel().getCheckButtonBounds();
+                    return gb.getHeight() >= 15 && sb.getHeight() >= 15
+                        && gb.getBottom() < sb.getY()
+                        && sb.getBottom() + 18 <= cb.getY();
+                };
+                const bool signalFit820 = checkSignalFit (820, 510);
+                const bool signalFit980 = checkSignalFit (980, 610);
+
                 radarOk = zSeatDrift < 2.0f && std::abs (zSeatDrift - expSeat) < 0.05f
                        && std::abs (zYawDrift - expYaw) < 0.05f && zYawDrift < 14.0f
-                       && zDeskLean > 34.5f;
-                std::printf ("[radar depth parity] seat(+10.3 raw)->%+.2f (exp %+.2f) | yaw(+25.5 raw,-18.7d)->%+.2f (exp %+.2f) | desk(+35.0)->%+.2f cm\n",
-                             zSeatDrift, expSeat, zYawDrift, expYaw, zDeskLean);
+                       && zDeskLean > 34.5f
+                       && std::abs (xOffAxisDisp - xOffAxisExp) < 0.05f && std::abs (xOffAxisDisp) < 1.2f
+                       && signalFit820 && signalFit980;
+                std::printf ("[radar & ui parity] seat(+10.3 raw)->%+.2f (exp %+.2f) | yaw(+25.5 raw,-18.7d)->%+.2f (exp %+.2f) | desk(+35.0)->%+.2f cm | "
+                             "offAxisX(+2.25 raw)->%+.2f (exp %+.2f) | sigFit(820=%d, 980=%d)\n",
+                             zSeatDrift, expSeat, zYawDrift, expYaw, zDeskLean,
+                             xOffAxisDisp, xOffAxisExp, signalFit820 ? 1 : 0, signalFit980 ? 1 : 0);
             }
-            check (radarOk, "SidePanel radar depth matches AUDIODG trustedDepthCm (suppresses seat drift, preserves desk leans)");
+            check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and Signal tab fits 7 rows cleanly at 820x510 & 980x610");
+
+            // 21-2: AUDIODG closed-UI height-zero sync (when UI is closed and RoomKeeper updates LucidField-headtrack.cfg,
+            // AUDIODG must use the persisted zeroCy even while ControlBlock in SHM still holds the old zeroCy).
+            bool closedUiYOk = false;
+            {
+                const auto engDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_audiodg_ysync_test");
+                engDir.deleteRecursively();
+                engDir.createDirectory();
+                const std::string engDirStr = engDir.getFullPathName().toStdString();
+                xtc::ht::PersistedConfig cfg {};
+                cfg.enabled = true; cfg.hasZero = true;
+                cfg.zeroCx = 0.50f; cfg.zeroCy = 0.5518f; cfg.zeroFaceW = 0.0614f;
+                cfg.cameraDistCm = 178.25f; cfg.acousticScaleFactor = 0.95f;
+                xtc::ht::savePersistedConfig (cfg, engDirStr);
+
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", engDir.getFullPathName().toRawUTF8());
+                SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                xtc::ht::HeadTrackSharedMap shm;
+                if (shm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true))
+                {
+                    xtc::ht::ControlBlock c {};
+                    c.enabled = 1; c.updatedMs = 1000;   // stale UI control block (> 1.5 s old)
+                    c.cameraDistCm = 178.25f; c.acousticScaleFactor = 0.95f;
+                    c.zeroCx = 0.50f; c.zeroCy = 0.5000f; c.zeroFaceW = 0.0614f;
+                    shm.writeControl (c);
+
+                    xtc::ht::PoseBlock pb {};
+                    pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
+                    pb.status = xtc::ht::kStatusTracking; pb.zeroCalibrated = xtc::ht::kZeroInRoom;
+                    pb.cameraDistCm = 178.25f; pb.rawCx = 0.50f; pb.rawCy = 0.5518f; pb.rawFaceW = 0.0614f;
+                    pb.xCm = 0.0f; pb.zCm = 0.0f; pb.yawDeg = 0.0f; pb.fps = 60.0f;
+                    shm.writePose (pb);
+
+                    auto pEng = make (48000.0, 256);
+                    auto& cpEng = dynamic_cast<ClearXtcProcessor&> (*pEng);
+                    for (int k = 0; k < 40; ++k)
+                    {
+                        pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
+                        shm.writePose (pb);
+                        run (*pEng, noise (256, true, 0.1f, k), 256);
+                    }
+                    bool extEng = false;
+                    const auto engTel = cpEng.getLiveTelemetry (extEng);
+                    const float trackY = cpEng.getLiveTrackYCm();
+                    closedUiYOk = (engTel.flags & xtc::bridge::kFlagHeadTrackLocked) != 0
+                               && std::abs (trackY) < 0.25f;
+                    std::printf ("[audiodg y-sync] staleShmZeroCy=0.5000 cfgZeroCy=0.5518 poseRawCy=0.5518 -> trackY=%.2f cm (want ~0.00)\n",
+                                 trackY);
+                    pEng.reset();
+                    shm.close();
+                }
+                SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                engDir.deleteRecursively();
+            }
+            check (closedUiYOk, "AUDIODG syncs persisted zeroCy when UI is closed (eliminates -7.38 cm stuck tilt offset)");
         });
 
     mine (true);

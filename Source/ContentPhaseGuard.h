@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-Latency Two-Band Psychoacoustic Content-Aware Phase Guard (V6, 2026-12-26).
+// Zero-Latency Two-Band Psychoacoustic Content-Aware Phase Guard (V7, 2026-12-26).
 //
 // Static LTI crosstalk cancellation applies up to +12 dB of low-frequency side boost (100-350 Hz) and full
 // inter-ear cancellation (250-1250 Hz) regardless of stereo content. On natural stereo recordings -- mono vocals,
@@ -92,6 +92,7 @@ public:
 
         pSideXtc = 0.0f;
         pLLo = pRLo = c0Lo = pSLo = pSPkLo = f5Lo = f25Lo = posEvLo = posHoldLo = maskHoldLo = 0.0f;
+        prevLoL = prevLoR = qLo = pLoUL = pLoDR = 0.0f;
         p1L = p1R = c1 = pML = pMR = cM = p2L = p2R = c2 = pSMd = pSPkMd = f5Md = f25Md = posEvMd = posHoldMd = maskHoldMd = 0.0f;
         c1MRe = c1MIm = pDM = prevML = 0.0f;
         cM2Re = cM2Im = pD2 = prevM2L = 0.0f;
@@ -133,21 +134,29 @@ public:
         const float sideXtc = lpSideRef.process (hpSideRef.process (0.5f * (rawL - rawR)));
         pSideXtc += aEnvRef * (2.0f * sideXtc * sideXtc - pSideXtc);
 
-        // 1) Low-band analysis (30-220 Hz, 24 dB/oct): rejects mid leakage & 50 cm AB 330 Hz notes
-        const float lLo = lp2L.process (lp1L.process (hpL.process (rawL)));
-        const float rLo = lp2R.process (lp1R.process (hpR.process (rawR)));
-        const float sLo = 0.5f * (lLo - rLo);
-        const float eLo = lLo * lLo + rLo * rLo;
+        // 1) Low-band analysis (30-220 Hz, 24 dB/oct): rejects mid leakage & 50 cm AB 330 Hz notes,
+        //    plus bias-free antisymmetric quadrature zero-lag gate (rejects Decca-tree cello 2.55 ms & Haas bass 3.40 ms)
+        const float lLo  = lp2L.process (lp1L.process (hpL.process (rawL)));
+        const float rLo  = lp2R.process (lp1R.process (hpR.process (rawR)));
+        const float oLoL = prevLoL, oLoR = prevLoR;  prevLoL = lLo; prevLoR = rLo;
+        const float uLoL = 0.5f * (lLo + oLoL), dLoR = rLo - oLoR;
+        const float sLo  = 0.5f * (lLo - rLo);
+        const float eLo  = lLo * lLo + rLo * rLo;
         pLLo  += aEnvLo * (lLo * lLo - pLLo);
         pRLo  += aEnvLo * (rLo * rLo - pRLo);
         c0Lo  += aEnvLo * (lLo * rLo - c0Lo);
         pSLo  += aEnvLo * (2.0f * sLo * sLo - pSLo);
+        qLo   += aEnvLo * (0.5f * (oLoL * rLo - lLo * oLoR) - qLo);
+        pLoUL += aEnvLo * (uLoL * uLoL - pLoUL);
+        pLoDR += aEnvLo * (dLoR * dLoR - pLoDR);
         f5Lo  += aF5    * (eLo - f5Lo);
         f25Lo += aF25   * (eLo - f25Lo);
         pSPkLo = std::max (pSLo, pSPkLo * aPkDec);
 
         const float denLo = std::sqrt (std::max (0.0f, pLLo * pRLo)) + kEps;
         const float ic0Lo = std::clamp (c0Lo / denLo, -1.0f, 1.0f);
+        const float qcLo  = std::clamp (qLo / (std::sqrt (std::max (0.0f, pLoUL * pLoDR)) + kEps), -1.0f, 1.0f);
+        const float zeroLagLo = 1.0f - smoothstep (0.14f, 0.28f, std::abs (qcLo));
         const float ildLo = std::abs (pLLo - pRLo) / (pLLo + pRLo + kEps);
         const float sumLo = pLLo + pRLo;
         const bool sideCollapsedLo = (pSPkLo > 5.0e-8f && pSLo < 0.35f * pSPkLo)
@@ -162,7 +171,7 @@ public:
         const float susLo = smoothstep (0.15f, 0.35f, f5Lo / (f25Lo + kEps));
         const float relLo = smoothstep (0.05f, 0.12f, sumLo / (pSideXtc + kEps));
         const float actLo = susLo * relLo * notBeatingLo * smoothstep (1.0e-8f, 5.0e-8f, std::min (f25Lo, sumLo));
-        const float rawLo = actLo * smoothstep (0.65f, 0.90f, -ic0Lo) * (1.0f - smoothstep (0.25f, 0.55f, ildLo));
+        const float rawLo = actLo * smoothstep (0.65f, 0.90f, -ic0Lo) * (1.0f - smoothstep (0.25f, 0.55f, ildLo)) * zeroLagLo;
         if (rawLo > 0.5f)
             maskHoldLo = std::min (1.0f, maskHoldLo + maskCharge);
         const bool monoMaskedLo = (rawLo < evLo && notBeatingLo > 0.5f && pSPkLo > 5.0e-8f
@@ -278,10 +287,10 @@ public:
         const float qc1       = std::clamp (q1 / (std::sqrt (std::max (0.0f, p1UL * p1DR)) + kEps), -1.0f, 1.0f);
         const float qcM       = std::clamp (qM / (std::sqrt (std::max (0.0f, pMUL * pMDR)) + kEps), -1.0f, 1.0f);
         const float qc2       = std::clamp (q2 / (std::sqrt (std::max (0.0f, p2UL * p2DR)) + kEps), -1.0f, 1.0f);
-        const float zeroLag1M = (1.0f - smoothstep (0.28f, 0.45f, std::max (std::abs (qc1), std::abs (qcM))))
-                              * (1.0f - smoothstep (0.35f, 0.65f, std::abs (qc1 - qcM)));
-        const float zeroLagM2 = (1.0f - smoothstep (0.28f, 0.45f, std::max (std::abs (qcM), std::abs (qc2))))
-                              * (1.0f - smoothstep (0.35f, 0.65f, std::abs (qcM - qc2)));
+        const float zeroLag1M = (1.0f - smoothstep (0.16f, 0.30f, std::max (std::abs (qc1), std::abs (qcM))))
+                              * (1.0f - smoothstep (0.22f, 0.42f, std::abs (qc1 - qcM)));
+        const float zeroLagM2 = (1.0f - smoothstep (0.16f, 0.30f, std::max (std::abs (qcM), std::abs (qc2))))
+                              * (1.0f - smoothstep (0.22f, 0.42f, std::abs (qcM - qc2)));
 
         const float pair1M = rel1 * relM * bal1M * ns1M * anti1 * antiM * ildOk1M * noContra2 * zeroLag1M;
         const float pairM2 = relM * rel2 * balM2 * nsM2 * antiM * anti2 * ildOkM2 * noContra1 * zeroLagM2;
@@ -376,6 +385,7 @@ private:
     Biquad bp1aL, bp1bL, bp1aR, bp1bR, bpMaL, bpMbL, bpMaR, bpMbR, bp2aL, bp2bL, bp2aR, bp2bR;
     float  pSideXtc = 0.0f;
     float  pLLo = 0.0f, pRLo = 0.0f, c0Lo = 0.0f, pSLo = 0.0f, pSPkLo = 0.0f, f5Lo = 0.0f, f25Lo = 0.0f, posEvLo = 0.0f, posHoldLo = 0.0f, maskHoldLo = 0.0f;
+    float  prevLoL = 0.0f, prevLoR = 0.0f, qLo = 0.0f, pLoUL = 0.0f, pLoDR = 0.0f;
     float  p1L = 0.0f, p1R = 0.0f, c1 = 0.0f, pML = 0.0f, pMR = 0.0f, cM = 0.0f, p2L = 0.0f, p2R = 0.0f, c2 = 0.0f, pSMd = 0.0f, pSPkMd = 0.0f;
     float  f5Md = 0.0f, f25Md = 0.0f, posEvMd = 0.0f, posHoldMd = 0.0f, maskHoldMd = 0.0f;
     float  c1MRe = 0.0f, c1MIm = 0.0f, pDM = 0.0f, prevML = 0.0f;

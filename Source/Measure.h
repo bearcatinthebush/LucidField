@@ -1632,9 +1632,12 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         float xc = 0.0f, zc = 0.0f, yawRel = 0.0f;
         if (useRawMetric && zones[k].rawFaceW > 0.02f)
         {
-            const float zCur = std::clamp (z0New * (cal.zeroFaceW / zones[k].rawFaceW), 25.0f, std::max (320.0f, z0New + 140.0f));
-            zc     = std::clamp ((z0New - zCur) * newZScale, -90.0f, 90.0f);
-            xc     = std::clamp (signOut * 1.498f * ((zones[k].rawCx - 0.5f) * zCur - (cal.zeroCx - 0.5f) * z0New) * cal.newScale, -65.0f, 65.0f);
+            const float zCurRaw = std::clamp (z0New * (cal.zeroFaceW / zones[k].rawFaceW), 25.0f, std::max (320.0f, z0New + 140.0f));
+            zc = std::clamp ((z0New - zCurRaw) * newZScale, -90.0f, 90.0f);
+            if (a.commonTime)
+                zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
+            const float zCurClamped = std::clamp (z0New - zc / newZScale, 25.0f, std::max (320.0f, z0New + 140.0f));
+            xc     = std::clamp (signOut * 1.498f * ((zones[k].rawCx - 0.5f) * zCurClamped - (cal.zeroCx - 0.5f) * z0New) * cal.newScale, -65.0f, 65.0f);
             yawRel = (maxRawY - minRawY > 1.0f) ? std::clamp (yawSignOut * (zones[k].rawYawDeg - cal.zeroYawDeg), -45.0f, 45.0f)
                                                 : (zones[k].meanYawDeg - yaw0) * signMul;
         }
@@ -1642,10 +1645,10 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         {
             xc     = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul * scaleMul;
             zc     = (zones[k].meanZCm - z0) * zScaleMul;
+            if (a.commonTime)
+                zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
             yawRel = (zones[k].meanYawDeg - yaw0) * signMul;
         }
-        if (a.commonTime)
-            zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
         float yc = 0.0f;
         if (cal.hasZero && zones[k].rawFaceW > 0.02f)
         {

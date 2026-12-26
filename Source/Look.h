@@ -198,19 +198,24 @@ public:
     {
         const auto r = getLocalBounds().toFloat();
         const float a = isEnabled() ? 1.0f : 0.4f;
-        const juce::Rectangle<float> pill (named ? r.getX() : r.getRight() - 34.0f, r.getCentreY() - 10.0f, 34.0f, 20.0f);
+        const float pillH = juce::jmin (20.0f, juce::jmax (14.0f, r.getHeight() - 2.0f));
+        const float pillW = std::round (pillH * 1.7f);
+        const float rad   = 0.5f * pillH;
+        const juce::Rectangle<float> pill (named ? r.getX() : r.getRight() - pillW, r.getCentreY() - rad, pillW, pillH);
         if (getToggleState())
         {
             g.setColour (ink().withMultipliedAlpha (a * (over ? 0.86f : 1.0f)));
-            g.fillRoundedRectangle (pill, 10.0f);
+            g.fillRoundedRectangle (pill, rad);
             g.setColour (bg());
-            g.fillEllipse (pill.getRight() - 17.0f, pill.getY() + 3.0f, 14.0f, 14.0f);
+            const float kd = pillH - 6.0f;
+            g.fillEllipse (pill.getRight() - kd - 3.0f, pill.getY() + 3.0f, kd, kd);
         }
         else
         {
             g.setColour ((over ? sub() : off()).withMultipliedAlpha (a));
-            g.drawRoundedRectangle (pill.reduced (0.75f), 9.25f, 1.5f);
-            g.fillEllipse (pill.getX() + 4.0f, pill.getY() + 4.0f, 12.0f, 12.0f);
+            g.drawRoundedRectangle (pill.reduced (0.75f), rad - 0.75f, 1.5f);
+            const float kd = pillH - 8.0f;
+            g.fillEllipse (pill.getX() + 4.0f, pill.getY() + 4.0f, kd, kd);
         }
         if (named)
             say (g, font (13.5f, Weight::medium), ink().withMultipliedAlpha (a), name, pill.getRight() + 12.0f, r.getCentreY() + 0.38f * 13.5f);

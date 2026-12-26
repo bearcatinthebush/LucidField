@@ -489,6 +489,10 @@ void ClearXtcProcessor::checkHeadTrackBridge()
     {
         const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+        cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+        cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+        cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+        cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
     }
 
     // Open dedicated read-only audio-thread mapping once (never closed/unmapped while processor lives!)
@@ -1006,23 +1010,27 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
                         && pose.frameMs > 0 && (epochNow - pose.frameMs) < 650;
     if (freshLock)
     {
-        const float roomYawDeg = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, cameraDistCm);
-        heldXCm         = pose.xCm;
-        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawDeg);
-        if (ctrl.zeroFaceW > 0.02f && pose.rawFaceW > 0.02f)
+        const float roomYawRaw = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, cameraDistCm);
+        heldZCm                = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawRaw);
+        const bool useCfgZero  = cfgHasZero.load (std::memory_order_acquire)
+                              && (ctrl.updatedMs == 0 || (epochNow - ctrl.updatedMs) > 1500);
+        const float zeroCyNow    = useCfgZero ? cfgZeroCy.load (std::memory_order_relaxed) : ctrl.zeroCy;
+        const float zeroFaceWNow = useCfgZero ? cfgZeroFaceW.load (std::memory_order_relaxed) : ctrl.zeroFaceW;
+        const float scaleNow     = useCfgZero ? cfgScale.load (std::memory_order_relaxed) : ctrl.acousticScaleFactor;
+        heldXCm                  = xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, heldZCm, pose.rawCx, ctrl.mirrorX != 0, scaleNow);
+        if (zeroFaceWNow > 0.02f && pose.rawFaceW > 0.02f)
         {
-            const float zScale      = std::clamp (std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+            const float zScale      = std::clamp (std::clamp (scaleNow, 0.35f, 2.8f), 0.75f, 1.10f);
             const float z0          = xtc::ht::asDistanceCm (cameraDistCm);
             const float zCurTrusted = std::clamp (z0 - heldZCm / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
-            const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, ctrl.zeroCy, z0,
-                                                                       ctrl.acousticScaleFactor);
+            const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, zeroCyNow, z0, scaleNow);
             const float srNow       = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
             const float dtSec       = blockSamples > 0 ? std::clamp ((float) blockSamples / srNow, 0.0005f, 0.10f) : 0.030f;
             const float alphaY      = 1.0f - std::exp (-dtSec / 0.022f);
             heldYCm += alphaY * (rawY - heldYCm);
         }
         heldYawDeg      = pose.yawDeg;
-        heldRoomYawDeg  = roomYawDeg;
+        heldRoomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (heldXCm, heldZCm, cameraDistCm);
         lastValidPoseMs = nowMs;
         liveHtLocked.store (true, std::memory_order_relaxed);
         liveTrackFps.store (pose.fps, std::memory_order_relaxed);
@@ -1501,6 +1509,10 @@ void ClearXtcProcessor::run()
                     headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);
                 const auto pcfg = xtc::ht::loadPersistedConfig (getSignalFolder().getFullPathName().toStdString());
                 htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+                cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+                cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+                cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+                cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
             }
             else if (activeEditors.load (std::memory_order_relaxed) > 0)
             {
@@ -1754,7 +1766,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
     float minGain = 1.0f, minShare = 1.0f, minGuard = 1.0f;
     const bool guardOn = phaseGuardEnabled.load (std::memory_order_relaxed);
     const bool stageOn = stage3dEnabled.load (std::memory_order_relaxed);
-    const float stageYawDeg = liveHtLocked.load (std::memory_order_relaxed) ? heldRoomYawDeg : 0.0f;
+    const float stageYawDeg = heldRoomYawDeg;
 
     outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
     for (int pos = 0; pos < n; pos += maxBlock)

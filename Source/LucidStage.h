@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-Latency Head-Locked 3D Holographic Stage (LucidStage V1, 2026-12-26).
+// Zero-Latency Head-Locked 3D Holographic Stage (LucidStage V2, 2026-12-26).
 //
 // Why this exists (measured on real living-room eardrum IRs with active XTC):
 //   1. Normal studio mixes are amplitude-panned (ITD = 0). On plain speakers, head geometry converts pan-pot
@@ -13,21 +13,23 @@
 //      harmonics still carry the +-30 deg speaker pinna coloration (-3.5 dB @ 4 kHz / +5..7 dB @ 6.3-10 kHz
 //      difference to +-90 deg across all 19 measured SADIE II human heads).
 //
-// Architecture (zero added latency, zero heap allocations on audio thread, default OFF opt-in):
-//   - 8-band balanced binary LR4 + AP2 phase-compensated auditory tree (splits at 145, 230, 340, 480, 660,
-//     900, 1250 Hz): sums to an exact unit-magnitude all-pass (< 1e-8 error, 0.000 dB flatness 20 Hz-20 kHz).
-//   - Bands 0..6 (< 1250 Hz): exact zero-latency Wiener-MS source projection
+// Architecture V2 (zero added latency, zero heap allocations on audio thread, default OFF opt-in):
+//   - 6-band balanced binary LR4 + AP2 phase-compensated auditory tree (splits at 230, 360, 540, 820, 1250 Hz):
+//     26 biquads/ch (down from 38), exact unit-magnitude all-pass (< 1e-8 error, 0.000 dB flatness 20 Hz-20 kHz),
+//     and 80 Hz bass group delay nearly halved (9.77 ms -> 5.25 ms).
+//   - Bands 0..4 (< 1250 Hz): exact zero-latency Wiener-MS source projection
 //       beta = E[M*S] / (E[S^2] + reg),  C = M - beta*S,  Lp = (beta+1)*S,  Rp = (beta-1)*S
-//     isolates the coherent pan-pot instrument (Lp, Rp) from overlapping center vocals/kicks (C === V
-//     identically, 0.0 us vocal shift even under a +6 dB overlapping broadband center vocal!).
-//     Applies smooth Woodworth fractional ITD strictly to the farther ear of (Lp, Rp), dynamically shifted
-//     by live 60 fps room-frame head yaw so lateral instruments stay anchored in physical room space.
-//   - Bias-free antisymmetric inter-channel quadrature qc = 0.5*(oL*mR - mL*oR) / sqrt(pUL * pDR) plus
-//     |beta| > 1 gating automatically bypasses real binaural recordings (0.58 ms, 0 or 1.8 dB ILD), diffuse
-//     uncorrelated stereo hall reverb, artificial anti-phase (L = -R), and pure center mono (L = R).
-//   - Band 7 (> 1250 Hz): zero ITD delay (0.00 dB HF comb filtering) + gentle zero-mean 19-head SADIE II
-//     30->90 deg pinna morph (-1.8 dB @ 3.8 kHz, +2.4 dB @ 7.8 kHz) applied exclusively to coherent lateral
-//     studio Side energy and cross-band bypassed whenever Bands 1..6 detect real binaural quadrature ITD.
+//     with strict |betaSm| >= 1.0 invariant (never multiplied by wPot, wider cap [-4.8, +4.8], zero-click sign-flip
+//     only when |tauUsSm| < 2 us) so extracted Lp/Rp NEVER invert polarity (eliminates comb ripple across 95/5..65/35
+//     while keeping center vocals/kicks C === V identically).
+//   - Decoupled source pan vs live head yaw: source stats (140 ms) + pan azimuth slew (85 deg/s) + wPot slew
+//     (200/240 ms) suppress Doppler pitch wobble to < 3 cents even under +6 dB overlapping vocal+guitar and duets,
+//     while live 60 fps room-frame head yaw stays unslewed (35 ms / 45 ms) for immediate Wallach externalization.
+//   - Frequency-proportional antisymmetric inter-channel quadrature qc + cross-band binaural guard across ALL bands
+//     (Bands 0..5) auto-bypasses even 20-deg small-ITD binaural recordings (180 us, 2.5 dB ILD), diffuse stereo hall
+//     reverb, artificial anti-phase (L = -R), and pure center mono (L = R).
+//   - Zero-notch live toggle: disabling smoothly glides internal effMix (ITD & pinna -> 0 over 20 ms) while the
+//     all-pass tree stays 100% engaged (0.000 dB flat), then executes a fast 4 ms exit fade to 0-CPU bit-exact bypass.
 
 #include <algorithm>
 #include <array>
@@ -39,7 +41,7 @@ namespace xtc::dyn
 class LucidStage
 {
 public:
-    static constexpr int kItdBands  = 7;
+    static constexpr int kItdBands  = 5;
     static constexpr int kDelayRing = 256;   // supports up to 650 us even at 384 kHz
     static constexpr int kDelayMask = kDelayRing - 1;
 
@@ -51,13 +53,18 @@ public:
         pinnaCut.setPeak   (fs, 3800.0, 1.10, -1.8);
         pinnaAir.setPeak   (fs, 7800.0, 0.90, +2.4);
 
-        aStatLo  = (float) (1.0 - std::exp (-1.0 / (0.045 * fs)));
-        aStatHi  = (float) (1.0 - std::exp (-1.0 / (0.050 * fs)));
-        aBeta    = (float) (1.0 - std::exp (-1.0 / (0.050 * fs)));
-        aTau     = (float) (1.0 - std::exp (-1.0 / (0.055 * fs)));
-        aPinna   = (float) (1.0 - std::exp (-1.0 / (0.060 * fs)));
-        aYaw     = (float) (1.0 - std::exp (-1.0 / (0.035 * fs)));
-        aMix     = (float) (1.0 - std::exp (-1.0 / (0.025 * fs)));
+        aStatLo    = (float) (1.0 - std::exp (-1.0 / (0.140 * fs)));
+        aStatHi    = (float) (1.0 - std::exp (-1.0 / (0.080 * fs)));
+        aBeta      = (float) (1.0 - std::exp (-1.0 / (0.075 * fs)));
+        aPan       = (float) (1.0 - std::exp (-1.0 / (0.110 * fs)));
+        aTau       = (float) (1.0 - std::exp (-1.0 / (0.045 * fs)));
+        aPinna     = (float) (1.0 - std::exp (-1.0 / (0.060 * fs)));
+        aYaw       = (float) (1.0 - std::exp (-1.0 / (0.035 * fs)));
+        aEff       = (float) (1.0 - std::exp (-1.0 / (0.020 * fs)));
+        aTree      = (float) (1.0 - std::exp (-1.0 / (0.004 * fs)));
+        maxPanStep = (float) (85.0 / fs);
+        maxWUp     = (float) (1.0 / (0.200 * fs));
+        maxWDown   = (float) (1.0 / (0.240 * fs));
         reset();
     }
 
@@ -70,43 +77,57 @@ public:
         for (auto& b : bands)
             b.reset();
         hi.reset();
+        prevMeanBinQc = 0.0f;
         wPinnaSm = 0.0f;
         yawSm    = 0.0f;
-        mix      = 0.0f;
+        effMix   = 0.0f;
+        treeMix  = 0.0f;
     }
 
     // Processes one stereo sample in-place with zero added latency.
     // When enabled == false and smoothly settled to 0, skips all work (0 CPU, bit-exact bypass).
     void step (float& L, float& R, bool enabled, float roomYawDeg) noexcept
     {
-        const float targetMix = enabled ? 1.0f : 0.0f;
-        if (! enabled && mix <= 1.0e-5f)
+        if (! enabled && treeMix <= 1.0e-5f)
         {
-            mix = 0.0f;
+            treeMix = 0.0f;
+            effMix  = 0.0f;
             return;
         }
-        mix += aMix * (targetMix - mix);
-        if (! enabled && mix <= 1.0e-5f)
+
+        if (enabled)
         {
-            reset();
-            return;
+            treeMix += aTree * (1.0f - treeMix);
+            if (treeMix > 0.9995f) treeMix = 1.0f;
+            effMix  += aEff  * (1.0f - effMix);
+            if (effMix > 0.9999f) effMix = 1.0f;
+        }
+        else
+        {
+            effMix += aEff * (0.0f - effMix);
+            if (effMix < 1.0e-4f) effMix = 0.0f;
         }
 
         const float dryL = L, dryR = R;
         const float clampedYaw = std::clamp (roomYawDeg, -40.0f, 40.0f);
         yawSm += aYaw * (clampedYaw - yawSm);
 
-        float bL[8], bR[8];
+        float bL[6], bR[6];
         treeL.split (dryL, bL);
         treeR.split (dryR, bR);
 
-        // Max Woodworth ITD per auditory band (us), tapering smoothly at 900-1250 Hz into Band 7 (>1250 Hz)
-        static constexpr float kMaxItdUs[kItdBands] = { 320.0f, 480.0f, 560.0f, 560.0f, 560.0f, 480.0f, 280.0f };
-        static constexpr float kWoodNorm = 2.479695f;   // sin(85 deg) + 85 deg in rad
-        static constexpr float kEps      = 1.0e-14f;
+        // Band center frequencies (Hz) & max Woodworth ITD (us), tapering smoothly at 820-1250 Hz into Band 5 (>1250 Hz)
+        static constexpr float kBandFc[kItdBands]   = { 130.0f, 288.0f, 441.0f, 665.0f, 1012.0f };
+        static constexpr float kMaxItdUs[kItdBands] = { 400.0f, 560.0f, 560.0f, 420.0f,  140.0f };
+        static constexpr float kPiF                 = 3.14159265358979323846f;
+        static constexpr float kWoodNorm            = 2.479695f;   // sin(85 deg) + 85 deg in rad
+        static constexpr float kEps                 = 1.0e-14f;
+
+        const float notBinCross = 1.0f - smoothstep (0.14f, 0.30f, prevMeanBinQc);
 
         float outL = 0.0f, outR = 0.0f;
         float binQcNum = 0.0f, binQcDen = 0.0f;
+        float maxAbsTauUs = 0.0f;
 
         for (int bi = 0; bi < kItdBands; ++bi)
         {
@@ -127,37 +148,65 @@ public:
             st.pDR += aStatLo * (dR * dR - st.pDR);
 
             const float qcLR = std::clamp (st.qLR / (std::sqrt (std::max (0.0f, st.pUL * st.pDR)) + kEps), -1.0f, 1.0f);
-            if (bi >= 1)   // 145-1250 Hz energy-weighted binaural quadrature detector for Band 7 cross-gating
+            if (bi >= 1)   // 230-1250 Hz energy-weighted binaural quadrature detector for cross-band gating
             {
                 const float eB = st.pM + st.pS;
                 binQcNum += eB * std::abs (qcLR);
                 binQcDen += eB;
             }
 
+            // Frequency-proportional quadrature threshold catches even 20-deg binaural (180 us, 2.5 dB ILD) in low bands
+            const float qLo = std::min (0.16f, 2.0f * kPiF * kBandFc[bi] * 80.0e-6f);
+            const float qHi = std::min (0.36f, 2.0f * kPiF * kBandFc[bi] * 170.0e-6f);
+
             // Exact Wiener-MS projection: beta = E[M*S] / (E[S^2] + reg)
             // Studio pan-pot (L=a*P, R=b*P) -> |beta| = |(a+b)/(a-b)| >= 1.0 (EVEN under loud overlapping vocal V!).
             // Diffuse reverb, anti-phase (L=-R), and equal-level binaural -> beta ~ 0.0 (< 1 -> gated OFF!).
             const float betaRaw = st.cMS / (st.pS + 0.008f * st.pM + kEps);
             const float absB    = std::abs (betaRaw);
-            const float wPot    = smoothstep (1.02f, 1.25f, absB)
-                                * (1.0f - smoothstep (3.8f, 5.5f, absB))
-                                * smoothstep (0.012f, 0.035f, st.pS / (st.pM + kEps))
-                                * (1.0f - smoothstep (0.16f, 0.36f, std::abs (qcLR)));
+            float wPot = smoothstep (1.02f, 1.25f, absB)
+                       * (1.0f - smoothstep (4.5f, 6.2f, absB))
+                       * smoothstep (0.012f, 0.035f, st.pS / (st.pM + kEps))
+                       * (1.0f - smoothstep (qLo, qHi, std::abs (qcLR)))
+                       * notBinCross;
 
-            // Cap |beta| <= 2.2 so transient worst-case residual |beta - 1| <= 1.2 while extracting 100% of 75/25 (|beta|=2.0)
-            const float betaTgt = std::clamp (betaRaw, -2.2f, 2.2f) * wPot;
-            st.betaSm += aBeta * (betaTgt - st.betaSm);
+            // Strict |betaSm| >= 1.0 invariant (never multiplied by wPot -> zero comb ripple across 95/5..65/35!).
+            // If source switches hemisphere while delay is non-zero, glide tau through 0 first for click-free sign flip.
+            if (absB > 1.0f)
+            {
+                const float betaTgt = std::clamp (betaRaw, -4.8f, 4.8f);
+                if (st.betaSm * betaTgt > 0.0f)
+                {
+                    st.betaSm += aBeta * (betaTgt - st.betaSm);
+                    st.betaSm  = st.betaSm >= 0.0f ? std::max (1.0f, st.betaSm) : std::min (-1.0f, st.betaSm);
+                }
+                else if (std::abs (st.tauUsSm) < 2.0f)
+                {
+                    st.betaSm = betaTgt;
+                }
+                else
+                {
+                    wPot = 0.0f;
+                }
+            }
 
-            // True pan of extracted instrument: alphaP = -1 / betaRaw in [-1, +1] (- = Left, + = Right)
+            // Slew-limited source gate & pan azimuth (eliminates Doppler pitch wobble under vocal+guitar / duets)
+            const float dw = wPot - st.wPotSm;
+            st.wPotSm += std::clamp (dw, -maxWDown, maxWUp);
+
             const float alphaP = absB > 1.0f ? (betaRaw > 0.0f ? -1.0f / absB : 1.0f / absB) : 0.0f;
             const float absA   = std::abs (alphaP);
-            const float azSrc  = 80.0f * (alphaP < 0.0f ? -1.0f : 1.0f) * std::pow (absA, 0.75f);
-            // Room-locked azimuth relative to listener's nose (live 60 fps head yaw)
-            const float azEar  = std::clamp (azSrc - yawSm, -85.0f, 85.0f);
-            const float rad    = azEar * (3.14159265358979323846f / 180.0f);
+            const float azRaw  = 80.0f * (alphaP < 0.0f ? -1.0f : 1.0f) * std::pow (absA, 0.75f);
+            const float dAz    = aPan * (azRaw - st.azSrcSm);
+            st.azSrcSm += std::clamp (dAz, -maxPanStep, maxPanStep);
+
+            // Live 60 fps room-frame head yaw stays unslewed for immediate Wallach head-motion externalization
+            const float azEar  = std::clamp (st.azSrcSm - yawSm, -85.0f, 85.0f);
+            const float rad    = azEar * (kPiF / 180.0f);
             const float wood   = (std::sin (rad) + rad) / kWoodNorm;
-            const float tauTgt = wPot * kMaxItdUs[bi] * wood;
+            const float tauTgt = effMix * st.wPotSm * kMaxItdUs[bi] * wood;
             st.tauUsSm += aTau * (tauTgt - st.tauUsSm);
+            maxAbsTauUs = std::max (maxAbsTauUs, std::abs (st.tauUsSm));
 
             // Center-protected reconstruction: C + Lp === xL, C + Rp === xR identically!
             const float C  = M - st.betaSm * S;
@@ -172,9 +221,9 @@ public:
             outR += C + st.delayR.process (Rp, delR);
         }
 
-        // Band 7 (> 1250 Hz): ZERO ITD delay (0.00 dB HF comb filtering) + 19-head SADIE Pinna 30->90 deg externalization
+        // Band 5 (> 1250 Hz): ZERO ITD delay (0.00 dB HF comb filtering) + 19-head SADIE Pinna 30->90 deg externalization
         // applied strictly to coherent lateral studio Side energy, auto-bypassed on real binaural recordings!
-        const float hL = bL[7], hR = bR[7];
+        const float hL = bL[5], hR = bR[5];
         const float ohL = hi.prevL, ohR = hi.prevR;
         hi.prevL = hL; hi.prevR = hR;
         const float uhL = 0.5f * (hL + ohL), dhR = hR - ohR;
@@ -192,26 +241,37 @@ public:
         const float aHR  = std::sqrt (std::max (0.0f, hi.pR));
         const float ha   = std::abs (aHR - aHL) / (aHL + aHR + 1.0e-12f);
 
-        // Cross-band binaural guard: if 145-1250 Hz carries physical ITD quadrature, bypass HF pinna morph too!
+        // Update cross-band binaural detector for next sample's Bands 0..4 and current Band 5 pinna gate
         const float meanBinQc   = binQcDen > 1.0e-12f ? (binQcNum / binQcDen) : 0.0f;
-        const float notBinaural = 1.0f - smoothstep (0.18f, 0.38f, meanBinQc);
+        prevMeanBinQc           = meanBinQc;
+        const float notBinaural = 1.0f - smoothstep (0.14f, 0.30f, meanBinQc);
         const float wHiPot      = ha > 0.85f ? 1.0f
                                              : smoothstep (0.35f, 0.75f, hRho) * (1.0f - smoothstep (0.22f, 0.45f, std::abs (hQc)));
-        const float wPinnaTgt   = smoothstep (0.35f, 0.75f, ha) * wHiPot * notBinaural;
+        const float wPinnaTgt   = effMix * smoothstep (0.35f, 0.75f, ha) * wHiPot * notBinaural;
         wPinnaSm += aPinna * (wPinnaTgt - wPinnaSm);
 
-        const float M7   = 0.5f * (hL + hR);
-        const float S7   = 0.5f * (hL - hR);
-        const float S7p  = pinnaAir.process (pinnaCut.process (S7));
-        const float S7o  = S7 + wPinnaSm * (S7p - S7);
-        outL += M7 + S7o;
-        outR += M7 - S7o;
+        const float M5   = 0.5f * (hL + hR);
+        const float S5   = 0.5f * (hL - hR);
+        const float S5p  = pinnaAir.process (pinnaCut.process (S5));
+        const float S5o  = S5 + wPinnaSm * (S5p - S5);
+        outL += M5 + S5o;
+        outR += M5 - S5o;
 
-        L = dryL + mix * (outL - dryL);
-        R = dryR + mix * (outR - dryR);
+        if (! enabled && effMix < 0.01f && maxAbsTauUs < 2.0f && wPinnaSm < 0.01f)
+        {
+            treeMix += aTree * (0.0f - treeMix);
+            if (treeMix <= 1.0e-5f)
+            {
+                reset();
+                return;
+            }
+        }
+
+        L = dryL + treeMix * (outL - dryL);
+        R = dryR + treeMix * (outR - dryR);
     }
 
-    float getActiveMix() const noexcept { return mix; }
+    float getActiveMix() const noexcept { return std::max (effMix, treeMix); }
 
 private:
     static float smoothstep (float e0, float e1, float x) noexcept
@@ -281,17 +341,16 @@ private:
         }
     };
 
-    // Shared-node balanced 8-band LR4 + AP2 tree (38 biquads/ch, exact 0.000000 dB all-pass sum!)
-    struct EightBandTree
+    // Shared-node balanced 6-band LR4 + AP2 tree (26 biquads/ch, exact 0.000000 dB all-pass sum, 5.25 ms GD @ 80 Hz!)
+    // Splits: 540 Hz root -> Left (360 -> 230 | AP230) & Right (820 -> AP1250 | 1250)
+    struct SixBandTree
     {
-        Biquad lp480a, lp480b, hp480a, hp480b;
-        Biquad ap900L, ap660L, ap1250L;         // phase-compensate Lo480 against Right subtree
-        Biquad ap230R, ap145R, ap340R;          // phase-compensate Hi480 against Left subtree
-        Biquad lp230a, lp230b, hp230a, hp230b, ap340LL, ap145LH;
-        Biquad lp900a, lp900b, hp900a, hp900b, ap1250RL, ap660RH;
-        Biquad lp145a, lp145b, hp145a, hp145b;
-        Biquad lp340a, lp340b, hp340a, hp340b;
-        Biquad lp660a, lp660b, hp660a, hp660b;
+        Biquad lp540a, lp540b, hp540a, hp540b;
+        Biquad ap820L, ap1250L;                 // phase-compensate Lo540 against Right subtree
+        Biquad ap360R, ap230R;                  // phase-compensate Hi540 against Left subtree
+        Biquad lp360a, lp360b, hp360a, hp360b, ap230LH;
+        Biquad lp230a, lp230b, hp230a, hp230b;
+        Biquad lp820a, lp820b, hp820a, hp820b, ap1250RL;
         Biquad lp1250a, lp1250b, hp1250a, hp1250b;
 
         void prepare (double sr) noexcept
@@ -301,55 +360,45 @@ private:
                 l1.setLowPass  (sr, fc); l2 = l1;
                 h1.setHighPass (sr, fc); h2 = h1;
             };
-            initSplit (480.0,  lp480a,  lp480b,  hp480a,  hp480b);
+            initSplit (540.0,  lp540a,  lp540b,  hp540a,  hp540b);
+            initSplit (360.0,  lp360a,  lp360b,  hp360a,  hp360b);
             initSplit (230.0,  lp230a,  lp230b,  hp230a,  hp230b);
-            initSplit (900.0,  lp900a,  lp900b,  hp900a,  hp900b);
-            initSplit (145.0,  lp145a,  lp145b,  hp145a,  hp145b);
-            initSplit (340.0,  lp340a,  lp340b,  hp340a,  hp340b);
-            initSplit (660.0,  lp660a,  lp660b,  hp660a,  hp660b);
+            initSplit (820.0,  lp820a,  lp820b,  hp820a,  hp820b);
             initSplit (1250.0, lp1250a, lp1250b, hp1250a, hp1250b);
 
-            ap900L.setAllPass2  (sr, 900.0);
-            ap660L.setAllPass2  (sr, 660.0);
-            ap1250L.setAllPass2 (sr, 1250.0);
-            ap230R.setAllPass2  (sr, 230.0);
-            ap145R.setAllPass2  (sr, 145.0);
-            ap340R.setAllPass2  (sr, 340.0);
-            ap340LL.setAllPass2 (sr, 340.0);
-            ap145LH.setAllPass2 (sr, 145.0);
+            ap820L.setAllPass2   (sr, 820.0);
+            ap1250L.setAllPass2  (sr, 1250.0);
+            ap360R.setAllPass2   (sr, 360.0);
+            ap230R.setAllPass2   (sr, 230.0);
+            ap230LH.setAllPass2  (sr, 230.0);
             ap1250RL.setAllPass2 (sr, 1250.0);
-            ap660RH.setAllPass2 (sr, 660.0);
             reset();
         }
 
         void reset() noexcept
         {
-            for (auto* q : { &lp480a, &lp480b, &hp480a, &hp480b, &ap900L, &ap660L, &ap1250L,
-                             &ap230R, &ap145R, &ap340R, &lp230a, &lp230b, &hp230a, &hp230b,
-                             &ap340LL, &ap145LH, &lp900a, &lp900b, &hp900a, &hp900b, &ap1250RL, &ap660RH,
-                             &lp145a, &lp145b, &hp145a, &hp145b, &lp340a, &lp340b, &hp340a, &hp340b,
-                             &lp660a, &lp660b, &hp660a, &hp660b, &lp1250a, &lp1250b, &hp1250a, &hp1250b })
+            for (auto* q : { &lp540a, &lp540b, &hp540a, &hp540b, &ap820L, &ap1250L, &ap360R, &ap230R,
+                             &lp360a, &lp360b, &hp360a, &hp360b, &ap230LH,
+                             &lp230a, &lp230b, &hp230a, &hp230b,
+                             &lp820a, &lp820b, &hp820a, &hp820b, &ap1250RL,
+                             &lp1250a, &lp1250b, &hp1250a, &hp1250b })
                 q->reset();
         }
 
-        void split (float x, float (&out)[8]) noexcept
+        void split (float x, float (&out)[6]) noexcept
         {
-            const float lo480 = ap1250L.process (ap660L.process (ap900L.process (lp480b.process (lp480a.process (x)))));
-            const float hi480 = ap340R.process  (ap145R.process (ap230R.process (hp480b.process (hp480a.process (x)))));
+            const float lo540 = ap1250L.process (ap820L.process (lp540b.process (lp540a.process (x))));
+            const float hi540 = ap230R.process  (ap360R.process (hp540b.process (hp540a.process (x))));
 
-            const float lo230 = ap340LL.process (lp230b.process (lp230a.process (lo480)));
-            const float hi230 = ap145LH.process (hp230b.process (hp230a.process (lo480)));
-            out[0] = lp145b.process (lp145a.process (lo230));
-            out[1] = hp145b.process (hp145a.process (lo230));
-            out[2] = lp340b.process (lp340a.process (hi230));
-            out[3] = hp340b.process (hp340a.process (hi230));
+            const float lo360 = lp360b.process (lp360a.process (lo540));
+            out[0] = lp230b.process (lp230a.process (lo360));
+            out[1] = hp230b.process (hp230a.process (lo360));
+            out[2] = ap230LH.process (hp360b.process (hp360a.process (lo540)));
 
-            const float lo900 = ap1250RL.process (lp900b.process (lp900a.process (hi480)));
-            const float hi900 = ap660RH.process  (hp900b.process (hp900a.process (hi480)));
-            out[4] = lp660b.process  (lp660a.process  (lo900));
-            out[5] = hp660b.process  (hp660a.process  (lo900));
-            out[6] = lp1250b.process (lp1250a.process (hi900));
-            out[7] = hp1250b.process (hp1250a.process (hi900));
+            out[3] = ap1250RL.process (lp820b.process (lp820a.process (hi540)));
+            const float hi820 = hp820b.process (hp820a.process (hi540));
+            out[4] = lp1250b.process (lp1250a.process (hi820));
+            out[5] = hp1250b.process (hp1250a.process (hi820));
         }
     };
 
@@ -396,12 +445,14 @@ private:
     {
         float pM = 0.0f, pS = 0.0f, cMS = 0.0f;
         float prevL = 0.0f, prevR = 0.0f, qLR = 0.0f, pUL = 0.0f, pDR = 0.0f;
-        float betaSm = 0.0f, tauUsSm = 0.0f;
+        float betaSm = 1.0f, azSrcSm = 0.0f, wPotSm = 0.0f, tauUsSm = 0.0f;
         FracDelay delayL, delayR;
 
         void reset() noexcept
         {
-            pM = pS = cMS = prevL = prevR = qLR = pUL = pDR = betaSm = tauUsSm = 0.0f;
+            pM = pS = cMS = prevL = prevR = qLR = pUL = pDR = 0.0f;
+            betaSm = 1.0f;
+            azSrcSm = wPotSm = tauUsSm = 0.0f;
             delayL.reset();
             delayR.reset();
         }
@@ -415,12 +466,14 @@ private:
     };
 
     double fs = 48000.0;
-    float  aStatLo = 0.00046f, aStatHi = 0.00042f, aBeta = 0.00042f, aTau = 0.00038f;
-    float  aPinna = 0.00035f, aYaw = 0.00060f, aMix = 0.00083f;
-    EightBandTree treeL, treeR;
+    float  aStatLo = 0.00015f, aStatHi = 0.00026f, aBeta = 0.00028f, aPan = 0.00019f;
+    float  aTau = 0.00046f, aPinna = 0.00035f, aYaw = 0.00060f, aEff = 0.00104f, aTree = 0.00520f;
+    float  maxPanStep = 0.00177f, maxWUp = 0.000104f, maxWDown = 0.000087f;
+    SixBandTree treeL, treeR;
     Biquad pinnaCut, pinnaAir;
     std::array<BandState, kItdBands> bands {};
     HiState hi {};
-    float wPinnaSm = 0.0f, yawSm = 0.0f, mix = 0.0f;
+    float prevMeanBinQc = 0.0f;
+    float wPinnaSm = 0.0f, yawSm = 0.0f, effMix = 0.0f, treeMix = 0.0f;
 };
 } // namespace xtc::dyn

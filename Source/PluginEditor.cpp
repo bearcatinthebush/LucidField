@@ -455,12 +455,13 @@ void SidePanel::updateChildren()
         c->setVisible (tab == Tab::camera);
     if (tab == Tab::signal)
     {
-        const int gRow = monitorRows().size();
-        const int midY = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
-        guardSwitch.setBounds (right - 34, midY - 12, 34, 24);
+        const int gRow  = monitorRows().size();
+        const int swH   = juce::jlimit (15, 22, (int) std::floor (rowHeight) - 1);
+        const int midY  = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
+        guardSwitch.setBounds (right - 34, midY - swH / 2, 34, swH);
         guardSwitch.setOn (guardOn);
         const int sMidY = (int) std::lround (rowTop + ((float) (gRow + 1) + 0.5f) * rowHeight);
-        stageSwitch.setBounds (right - 34, sMidY - 12, 34, 24);
+        stageSwitch.setBounds (right - 34, sMidY - swH / 2, 34, swH);
         stageSwitch.setOn (stageOn);
     }
 
@@ -491,8 +492,8 @@ void SidePanel::resized()
     aimPanel.setBounds (getLocalBounds());
 
     // Signal monitor: four meters, a gap, five lines + two switches, a note — fits cleanly at 820x510 min window
-    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 350.0f);
-    meterHeight = 36.0f * scale;
+    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 375.0f);
+    meterHeight = juce::jmax (24.0f, 34.0f * scale);
 
     // Webcam: the picture in the shape of the webcam's own, and two lines
     if (tab == Tab::camera)
@@ -507,8 +508,8 @@ void SidePanel::resized()
     }
     else
     {
-        rowTop = 40.0f + 4.0f * meterHeight + 10.0f * scale;
-        rowHeight = 23.5f * scale;
+        rowTop = 40.0f + 4.0f * meterHeight + juce::jmax (6.0f, 8.0f * scale);
+        rowHeight = juce::jmax (17.5f, 24.5f * scale);
     }
     updateChildren();
 }
@@ -583,15 +584,19 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     headSeen = face ? fresh : engineFollows;
 
     const float camDist = xtc::ht::webcamDistanceCm (pose, ctrl);
-    const float x       = fresh ? pose.xCm : engineFollows ? t.trackXCm : 0.0f;
+    const float rawX    = fresh ? pose.xCm : engineFollows ? t.trackXCm : 0.0f;
     const float rawZ    = fresh ? pose.zCm : engineFollows ? t.trackZCm : 0.0f;
     // The camera sees how far the head is turned away from itself; shown is the turn in the room, as the engine uses it
-    const float yaw     = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
-                        + (float) xtc::lookingAtCameraDeg (x, rawZ, camDist);
-    // Match the audio engine's trustedDepthCm() gate so 6-8 % monocular/lighting face-width drift near the seat
-    // (or yaw-induced width stretch) does not show the radar dot hovering forward while AUDIODG tracks center.
-    const float z       = fresh ? xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw)
+    const float yaw0    = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
+                        + (float) xtc::lookingAtCameraDeg (rawX, rawZ, camDist);
+    // Match the audio engine's trustedDepthCm() + trustedLateralCm() gates so 6-8 % monocular/lighting face-width drift
+    // near the seat (or yaw-induced width stretch) never shows the radar dot drifting forward or sideways off-axis.
+    const float z       = fresh ? xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw0)
                                 : engineFollows ? t.trackZCm : 0.0f;
+    const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, pose.rawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor)
+                                : engineFollows ? t.trackXCm : 0.0f;
+    const float yaw     = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
+                        + (float) xtc::lookingAtCameraDeg (x, z, camDist);
     xCm    += 0.45f * (x - xCm);
     zCm    += 0.45f * (z - zCm);
     yawDeg += 0.45f * (yaw - yawDeg);
@@ -921,7 +926,7 @@ void SidePanel::paintSignal (juce::Graphics& g)
         g.fillRect (x0, sy, x1 - x0, 1.0f);
         ui::say (g, f, ui::sub(), K ("3D 입체 무대"), x0, sBase);
     }
-    ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 45.0f, x1 - x0);
+    ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 41.0f, x1 - x0);
 }
 
 void SidePanel::paintPosition (juce::Graphics& g)

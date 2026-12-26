@@ -252,6 +252,19 @@ inline float trustedDepthCm (float zCm, float cameraDistCm, float roomYawDeg = 0
     return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
 }
 
+// Removes false lateral parallax dx caused by untrusted monocular face-width jitter (rawZCm != trustedZCm)
+// whenever the face sits off the horizontal optical axis (rawCx != 0.5), while preserving exact pinhole
+// parallax rejection on genuine desk leans (where trustedZCm == rawZCm -> dzCur == 0).
+inline float trustedLateralCm (float rawXCm, float rawZCm, float trustedZCm,
+                               float rawCx, bool mirrorX, float acousticScale) noexcept
+{
+    const float scale  = std::clamp (acousticScale, 0.35f, 2.8f);
+    const float zScale = std::clamp (scale, 0.75f, 1.10f);
+    const float dzCur  = (rawZCm - trustedZCm) / zScale;   // zCurTrusted - zCurRaw
+    const float sign   = mirrorX ? 1.0f : -1.0f;
+    return std::clamp (rawXCm + sign * kDefaultTanHalfHfov2 * (rawCx - 0.5f) * dzCur * scale, -65.0f, 65.0f);
+}
+
 // Height of the head against the zero, + = higher (cm). Uses the exact optical-axis (0.5) pinhole difference
 // matching outXCm so purely horizontal forward/back movement from an off-axis zero produces 0.0 cm false height.
 inline float computeHeightCmAtDepth (float rawCy, float zCur, float zeroCy, float z0,

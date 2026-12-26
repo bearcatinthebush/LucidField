@@ -104,6 +104,7 @@ public:
     bool readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const;
     // Test / simulation injection hook (when no external webcam process is running in unit tests)
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;
+    float getLiveTrackYCm() const noexcept { return liveTrackYCm.load (std::memory_order_relaxed); }
 
     // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
     static juce::File getCandidateAbFile();
@@ -215,6 +216,8 @@ private:
     bool restoringSeat = false;
     SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };
+    std::atomic<bool> cfgHasZero { false };
+    std::atomic<float> cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simYCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
 
