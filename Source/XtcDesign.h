@@ -326,6 +326,9 @@ struct MeasuredSet
     double cachedFineBinHz = 0.0;            // XTCF trailer: precomputed default choice-3 fit at gridFs
     std::vector<cd> cachedFineHL, cachedFineHR;
     std::vector<CachedPoseSpectrum> cachedPoses; // XTPM trailer: precomputed off-center pose spectra for head tracking
+    double poseHalfAngleDeg = 25.9;              // XTPG trailer (or first subject |az| fallback): angle baked into XTPM
+    double poseDistCm       = 200.0;             // XTPG trailer (or 200 cm legacy fallback): speaker distance baked into XTPM
+    bool   hasPoseGeometry  = false;             // true when explicit XTPG trailer was present in the file
     int sittings = 0;                        // how many sittings they come from (0: none usable)
     double gridFs = 48000.0;
     int gridN = 4096;
@@ -393,6 +396,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
     const int N = out.gridN, H = N / 2 + 1;
 
     int lastSitting = -1;
+    bool gotFallbackAngle = false;
     for (uint32_t s = 0; s < nSub; ++s)
     {
         uint32_t nameLen, nAz; float prio;
@@ -410,6 +414,11 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
             float az; r.l.resize (taps); r.r.resize (taps);
             if (! rd (&az, 4) || ! rd (r.l.data(), taps * 4) || ! rd (r.r.data(), taps * 4)) return false;
             r.az = az;
+        }
+        if (geometricSides && ! gotFallbackAngle && ! raw.empty() && std::abs (raw[0].az) >= 5.0)
+        {
+            out.poseHalfAngleDeg = std::clamp (std::abs (raw[0].az), 8.0, 55.0);
+            gotFallbackAngle = true;
         }
         if (geometricSides)
         {
@@ -677,6 +686,20 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     }
                 out.cachedPoses.push_back (std::move (cp));
             }
+        }
+    }
+    // Optional backward-compatible 16-byte "XTPG" trailer: speaker geometry (halfAngleDeg, distCm) baked into XTPM
+    if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTPG", 4) == 0)
+    {
+        p += 4;
+        uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
+        if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
+            && gver == 1 && std::isfinite (gAng) && std::isfinite (gDist)
+            && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
+        {
+            out.poseHalfAngleDeg = (double) gAng;
+            out.poseDistCm       = (double) gDist;
+            out.hasPoseGeometry  = true;
         }
     }
     return true;
@@ -2503,12 +2526,47 @@ inline Result design (const Params& p)
 
         if (! p.measured->cachedPoses.empty())
         {
+            const double measAngDeg = std::clamp (std::abs (p.measured->poseHalfAngleDeg), 8.0, 55.0);
+            const double measDistCm = std::clamp (p.measured->poseDistCm, 45.0, 500.0);
+            const double playAngDeg = std::clamp (std::abs (p.halfAngleDeg), 8.0, 55.0);
+            const double playDistCm = std::clamp (p.distanceM * 100.0, 45.0, 500.0);
+
             for (const auto& cp : p.measured->cachedPoses)
             {
                 if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 7)
                     continue;
+                std::vector<cd> srcHL = cp.hL, srcHR = cp.hR;
+                // Re-warp baked XTPM low-frequency wavefront phase if playback speaker geometry differs from measured geometry
+                if (cp.truePose)
+                {
+                    const double lagMeas = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, measDistCm, measAngDeg),
+                                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+                    const double lagPlay = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, playDistCm, playAngDeg),
+                                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+                    const double dLagUs  = (lagPlay - lagMeas) * 1.0e6;
+                    if (std::abs (dLagUs) > 0.2)
+                    {
+                        for (size_t k = 0; k < srcHL.size(); ++k)
+                        {
+                            const double f   = (double) k * cp.binHz;
+                            const double usF = dLagUs * lowAlignShare (f);
+                            if (std::abs (usF) <= 1.0e-4) continue;
+                            const double most = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+                            const cd turn     = std::polar (1.0, 2.0 * kPi * f * usF * 1.0e-6);
+                            const cd l = srcHL[k], r = srcHR[k];
+                            const cd over     = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);
+                            auto inside = [&] (cd h, double was)
+                            {
+                                const double m = std::max (std::abs (h), 1.0e-9);
+                                return h * (std::clamp (m, std::min (1.0 / most, was), std::max (most, was)) / m);
+                            };
+                            srcHL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
+                            srcHR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
+                        }
+                    }
+                }
                 std::vector<cd> pHL, pHR;
-                resamplePoseSpec (cp.binHz, cp.hL, cp.hR, pHL, pHR);
+                resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
                 if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
                 Result::OffCenterPoseFir pf;
                 pf.kind   = cp.kind;

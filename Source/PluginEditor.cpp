@@ -1354,25 +1354,12 @@ void ClearXtcEditor::openProfileMenu()
     menu.addSeparator();
     const float curAng  = proc.getSpeakerHalfAngleDeg();
     const float curDist = proc.getSpeakerDistCm();
-    struct SpkPreset { int id; const char* label; float ang; float dist; };
-    static constexpr SpkPreset kSpkPresets[] = {
-        { 2001, "표준 (25.9° · 2.0 m)",        25.9f, 200.0f },
-        { 2002, "좁은 다이폴 (15° · 2.0 m)",    15.0f, 200.0f },
-        { 2003, "책상 니어필드 (30° · 0.9 m)",  30.0f,  90.0f },
-        { 2004, "정삼각 배치 (30° · 2.0 m)",    30.0f, 200.0f },
-        { 2005, "넓은 거실 (35° · 2.5 m)",      35.0f, 250.0f }
-    };
+    const bool  isManual = proc.isSpeakerGeometryManual();
     juce::PopupMenu spkMenu;
-    bool matchedPreset = false;
-    for (const auto& sp : kSpkPresets)
-    {
-        const bool sel = std::abs (curAng - sp.ang) < 0.25f && std::abs (curDist - sp.dist) < 2.0f;
-        if (sel) matchedPreset = true;
-        spkMenu.addItem (sp.id, K (sp.label), true, sel);
-    }
-    spkMenu.addSeparator();
-    spkMenu.addItem (2010, K ("직접 입력..."), true, ! matchedPreset);
-    menu.addSubMenu (K ("스피커 배치 (") + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
+    spkMenu.addItem (2001, K ("자동 (귀 측정으로 자동 추정)"), true, ! isManual);
+    spkMenu.addItem (2010, K ("직접 입력..."), true, isManual);
+    menu.addSubMenu (K ("스피커 배치 (") + K (isManual ? "직접 · " : "자동 · ")
+                     + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
     menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
     menu.addItem (1002, K ("이름 바꾸기..."));
@@ -1396,12 +1383,12 @@ void ClearXtcEditor::openProfileMenu()
                                 else if (err.isNotEmpty())
                                     safe->tell (err, true);
                             }
-                            else if (choice >= 2001 && choice <= 2005)
+                            else if (choice == 2001)
                             {
-                                const auto& sp = kSpkPresets[choice - 2001];
-                                safe->proc.setSpeakerGeometry (sp.ang, sp.dist);
-                                safe->tell (K ("스피커 배치를 ") + juce::String (sp.ang, 1) + K ("° · ")
-                                            + juce::String ((int) std::lround (sp.dist)) + K (" cm로 맞췄어요."));
+                                safe->proc.setSpeakerGeometryAuto();
+                                safe->tell (K ("스피커 배치를 자동으로 맞췄어요 (")
+                                            + juce::String (safe->proc.getSpeakerHalfAngleDeg(), 1) + K ("° · ")
+                                            + juce::String ((int) std::lround (safe->proc.getSpeakerDistCm())) + K (" cm)."));
                             }
                             else if (choice == 2010)
                             {
@@ -1670,7 +1657,7 @@ void ClearXtcEditor::renewCompareFlag()
     const auto now = juce::Time::currentTimeMillis();
     if (ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getCompareFlagFile(), juce::String (now + 8000)))
         compareFlagWritten = now;
-    else
+    else if (compareFlagWritten > 0)
         compareFlagWritten = now - 1500;
 }
 
@@ -1709,16 +1696,38 @@ void ClearXtcEditor::timerCallback()
         tell (result, warns);
     }
 
+    // Yield Editor ownership immediately BEFORE renewing if another surface (e.g. System Tray) turned XTC back ON
+    const auto nowMs = juce::Time::currentTimeMillis();
+    if (compareOwnedByEditor && compareFlagWritten > 0 && nowMs - compareSwitchedAt > 600)
+    {
+        const auto cf = ClearXtcProcessor::getCompareFlagFile();
+        const bool clearedExternally = ! cf.existsAsFile() || cf.loadFileAsString().trim() == "0";
+        if (clearedExternally)
+        {
+            compareOwnedByEditor = false;
+            compareOffState      = false;
+            compareSwitchedAt    = 0;
+            compareFlagWritten   = 0;
+            proc.setCompareOff (false);
+            updateSwitches();
+        }
+    }
+
     if (compareOwnedByEditor)
     {
-        if (juce::Time::currentTimeMillis() - compareFlagWritten > 2000)
+        if (compareFlagWritten == 0 || nowMs - compareFlagWritten > 2000)
             renewCompareFlag();
     }
-    else if (compareSwitchedAt > 0 && juce::Time::currentTimeMillis() - compareSwitchedAt < 3000)
+    else if (compareSwitchedAt > 0 && nowMs - compareSwitchedAt < 3000)
     {
         const auto f = ClearXtcProcessor::getCompareFlagFile();
         if (f.existsAsFile())
-            f.deleteFile();
+        {
+            // Only remove a stale lease from before this Editor switched ON; never delete a newer lease written by Tray
+            const int64_t deadline = f.loadFileAsString().trim().getLargeIntValue();
+            if (deadline <= compareSwitchedAt + 8500)
+                f.deleteFile();
+        }
     }
 
     const bool busy = measurePanel.isBusy();
@@ -1732,21 +1741,14 @@ void ClearXtcEditor::timerCallback()
     xtc::ht::PosePrecisionBlock prec {};
     proc.getHeadTrackState (control, pose);
     const bool havePrec = proc.getHeadTrackPrecision (prec);
-    if (control.enabled == 0 && juce::Time::currentTimeMillis() - trackingSwitchedAt < 1000)     // just switched off: the engine
+    if (control.enabled == 0 && nowMs - trackingSwitchedAt < 1000)     // just switched off: the engine
         tel.flags &= ~(uint32_t) (xtc::bridge::kFlagHeadTrackOn | xtc::bridge::kFlagHeadTrackLocked);   // says so a moment later
-    if (juce::Time::currentTimeMillis() - compareSwitchedAt > 1500)
+    if (! compareOwnedByEditor && (compareSwitchedAt == 0 || nowMs - compareSwitchedAt > 1500))
     {
         const bool extCompareOff = proc.isCompareOff()
                                 || (fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0
                                     && (tel.flags & xtc::bridge::kFlagCompareOff) != 0);
-        if (compareOwnedByEditor && ! extCompareOff && ! ClearXtcProcessor::getCompareFlagFile().existsAsFile())
-        {
-            compareOwnedByEditor = false;
-            compareOffState = false;
-            proc.setCompareOff (false);
-            updateSwitches();
-        }
-        else if (! compareOwnedByEditor && extCompareOff != compareOffState)
+        if (extCompareOff != compareOffState)
         {
             compareOffState = extCompareOff;
             updateSwitches();

@@ -447,7 +447,8 @@ void ClearXtcProcessor::checkHeadTrackBridge()
         cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
         cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
         cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-        cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+        cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+        cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
         const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
         const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
         if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
@@ -506,7 +507,8 @@ void ClearXtcProcessor::checkHeadTrackBridge()
         cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
         cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
         cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-        cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+        cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+        cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
         const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
         const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
         if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
@@ -594,13 +596,10 @@ std::string ClearXtcProcessor::earsFileId()
     const int64_t stamp = f.getLastModificationTime().toMilliseconds() * 31 + f.getSize();
     if (stamp != seatEarsStamp || seatEarsId.empty())
     {
-        juce::MemoryBlock mb;
-        if (! f.loadFileAsData (mb))
+        const auto id = xtc::ht::computeEarsFileIdUtf8 (f.getFullPathName().toStdString());
+        if (id.empty())
             return {};
-        uint64_t h = 1469598103934665603ull;          // FNV-1a
-        for (const char c : mb)
-            h = (h ^ (uint8_t) c) * 1099511628211ull;
-        seatEarsId    = juce::String::toHexString ((juce::int64) h).toStdString();
+        seatEarsId    = id;
         seatEarsStamp = stamp;
     }
     return seatEarsId;
@@ -976,10 +975,11 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
 
     // Preserve global hardware preferences (enabled, preferredCamera, mirrorX) and room map!
     auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-    pcfg.hasZero             = ht.hasZero;
-    pcfg.acousticScaleFactor = juce::jlimit (0.35f, 2.8f, ht.acousticScaleFactor);
-    pcfg.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
-    pcfg.speakerDistCm       = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+    pcfg.hasZero               = ht.hasZero;
+    pcfg.acousticScaleFactor   = juce::jlimit (0.35f, 2.8f, ht.acousticScaleFactor);
+    pcfg.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
+    pcfg.speakerDistCm         = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+    pcfg.speakerGeometryManual = ht.speakerGeometryManual;
     if (ht.hasZero)
     {
         pcfg.zeroCx       = juce::jlimit (0.05f, 0.95f, ht.zeroCx);
@@ -1001,7 +1001,8 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     cfgZeroCy.store    (pcfg.zeroCy, std::memory_order_relaxed);
     cfgZeroFaceW.store (pcfg.zeroFaceW, std::memory_order_relaxed);
     cfgScale.store     (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-    cfgHasZero.store   (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+    cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+    cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
     const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
     const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
     if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
@@ -1065,7 +1066,7 @@ void ClearXtcProcessor::syncActiveEarProfile()
     xtc::profiles::syncActiveProfile (sigFolder, earsFile.getFullPathName().toStdString());
 }
 
-void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm)
+void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual, bool syncActiveProfileNow)
 {
     halfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
     distCm       = xtc::ht::clampSpeakerDistCm (distCm);
@@ -1073,24 +1074,43 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm)
         const juce::ScopedLock sl (htCtrlLock);
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.speakerHalfAngleDeg = halfAngleDeg;
-        pcfg.speakerDistCm       = distCm;
+        pcfg.speakerHalfAngleDeg   = halfAngleDeg;
+        pcfg.speakerDistCm         = distCm;
+        pcfg.speakerGeometryManual = manual;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         cfgSpeakerHalfAngleDeg.store (halfAngleDeg, std::memory_order_relaxed);
         cfgSpeakerDistCm.store       (distCm, std::memory_order_relaxed);
+        cfgSpeakerGeomManual.store   (manual, std::memory_order_relaxed);
     }
     dirty = true;
     notify();
-    syncActiveEarProfile();
+    if (syncActiveProfileNow)
+        syncActiveEarProfile();
+}
+
+void ClearXtcProcessor::setSpeakerGeometryAuto()
+{
+    float autoAng  = xtc::ht::kDefaultSpeakerHalfAngleDeg;
+    float autoDist = xtc::ht::kDefaultSpeakerDistCm;
+    {
+        const juce::ScopedLock dl (designLock);
+        if (! myEars.empty() && myEars.hasPoseGeometry)
+        {
+            autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.poseHalfAngleDeg);
+            autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.poseDistCm);
+        }
+    }
+    setSpeakerGeometry (autoAng, autoDist, false, true);
 }
 
 void ClearXtcProcessor::clearHeadTrackZeroForProfile()
 {
     xtc::profiles::ProfileHeadTrack emptyHt;
-    emptyHt.hasZero             = false;
-    emptyHt.acousticScaleFactor = 1.0f;
-    emptyHt.speakerHalfAngleDeg = getSpeakerHalfAngleDeg();
-    emptyHt.speakerDistCm       = getSpeakerDistCm();
+    emptyHt.hasZero               = false;
+    emptyHt.acousticScaleFactor   = 1.0f;
+    emptyHt.speakerHalfAngleDeg   = getSpeakerHalfAngleDeg();
+    emptyHt.speakerDistCm         = getSpeakerDistCm();
+    emptyHt.speakerGeometryManual = isSpeakerGeometryManual();
     applyProfileHeadTrackState (emptyHt);
 }
 
@@ -1870,7 +1890,8 @@ void ClearXtcProcessor::run()
                 cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
                 cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
                 cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-                cfgHasZero.store      (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+                cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+                cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
                 const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
                 const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
                 if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)

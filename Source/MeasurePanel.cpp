@@ -1180,6 +1180,8 @@ void MeasurePanel::useMeasurement()
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
+    if (! proc.isSpeakerGeometryManual() && result.autoGeomValid)
+        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
     proc.syncActiveEarProfile();
     if (onProfileChanged) onProfileChanged();
     updateButtons();
@@ -1262,6 +1264,9 @@ void MeasurePanel::saveAsNewProfile()
         proc.clearHeadTrackZeroForProfile();
         result.calibration.hasZero = false;
     }
+
+    if (! proc.isSpeakerGeometryManual() && result.autoGeomValid)
+        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
 
     juce::String profErr;
     if (! proc.registerCurrentAsNewProfile (desired, profErr))
@@ -1930,14 +1935,17 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     if (hasLiveSession && job != Job::live)
         xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));
 
-    // 3) Pair with webcam pose session -> mirror polarity auto-check, speed-of-sound scale, Front-avg zero, webcam-grounded XTPM anchors!
+    // 3) Pair with webcam pose session -> auto speaker geometry (unless manual), mirror polarity, speed-of-sound scale, Front-avg zero!
+    double effectiveSpkAngle  = spkAngle;
+    double effectiveSpkDistCm = spkDistCm;
+    const bool manualGeom = proc.isSpeakerGeometryManual();
     const bool sessionMatches = hasLiveSession && liveSession.webcamUsed
                              && liveSession.zones.size() == a.pos.size()
                              && (job == Job::live || a.matchedHintSchedule
                                  || ((int) a.protocol == liveSession.protocol && ! liveSession.webcamDriven));
+    std::vector<OpticalZoneSample> optZones;
     if (sessionMatches)
     {
-        std::vector<OpticalZoneSample> optZones;
         optZones.reserve (liveSession.zones.size());
         for (const auto& z : liveSession.zones)
         {
@@ -1954,6 +1962,23 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             os.rawYawDeg  = z.rawYawDeg;
             optZones.push_back (os);
         }
+    }
+    if (! manualGeom)
+    {
+        double estAng = spkAngle, estDist = spkDistCm;
+        if (estimateSpeakerGeometry (a, optZones, spkAngle, spkDistCm, estAng, estDist))
+        {
+            effectiveSpkAngle  = estAng;
+            effectiveSpkDistCm = estDist;
+            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
+            out.autoGeomValid  = true;
+            out.autoSpkAngle   = (float) effectiveSpkAngle;
+            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
+            text << S (format ("스피커 배치 자동 추정: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+        }
+    }
+    if (sessionMatches)
+    {
         out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
                                                  liveSession.camDistAtCapture);
         const bool hadCalBeforeOld = out.calibration.applied;
@@ -2015,11 +2040,11 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
 
     const std::string existingPath = (baseFile != juce::File() && baseFile.existsAsFile()) ? U (baseFile.getFullPathName()) : std::string();
-    text << S (report (a, &out.good, existingPath, spkAngle));
+    text << S (report (a, &out.good, existingPath, effectiveSpkAngle));
     out.poses = a.numOk();
 
     const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
-    if (writeXtch (U (file.getFullPathName()), a, spkAngle, spkDistCm))
+    if (writeXtch (U (file.getFullPathName()), a, effectiveSpkAngle, effectiveSpkDistCm))
     {
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);

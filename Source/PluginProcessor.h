@@ -107,7 +107,9 @@ public:
 
     float getSpeakerHalfAngleDeg() const noexcept { return cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed); }
     float getSpeakerDistCm() const noexcept       { return cfgSpeakerDistCm.load (std::memory_order_relaxed); }
-    void  setSpeakerGeometry (float halfAngleDeg, float distCm);
+    bool  isSpeakerGeometryManual() const noexcept{ return cfgSpeakerGeomManual.load (std::memory_order_relaxed); }
+    void  setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual = true, bool syncActiveProfileNow = true);
+    void  setSpeakerGeometryAuto();
 
     // Multi-listener ear profiles (each listener keeps their own .xtch + face templates + seat zero; room map stays shared)
     xtc::profiles::ProfileStoreState getEarProfiles() const;
@@ -238,6 +240,7 @@ private:
     std::atomic<float> cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
     std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
     std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
+    std::atomic<bool>  cfgSpeakerGeomManual   { false };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simYCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
 

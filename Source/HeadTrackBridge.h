@@ -214,6 +214,7 @@ struct PersistedConfig
     uint32_t    zeroFollowed        = 0;       // how often the tracker has moved the zero in the picture after a turned webcam
     float       speakerHalfAngleDeg = kDefaultSpeakerHalfAngleDeg;
     float       speakerDistCm       = kDefaultSpeakerDistCm;
+    bool        speakerGeometryManual = false;
 };
 
 // Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
@@ -1004,8 +1005,9 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
         else if (k == "recenter_token")        cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
         else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
-        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
-        else if (k == "speaker_dist_cm")       cfg.speakerDistCm       = clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_geom_manual")    cfg.speakerGeometryManual = (v == "1" || v == "true");
     }
     return cfg;
 }
@@ -1037,7 +1039,8 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
           << "recenter_token=" << cfg.recenterToken << "\n"
           << "zero_followed=" << cfg.zeroFollowed << "\n"
           << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
-          << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n";
+          << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n"
+          << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n";
     }
    #ifdef _WIN32
     for (int attempt = 0; attempt < 8; ++attempt)
@@ -1052,6 +1055,29 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
     std::filesystem::rename (tmp, target, ec);
     return ! ec;
    #endif
+}
+
+// FNV-1a 64-bit lowercase hex digest of an ear measurement file (matches ClearXtcProcessor::earsFileId() & seat-zero.txt)
+inline std::string computeEarsFileIdUtf8 (const std::string& earsPathUtf8)
+{
+    if (earsPathUtf8.empty()) return {};
+    std::ifstream in (std::filesystem::u8path (earsPathUtf8), std::ios::binary);
+    if (! in) return {};
+    uint64_t h = 1469598103934665603ull;
+    char buf[4096];
+    std::streamsize total = 0;
+    while (in.read (buf, sizeof (buf)) || in.gcount() > 0)
+    {
+        const std::streamsize n = in.gcount();
+        total += n;
+        for (std::streamsize i = 0; i < n; ++i)
+            h = (h ^ (uint8_t) buf[i]) * 1099511628211ull;
+        if (n < (std::streamsize) sizeof (buf)) break;
+    }
+    if (total <= 0) return {};
+    char hex[24];
+    std::snprintf (hex, sizeof (hex), "%llx", (unsigned long long) h);
+    return hex;
 }
 
 //==============================================================================

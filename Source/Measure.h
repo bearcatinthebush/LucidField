@@ -453,6 +453,8 @@ struct PositionResult
     float  estXCm    = 0.0f;   // + = shifted right, - = shifted left
     float  estZCm    = 0.0f;   // + = leaned forward toward speakers
     float  estYawDeg = 0.0f;   // + = turned head right, - = turned head left
+    double acDiffCm  = 0.0;    // angle-independent acoustic path difference c*(dMeanL - dMeanR), cm
+    double acSumCm   = 0.0;    // angle-independent acoustic path sum -c*(dMeanL + dMeanR), cm
     // Calibrated optical webcam pose captured simultaneously during this zone's sweeps (when webcam active):
     bool   hasCamPose   = false;
     float  camXCm       = 0.0f;
@@ -489,6 +491,9 @@ struct Analysis
     bool dropout = false;  // the error is a loudspeaker that fell silent within a sweep
     bool missing = false;  // the error is that not all of the sweeps were found
     double firstSec = 0;   // where the first left sweep begins in the recording
+    double frontMeanItdUs = 0.0;   // mean direct-sound ITD across front poses (us)
+    double frontItdDiffUs = 0.0;   // front (itdL - itdR) baseline (us)
+    size_t frontIdx0 = 0, frontIdx1 = 0;
     std::vector<std::array<double, 9>> bandDb[2];   // per loudspeaker and pose: how strong its sweep arrived, in nine bands
     std::vector<double> apartMs;                    // per pose: how much later than planned the right one arrived after the left one
     int numOk() const { return (int) std::count_if (pos.begin(), pos.end(), [] (const PositionResult& p) { return p.ok; }); }
@@ -1208,12 +1213,17 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             const double sinHalf     = std::sin (safeAngle * kPi / 180.0);
             const double cosHalf     = std::cos (safeAngle * kPi / 180.0);
             const double spanSec     = std::max (1e-3, s.startL ((int) k1) - s.startL ((int) k0));
+            a.frontMeanItdUs         = frontMeanItd;
+            a.frontItdDiffUs         = frontItdL - frontItdR;
+            a.frontIdx0              = k0;
+            a.frontIdx1              = k1;
 
             for (size_t k = 0; k < a.pos.size(); ++k)
             {
                 if (k == k0 || k == k1 || ! a.pos[k].ok)
                 {
                     a.pos[k].estXCm = a.pos[k].estZCm = a.pos[k].estYawDeg = 0.0f;
+                    a.pos[k].acDiffCm = a.pos[k].acSumCm = 0.0;
                     continue;
                 }
                 const double expectedWinL = winL[k0] + (s.startL ((int) k) - s.startL ((int) k0)) * fs * ratio;
@@ -1223,10 +1233,12 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 const double dMeanLSec = dLLSec + 0.5 * (a.pos[k].itdL - frontItdL) * 1.0e-6;
                 const double dMeanRSec = dRRSec + 0.5 * (a.pos[k].itdR - frontItdR) * 1.0e-6;
 
-                const double xCm = (34300.0 * (dMeanLSec - dMeanRSec)) / (2.0 * sinHalf);
-                const double zCm = -(34300.0 * (dMeanLSec + dMeanRSec)) / (2.0 * cosHalf);
+                a.pos[k].acDiffCm = 34300.0 * (dMeanLSec - dMeanRSec);
+                a.pos[k].acSumCm  = -34300.0 * (dMeanLSec + dMeanRSec);
+                const double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
+                const double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
                 const double geomAzDeg = (xCm * cosHalf / safeDistCm) * (180.0 / kPi);
-                const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - (frontItdL - frontItdR);
+                const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
                 const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
                 a.pos[k].estXCm    = (float) std::clamp (xCm, -45.0, 45.0);
@@ -1487,6 +1499,107 @@ struct UnifiedOpticalCalibration
     int   shakyZones      = 0;
     std::string summaryLog;
 };
+
+// Recomputes estXCm / estZCm / estYawDeg from stored angle-independent acoustic path shifts for a new speaker geometry.
+inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double speakerDistCm)
+{
+    if (! a.commonTime || a.pos.empty() || a.frontMeanItdUs <= 0.0) return;
+    const double safeAngle   = std::clamp (std::abs (halfAngleDeg), 8.0, 55.0);
+    const double safeDistCm  = std::clamp (speakerDistCm, 45.0, 500.0);
+    const double usPerDegOne = a.frontMeanItdUs / safeAngle;
+    const double sinHalf     = std::sin (safeAngle * kPi / 180.0);
+    const double cosHalf     = std::cos (safeAngle * kPi / 180.0);
+    for (size_t k = 0; k < a.pos.size(); ++k)
+    {
+        if (k == a.frontIdx0 || k == a.frontIdx1 || ! a.pos[k].ok)
+        {
+            a.pos[k].estXCm = a.pos[k].estZCm = a.pos[k].estYawDeg = 0.0f;
+            continue;
+        }
+        const double xCm       = a.pos[k].acDiffCm / (2.0 * sinHalf);
+        const double zCm       = a.pos[k].acSumCm  / (2.0 * cosHalf);
+        const double geomAzDeg = (xCm * cosHalf / safeDistCm) * (180.0 / kPi);
+        const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
+        const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
+        a.pos[k].estXCm        = (float) std::clamp (xCm, -45.0, 45.0);
+        a.pos[k].estZCm        = (float) std::clamp (zCm, -60.0, 90.0);
+        a.pos[k].estYawDeg     = (float) std::clamp (yawDeg, -35.0, 35.0);
+    }
+}
+
+// Woodworth spherical-head ITD inverse (adult mean head radius 8.9 cm -> ~231 us at 25.9 deg).
+inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
+{
+    const double target = std::clamp (itdUsVal, 50.0, 620.0);
+    double lo = 6.0, hi = 65.0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const double mid = 0.5 * (lo + hi);
+        const double rad = mid * kPi / 180.0;
+        const double est = (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
+        (est < target ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// Auto-estimates speaker half-angle and distance from a 9-pose ear measurement without requiring manual tape-measure input:
+//   1) With webcam Shift-L/R: sin(theta) = |d_ac(ShiftR) - d_ac(ShiftL)| / (2 * |x_opt(ShiftR) - x_opt(ShiftL)|),
+//      cross-checked against front-pose Woodworth ITD, and distCm ~ z0 / cos(theta).
+//   2) Without webcam: uses front-pose Woodworth ITD only when clearly outside the normal ~26 deg range (>6 deg delta).
+inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<OpticalZoneSample>& zones,
+                                     double curAngle, double curDistCm, double& outAngleDeg, double& outDistCm)
+{
+    outAngleDeg = std::clamp (std::abs (curAngle), 8.0, 55.0);
+    outDistCm   = std::clamp (curDistCm, 45.0, 500.0);
+    if (a.protocol != Protocol::tracking7 || ! a.commonTime || a.pos.size() < 7 || a.frontMeanItdUs < 90.0)
+        return false;
+
+    const double thetaItd = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
+
+    // Branch 1: optical Shift-L (5) & Shift-R (6) + Front zero available -> direct geometric sin(theta) solve
+    if (zones.size() == a.pos.size() && zones[5].camValid && zones[6].camValid
+        && a.pos[5].ok && a.pos[6].ok && zones[5].rawFaceW > 0.02f && zones[6].rawFaceW > 0.02f)
+    {
+        double sumFw = 0.0; int nF = 0;
+        for (size_t idx : { size_t (0), size_t (4) })
+            if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok && zones[idx].rawFaceW > 0.02f)
+            { sumFw += zones[idx].rawFaceW; ++nF; }
+        if (nF > 0)
+        {
+            const double zeroFw = sumFw / (double) nF;
+            const double z0New  = std::clamp (16.4 / (1.498 * zeroFw), 30.0, 450.0);
+            const double z5     = std::clamp (16.4 / (1.498 * (double) zones[5].rawFaceW), std::max (30.0, z0New - 35.0), z0New + 35.0);
+            const double z6     = std::clamp (16.4 / (1.498 * (double) zones[6].rawFaceW), std::max (30.0, z0New - 35.0), z0New + 35.0);
+            const double x5Opt  = 1.498 * ((double) zones[5].rawCx - 0.5) * z5;
+            const double x6Opt  = 1.498 * ((double) zones[6].rawCx - 0.5) * z6;
+            const double optSpanCm    = std::abs (x6Opt - x5Opt);
+            const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
+            if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
+            {
+                const double sinEst = acDiffSpanCm / (2.0 * optSpanCm);
+                if (sinEst >= std::sin (10.0 * kPi / 180.0) && sinEst <= std::sin (50.0 * kPi / 180.0))
+                {
+                    const double thetaShift = std::asin (sinEst) * (180.0 / kPi);
+                    if ((thetaShift >= 0.58 * thetaItd && thetaShift <= 1.58 * thetaItd) || std::abs (thetaShift - thetaItd) <= 14.0)
+                    {
+                        const double cosEst = std::max (0.5, std::cos (thetaShift * kPi / 180.0));
+                        outAngleDeg = std::clamp (thetaShift, 10.0, 50.0);
+                        outDistCm   = std::clamp (z0New / cosEst, 65.0, 350.0);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Branch 2: without webcam (or without wide shift), adjust only when front ITD clearly indicates a narrow/wide setup
+    if (zones.empty() && thetaItd >= 10.0 && thetaItd <= 50.0 && std::abs (thetaItd - outAngleDeg) > 6.0)
+    {
+        outAngleDeg = std::clamp (thetaItd, 10.0, 50.0);
+        return true;
+    }
+    return false;
+}
 
 // Cross-calibrates simultaneous webcam pose logs against acoustic speed-of-sound arrival times:
 //   1) Detects & fixes inverted webcam horizontal polarity (mirrorX)
@@ -2216,6 +2329,14 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         }
         const auto offPoses = buildOffCenterPoseSpectra (a, angle, speakerDistCm);
         appendLongAndCache (o, (uint32_t) a.longTaps, front6, longFront, a.fs, &offPoses);
+        // Backward-compatible 16-byte "XTPG" trailer recording speaker geometry baked into XTPM
+        const uint32_t pgVer = 1u;
+        const float pgAng  = (float) std::clamp (std::abs (angle), 8.0, 55.0);
+        const float pgDist = (float) std::clamp (speakerDistCm, 45.0, 500.0);
+        o.write ("XTPG", 4);
+        u32 (pgVer);
+        f32 (pgAng);
+        f32 (pgDist);
     }
     return (bool) o;
 }
@@ -2227,6 +2348,8 @@ struct RawSubject { std::string name; float priority = 1.0f; std::vector<float> 
 struct RawFile
 {
     uint32_t version = 0, fs = 0, taps = 0, longTaps = 0;
+    double poseHalfAngleDeg = 25.9, poseDistCm = 200.0;
+    bool   hasPoseGeometry  = false;
     std::vector<RawSubject> subjects;
     std::vector<FrontResponses> longFront;
     double cachedBinHz = 0.0;
@@ -2259,6 +2382,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
     if (! rd (&out.version, 4) || (out.version != 1 && out.version != 2) || ! rd (&out.fs, 4) || ! rd (&out.taps, 4) || ! rd (&n, 4)) return false;
     if (out.fs < 8000 || out.fs > 1000000 || out.taps == 0 || out.taps > 65536 || n > 1000) return false;
     uint32_t nFrontExpected = 0;
+    bool gotFallbackAngle = false;
     for (uint32_t s = 0; s < n; ++s)
     {
         RawSubject q; uint32_t len = 0, nAz = 0;
@@ -2270,6 +2394,11 @@ inline bool readXtch (const std::string& path, RawFile& out)
             float az = 0; std::vector<float> l (out.taps), r (out.taps);
             if (! rd (&az, 4) || ! rd (l.data(), l.size() * 4) || ! rd (r.data(), r.size() * 4)) return false;
             q.az.push_back (az); q.l.push_back (std::move (l)); q.r.push_back (std::move (r));
+        }
+        if (! gotFallbackAngle && ! q.az.empty() && std::abs (q.az[0]) >= 5.0f)
+        {
+            out.poseHalfAngleDeg = std::clamp ((double) std::abs (q.az[0]), 8.0, 55.0);
+            gotFallbackAngle = true;
         }
         if (isFrontSubject (q, out.version)) ++nFrontExpected;
         out.subjects.push_back (std::move (q));
@@ -2310,10 +2439,12 @@ inline bool readXtch (const std::string& path, RawFile& out)
                             out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
                         }
                         uint32_t pver = 0, ptag = 0, nPoses = 0;
-                        if (rd (magic, 4) && std::memcmp (magic, "XTPM", 4) == 0
+                        bool hasNextMagic = rd (magic, 4);
+                        if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
                             && (pver == 1 || pver == 2 || pver == 3) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
                         {
+                            bool posesOk = true;
                             for (uint32_t m = 0; m < nPoses; ++m)
                             {
                                 CachedPoseSpectrum cp;
@@ -2323,10 +2454,10 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                     || (pver >= 3 && ! rd (&cp.yCm, 4))
                                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
                                     || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
-                                    break;
+                                { posesOk = false; break; }
                                 std::vector<float> pbuf ((size_t) pBins * 4);
                                 if (! rd (pbuf.data(), pbuf.size() * 4))
-                                    break;
+                                { posesOk = false; break; }
                                 cp.hL.resize (pBins);
                                 cp.hR.resize (pBins);
                                 for (uint32_t k = 0; k < pBins; ++k)
@@ -2335,6 +2466,19 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                     cp.hR[k] = { pbuf[2 * (pBins + k)], pbuf[2 * (pBins + k) + 1] };
                                 }
                                 out.cachedPoses.push_back (std::move (cp));
+                            }
+                            hasNextMagic = posesOk && rd (magic, 4);
+                        }
+                        if (hasNextMagic && std::memcmp (magic, "XTPG", 4) == 0)
+                        {
+                            uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
+                            if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
+                                && gver == 1 && std::isfinite (gAng) && std::isfinite (gDist)
+                                && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
+                            {
+                                out.poseHalfAngleDeg = (double) gAng;
+                                out.poseDistCm       = (double) gDist;
+                                out.hasPoseGeometry  = true;
                             }
                         }
                     }
@@ -2365,7 +2509,19 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
         if (f.longTaps > 0 && isFrontSubject (q, f.version)) front6.push_back (frontFromRaw (q));
     }
     if (f.version == 2 && f.longTaps > 0 && ! front6.empty() && f.longFront.size() == front6.size())
+    {
         appendLongAndCache (o, f.longTaps, front6, f.longFront, (double) f.fs, &f.cachedPoses);
+        if (f.hasPoseGeometry || ! f.cachedPoses.empty())
+        {
+            const uint32_t pgVer = 1u;
+            const float pgAng  = (float) std::clamp (std::abs (f.poseHalfAngleDeg), 8.0, 55.0);
+            const float pgDist = (float) std::clamp (f.poseDistCm, 45.0, 500.0);
+            o.write ("XTPG", 4);
+            u32 (pgVer);
+            f32 (pgAng);
+            f32 (pgDist);
+        }
+    }
     o.close();
     return (bool) o;
 }
@@ -2550,7 +2706,10 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
             shiftSpeakerLag (cp, us);
             if (cp.truePose) mixWithNewFront (cp, oldFront, newFront);      // older files' filters carry the delay of their place, a front filter does not
         }
-        a.cachedPoses = std::move (b.cachedPoses);
+        a.cachedPoses      = std::move (b.cachedPoses);
+        a.poseHalfAngleDeg = b.poseHalfAngleDeg;
+        a.poseDistCm       = b.poseDistCm;
+        a.hasPoseGeometry  = b.hasPoseGeometry || ! a.cachedPoses.empty();
         for (auto& q : b.subjects)                       // the side tone of those filters is set by the responses there
             if (q.name.rfind ("MyEars-", 0) == 0 && ! isFrontSubject (q, b.version))
             {

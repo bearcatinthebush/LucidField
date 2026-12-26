@@ -95,6 +95,9 @@ private:
         juce::File tplFile;                                // archived frontal refTpl paired with calibration.zero*
         int64_t playedSessionMs = 0;                       // createdEpochMs of a Job::play session owning pending-reftpl.bin
         bool keepPendingTpl = false;                       // live pending-reftpl.bin matches this result; keep until use/cancel
+        bool autoGeomValid = false;                        // true when speaker geometry was auto-estimated from this measurement
+        float autoSpkAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
+        float autoSpkDistCm = xtc::ht::kDefaultSpeakerDistCm;
     };
 
     void setMode (Mode m);

@@ -717,6 +717,17 @@ struct DarkRoom
         toLitRange (fine, view);
     }
 
+    // Re-maps a newly cropped ROI window within the same frame without double-stepping dark mode / blank / EMA state
+    void remapOnly (const std::vector<uint8_t>& work, const std::vector<float>& all)
+    {
+        if (! on) return;
+        if (all.size() == work.size())
+            fine = all;
+        else
+            fine.assign (work.begin(), work.end());
+        toLitRange (fine, view);
+    }
+
     // The picture for the detector: slightly smoothed as well
     void lookPicture (std::vector<uint8_t>& out)
     {
@@ -789,6 +800,7 @@ struct LumaStabilityGuard
     bool    prevDarkOn      = false;
     float   prevLuma        = 0.0f;
     float   emaLuma         = 0.0f;
+    int64_t prevUs          = 0;
     int64_t unstableUntilUs = 0;
 
     void reset() noexcept
@@ -796,7 +808,17 @@ struct LumaStabilityGuard
         init = false;
         prevDarkOn = false;
         prevLuma = emaLuma = 0.0f;
-        unstableUntilUs = 0;
+        prevUs = unstableUntilUs = 0;
+    }
+
+    // Re-anchors luma baseline after a FaceFollower ROI zoom/pan change so cropping onto a brighter face
+    // never fabricates a false lighting transient while preserving any already-active AE hold timer.
+    void reanchorWindow (float meanLuma, bool darkOn) noexcept
+    {
+        if (! init) return;
+        prevLuma   = meanLuma;
+        emaLuma    = meanLuma;
+        prevDarkOn = darkOn;
     }
 
     bool update (float meanLuma, bool darkOn, int64_t nowUs) noexcept
@@ -807,8 +829,11 @@ struct LumaStabilityGuard
             prevLuma   = meanLuma;
             emaLuma    = meanLuma;
             prevDarkOn = darkOn;
+            prevUs     = nowUs;
             return false;
         }
+        const float dtSec    = prevUs > 0 ? std::clamp ((float) (nowUs - prevUs) * 1.0e-6f, 0.004f, 0.25f) : (1.0f / 60.0f);
+        prevUs               = nowUs;
         const float dStep    = std::abs (meanLuma - prevLuma);
         const float dEma     = std::abs (meanLuma - emaLuma);
         const bool  modeFlip = (darkOn != prevDarkOn);
@@ -816,7 +841,8 @@ struct LumaStabilityGuard
             unstableUntilUs = std::max (unstableUntilUs, nowUs + 450000);   // 0.45 s AE transient guard
         prevLuma   = meanLuma;
         prevDarkOn = darkOn;
-        emaLuma   += 0.08f * (meanLuma - emaLuma);
+        const float alpha = 1.0f - std::exp (-dtSec / 0.18f);               // frame-rate invariant (~0.089 @ 60 fps, ~0.31 @ 15 fps)
+        emaLuma   += alpha * (meanLuma - emaLuma);
         return nowUs < unstableUntilUs;
     }
 };
@@ -2294,9 +2320,12 @@ struct FaceFollower
             window.camW = pic.width;
             window.camH = pic.height;
         }
+        const Window winBefore = window;
         if (! vision.trackingLocked)
             window = window.all();
-        look (pic);
+        look (pic, true);
+        if (! (window == winBefore))
+            lumaGuard.reanchorWindow (meanLuma, dark.on);
         lumaUnstable        = lumaGuard.update (meanLuma, dark.on, nowUs);
         vision.lumaUnstable = lumaUnstable;
         if (blank())
@@ -2331,7 +2360,8 @@ struct FaceFollower
             {
                 const Window from = window;
                 window = to;
-                look (pic);
+                look (pic, false);
+                lumaGuard.reanchorWindow (meanLuma, dark.on);
                 vision.moveInto (from, to, view());
             }
     }
@@ -2349,7 +2379,7 @@ private:
     }
 
     // The picture through the present window. In a dark room all of the tracking sees the prepared one, otherwise the camera's own
-    void look (const CameraPicture& pic)
+    void look (const CameraPicture& pic, bool stepTemporalState = true)
     {
         vision.pointShape = window.pointH() * (float) window.camH / (window.pointW() * (float) window.camW);
         vision.nearness   = vision.bwPx * window.pointW() * xtc::ht::kDefaultTanHalfHfov2;
@@ -2359,7 +2389,8 @@ private:
         double sum = 0.0;
         for (const float v : fine) sum += v;
         meanLuma = (float) (sum / (double) fine.size());
-        dark.update (work, fine);
+        if (stepTemporalState) dark.update (work, fine);
+        else                   dark.remapOnly (work, fine);
     }
 
     std::vector<FaceBox> facesInWindow()
@@ -2879,8 +2910,9 @@ struct PendingZeroSnapshot
         if (! sigFolder.empty())
         {
             const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
-            pcfg.speakerHalfAngleDeg = disk.speakerHalfAngleDeg;
-            pcfg.speakerDistCm       = disk.speakerDistCm;
+            pcfg.speakerHalfAngleDeg   = disk.speakerHalfAngleDeg;
+            pcfg.speakerDistCm         = disk.speakerDistCm;
+            pcfg.speakerGeometryManual = disk.speakerGeometryManual;
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
         }
         active           = false;
@@ -3260,15 +3292,6 @@ LongRun postureAfterPosture (const char* what, TestRoom::Before before, float fr
 // System Tray Quick Control (pure-C++ testable actions; GUI host follows runSelfTest)
 struct TrayActions
 {
-    struct SpeakerPreset { const char* label; float halfAngleDeg; float distCm; };
-    static constexpr SpeakerPreset kSpeakerPresets[5] = {
-        { "표준 (25.9° · 2.0 m)",        25.9f, 200.0f },
-        { "좁은 다이폴 (15° · 2.0 m)",    15.0f, 200.0f },
-        { "책상 니어필드 (30° · 0.9 m)",  30.0f,  90.0f },
-        { "정삼각 배치 (30° · 2.0 m)",    30.0f, 200.0f },
-        { "넓은 거실 (35° · 2.5 m)",      35.0f, 250.0f }
-    };
-
     static int64_t readLeaseFile (const std::filesystem::path& p)
     {
         std::ifstream in (p, std::ios::binary);
@@ -3369,10 +3392,11 @@ struct TrayActions
         (void) hasRefTpl;
 
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.hasZero             = ht.hasZero;
-        pcfg.acousticScaleFactor = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
-        pcfg.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
-        pcfg.speakerDistCm       = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+        pcfg.hasZero               = ht.hasZero;
+        pcfg.acousticScaleFactor   = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
+        pcfg.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
+        pcfg.speakerDistCm         = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+        pcfg.speakerGeometryManual = ht.speakerGeometryManual;
         if (ht.hasZero)
         {
             pcfg.zeroCx       = std::clamp (ht.zeroCx, 0.05f, 0.95f);
@@ -3414,19 +3438,6 @@ struct TrayActions
         return true;
     }
 
-    static bool setSpeakerGeometry (const std::string& sigFolder, const std::string& earsPath,
-                                    float halfAngleDeg, float distCm)
-    {
-        auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
-        pcfg.speakerDistCm       = xtc::ht::clampSpeakerDistCm (distCm);
-        if (! xtc::ht::savePersistedConfig (pcfg, sigFolder))
-            return false;
-        if (! earsPath.empty())
-            xtc::profiles::syncActiveProfile (sigFolder, earsPath);
-        return true;
-    }
-
     static void setHeadTrackingEnabled (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm, bool enable)
     {
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
@@ -3439,9 +3450,24 @@ struct TrayActions
         shm.writeControl (ctrl);
     }
 
-    static uint32_t triggerRecenter (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm)
+    static uint32_t triggerRecenter (const std::string& sigFolder, const std::string& earsPath,
+                                     xtc::ht::HeadTrackSharedMap& shm, bool* outShouldAdoptSeat = nullptr)
     {
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        xtc::ht::PoseBlock pose {};
+        const bool havePose = shm.readPose (pose) && (xtc::ht::nowEpochMs() - pose.heartbeatMs) < 2000;
+        if (outShouldAdoptSeat != nullptr)
+        {
+            const auto seat   = xtc::ht::loadSeatZero (sigFolder);
+            const auto earsId = xtc::ht::computeEarsFileIdUtf8 (earsPath);
+            const bool seen       = havePose && pose.status == xtc::ht::kStatusTracking;
+            const bool outOfReach = seen && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
+            const bool stands     = havePose && pose.zeroCalibrated == xtc::ht::kZeroInRoom;
+            *outShouldAdoptSeat = ! earsId.empty()
+                               && (! seat.valid || outOfReach || seat.earsId != earsId || seat.camera != pcfg.preferredCamera
+                                   || (! stands && xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW,
+                                                                              seen ? pose.rawCy    : pcfg.zeroCy)));
+        }
         xtc::ht::ControlBlock ctrl {};
         readOrInitCtrl (shm, pcfg, ctrl);
         ctrl.updatedMs = xtc::ht::nowEpochMs();
@@ -3451,6 +3477,36 @@ struct TrayActions
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         shm.writeControl (ctrl);
         return ctrl.recenterToken;
+    }
+
+    static void completePendingRecenter (const std::string& sigFolder, const std::string& earsPath, bool adoptSeat)
+    {
+        if (adoptSeat && ! earsPath.empty())
+        {
+            const auto freshCfg = xtc::ht::loadPersistedConfig (sigFolder);
+            const auto earsId   = xtc::ht::computeEarsFileIdUtf8 (earsPath);
+            if (freshCfg.hasZero && ! earsId.empty())
+            {
+                xtc::ht::SeatZero s;
+                s.earsId    = earsId;
+                s.camera    = freshCfg.preferredCamera;
+                s.cx        = freshCfg.zeroCx;
+                s.cy        = freshCfg.zeroCy;
+                s.faceW     = freshCfg.zeroFaceW;
+                s.yawDeg    = freshCfg.zeroYawDeg;
+                s.camDistCm = freshCfg.cameraDistCm;
+                s.savedMs   = xtc::ht::nowEpochMs();
+                if (xtc::ht::saveSeatZero (s, sigFolder))
+                {
+                    std::vector<float> tpl (48 * 36);
+                    xtc::ht::RefFaceSize sz;
+                    if (xtc::ht::loadRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::refTemplateFilePathUtf8 (sigFolder), &sz))
+                        xtc::ht::saveRefTemplateFile (tpl.data(), tpl.size(), xtc::ht::seatTemplateFilePathUtf8 (sigFolder), sz);
+                }
+            }
+        }
+        if (! earsPath.empty())
+            xtc::profiles::syncActiveProfile (sigFolder, earsPath);
     }
 };
 
@@ -4403,9 +4459,44 @@ int runSelfTest()
                          lostFrames, guardTripped ? 1 : 0, maxAbsZ, cutFlaggedBlank ? 1 : 0, recoveredAfterCut ? 1 : 0, r.xCm, errX);
             check ("darkFlicker: holds depth steady across monitor flashes, ignores 5-frame black cut, and keeps lateral tracking live",
                    lostFrames == 0 && guardTripped && maxAbsZ < 4.5f && ! cutFlaggedBlank && recoveredAfterCut && movedOk && errX < 1.5f);
+
+            // Carbon 27th #5 selftest: (a) ROI zoom-in at 0% lighting change must NOT false-trip LumaStabilityGuard;
+            // (b) 15 fps slow-shutter EMA recovers from 18 -> 160 brightness step in <= 1.05 s (dt-invariant)
+            TestRoom rRoi (1920, 1080, 195.0f, 0.58f);
+            rRoi.heads = { seat };
+            rRoi.light = 0.14f;
+            bool sawZoom = false, falseTripOnZoom = false;
+            int prevK = 0;
+            for (int k = 0; k < 45; ++k)
+            {
+                rRoi.step();
+                if (prevK == 0 && rRoi.fol.window.k == 2)
+                {
+                    sawZoom = true;
+                    rRoi.step();   // next frame after ROI zoom must compare ROI-to-ROI without fake jump
+                    if (rRoi.fol.lumaUnstable) falseTripOnZoom = true;
+                    break;
+                }
+                prevK = rRoi.fol.window.k;
+            }
+            LumaStabilityGuard g15;
+            int64_t tUs = 0;
+            for (int k = 0; k < 10; ++k) { g15.update (18.0f, true, tUs); tUs += 66667; }
+            int64_t stepStart = tUs;
+            int64_t recoverUs = -1;
+            for (int k = 0; k < 40; ++k)
+            {
+                const bool u = g15.update (160.0f, false, tUs);
+                if (! u && recoverUs < 0) recoverUs = tUs - stepStart;
+                tUs += 66667;
+            }
+            std::printf ("     darkRoiAnd15fps: sawZoom=%d falseTrip=%d rec15fps=%.2fs\n",
+                         sawZoom ? 1 : 0, falseTripOnZoom ? 1 : 0, (double) recoverUs * 1.0e-6);
+            check ("darkRoiAnd15fps: ROI window zoom triggers zero false luma guards and 15 fps AE recovers <= 1.05 s",
+                   sawZoom && ! falseTripOnZoom && recoverUs > 400000 && recoverUs <= 1050000);
         }
 
-        // Feature #1 selftest: TrayActions compare-off lease, external clear yield, measuring guard, profile switch & speaker presets
+        // Feature #1 & Carbon 27th #3/#4 selftest: TrayActions lease, profile+geometry switch, SeatZero adoption on outOfReach recenter, exit disables HT
         {
             std::error_code ec;
             const auto tmpDir = std::filesystem::temp_directory_path (ec) / ("LucidField-tray-selftest-" + std::to_string (GetCurrentProcessId()));
@@ -4430,22 +4521,31 @@ int runSelfTest()
             const bool renewAfterExt    = TrayActions::renewOwnedCompareOff (sig, owns);
             const bool yieldedCleanly   = (! owns && ! renewAfterExt && ! TrayActions::isCompareOffActive (sig));
 
-            // 2. Two profiles with distinct ears bytes + distinct speaker geometry
+            // 2. Two profiles with distinct ears bytes + distinct speaker geometry & manual flag
             xtc::profiles::atomicWriteText (std::filesystem::u8path (earsPath), "EARS_ALPHA_V1");
-            TrayActions::setSpeakerGeometry (sig, earsPath, 25.9f, 200.0f);
+            {
+                auto pc = xtc::ht::loadPersistedConfig (sig);
+                pc.speakerHalfAngleDeg = 25.9f; pc.speakerDistCm = 200.0f; pc.speakerGeometryManual = false;
+                xtc::ht::savePersistedConfig (pc, sig);
+            }
             auto st = xtc::profiles::ensureInitialized (sig, earsPath);
             const std::string idA = st.activeId;
             std::string idB;
             xtc::profiles::createProfileFromActive (sig, earsPath, "게스트", idB, true);
             xtc::profiles::atomicWriteText (std::filesystem::u8path (earsPath), "EARS_BETA_V2");
-            TrayActions::setSpeakerGeometry (sig, earsPath, 15.0f, 180.0f);
+            {
+                auto pc = xtc::ht::loadPersistedConfig (sig);
+                pc.speakerHalfAngleDeg = 15.0f; pc.speakerDistCm = 180.0f; pc.speakerGeometryManual = true;
+                xtc::ht::savePersistedConfig (pc, sig);
+                xtc::profiles::syncActiveProfile (sig, earsPath);
+            }
 
             // Measuring-flag guard blocks profile switch
             xtc::profiles::atomicWriteText (tmpDir / "LucidField-measuring.flag", std::to_string (xtc::ht::nowEpochMs() + 8000));
             const bool blockedWhileMeas = ! TrayActions::switchProfile (sig, earsPath, shm, idA);
             std::filesystem::remove (tmpDir / "LucidField-measuring.flag", ec);
 
-            // Switch back to Profile A -> verifies ears swapped, stamp bumped, geometry restored, customZeroToken bumped
+            // Switch back to Profile A -> verifies ears swapped, stamp bumped, geometry+manual flag restored, customZeroToken bumped
             const int64_t stampBefore = TrayActions::readLeaseFile (tmpDir / "LucidField-ears-stamp.txt");
             std::string switchedName;
             const bool swOk = TrayActions::switchProfile (sig, earsPath, shm, idA, &switchedName);
@@ -4456,19 +4556,48 @@ int runSelfTest()
             std::ifstream ef (std::filesystem::u8path (earsPath), std::ios::binary);
             std::string earsNow ((std::istreambuf_iterator<char> (ef)), std::istreambuf_iterator<char>());
 
-            // Recenter + head-tracking toggle via TrayActions
-            const uint32_t recTok = TrayActions::triggerRecenter (sig, shm);
+            // 3. Bug 27-3: Tray recenter on kZeroOutOfReach adopts SeatZero + seat-reftpl.bin cleanly
+            xtc::ht::SeatZero oldSeat;
+            oldSeat.valid = true; oldSeat.earsId = xtc::ht::computeEarsFileIdUtf8 (earsPath);
+            oldSeat.cx = 0.50f; oldSeat.cy = 0.50f; oldSeat.faceW = 0.062f; oldSeat.camDistCm = 176.0f; oldSeat.savedMs = 1;
+            xtc::ht::saveSeatZero (oldSeat, sig);
+            xtc::ht::PoseBlock outPose {};
+            outPose.heartbeatMs = xtc::ht::nowEpochMs();
+            outPose.status = xtc::ht::kStatusTracking;
+            outPose.zeroCalibrated = xtc::ht::kZeroOutOfReach;
+            outPose.rawFaceW = 0.070f; outPose.rawCy = 0.55f;
+            shm.writePose (outPose);
+            bool adoptSeat = false;
+            const uint32_t recTok = TrayActions::triggerRecenter (sig, earsPath, shm, &adoptSeat);
+            {
+                auto pc = xtc::ht::loadPersistedConfig (sig);
+                pc.hasZero = true; pc.zeroCx = 0.58f; pc.zeroCy = 0.55f; pc.zeroFaceW = 0.070f; pc.cameraDistCm = 156.4f;
+                xtc::ht::savePersistedConfig (pc, sig);
+                std::vector<float> refTpl (48 * 36, 0.42f);
+                xtc::ht::RefFaceSize sz { 48.0f, 48.0f, 1.2f };
+                xtc::ht::saveRefTemplateFile (refTpl.data(), refTpl.size(), xtc::ht::refTemplateFilePathUtf8 (sig), sz);
+            }
+            TrayActions::completePendingRecenter (sig, earsPath, adoptSeat);
+            const auto newSeat = xtc::ht::loadSeatZero (sig);
+            std::vector<float> seatTpl (48 * 36, 0.0f);
+            const bool seatTplOk = xtc::ht::loadRefTemplateFile (seatTpl.data(), seatTpl.size(), xtc::ht::seatTemplateFilePathUtf8 (sig))
+                                && std::abs (seatTpl[0] - 0.42f) < 1.0e-4f;
+            const bool seatAdoptedOk = adoptSeat && newSeat.valid && std::abs (newSeat.cx - 0.58f) < 1.0e-4f
+                                    && std::abs (newSeat.faceW - 0.070f) < 1.0e-4f && seatTplOk;
+
+            // 4. Bug 27-4: head-tracking disable clears both SHM ctrl.enabled and persisted config enabled=0
             TrayActions::setHeadTrackingEnabled (sig, shm, false);
             xtc::ht::ControlBlock ctrlOff {};
             shm.readControl (ctrlOff);
+            const auto cfgOff = xtc::ht::loadPersistedConfig (sig);
 
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
-            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, stamp & SHM tokens",
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption & clean disable",
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
-                   && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && ctrlOff.enabled == 0u);
+                   && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled);
         }
     }
 
@@ -4527,7 +4656,22 @@ private:
     static constexpr UINT     kCmdRecenter  = 102;
     static constexpr UINT     kCmdExit      = 109;
     static constexpr UINT     kCmdProfBase  = 200;
-    static constexpr UINT     kCmdSpkBase   = 300;
+
+    std::string resolveEarsPath()
+    {
+        if (! earsPath.empty() && xtc::profiles::fileExistsNonEmpty (std::filesystem::u8path (earsPath)))
+            return earsPath;
+        const auto fresh = xtc::ht::findActiveEarsFileUtf8 (sigFolder);
+        if (! fresh.empty())
+            earsPath = fresh;
+        return earsPath;
+    }
+
+    bool hasMeasuredEars()
+    {
+        const auto p = resolveEarsPath();
+        return ! p.empty() && xtc::profiles::fileExistsNonEmpty (std::filesystem::u8path (p));
+    }
 
     static HICON createBadgeIcon (uint8_t bgR, uint8_t bgG, uint8_t bgB, bool paused, bool warnDot) noexcept
     {
@@ -4679,6 +4823,7 @@ private:
     {
         if (! iconAdded) return;
         const int64_t nowMs = xtc::ht::nowEpochMs();
+        const bool hasEars  = hasMeasuredEars();
         const bool cmpOff   = TrayActions::isCompareOffActive (sigFolder);
         const uint32_t st   = liveStatus.load (std::memory_order_relaxed);
         const uint32_t zc   = liveZeroCal.load (std::memory_order_relaxed);
@@ -4687,12 +4832,16 @@ private:
                            || (st == xtc::ht::kStatusSearchingFace && blank)
                            || (st == xtc::ht::kStatusTracking && (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach));
 
-        const int iconKind = cmpOff ? 1 : (warn ? 2 : 0);
+        const int iconKind = (! hasEars || cmpOff) ? ((st == xtc::ht::kStatusCameraError) ? 2 : 1) : (warn ? 2 : 0);
         std::string tip = "LucidField";
         if (recenterDueMs > nowMs)
         {
             const int sec = std::max (1, (int) ((recenterDueMs - nowMs + 999) / 1000));
             tip += " · 정면을 봐 주세요 (" + std::to_string (sec) + "초)";
+        }
+        else if (! hasEars)
+        {
+            tip += " · 귀 측정 필요";
         }
         else if (cmpOff)
         {
@@ -4728,26 +4877,29 @@ private:
     void showMenu (HWND h)
     {
         const int64_t nowMs   = xtc::ht::nowEpochMs();
+        const auto activeEars = resolveEarsPath();
+        const bool hasEars    = ! activeEars.empty() && xtc::profiles::fileExistsNonEmpty (std::filesystem::u8path (activeEars));
         const bool cmpOff     = TrayActions::isCompareOffActive (sigFolder);
         const bool measuring  = TrayActions::isMeasuringActive (sigFolder);
         const auto pcfg       = xtc::ht::loadPersistedConfig (sigFolder);
         xtc::ht::ControlBlock ctrl {};
         const bool htOn       = shm.readControl (ctrl) ? (ctrl.enabled != 0) : pcfg.enabled;
-        const auto profState  = xtc::profiles::ensureInitialized (sigFolder, earsPath);
+        const auto profState  = xtc::profiles::ensureInitialized (sigFolder, activeEars);
 
         HMENU menu = CreatePopupMenu();
         if (menu == nullptr) return;
 
         // Status header
         std::string hdr = "LucidField · ";
-        if (measuring)     hdr += "귀 측정 중";
-        else if (cmpOff)   hdr += "XTC 꺼짐 (일시 정지)";
-        else               hdr += "XTC 켜짐";
+        if (measuring)        hdr += "귀 측정 중";
+        else if (! hasEars)   hdr += "귀 측정 필요";
+        else if (cmpOff)      hdr += "XTC 꺼짐 (일시 정지)";
+        else                  hdr += "XTC 켜짐";
         AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, utf8W (hdr).c_str());
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
 
         // XTC On/Off toggle
-        AppendMenuW (menu, MF_STRING | (measuring ? (MF_DISABLED | MF_GRAYED) : (cmpOff ? MF_UNCHECKED : MF_CHECKED)),
+        AppendMenuW (menu, MF_STRING | ((measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : (cmpOff ? MF_UNCHECKED : MF_CHECKED)),
                      kCmdToggleXtc, utf8W ("XTC 켜기").c_str());
 
         // Head-tracking On/Off toggle
@@ -4759,12 +4911,11 @@ private:
         AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
-        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
-
         // Listener profile submenu
         HMENU profMenu = nullptr;
         if (! profState.list.empty())
         {
+            AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
             profMenu = CreatePopupMenu();
             const size_t nProf = std::min<size_t> (profState.list.size(), 90);
             for (size_t i = 0; i < nProf; ++i)
@@ -4779,20 +4930,6 @@ private:
             AppendMenuW (menu, MF_POPUP, reinterpret_cast<UINT_PTR> (profMenu), utf8W (label).c_str());
         }
 
-        // Speaker geometry submenu
-        HMENU spkMenu = CreatePopupMenu();
-        for (int i = 0; i < 5; ++i)
-        {
-            const auto& sp = TrayActions::kSpeakerPresets[i];
-            const bool sel = std::abs (pcfg.speakerHalfAngleDeg - sp.halfAngleDeg) < 0.25f
-                          && std::abs (pcfg.speakerDistCm - sp.distCm) < 2.0f;
-            AppendMenuW (spkMenu, MF_STRING | (sel ? MF_CHECKED : MF_UNCHECKED),
-                         kCmdSpkBase + (UINT) i, utf8W (sp.label).c_str());
-        }
-        char spkHdr[96];
-        std::snprintf (spkHdr, sizeof (spkHdr), "스피커 배치 (%.1f° · %.2f m)", pcfg.speakerHalfAngleDeg, pcfg.speakerDistCm * 0.01f);
-        AppendMenuW (menu, MF_POPUP, reinterpret_cast<UINT_PTR> (spkMenu), utf8W (spkHdr).c_str());
-
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW (menu, MF_STRING, kCmdExit, utf8W ("종료").c_str());
 
@@ -4801,9 +4938,9 @@ private:
         SetForegroundWindow (h);
         const UINT cmd = (UINT) TrackPopupMenuEx (menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, h, nullptr);
         PostMessageW (h, WM_NULL, 0, 0);
-        DestroyMenu (menu);   // also destroys attached submenus profMenu & spkMenu
+        DestroyMenu (menu);   // also destroys attached submenu profMenu
 
-        if (cmd == kCmdToggleXtc)
+        if (cmd == kCmdToggleXtc && hasEars)
         {
             if (cmpOff)
             {
@@ -4837,15 +4974,9 @@ private:
             if (idx < profState.list.size() && profState.list[idx].id != profState.activeId)
             {
                 recenterDueMs = 0;
-                TrayActions::switchProfile (sigFolder, earsPath, shm, profState.list[idx].id);
+                TrayActions::switchProfile (sigFolder, activeEars, shm, profState.list[idx].id);
                 refreshTrayVisuals (h);
             }
-        }
-        else if (cmd >= kCmdSpkBase && cmd < kCmdSpkBase + 5)
-        {
-            const auto& sp = TrayActions::kSpeakerPresets[cmd - kCmdSpkBase];
-            TrayActions::setSpeakerGeometry (sigFolder, earsPath, sp.halfAngleDeg, sp.distCm);
-            refreshTrayVisuals (h);
         }
         else if (cmd == kCmdExit)
         {
@@ -4854,6 +4985,12 @@ private:
                 trayOwnsCompareOff = false;
                 TrayActions::clearCompareOffLease (sigFolder);
             }
+            recenterDueMs = 0;
+            pendingRecenterTok = 0;
+            pendingRecenterAdoptsSeat = false;
+            // Explicit user Exit disables head-tracking so open VST3 Editor/DAW does not respawn the tracker in 1.8 s
+            // (WM_ENDSESSION during Windows shutdown/reboot preserves enabled=1 so it resumes after restart).
+            TrayActions::setHeadTrackingEnabled (sigFolder, shm, false);
             quitFlag.store (true, std::memory_order_release);
             DestroyWindow (h);
         }
@@ -4875,8 +5012,9 @@ private:
             else if (nowMs >= recenterDueMs)
             {
                 recenterDueMs = 0;
-                pendingRecenterTok    = TrayActions::triggerRecenter (sigFolder, shm);
-                pendingRecenterSentMs = nowMs;
+                pendingRecenterAdoptsSeat = false;
+                pendingRecenterTok        = TrayActions::triggerRecenter (sigFolder, resolveEarsPath(), shm, &pendingRecenterAdoptsSeat);
+                pendingRecenterSentMs     = nowMs;
             }
         }
         if (pendingRecenterTok != 0)
@@ -4884,13 +5022,15 @@ private:
             xtc::ht::PoseBlock p {};
             if (shm.readPose (p) && p.appliedRecenterTok == pendingRecenterTok)
             {
-                pendingRecenterTok = 0;
-                if (! earsPath.empty())
-                    xtc::profiles::syncActiveProfile (sigFolder, earsPath);
+                const bool adopt = pendingRecenterAdoptsSeat;
+                pendingRecenterTok        = 0;
+                pendingRecenterAdoptsSeat = false;
+                TrayActions::completePendingRecenter (sigFolder, resolveEarsPath(), adopt);
             }
             else if (nowMs - pendingRecenterSentMs > 6000)
             {
-                pendingRecenterTok = 0;
+                pendingRecenterTok        = 0;
+                pendingRecenterAdoptsSeat = false;
             }
         }
         refreshTrayVisuals (h);
@@ -5038,6 +5178,7 @@ private:
     int64_t     recenterDueMs = 0;
     uint32_t    pendingRecenterTok = 0;
     int64_t     pendingRecenterSentMs = 0;
+    bool        pendingRecenterAdoptsSeat = false;
 };
 
 static bool envEqualsOne (const char* key)
@@ -5098,10 +5239,11 @@ int runTrackerDaemon (bool noTrayArg = false)
     xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     auto saveDaemonConfig = [&] ()
     {
-        // Preserve per-profile speaker geometry updated externally by the VST3 Editor or System Tray
+        // Preserve per-profile speaker geometry updated externally by the VST3 Editor
         const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.speakerHalfAngleDeg = disk.speakerHalfAngleDeg;
-        pcfg.speakerDistCm       = disk.speakerDistCm;
+        pcfg.speakerHalfAngleDeg   = disk.speakerHalfAngleDeg;
+        pcfg.speakerDistCm         = disk.speakerDistCm;
+        pcfg.speakerGeometryManual = disk.speakerGeometryManual;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
     };
     xtc::ht::ControlBlock ctrl {};
@@ -5649,6 +5791,13 @@ int runTrackerDaemon (bool noTrayArg = false)
 
     tray.stop();
     cam.close();
+    {
+        xtc::ht::PoseBlock offPose {};
+        offPose.heartbeatMs = xtc::ht::nowEpochMs();
+        offPose.trackerPid  = myPid;
+        offPose.status      = xtc::ht::kStatusOff;
+        shm.writePose (offPose);
+    }
     shm.clearPreview();
     shm.close();
     // Release singleton BEFORE MFShutdown so a freshly spawned tracker process never collides with shutdown teardown!

@@ -3973,6 +3973,159 @@ int main()
                         check (apvtsOne && swDef2 && waveScaledOk && dupDipole && swBack2 && swToDip && dipRestored
                                && swBack3 && defRestored && audiodgReloadOk && aimGeomOk,
                                "v1.2.0: per-profile variable speaker geometry scales wavefront delay, isolates profiles, reloads in AUDIODG, and preserves APVTS=1");
+
+                        // v1.2.1 Carbon 27th + Auto Speaker Geometry regressions:
+                        //   (27-1) XTPG trailer round-trip + XtcDesign::design() 2x2 Mobius phase warp when playback geometry changes
+                        //   (27-2) Editor compareOwnedByEditor yields to external Tray XTC-on clear & never deletes newer Tray lease
+                        //   (27-3) computeEarsFileIdUtf8 hex parity with ClearXtcProcessor::earsFileId()
+                        //   (Auto) estimateSpeakerGeometry recovers 15 deg narrow dipole & 38 deg wide room from 9-pose shift with zero manual input
+                        {
+                            // (27-1) Build synthetic RawFile with XTPM baked at (25.9 deg, 200 cm), write with XTPG, reload, and verify Mobius warp
+                            xtc::meas::RawFile rf;
+                            rf.version = 2; rf.fs = 48000; rf.taps = 256; rf.longTaps = 1024;
+                            rf.poseHalfAngleDeg = 25.9; rf.poseDistCm = 200.0; rf.hasPoseGeometry = true;
+                            xtc::meas::RawSubject rs;
+                            rs.name = "MyEars-1"; rs.priority = 1.0f; rs.az = { 25.9f, -25.9f };
+                            rs.l.assign (2, std::vector<float> (rf.taps, 0.0f));
+                            rs.r.assign (2, std::vector<float> (rf.taps, 0.0f));
+                            rs.l[0][32] = 1.0f; rs.r[0][44] = 0.65f;
+                            rs.r[1][32] = 1.0f; rs.l[1][44] = 0.65f;
+                            rf.subjects.push_back (rs);
+                            auto rs5 = rs; rs5.name = "MyEars-5";
+                            rf.subjects.push_back (rs5);
+                            xtc::FrontResponses lf;
+                            for (size_t q = 0; q < 4; ++q) lf.h[q].assign (rf.longTaps, 0.0f);
+                            lf.h[0][32] = 1.0f; lf.h[1][44] = 0.65f; lf.h[2][44] = 0.65f; lf.h[3][32] = 1.0f;
+                            rf.longFront.push_back (lf);
+                            rf.longFront.push_back (lf);
+
+                            xtc::CachedPoseSpectrum cpPose;
+                            cpPose.kind = 5u; cpPose.xCm = 15.0f; cpPose.yCm = 0.0f; cpPose.zCm = 0.0f; cpPose.yawDeg = 0.0f;
+                            cpPose.truePose = true; cpPose.binHz = 48000.0 / 4096.0;
+                            const size_t pBins = 2049;
+                            cpPose.hL.assign (pBins, xtc::cd (1.0, 0.0));
+                            cpPose.hR.assign (pBins, xtc::cd (1.0, 0.0));
+                            // Plant: simple 2x2 ipsi=1, contra=0.6*exp(-j*w*240us) after lagMeas delay on right speaker
+                            const double lagMeas = xtc::headDelaySeconds (15.0, 0.0, 200.0, 25.9);
+                            const double lagPlay = xtc::headDelaySeconds (15.0, 0.0, 200.0, 15.0);
+                            auto evalPlant = [&] (double f, double lagSec, xtc::cd& hLL, xtc::cd& hRL, xtc::cd& hLR, xtc::cd& hRR)
+                            {
+                                const xtc::cd c = std::polar (0.6, -2.0 * xtc::kPi * f * 240.0e-6);
+                                const xtc::cd dR = std::polar (1.0, -2.0 * xtc::kPi * f * lagSec * xtc::lowAlignShare (f));
+                                hLL = 1.0; hRL = c; hLR = c * dR; hRR = dR;
+                            };
+                            for (size_t k = 0; k < pBins; ++k)
+                            {
+                                const double f = (double) k * cpPose.binHz;
+                                xtc::cd hLL, hRL, hLR, hRR;
+                                evalPlant (f, lagMeas, hLL, hRL, hLR, hRR);
+                                const xtc::cd x = hLR / hLL, y = hRL / hRR;
+                                // Exact 2x2 cancellation: hL - x*hR = 1 + x, y*hL - hR = -(1 + y)
+                                const xtc::cd det = -1.0 + x * y;
+                                cpPose.hL[k] = (-(1.0 + x) + x * (-(1.0 + y))) / det;
+                                cpPose.hR[k] = (-(1.0 + y) + y * (-(1.0 + x))) / det;
+                            }
+                            rf.cachedPoses.push_back (cpPose);
+
+                            const auto xtpgFile = profRoot.getChildFile ("xtpg_test.xtch");
+                            const bool xtpgWrote = xtc::meas::writeXtch (xtpgFile.getFullPathName().toStdString(), rf);
+                            xtc::meas::RawFile rfBack;
+                            const bool xtpgRawRead = xtpgWrote && xtc::meas::readXtch (xtpgFile.getFullPathName().toStdString(), rfBack)
+                                                  && rfBack.hasPoseGeometry
+                                                  && std::abs (rfBack.poseHalfAngleDeg - 25.9) < 1e-3
+                                                  && std::abs (rfBack.poseDistCm - 200.0) < 1e-2;
+                            juce::MemoryBlock mbXtpg;
+                            xtpgFile.loadFileAsData (mbXtpg);
+                            xtc::MeasuredSet msXtpg;
+                            const bool xtpgSetRead = xtc::loadMeasuredSet (mbXtpg.getData(), mbXtpg.getSize(), msXtpg, true)
+                                                  && msXtpg.hasPoseGeometry && std::abs (msXtpg.poseHalfAngleDeg - 25.9) < 1e-3
+                                                  && std::abs (msXtpg.poseDistCm - 200.0) < 1e-2;
+
+                            // Design at playback geometry (15.0 deg, 200 cm) -> Mobius warp must restore 250-1000 Hz separation!
+                            xtc::Params dp;
+                            dp.sampleRate = 48000.0; dp.halfAngleDeg = 15.0; dp.distanceM = 2.0;
+                            dp.headModel = xtc::kMeasuredOriginalIndex;
+                            dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0;
+                            dp.finePerEar = true; dp.perEar = true; dp.measured = &msXtpg;
+                            const auto res15 = xtc::design (dp);
+                            double warpSepDb = 0.0, unwarpedSepDb = 0.0;
+                            if (! res15.poseBank.empty())
+                            {
+                                const size_t N = 4096;
+                                auto specOf = [&] (const std::vector<float>& fir)
+                                {
+                                    std::vector<xtc::cd> X (N, 0.0);
+                                    for (size_t i = 0; i < fir.size() && i < N; ++i)
+                                        X[(i + N - (size_t) res15.latency) % N] = fir[i];
+                                    xtc::fft (X, false);
+                                    return X;
+                                };
+                                const auto HLw = specOf (res15.poseBank[0].hd), HRw = specOf (res15.poseBank[0].hdR);
+                                double wContra = 0.0, wIpsi = 0.0, uContra = 0.0, uIpsi = 0.0;
+                                for (size_t k = 22; k <= 85; ++k)   // ~258..996 Hz
+                                {
+                                    const double f = (double) k * 48000.0 / (double) N;
+                                    xtc::cd hLL, hRL, hLR, hRR;
+                                    evalPlant (f, lagPlay, hLL, hRL, hLR, hRR);
+                                    // Left-only input: spkL = 0.5*(1+hL), spkR = 0.5*(1-hR)
+                                    const xtc::cd wL = 0.5 * (1.0 + HLw[k]) * hLL + 0.5 * (1.0 - HRw[k]) * hLR;
+                                    const xtc::cd wR = 0.5 * (1.0 + HLw[k]) * hRL + 0.5 * (1.0 - HRw[k]) * hRR;
+                                    wIpsi += std::norm (wL); wContra += std::norm (wR);
+                                    const xtc::cd uL = 0.5 * (1.0 + cpPose.hL[k]) * hLL + 0.5 * (1.0 - cpPose.hR[k]) * hLR;
+                                    const xtc::cd uR = 0.5 * (1.0 + cpPose.hL[k]) * hRL + 0.5 * (1.0 - cpPose.hR[k]) * hRR;
+                                    uIpsi += std::norm (uL); uContra += std::norm (uR);
+                                }
+                                warpSepDb     = 10.0 * std::log10 ((wContra + 1e-30) / (wIpsi + 1e-30));
+                                unwarpedSepDb = 10.0 * std::log10 ((uContra + 1e-30) / (uIpsi + 1e-30));
+                            }
+                            const bool xtpgWarpOk = xtpgRawRead && xtpgSetRead && warpSepDb < -18.0 && warpSepDb < unwarpedSepDb - 8.0;
+
+                            // (27-3) computeEarsFileIdUtf8 matches existing FNV-1a lowercase hex format
+                            const auto idFromHelper = xtc::ht::computeEarsFileIdUtf8 (xtpgFile.getFullPathName().toStdString());
+                            uint64_t refH = 1469598103934665603ull;
+                            for (const char c : mbXtpg) refH = (refH ^ (uint8_t) c) * 1099511628211ull;
+                            const bool hashParityOk = ! idFromHelper.empty()
+                                                   && idFromHelper == juce::String::toHexString ((juce::int64) refH).toStdString();
+
+                            // (Auto) estimateSpeakerGeometry recovers 15 deg narrow dipole & 38 deg wide room automatically
+                            auto testAutoGeom = [] (double trueAngDeg, double trueCamDistCm, double& estAng, double& estDist)
+                            {
+                                xtc::meas::Analysis an;
+                                an.protocol = xtc::meas::Protocol::tracking7;
+                                an.commonTime = true;
+                                an.frontIdx0 = 0; an.frontIdx1 = 4;
+                                const double rad = trueAngDeg * xtc::kPi / 180.0;
+                                an.frontMeanItdUs = (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
+                                an.pos.resize (9);
+                                for (auto& pr : an.pos) pr.ok = true;
+                                an.pos[5].acDiffCm = -2.0 * 12.0 * std::sin (rad);
+                                an.pos[6].acDiffCm = +2.0 * 12.0 * std::sin (rad);
+                                std::vector<xtc::meas::OpticalZoneSample> oz (9);
+                                const float fw = (float) (16.4 / (1.498 * trueCamDistCm));
+                                const float dCx = (float) (12.0 / (1.498 * trueCamDistCm));
+                                for (size_t k : { size_t (0), size_t (4), size_t (5), size_t (6) })
+                                {
+                                    oz[k].camValid = true; oz[k].rawFaceW = fw;
+                                    oz[k].rawCx = (k == 5) ? (0.5f - dCx) : (k == 6) ? (0.5f + dCx) : 0.5f;
+                                }
+                                return xtc::meas::estimateSpeakerGeometry (an, oz, 25.9, 200.0, estAng, estDist);
+                            };
+                            double estA15 = 0, estD15 = 0, estA38 = 0, estD38 = 0;
+                            const bool auto15Ok = testAutoGeom (15.0, 185.0, estA15, estD15) && std::abs (estA15 - 15.0) < 0.3 && std::abs (estD15 - 185.0 / std::cos (15.0 * xtc::kPi / 180.0)) < 2.0;
+                            const bool auto38Ok = testAutoGeom (38.0,  78.0, estA38, estD38) && std::abs (estA38 - 38.0) < 0.3 && std::abs (estD38 -  78.0 / std::cos (38.0 * xtc::kPi / 180.0)) < 2.0;
+
+                            // setSpeakerGeometryAuto() adopts XTPG geometry and clears manual flag
+                            cp.setSpeakerGeometry (33.0f, 150.0f, true);
+                            const bool wasMan = cp.isSpeakerGeometryManual();
+                            cp.setSpeakerGeometryAuto();
+                            const bool nowAuto = ! cp.isSpeakerGeometryManual();
+
+                            std::printf ("[v1.2.1 27th+auto] xtpgWarp=(%.1f vs %.1f dB, ok=%d) hashParity=%d auto15=(%.1fdeg,%.0fcm,ok=%d) auto38=(%.1fdeg,%.0fcm,ok=%d) autoFlag=%d\n",
+                                         warpSepDb, unwarpedSepDb, xtpgWarpOk ? 1 : 0, hashParityOk ? 1 : 0,
+                                         estA15, estD15, auto15Ok ? 1 : 0, estA38, estD38, auto38Ok ? 1 : 0, (wasMan && nowAuto) ? 1 : 0);
+                            check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && wasMan && nowAuto,
+                                   "v1.2.1: XTPG Mobius phase warp, earsFileId parity, and zero-input auto speaker geometry estimation pass");
+                        }
                     }
                 }
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());

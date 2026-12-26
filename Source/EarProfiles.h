@@ -63,8 +63,9 @@ struct ProfileHeadTrack
     float            zeroYawDeg          = 0.0f;
     float            cameraDistCm        = 90.0f;
     float            acousticScaleFactor = 1.0f;
-    float            speakerHalfAngleDeg = xtc::ht::kDefaultSpeakerHalfAngleDeg;
-    float            speakerDistCm       = xtc::ht::kDefaultSpeakerDistCm;
+    float            speakerHalfAngleDeg   = xtc::ht::kDefaultSpeakerHalfAngleDeg;
+    float            speakerDistCm         = xtc::ht::kDefaultSpeakerDistCm;
+    bool             speakerGeometryManual = false;
     RoomTurnSnapshot roomTurn;
 };
 
@@ -387,7 +388,8 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
       << "camera_dist_cm=" << ht.cameraDistCm << "\n"
       << "acoustic_scale=" << ht.acousticScaleFactor << "\n"
       << "speaker_half_angle_deg=" << xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg) << "\n"
-      << "speaker_dist_cm=" << xtc::ht::clampSpeakerDistCm (ht.speakerDistCm) << "\n";
+      << "speaker_dist_cm=" << xtc::ht::clampSpeakerDistCm (ht.speakerDistCm) << "\n"
+      << "speaker_geom_manual=" << (ht.speakerGeometryManual ? 1 : 0) << "\n";
     if (ht.roomTurn.valid)
     {
         o << "room_valid=1\n"
@@ -422,8 +424,9 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
         else if (k == "camera_dist_cm")         out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
         else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-        else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
-        else if (k == "speaker_dist_cm")        out.speakerDistCm       = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_geom_manual")    out.speakerGeometryManual = (v == "1");
         else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
         else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
@@ -498,8 +501,9 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     ht.zeroYawDeg          = pcfg.zeroYawDeg;
     ht.cameraDistCm        = pcfg.cameraDistCm;
     ht.acousticScaleFactor = pcfg.acousticScaleFactor;
-    ht.speakerHalfAngleDeg = pcfg.speakerHalfAngleDeg;
-    ht.speakerDistCm       = pcfg.speakerDistCm;
+    ht.speakerHalfAngleDeg   = pcfg.speakerHalfAngleDeg;
+    ht.speakerDistCm         = pcfg.speakerDistCm;
+    ht.speakerGeometryManual = pcfg.speakerGeometryManual;
     readRoomTurnSnapshot (sigFolder, ht.roomTurn);
     return saveProfileHeadTrack (pDir, ht);
 }
