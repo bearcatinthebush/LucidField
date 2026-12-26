@@ -61,6 +61,7 @@ public:
                  const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose);
     Tab  getTab() const noexcept { return tab; }
     bool showsPicture() const noexcept { return cameraRuns(); }     // of the webcam
+    float getDisplayedZCm() const noexcept { return zCm; }
     void setTab (Tab t);
 
     // [여기를 영점으로] takes the pose 3 s after the click. At the click itself the listener looks at this window and reaches for

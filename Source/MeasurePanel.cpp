@@ -1231,7 +1231,13 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                        sawLocked = true;
                                                        if (inSweep)
                                                        {
-                                                           sumX += p.xCm; sumZ += p.zCm; sumYaw += p.yawDeg; sumFps += p.fps; ++nPose;
+                                                           const float camDist = xtc::ht::webcamDistanceCm (p, c);
+                                                           const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
+                                                           sumX += p.xCm;
+                                                           sumZ += xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+                                                           sumYaw += p.yawDeg;
+                                                           sumFps += p.fps;
+                                                           ++nPose;
                                                        }
                                                    }
                                                }

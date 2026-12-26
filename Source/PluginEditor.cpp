@@ -569,11 +569,16 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     const bool fresh = face && ! zeroOutOfReach;
     headSeen = face ? fresh : engineFollows;
 
-    const float x = fresh ? pose.xCm : engineFollows ? t.trackXCm : 0.0f;
-    const float z = fresh ? pose.zCm : engineFollows ? t.trackZCm : 0.0f;
+    const float camDist = xtc::ht::webcamDistanceCm (pose, ctrl);
+    const float x       = fresh ? pose.xCm : engineFollows ? t.trackXCm : 0.0f;
+    const float rawZ    = fresh ? pose.zCm : engineFollows ? t.trackZCm : 0.0f;
     // The camera sees how far the head is turned away from itself; shown is the turn in the room, as the engine uses it
-    const float yaw = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
-                    + (float) xtc::lookingAtCameraDeg (x, z, xtc::ht::webcamDistanceCm (pose, ctrl));
+    const float yaw     = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
+                        + (float) xtc::lookingAtCameraDeg (x, rawZ, camDist);
+    // Match the audio engine's trustedDepthCm() gate so 6-8 % monocular/lighting face-width drift near the seat
+    // (or yaw-induced width stretch) does not show the radar dot hovering forward while AUDIODG tracks center.
+    const float z       = fresh ? xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw)
+                                : engineFollows ? t.trackZCm : 0.0f;
     xCm    += 0.45f * (x - xCm);
     zCm    += 0.45f * (z - zCm);
     yawDeg += 0.45f * (yaw - yawDeg);

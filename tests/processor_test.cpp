@@ -2964,7 +2964,54 @@ int main()
     if (mine())
         withFolder ("clearxtc_aim_test", [] (ClearXtcProcessor& p, const std::string& folder) { earAimPanelTest (p, folder); cameraViewTest (folder); });
     if (mine())
-        withFolder ("clearxtc_seat_test", [] (ClearXtcProcessor& p, const std::string& folder) { seatZeroTest (p, folder); });
+        withFolder ("clearxtc_seat_test", [] (ClearXtcProcessor& p, const std::string& folder)
+        {
+            seatZeroTest (p, folder);
+
+            // Radar depth parity with AUDIODG: SidePanel::update() must apply the exact same trustedDepthCm() gate
+            // so 6-8 % monocular/lighting face-width drift near the seat does not show the radar dot hovering forward
+            // while AUDIODG tracks center, yet genuine desk leans (+35 cm) still display accurately.
+            std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+            auto* ce = dynamic_cast<ClearXtcEditor*> (ed.get());
+            bool radarOk = false;
+            if (ce != nullptr)
+            {
+                xtc::bridge::EngineTelemetry tel {};
+                xtc::ht::ControlBlock ctrl {};
+                ctrl.enabled = 1;
+                ctrl.cameraDistCm = 178.25f;
+                ctrl.zeroFaceW = 0.0614f;
+                ctrl.acousticScaleFactor = 0.95f;
+                xtc::ht::PoseBlock pose {};
+                pose.heartbeatMs = pose.frameMs = xtc::ht::nowEpochMs();
+                pose.status = xtc::ht::kStatusTracking;
+                pose.zeroCalibrated = xtc::ht::kZeroInRoom;
+                pose.cameraDistCm = 178.25f;
+
+                auto settleRadar = [&] (float x, float rawZ, float yaw)
+                {
+                    pose.xCm = x; pose.zCm = rawZ; pose.yawDeg = yaw;
+                    pose.heartbeatMs = pose.frameMs = xtc::ht::nowEpochMs();
+                    for (int i = 0; i < 30; ++i)
+                        ce->getSidePanel().update (tel, false, false, ctrl, pose);
+                    return ce->getSidePanel().getDisplayedZCm();
+                };
+
+                const float zSeatDrift = settleRadar (+0.5f, +10.3f, +3.0f);
+                const float expSeat    = xtc::ht::trustedDepthCm (+10.3f, 178.25f,
+                                            +3.0f + (float) xtc::lookingAtCameraDeg (+0.5f, +10.3f, 178.25f));
+                const float zYawDrift  = settleRadar (+9.5f, +25.5f, -18.7f);
+                const float expYaw     = xtc::ht::trustedDepthCm (+25.5f, 178.25f,
+                                            -18.7f + (float) xtc::lookingAtCameraDeg (+9.5f, +25.5f, 178.25f));
+                const float zDeskLean  = settleRadar (0.0f, +35.0f, 0.0f);
+                radarOk = zSeatDrift < 2.0f && std::abs (zSeatDrift - expSeat) < 0.05f
+                       && std::abs (zYawDrift - expYaw) < 0.05f && zYawDrift < 14.0f
+                       && zDeskLean > 34.5f;
+                std::printf ("[radar depth parity] seat(+10.3 raw)->%+.2f (exp %+.2f) | yaw(+25.5 raw,-18.7d)->%+.2f (exp %+.2f) | desk(+35.0)->%+.2f cm\n",
+                             zSeatDrift, expSeat, zYawDrift, expYaw, zDeskLean);
+            }
+            check (radarOk, "SidePanel radar depth matches AUDIODG trustedDepthCm (suppresses seat drift, preserves desk leans)");
+        });
 
     mine (true);
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
