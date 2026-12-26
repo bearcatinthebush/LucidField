@@ -486,8 +486,8 @@ public:
         s2->cachedH2Gen = 0;
 
         curWeights.fill (0.0f);     curWeights[0] = 1.0f;
-        prevS1Weights = curWeights;
-        prevS2Weights = curWeights;
+        cachedH1Weights = curWeights;
+        cachedH2Weights = curWeights;
         targetWeights = curWeights;
         headCrossfading = false;
         bankChanged.store (false, std::memory_order_release);
@@ -942,8 +942,9 @@ private:
 
     void stepStage1WithSharedRing (const FilterBank& b, const std::vector<std::array<cf, kK1>>& ring1, int ringW1) noexcept
     {
-        // Advance signed affine pose weights smoothly every 64 samples (5.0 ms tau), snapping on convergence
-        prevS1Weights = curWeights;
+        // Advance signed affine pose weights smoothly every 64 samples (5.0 ms tau), snapping on convergence.
+        // cachedH1Weights tracks the exact weights actually blended into blendedH1[curH1Slot] (and curHeadRevL/R),
+        // so sub-threshold weight creep can never accumulate drift across skipped blocks.
         if (weightL1Diff (curWeights, targetWeights, b.numPoses) <= 2.0e-4f)
         {
             curWeights = targetWeights;
@@ -963,13 +964,14 @@ private:
         }
 
         const bool bankFresh = (cachedH1Gen != b.generation);
-        headCrossfading = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, prevS1Weights, b.numPoses) > 1.0e-5f);
+        headCrossfading = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, cachedH1Weights, b.numPoses) > 1.0e-5f);
         if (bankFresh)
         {
             refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
             prevHeadRevL = curHeadRevL;
             prevHeadRevR = curHeadRevR;
             blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+            cachedH1Weights = curWeights;
             cachedH1Gen = b.generation;
         }
         else if (headCrossfading)
@@ -977,8 +979,9 @@ private:
             prevHeadRevL = curHeadRevL;
             prevHeadRevR = curHeadRevR;
             refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
-            curH1Slot ^= 1;   // previous slot already holds prevS1Weights blended spectra (0 re-blending!)
+            curH1Slot ^= 1;   // previous slot already holds cachedH1Weights blended spectra (0 re-blending!)
             blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+            cachedH1Weights = curWeights;
         }
 
         if (! headCrossfading)
@@ -1064,17 +1067,18 @@ private:
     void stepStage2WithSharedRing (const FilterBank& b, const std::vector<std::array<cf, kK2>>& ring2, int ringW2) noexcept
     {
         const bool bankFresh = (s2->cachedH2Gen != b.generation);
-        const bool xfade = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, prevS2Weights, b.numPoses) > 1.0e-5f);
+        const bool xfade = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, cachedH2Weights, b.numPoses) > 1.0e-5f);
         if (bankFresh)
         {
             blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
+            cachedH2Weights = curWeights;
             s2->cachedH2Gen = b.generation;
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot],
                               s2->outStage2L, s2->outStage2R);
         }
         else if (! xfade)
         {
-            // Stationary pose: 0 pose-blending FLOPs, always 1-pose complexity regardless of numPoses!
+            // Stationary pose: 0 pose-blending FLOPs; cachedH2Weights stays anchored to the blended slot!
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot],
                               s2->outStage2L, s2->outStage2R);
         }
@@ -1083,6 +1087,7 @@ private:
             const int prevSlot = s2->curH2Slot;
             s2->curH2Slot ^= 1;
             blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
+            cachedH2Weights = curWeights;
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[prevSlot],      s2->blendedH2R[prevSlot],      s2->oldL, s2->oldR);
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot], s2->newL, s2->newR);
             for (int r = 0; r < kB2; ++r)
@@ -1092,7 +1097,6 @@ private:
                 s2->outStage2R[r] = (1.0f - mix) * s2->oldR[r] + mix * s2->newR[r];
             }
         }
-        prevS2Weights = curWeights;
     }
 
     void stepStage2 (const FilterBank& b) noexcept
@@ -1116,7 +1120,7 @@ private:
     float  weightStepAlpha = 0.05f;
     bool   headCrossfading = false;
 
-    WeightArr curWeights {}, prevS1Weights {}, prevS2Weights {}, targetWeights {};
+    WeightArr curWeights {}, cachedH1Weights {}, cachedH2Weights {}, targetWeights {};
     std::array<float, kB0> curHeadRevL {}, curHeadRevR {}, prevHeadRevL {}, prevHeadRevR {};
     std::array<cf, kP1 * kK1> blendedH1L[2] {}, blendedH1R[2] {};
     int      curH1Slot   = 0;

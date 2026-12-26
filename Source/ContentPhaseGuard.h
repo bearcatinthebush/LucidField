@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-Latency Two-Band Psychoacoustic Content-Aware Phase Guard (V5, 2026-12-26).
+// Zero-Latency Two-Band Psychoacoustic Content-Aware Phase Guard (V6, 2026-12-26).
 //
 // Static LTI crosstalk cancellation applies up to +12 dB of low-frequency side boost (100-350 Hz) and full
 // inter-ear cancellation (250-1250 Hz) regardless of stereo content. On natural stereo recordings -- mono vocals,
@@ -20,14 +20,16 @@
 //        while rejecting 1:2/1:3 spaced-mic harmonics (435+1305 Hz clarinet, 245+490+735 Hz horn, 130 Hz saw).
 //      - Signed-ILD uniformity across pairs rejects L+R multi-instrument binaural duets/trios (560L+1140R,
 //        520L+735R, 520+735+1040) while tolerating up to ~3.5 dB global L/R imbalance (L = -0.75 R).
-//      - Active 3rd-band non-contradiction + adjacent quadrature coherence (coh1M, cohM2) reject broadband
-//        binaural ITD (+60/+90 deg) and single-tone skirt leak.
-//   3. Side-collapse beating detector + mono-masked slow evidence hold:
+//      - Active 3rd-band non-contradiction + adjacent quadrature coherence (coh1M, cohM2) + bias-free antisymmetric
+//        inter-channel quadrature zero-lag gate (qc1, qcM, qc2) reject single-ITD binaural (0.58 ms) & ORTF/AB
+//        (0.80 ms) lateral sources across 0.10-2.50 ms even at 0 dB ILD, as well as single-tone skirt leak.
+//   3. Side-collapse beating detector + bounded adaptive mono-masking budget:
 //      - Only latches the 3.2 s phase-rotation hold when band side power actually collapses (<35% of recent
 //        4 s side peak or <4% of total power), defeating 3-cent double-tracked guitars (110/146.8/196 Hz) across
 //        all cycles without locking when center vocals or 120 BPM mono kicks overlay an anti-phase pad/bass.
 //      - While balanced anti-phase side power remains >=50% of its recent peak under a mono vocal/kick, evidence
-//        decays slowly (0.18x) to prevent vocal/kick pumping, then releases at full speed once the pad ends.
+//        decays slowly (0.18x) within a bounded budget (0.50 s for uncorrelated stereo, 1.00 s max when strongly
+//        mono-dominated ic > +0.30) so genuine wide-stereo chorus transitions release rapidly (~1.2 s vs 2.6 s).
 //   4. Default OFF (opt-in) so Blumlein (+/-45 deg figure-8, physically ITD=0, IC=-1) stays 100% pure LTI XTC
 //      unless the listener explicitly enables the guard in the Signal tab.
 
@@ -71,8 +73,10 @@ public:
         aPos     = (float) (1.0 - std::exp (-1.0 / (0.150 * fs)));
         aAtk     = (float) (1.0 - std::exp (-1.0 / (0.040 * fs)));
         aRel     = (float) (1.0 - std::exp (-1.0 / (0.180 * fs)));
-        aPkDec   = (float) std::exp (-1.0 / (4.000 * fs));
-        holdStep = (float) (1.0 / (3.200 * fs));
+        aPkDec     = (float) std::exp (-1.0 / (4.000 * fs));
+        holdStep   = (float) (1.0 / (3.200 * fs));
+        maskCharge = (float) (1.0 / (0.150 * fs));
+        maskDrain  = (float) (1.0 / (0.500 * fs));
         reset();
     }
 
@@ -87,10 +91,12 @@ public:
         bp2aL.reset(); bp2bL.reset(); bp2aR.reset(); bp2bR.reset();
 
         pSideXtc = 0.0f;
-        pLLo = pRLo = c0Lo = pSLo = pSPkLo = f5Lo = f25Lo = posEvLo = posHoldLo = 0.0f;
-        p1L = p1R = c1 = pML = pMR = cM = p2L = p2R = c2 = pSMd = pSPkMd = f5Md = f25Md = posEvMd = posHoldMd = 0.0f;
+        pLLo = pRLo = c0Lo = pSLo = pSPkLo = f5Lo = f25Lo = posEvLo = posHoldLo = maskHoldLo = 0.0f;
+        p1L = p1R = c1 = pML = pMR = cM = p2L = p2R = c2 = pSMd = pSPkMd = f5Md = f25Md = posEvMd = posHoldMd = maskHoldMd = 0.0f;
         c1MRe = c1MIm = pDM = prevML = 0.0f;
         cM2Re = cM2Im = pD2 = prevM2L = 0.0f;
+        prev1L = prev1R = prevMR = prevM2R = 0.0f;
+        q1 = p1UL = p1DR = qM = pMUL = pMDR = q2 = p2UL = p2DR = 0.0f;
         evLo = evMd = 0.0f;
         alphaLo = 1.0f;
         alphaMd = 1.0f;
@@ -105,6 +111,7 @@ public:
             evLo = evMd = 0.0f;
             posEvLo = posEvMd = 0.0f;
             posHoldLo = posHoldMd = 0.0f;
+            maskHoldLo = maskHoldMd = 0.0f;
             pSPkLo = pSPkMd = 0.0f;
             if (alphaLo >= 0.9999f && alphaMd >= 0.9999f)
             {
@@ -156,8 +163,15 @@ public:
         const float relLo = smoothstep (0.05f, 0.12f, sumLo / (pSideXtc + kEps));
         const float actLo = susLo * relLo * notBeatingLo * smoothstep (1.0e-8f, 5.0e-8f, std::min (f25Lo, sumLo));
         const float rawLo = actLo * smoothstep (0.65f, 0.90f, -ic0Lo) * (1.0f - smoothstep (0.25f, 0.55f, ildLo));
+        if (rawLo > 0.5f)
+            maskHoldLo = std::min (1.0f, maskHoldLo + maskCharge);
         const bool monoMaskedLo = (rawLo < evLo && notBeatingLo > 0.5f && pSPkLo > 5.0e-8f
-                                   && pSLo >= 0.50f * pSPkLo && ildLo < 0.35f && ic0Lo > -0.65f);
+                                   && pSLo >= 0.50f * pSPkLo && ildLo < 0.35f && ic0Lo > -0.65f
+                                   && maskHoldLo > 0.0f);
+        if (monoMaskedLo)
+            maskHoldLo = std::max (0.0f, maskHoldLo - (ic0Lo > 0.30f ? 0.5f * maskDrain : maskDrain));
+        else if (rawLo <= 0.5f && evLo < 0.15f)
+            maskHoldLo = 0.0f;
         evLo += (monoMaskedLo ? 0.18f * aEv : aEv) * (rawLo - evLo);
         const float pLo   = smoothstep (0.35f, 0.75f, evLo);
 
@@ -173,8 +187,14 @@ public:
         const float mMR  = bpMbR.process (bpMaR.process (hR));
         const float m2L  = bp2bL.process (bp2aL.process (hL));
         const float m2R  = bp2bR.process (bp2aR.process (hR));
-        const float dmML = mML - prevML;    prevML  = mML;
-        const float dm2L = m2L - prevM2L;   prevM2L = m2L;
+        const float o1L  = prev1L,  o1R = prev1R;   prev1L  = m1L; prev1R  = m1R;
+        const float oML  = prevML,  oMR = prevMR;   prevML  = mML; prevMR  = mMR;
+        const float o2L  = prevM2L, o2R = prevM2R;  prevM2L = m2L; prevM2R = m2R;
+        const float dmML = mML - oML;
+        const float dm2L = m2L - o2L;
+        const float u1L  = 0.5f * (m1L + o1L), d1R = m1R - o1R;
+        const float uML  = 0.5f * (mML + oML), dMR = mMR - oMR;
+        const float u2L  = 0.5f * (m2L + o2L), d2R = m2R - o2R;
         const float s1   = 0.5f * (m1L - m1R);
         const float sM   = 0.5f * (mML - mMR);
         const float s2   = 0.5f * (m2L - m2R);
@@ -196,6 +216,17 @@ public:
         cM2Re += aEnvMd * (mML * m2L  - cM2Re);
         cM2Im += aEnvMd * (mML * dm2L - cM2Im);
         pD2   += aEnvMd * (dm2L * dm2L - pD2);
+        // Zero-bias antisymmetric inter-channel quadrature: 0.5*(oL*mR - mL*oR) === 0 sample-by-sample for L = -g*R
+        // at every frequency and sample rate, while equaling +sin(2*pi*f*tau) for any physical acoustic ITD tau.
+        q1    += aEnvMd * (0.5f * (o1L * m1R - m1L * o1R) - q1);
+        p1UL  += aEnvMd * (u1L * u1L - p1UL);
+        p1DR  += aEnvMd * (d1R * d1R - p1DR);
+        qM    += aEnvMd * (0.5f * (oML * mMR - mML * oMR) - qM);
+        pMUL  += aEnvMd * (uML * uML - pMUL);
+        pMDR  += aEnvMd * (dMR * dMR - pMDR);
+        q2    += aEnvMd * (0.5f * (o2L * m2R - m2L * o2R) - q2);
+        p2UL  += aEnvMd * (u2L * u2L - p2UL);
+        p2DR  += aEnvMd * (d2R * d2R - p2DR);
         f5Md  += aF5    * (eMd - f5Md);
         f25Md += aF25   * (eMd - f25Md);
         pSPkMd = std::max (pSMd, pSPkMd * aPkDec);
@@ -244,13 +275,27 @@ public:
         const float ildOkM2   = (1.0f - smoothstep (0.22f, 0.48f, std::max (ildM, ild2))) * ildUnifM2;
         const float noContra2 = e2 < 0.15f * std::max (e1, eM) ? 1.0f : smoothstep (0.20f, 0.55f, -ic2);
         const float noContra1 = e1 < 0.15f * std::max (eM, e2) ? 1.0f : smoothstep (0.20f, 0.55f, -ic1);
+        const float qc1       = std::clamp (q1 / (std::sqrt (std::max (0.0f, p1UL * p1DR)) + kEps), -1.0f, 1.0f);
+        const float qcM       = std::clamp (qM / (std::sqrt (std::max (0.0f, pMUL * pMDR)) + kEps), -1.0f, 1.0f);
+        const float qc2       = std::clamp (q2 / (std::sqrt (std::max (0.0f, p2UL * p2DR)) + kEps), -1.0f, 1.0f);
+        const float zeroLag1M = (1.0f - smoothstep (0.28f, 0.45f, std::max (std::abs (qc1), std::abs (qcM))))
+                              * (1.0f - smoothstep (0.35f, 0.65f, std::abs (qc1 - qcM)));
+        const float zeroLagM2 = (1.0f - smoothstep (0.28f, 0.45f, std::max (std::abs (qcM), std::abs (qc2))))
+                              * (1.0f - smoothstep (0.35f, 0.65f, std::abs (qcM - qc2)));
 
-        const float pair1M = rel1 * relM * bal1M * ns1M * anti1 * antiM * ildOk1M * noContra2;
-        const float pairM2 = relM * rel2 * balM2 * nsM2 * antiM * anti2 * ildOkM2 * noContra1;
+        const float pair1M = rel1 * relM * bal1M * ns1M * anti1 * antiM * ildOk1M * noContra2 * zeroLag1M;
+        const float pairM2 = relM * rel2 * balM2 * nsM2 * antiM * anti2 * ildOkM2 * noContra1 * zeroLagM2;
         const float rawMd  = susMd * notBeatingMd * smoothstep (1.0e-8f, 5.0e-8f, std::min (f25Md, eSum)) * std::max (pair1M, pairM2);
+        const float maxIcMd = std::max ({ ic1, icM, ic2 });
+        if (rawMd > 0.5f)
+            maskHoldMd = std::min (1.0f, maskHoldMd + maskCharge);
         const bool monoMaskedMd = (rawMd < evMd && notBeatingMd > 0.5f && pSPkMd > 5.0e-8f
                                    && pSMd >= 0.50f * pSPkMd && std::max ({ ild1, ildM, ild2 }) < 0.35f
-                                   && std::max ({ ic1, icM, ic2 }) > -0.60f);
+                                   && maxIcMd > -0.60f && maskHoldMd > 0.0f);
+        if (monoMaskedMd)
+            maskHoldMd = std::max (0.0f, maskHoldMd - (maxIcMd > 0.30f ? 0.5f * maskDrain : maskDrain));
+        else if (rawMd <= 0.5f && evMd < 0.15f)
+            maskHoldMd = 0.0f;
         evMd += (monoMaskedMd ? 0.18f * aEv : aEv) * (rawMd - evMd);
         const float pMd   = smoothstep (0.35f, 0.75f, evMd);
 
@@ -324,16 +369,19 @@ private:
     double fs = 48000.0;
     float  aEnvLo = 0.00017f, aEnvMd = 0.00014f, aEnvRef = 0.00010f, aF5 = 0.0042f, aF25 = 0.00083f;
     float  aEv = 0.000038f, aPos = 0.00014f, aAtk = 0.0005f, aRel = 0.00011f, aPkDec = 0.999995f, holdStep = 6.5e-6f;
+    float  maskCharge = 0.00014f, maskDrain = 0.000042f;
     Biquad hpL, hpR, lp1L, lp1R, lp2L, lp2R;
     Biquad hpSideRef, lpSideRef;
     Biquad hpMidL, hpMidR;
     Biquad bp1aL, bp1bL, bp1aR, bp1bR, bpMaL, bpMbL, bpMaR, bpMbR, bp2aL, bp2bL, bp2aR, bp2bR;
     float  pSideXtc = 0.0f;
-    float  pLLo = 0.0f, pRLo = 0.0f, c0Lo = 0.0f, pSLo = 0.0f, pSPkLo = 0.0f, f5Lo = 0.0f, f25Lo = 0.0f, posEvLo = 0.0f, posHoldLo = 0.0f;
+    float  pLLo = 0.0f, pRLo = 0.0f, c0Lo = 0.0f, pSLo = 0.0f, pSPkLo = 0.0f, f5Lo = 0.0f, f25Lo = 0.0f, posEvLo = 0.0f, posHoldLo = 0.0f, maskHoldLo = 0.0f;
     float  p1L = 0.0f, p1R = 0.0f, c1 = 0.0f, pML = 0.0f, pMR = 0.0f, cM = 0.0f, p2L = 0.0f, p2R = 0.0f, c2 = 0.0f, pSMd = 0.0f, pSPkMd = 0.0f;
-    float  f5Md = 0.0f, f25Md = 0.0f, posEvMd = 0.0f, posHoldMd = 0.0f;
+    float  f5Md = 0.0f, f25Md = 0.0f, posEvMd = 0.0f, posHoldMd = 0.0f, maskHoldMd = 0.0f;
     float  c1MRe = 0.0f, c1MIm = 0.0f, pDM = 0.0f, prevML = 0.0f;
     float  cM2Re = 0.0f, cM2Im = 0.0f, pD2 = 0.0f, prevM2L = 0.0f;
+    float  prev1L = 0.0f, prev1R = 0.0f, prevMR = 0.0f, prevM2R = 0.0f;
+    float  q1 = 0.0f, p1UL = 0.0f, p1DR = 0.0f, qM = 0.0f, pMUL = 0.0f, pMDR = 0.0f, q2 = 0.0f, p2UL = 0.0f, p2DR = 0.0f;
     float  evLo = 0.0f, evMd = 0.0f;
     float  alphaLo = 1.0f, alphaMd = 1.0f;
 };

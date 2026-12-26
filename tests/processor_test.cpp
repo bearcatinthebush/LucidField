@@ -2634,6 +2634,100 @@ int main()
                     r = (float) (0.15 * ild20 * std::sin (twoPi * 520.0 * (t - 0.00096)) + 0.15 * std::sin (twoPi * 735.0 * t) + 0.15 * ild20 * std::sin (twoPi * 1040.0 * (t - 0.00048)));
                 }).first;
             }
+            // Carbon 20th #1/#2/#3 regression tests:
+            //   #1: single physical ITD (0.58 ms binaural 70 deg 690-1100 Hz & 2-tone F#5+C6, 0.80 ms ORTF/AB 480-780 Hz) must stay 1.000!
+            //   #2: anti-phase mid intro (0..2.5 s) -> uncorrelated wide stereo chorus must release >= 0.90 within <= 1.40 s!
+            //   #3: DynamicSideConvolver ultra-slow sub-threshold (<1e-5/block) continuous pose creep must NOT drift cached spectra!
+            float shBin58 = 1.0f, shOrtf80 = 1.0f, shBin2Tone = 1.0f, chorusRelSec = 9.99f, slowDriftErr = 1.0f;
+            {
+                auto testItdBand = [&] (double fLo, double fHi, double tauSec, double ildDb)
+                {
+                    xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f, minSh = 1.0f;
+                    const double gain = std::pow (10.0, -ildDb / 20.0);
+                    for (int i = 0; i < 48000 * 4; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        double sL = 0.0, sR = 0.0;
+                        for (int m = 0; m < 16; ++m)
+                        {
+                            const double fm = fLo * std::pow (fHi / fLo, (double) m / 15.0);
+                            const double ph = 1.7 * m * m;
+                            sL += 0.03 * std::sin (twoPi * fm * t + ph);
+                            sR += 0.03 * std::sin (twoPi * fm * (t - tauSec) + ph);
+                        }
+                        g.step ((float) sL, (float) (gain * sR), true, lo, md);
+                        minSh = std::min (minSh, md);
+                    }
+                    return minSh;
+                };
+                shBin58  = testItdBand (690.0, 1100.0, 0.00058, 1.8);
+                shOrtf80 = testItdBand (480.0,  780.0, 0.00080, 1.5);
+                {
+                    xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f;
+                    const double gain = std::pow (10.0, -1.8 / 20.0);
+                    for (int i = 0; i < 48000 * 4; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        const double sL = 0.12 * std::sin (twoPi * 740.0 * t) + 0.12 * std::sin (twoPi * 1046.5 * t);
+                        const double sR = 0.12 * std::sin (twoPi * 740.0 * (t - 0.00058)) + 0.12 * std::sin (twoPi * 1046.5 * (t - 0.00058));
+                        g.step ((float) sL, (float) (gain * sR), true, lo, md);
+                        shBin2Tone = std::min (shBin2Tone, md);
+                    }
+                }
+                {
+                    xtc::dyn::ContentPhaseGuard g; g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f;
+                    uint32_t rng1 = 0x12345678u, rng2 = 0x9abcdef0u;
+                    auto nextU = [] (uint32_t& st) { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return (float) (st & 0xffffu) / 32768.0f - 1.0f; };
+                    for (int i = 0; i < 48000 * 5; ++i)
+                    {
+                        const double t = (double) i / 48000.0;
+                        float l = 0.0f, r = 0.0f;
+                        if (t < 2.5)
+                        {
+                            double padV = 0.0;
+                            for (int m = 0; m < 20; ++m)
+                                padV += 0.025 * std::sin (twoPi * (300.0 * std::pow (5.0, (double) m / 19.0)) * t + 1.9 * m);
+                            l = (float) padV; r = (float) (-padV);
+                        }
+                        else
+                        {
+                            l = 0.22f * nextU (rng1);
+                            r = 0.22f * nextU (rng2);
+                        }
+                        g.step (l, r, true, lo, md);
+                        if (t >= 2.5 && md >= 0.90f && chorusRelSec > 5.0f)
+                            chorusRelSec = (float) (t - 2.5);
+                    }
+                }
+                {
+                    // Sub-threshold pose creep test: 2 poses, creep x from 0 -> +10 cm at 0.00018 cm per 64-sample block
+                    // (weight delta < 1e-5/block). Old code froze blendedH1/H2 at pose 0; anchored cache tracks exactly!
+                    xtc::dyn::DynamicSideConvolver slowConv, refConv;
+                    slowConv.prepare (48000.0); refConv.prepare (48000.0);
+                    xtc::dyn::PoseFilterTapSet p0, p1;
+                    p0.kind = xtc::dyn::kPoseCenter;    p0.xCm = 0.0f;  p0.hd.assign (1200, 0.0f); p0.hd[10] = 0.8f; p0.hd[200] = 0.4f; p0.hd[700] = 0.25f; p0.hdR = p0.hd;
+                    p1.kind = xtc::dyn::kPoseShiftRight; p1.xCm = 10.0f; p1.hd.assign (1200, 0.0f); p1.hd[10] = 0.2f; p1.hd[200] = -0.3f; p1.hd[700] = -0.25f; p1.hdR = p1.hd;
+                    slowConv.loadPoseBank ({ p0, p1 });
+                    refConv.loadPoseBank  ({ p0, p1 });
+                    std::vector<float> creepBlk (64), oL (64), oR (64), rL (64), rR (64);
+                    uint32_t st = 0x55aa3311u;
+                    for (int bIdx = 0; bIdx < 3000; ++bIdx)
+                    {
+                        for (int k = 0; k < 64; ++k) { st = st * 1664525u + 1013904223u; creepBlk[(size_t) k] = ((float) (st >> 16) / 32768.0f - 1.0f) * 0.5f; }
+                        const float xCur = std::min (10.0f, (float) bIdx * (10.0f / 2500.0f));
+                        slowConv.setTargetPose (xCur, 0.0f, 0.0f);
+                        slowConv.process (creepBlk.data(), oL.data(), oR.data(), 64);
+                        refConv.setTargetPose (10.0f, 0.0f, 0.0f);
+                        refConv.process (creepBlk.data(), rL.data(), rR.data(), 64);
+                    }
+                    float maxDiff = 0.0f;
+                    for (int k = 0; k < 64; ++k) maxDiff = std::max ({ maxDiff, std::abs (oL[(size_t) k] - rL[(size_t) k]), std::abs (oR[(size_t) k] - rR[(size_t) k]) });
+                    slowDriftErr = maxDiff;
+                }
+            }
             // ListeningHabits privacy-safe numeric serialization, mutually-exclusive buckets, off-seat rejection & v1 reset check
             bool habitsOk = false;
             {
@@ -2652,22 +2746,24 @@ int main()
                         && std::abs (parsed.meanYCm() - (-2.4f)) < 0.05f;
             }
             std::printf ("[phase guard] defaultOff=%d | natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e flute720=%.1e ab330=%.1e cl435=%.1e duet=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | "
-                         "dt147=%.3f advDuet=%.3f trio=%.3f | kick+pad=%.2f voc+pad=%.2f bpmKick=%.2f ild25=%.2f oct=(%.2f,%.2f) | anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e | habits=%s\n",
+                         "dt147=%.3f advDuet=%.3f trio=%.3f bin58=%.3f ortf80=%.3f bin2t=%.3f chorusRel=%.2fs slowDrift=%.2e | kick+pad=%.2f voc+pad=%.2f bpmKick=%.2f ild25=%.2f oct=(%.2f,%.2f) | anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e | habits=%s\n",
                          defaultOff ? 1 : 0, dMono, dPan, dPan95, dBin, dFlute, dAb, dCl, dDuet, dDiff, dBeat, dBurst,
-                         shDt147, shAdvDuet, shTrio, shKickPad, shVocPad, shBpmKick, shIld25, shOct1, shOct2,
+                         shDt147, shAdvDuet, shTrio, shBin58, shOrtf80, shBin2Tone, chorusRelSec, slowDriftErr,
+                         shKickPad, shVocPad, shBpmKick, shIld25, shOct1, shOct2,
                          shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr, habitsOk ? "ok" : "FAIL");
             check (defaultOff && habitsOk
                    && dMono == 0.0 && dPan < 1e-5 && dPan95 < 1e-5 && dBin < 1e-5 && dFlute < 1e-5 && dAb < 1e-5
                    && dCl < 1e-5 && dDuet < 1e-5 && shCl > 0.999f && shDuet > 0.999f && shDt147 > 0.999f
                    && shAdvDuet > 0.999f && shTrio > 0.999f
+                   && shBin58 > 0.999f && shOrtf80 > 0.999f && shBin2Tone > 0.999f && chorusRelSec <= 1.40f && slowDriftErr < 2.0e-4f
                    && dDiff < 1e-5 && dBeat < 1e-5 && dBurst < 1e-5
                    && shMono > 0.999f && shPan > 0.999f && shPan95 > 0.999f && shBin > 0.999f && shFlute > 0.999f && shAb > 0.999f
                    && shDiff > 0.999f && shBeat > 0.999f && shBurst > 0.999f
-                   && shKickPad < 0.35f && shVocPad < 0.40f && shBpmKick < 0.35f && shIld25 < 0.35f && shOct1 < 0.35f && shOct2 < 0.35f
+                   && shKickPad < 0.35f && shVocPad < 0.36f && shBpmKick < 0.35f && shIld25 < 0.35f && shOct1 < 0.35f && shOct2 < 0.35f
                    && shAnti < 0.30f && antiBloatCutDb > 2.5
                    && shNight < 0.30f && nightBloatCutDb > 2.5
                    && shMix < 0.30f && bassBloatCutDb > 4.0 && midErr < 1e-6,
-                   "ContentPhaseGuard V5 defaults OFF, passes all natural/binaural/AB/duet/trio/3-cent-beat stereo, catches voc+pad/bpmKick/2.5dB-ILD/1-oct & 0/-30 dB anti-phase");
+                   "ContentPhaseGuard V6 defaults OFF, passes all natural/binaural(0.58ms)/ORTF(0.80ms)/AB/duet/trio/3-cent-beat stereo, releases wide chorus <=1.4s, anchors convolver cache, and catches all anti-phase");
         }
     }
 
