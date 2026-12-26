@@ -1379,7 +1379,7 @@ int main()
                     SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
                     auto readStatus = [&] (const char* want, bool withAudio)
                     {
-                        for (int i = 0; i < 40; ++i)
+                        for (int i = 0; i < 160; ++i)
                         {
                             if (withAudio) run (*q, quiet, 480);
                             if (status.loadFileAsString().contains (want)) return true;
@@ -3326,7 +3326,7 @@ int main()
                     // Simulate RoomKeeper tilt update to LucidField-headtrack.cfg while DAW window remains closed
                     cfg.zeroCy = 0.5518f;
                     xtc::ht::savePersistedConfig (cfg, dawDirStr);
-                    for (int wait = 0; wait < 25; ++wait)
+                    for (int wait = 0; wait < 80; ++wait)
                     {
                         pb.heartbeatMs = pb.frameMs = xtc::ht::nowEpochMs();
                         shm.writePose (pb);

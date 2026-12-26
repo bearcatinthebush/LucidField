@@ -195,6 +195,8 @@ void ClearXtcProcessor::syncDisplaySampleRate (double externalRate) noexcept
 void ClearXtcProcessor::redesign (bool loadNow)
 {
     const juce::ScopedLock sl (designLock);
+    if (! loadNow && ! dirty.load())
+        return;
     const double liveRate = currentSampleRate.load();
     const bool hasAudioRate = liveRate > 0.0;
     const double extRate = displaySampleRate.load (std::memory_order_relaxed);
@@ -343,8 +345,8 @@ juce::File ClearXtcProcessor::getMyEarsFile()
     if (eqXtDir.getChildFile ("config.txt").existsAsFile())
         return pickInDir (eqXtDir);
    #endif
-    // Standalone app & DAW VST3 hosts without Equalizer APO: store alongside profiles in SignalFolder
-    return pickInDir (getSignalFolder());
+    // Standalone app & DAW VST3 hosts without Equalizer APO: store in dedicated ears/ subfolder apart from signal flags
+    return pickInDir (getSignalFolder().getChildFile ("ears"));
 }
 
 juce::File ClearXtcProcessor::getSignalFolder()
