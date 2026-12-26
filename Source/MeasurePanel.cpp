@@ -1794,10 +1794,12 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
 
     // 2) Open-loop ear measurement: exact runSeq for USB live, or ring-history variable-schedule + timestamp matching for WAVs
+    const double spkAngle  = (double) proc.getSpeakerHalfAngleDeg();
+    const double spkDistCm = (double) proc.getSpeakerDistCm();
     Analysis a;
     if (job == Job::live)
     {
-        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel, true);
+        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel, true, spkAngle, spkDistCm);
     }
     else
     {
@@ -1830,7 +1832,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 candSeq.customStartL.push_back (z.actualStartL);
                 candSeq.customStartR.push_back (z.actualStartR);
             }
-            return analyze (rec, fs, candSeq, 6.0, &cancel, partly);
+            return analyze (rec, fs, candSeq, 6.0, &cancel, partly, spkAngle, spkDistCm);
         };
         const auto takeIt = [&] (Analysis&& found, const xtc::ht::MeasurePoseSession& s)
         {
@@ -1868,7 +1870,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
 
         if (! matchedVarHist)
         {
-            a = analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, nullptr);
+            a = analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, nullptr, spkAngle, spkDistCm);
             if (a.error.empty())
             {
                 // For fixed-cadence recordings, match only a same-protocol webcam session within +-15 min of WAV mtime
@@ -2013,11 +2015,11 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
 
     const std::string existingPath = (baseFile != juce::File() && baseFile.existsAsFile()) ? U (baseFile.getFullPathName()) : std::string();
-    text << S (report (a, &out.good, existingPath));
+    text << S (report (a, &out.good, existingPath, spkAngle));
     out.poses = a.numOk();
 
     const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
-    if (writeXtch (U (file.getFullPathName()), a, ClearXtcProcessor::kSpeakerHalfAngleDeg))
+    if (writeXtch (U (file.getFullPathName()), a, spkAngle, spkDistCm))
     {
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);

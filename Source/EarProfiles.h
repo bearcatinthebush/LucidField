@@ -11,7 +11,6 @@
 // remain shared across all profiles so switching listeners never loses room learning or camera settings.
 
 #include "HeadTrackBridge.h"
-#include "MeasureAudio.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +32,7 @@
     #define NOMINMAX
   #endif
   #include <windows.h>
+  #include <aclapi.h>
 #endif
 
 namespace xtc::profiles
@@ -63,6 +63,8 @@ struct ProfileHeadTrack
     float            zeroYawDeg          = 0.0f;
     float            cameraDistCm        = 90.0f;
     float            acousticScaleFactor = 1.0f;
+    float            speakerHalfAngleDeg = xtc::ht::kDefaultSpeakerHalfAngleDeg;
+    float            speakerDistCm       = xtc::ht::kDefaultSpeakerDistCm;
     RoomTurnSnapshot roomTurn;
 };
 
@@ -270,10 +272,39 @@ inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesys
     }
     if (enforceAcl)
     {
-        if (xtc::meas::moveFileOver (tmp.u8string(), dst.u8string()))
-            return true;
+       #ifdef _WIN32
+        bool moved = false;
+        const auto tw = tmp.wstring(), dw = dst.wstring();
+        for (int attempt = 0; attempt < 40; ++attempt)
+        {
+            if (MoveFileExW (tw.c_str(), dw.c_str(), MOVEFILE_REPLACE_EXISTING)) { moved = true; break; }
+            Sleep (5);
+        }
+        if (! moved) { std::filesystem::remove (tmp, ec); return false; }
+        // Ensure parent directory DACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW (dw.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                   nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS)
+        {
+            SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+            DWORD rev = 0;
+            if (sd != nullptr && GetSecurityDescriptorControl (sd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED) != 0)
+            {
+                std::wstring mutPath = dw;
+                SetNamedSecurityInfoW (mutPath.data(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                       nullptr, nullptr, dacl, nullptr);
+            }
+            if (sd != nullptr) LocalFree (sd);
+        }
+        return true;
+       #else
+        std::filesystem::rename (tmp, dst, ec);
+        if (! ec) return true;
         std::filesystem::remove (tmp, ec);
         return false;
+       #endif
     }
    #ifdef _WIN32
     if (MoveFileExW (tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
@@ -354,7 +385,9 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
       << "zero_face_w=" << ht.zeroFaceW << "\n"
       << "zero_yaw_deg=" << ht.zeroYawDeg << "\n"
       << "camera_dist_cm=" << ht.cameraDistCm << "\n"
-      << "acoustic_scale=" << ht.acousticScaleFactor << "\n";
+      << "acoustic_scale=" << ht.acousticScaleFactor << "\n"
+      << "speaker_half_angle_deg=" << xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg) << "\n"
+      << "speaker_dist_cm=" << xtc::ht::clampSpeakerDistCm (ht.speakerDistCm) << "\n";
     if (ht.roomTurn.valid)
     {
         o << "room_valid=1\n"
@@ -387,8 +420,10 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "zero_cy")        out.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
         else if (k == "zero_face_w")    out.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
         else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
-        else if (k == "camera_dist_cm") out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
-        else if (k == "acoustic_scale") out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "camera_dist_cm")         out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
+        else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_cm")        out.speakerDistCm       = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
         else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
         else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
@@ -463,6 +498,8 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     ht.zeroYawDeg          = pcfg.zeroYawDeg;
     ht.cameraDistCm        = pcfg.cameraDistCm;
     ht.acousticScaleFactor = pcfg.acousticScaleFactor;
+    ht.speakerHalfAngleDeg = pcfg.speakerHalfAngleDeg;
+    ht.speakerDistCm       = pcfg.speakerDistCm;
     readRoomTurnSnapshot (sigFolder, ht.roomTurn);
     return saveProfileHeadTrack (pDir, ht);
 }

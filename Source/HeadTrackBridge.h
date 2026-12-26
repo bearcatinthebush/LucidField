@@ -185,6 +185,19 @@ constexpr size_t kPrecisionAt    = offsetof (SharedLayout, precision);
 static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 256 KB");
 static_assert (sizeof (ControlBlock) == 200 && sizeof (PoseBlock) == 1008, "a tracker and a plugin of two versions share this memory for a moment");
 
+constexpr float kDefaultSpeakerHalfAngleDeg = 25.9f;
+constexpr float kDefaultSpeakerDistCm       = 200.0f;
+
+inline float clampSpeakerHalfAngle (float deg) noexcept
+{
+    return std::isfinite (deg) ? std::clamp (deg, 8.0f, 55.0f) : kDefaultSpeakerHalfAngleDeg;
+}
+
+inline float clampSpeakerDistCm (float cm) noexcept
+{
+    return std::isfinite (cm) ? std::clamp (cm, 45.0f, 500.0f) : kDefaultSpeakerDistCm;
+}
+
 struct PersistedConfig
 {
     bool        enabled             = false;
@@ -199,6 +212,8 @@ struct PersistedConfig
     float       zeroYawDeg          = 0.0f;
     uint32_t    recenterToken       = 1;
     uint32_t    zeroFollowed        = 0;       // how often the tracker has moved the zero in the picture after a turned webcam
+    float       speakerHalfAngleDeg = kDefaultSpeakerHalfAngleDeg;
+    float       speakerDistCm       = kDefaultSpeakerDistCm;
 };
 
 // Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
@@ -410,6 +425,56 @@ inline bool cameraDelivers (const PoseBlock& p) noexcept
 inline std::string sharedMapFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
 {
     return (std::filesystem::u8path (folder) / "LucidField-headtrack-v1.bin").u8string();
+}
+
+inline std::string findActiveEarsFileUtf8 (const std::string& sigFolder = defaultSignalFolderUtf8())
+{
+   #ifdef _WIN32
+    char envBuf[2048] = {};
+    for (const char* key : { "LUCIDFIELD_MYEARS_FILE", "CLEARXTC_MYEARS_FILE" })
+    {
+        const DWORD n = GetEnvironmentVariableA (key, envBuf, (DWORD) sizeof (envBuf));
+        if (n > 0 && n < sizeof (envBuf))
+            return std::string (envBuf, n);
+    }
+    auto pickInDir = [] (const std::filesystem::path& dir) -> std::string
+    {
+        std::error_code ec;
+        const auto primary = dir / "LucidField-my-ears.xtch";
+        if (std::filesystem::is_regular_file (primary, ec) && ! ec) return primary.u8string();
+        const auto legacy = dir / "ClearXTC-my-ears.xtch";
+        if (std::filesystem::is_regular_file (legacy, ec) && ! ec) return legacy.u8string();
+        return primary.u8string();
+    };
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW (HKEY_LOCAL_MACHINE, L"SOFTWARE\\EqualizerAPO", 0, KEY_READ, &hk) == ERROR_SUCCESS)
+    {
+        wchar_t val[2048] = {};
+        DWORD sz = sizeof (val), type = 0;
+        const bool ok = (RegQueryValueExW (hk, L"ConfigPath", nullptr, &type, reinterpret_cast<LPBYTE> (val), &sz) == ERROR_SUCCESS
+                         && (type == REG_SZ || type == REG_EXPAND_SZ));
+        RegCloseKey (hk);
+        if (ok && val[0] != L'\0')
+        {
+            std::error_code ec;
+            const std::filesystem::path p (val);
+            if (std::filesystem::is_directory (p, ec) && ! ec)
+                return pickInDir (p);
+        }
+    }
+    PWSTR localApp = nullptr;
+    if (SUCCEEDED (SHGetKnownFolderPath (FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp != nullptr)
+    {
+        const auto eqXtDir = std::filesystem::path (localApp) / L"EqualizerAPO-XT" / L"config";
+        CoTaskMemFree (localApp);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file (eqXtDir / L"config.txt", ec) && ! ec)
+            return pickInDir (eqXtDir);
+    }
+    return pickInDir (std::filesystem::u8path (sigFolder) / "ears");
+   #else
+    return (std::filesystem::u8path (sigFolder) / "ears" / "LucidField-my-ears.xtch").u8string();
+   #endif
 }
 
 inline std::string configFilePathUtf8 (const std::string& folder = defaultSignalFolderUtf8())
@@ -937,8 +1002,10 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
         else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
         else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
-        else if (k == "recenter_token")   cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
-        else if (k == "zero_followed")    cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
+        else if (k == "recenter_token")        cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
+        else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
+        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_cm")       cfg.speakerDistCm       = clampSpeakerDistCm ((float) std::atof (v.c_str()));
     }
     return cfg;
 }
@@ -968,7 +1035,9 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
           << "zero_face_w=" << cfg.zeroFaceW << "\n"
           << "zero_yaw_deg=" << cfg.zeroYawDeg << "\n"
           << "recenter_token=" << cfg.recenterToken << "\n"
-          << "zero_followed=" << cfg.zeroFollowed << "\n";
+          << "zero_followed=" << cfg.zeroFollowed << "\n"
+          << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
+          << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n";
     }
    #ifdef _WIN32
     for (int attempt = 0; attempt < 8; ++attempt)

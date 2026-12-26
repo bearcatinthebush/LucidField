@@ -105,6 +105,10 @@ public:
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;
     float getLiveTrackYCm() const noexcept { return liveTrackYCm.load (std::memory_order_relaxed); }
 
+    float getSpeakerHalfAngleDeg() const noexcept { return cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed); }
+    float getSpeakerDistCm() const noexcept       { return cfgSpeakerDistCm.load (std::memory_order_relaxed); }
+    void  setSpeakerGeometry (float halfAngleDeg, float distCm);
+
     // Multi-listener ear profiles (each listener keeps their own .xtch + face templates + seat zero; room map stays shared)
     xtc::profiles::ProfileStoreState getEarProfiles() const;
     juce::String getActiveEarProfileName() const;
@@ -232,6 +236,8 @@ private:
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<bool> cfgHasZero { false };
     std::atomic<float> cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
+    std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
+    std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simYCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
 
@@ -244,6 +250,7 @@ private:
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;
     float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;
+    float   sentSpkHalfAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg, sentSpkDistCm = xtc::ht::kDefaultSpeakerDistCm;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
 
     xtc::habits::ListeningHabits listeningHabits;

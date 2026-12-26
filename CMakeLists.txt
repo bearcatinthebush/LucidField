@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.1.3 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -117,7 +117,7 @@ set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker"
 # C++/WinRT needs coroutines. In C++17 it falls back to <experimental/coroutine>, which newer MSVC (Visual Studio 2026) refuses
 target_compile_options(ClearXtcTracker PRIVATE /await:strict)
 target_include_directories(ClearXtcTracker PRIVATE Source)
-target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 windowsapp)
+target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp)
 
 if(TARGET ClearXTC_VST3)
     add_dependencies(ClearXTC_VST3 ClearXtcTracker)

@@ -3905,6 +3905,75 @@ int main()
                         check (personAIntact && personBIntact && camDistUpdated && seatIdUpdated && blendSafe && wavEmptySafe,
                                "v1.1.3: saveAsNewProfile preserves prior listener, SHM cameraDistCm/seatId sync, PoseBlend NaN guard, and writeWav bounds");
                     }
+
+                    // v1.2.0 Feature #2 regression: per-profile variable speaker geometry (wavefront scaling, profile isolation, AUDIODG reload, EarAim, APVTS=1)
+                    {
+                        const bool apvtsOne = (cp.getParameters().size() == 1);
+                        const bool swDef2 = cp.switchEarProfile ("default", err);
+                        cp.setSpeakerGeometry (25.9f, 200.0f);
+                        float delay25 = 0.0f, delay15 = 0.0f;
+                        const float exp25 = (float) (xtc::headDelaySeconds (10.0, 0.0, 200.0, 25.9) * 1.0e6);
+                        const float exp15 = (float) (xtc::headDelaySeconds (10.0, 0.0, 180.0, 15.0) * 1.0e6);
+                        {
+                            auto pWave = make (48000.0, 480);
+                            auto& cpWave = dynamic_cast<ClearXtcProcessor&> (*pWave);
+                            cpWave.setSpeakerGeometry (25.9f, 200.0f);
+                            cpWave.setSimulatedHeadPose (true, 10.0f, 0.0f, 0.0f);
+                            for (int k = 0; k < 48; ++k) run (*pWave, noise (480, true, 0.1f, k + 1), 480);
+                            bool extDummy = false;
+                            delay25 = cpWave.getLiveTelemetry (extDummy).trackDelayUs;
+
+                            cpWave.setSpeakerGeometry (15.0f, 180.0f);
+                            for (int k = 0; k < 48; ++k) run (*pWave, noise (480, true, 0.1f, k + 100), 480);
+                            delay15 = cpWave.getLiveTelemetry (extDummy).trackDelayUs;
+                            cpWave.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+                        }
+                        cp.setSpeakerGeometry (15.0f, 180.0f);
+                        const bool waveScaledOk = std::abs (delay25 - exp25) < 4.0f && std::abs (delay15 - exp15) < 4.0f
+                                               && delay15 < 0.70f * delay25;
+
+                        // Per-profile geometry isolation: save "다이폴" at (15.0, 180), set "default" to (30.0, 90), switch back & forth
+                        const bool dupDipole = cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("다이폴"), err);
+                        const std::string idDipole = cp.getEarProfiles().activeId;
+                        const bool swBack2 = cp.switchEarProfile ("default", err);
+                        cp.setSpeakerGeometry (30.0f, 90.0f);
+                        const bool swToDip = cp.switchEarProfile (idDipole, err);
+                        const bool dipRestored = std::abs (cp.getSpeakerHalfAngleDeg() - 15.0f) < 0.05f
+                                              && std::abs (cp.getSpeakerDistCm() - 180.0f) < 0.5f;
+                        const bool swBack3 = cp.switchEarProfile ("default", err);
+                        const bool defRestored = std::abs (cp.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
+                                              && std::abs (cp.getSpeakerDistCm() - 90.0f) < 0.5f;
+
+                        // AUDIODG hot-reload of speaker geometry from headtrack.cfg without altering SHM ABI
+                        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                        bool audiodgReloadOk = false;
+                        {
+                            auto pEng = make (48000.0, 256);
+                            auto& cpEng = dynamic_cast<ClearXtcProcessor&> (*pEng);
+                            const bool init30 = std::abs (cpEng.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
+                                             && std::abs (cpEng.getSpeakerDistCm() - 90.0f) < 0.5f;
+                            auto cfgDisk = xtc::ht::loadPersistedConfig (profSigStr);
+                            cfgDisk.speakerHalfAngleDeg = 18.0f;
+                            cfgDisk.speakerDistCm       = 160.0f;
+                            xtc::ht::savePersistedConfig (cfgDisk, profSigStr);
+                            for (int w = 0; w < 40 && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) > 0.05f; ++w)
+                                juce::Thread::sleep (20);
+                            audiodgReloadOk = init30
+                                           && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) < 0.05f
+                                           && std::abs (cpEng.getSpeakerDistCm() - 160.0f) < 0.5f;
+                        }
+                        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+
+                        const double aimDelay15 = xtc::aim::delayUsAt (10.0, 0.0, 15.0, 180.0);
+                        const bool aimGeomOk = std::abs (aimDelay15 - (double) exp15) < 1.0;
+
+                        std::printf ("[v1.2.0 speaker geom] apvts1=%d d25=%.1f(exp %.1f) d15=%.1f(exp %.1f) dip=%d def=%d engReload=%d aim=%d\n",
+                                     apvtsOne ? 1 : 0, delay25, exp25, delay15, exp15,
+                                     dipRestored ? 1 : 0, defRestored ? 1 : 0, audiodgReloadOk ? 1 : 0, aimGeomOk ? 1 : 0);
+                        check (apvtsOne && swDef2 && waveScaledOk && dupDipole && swBack2 && swToDip && dipRestored
+                               && swBack3 && defRestored && audiodgReloadOk && aimGeomOk,
+                               "v1.2.0: per-profile variable speaker geometry scales wavefront delay, isolates profiles, reloads in AUDIODG, and preserves APVTS=1");
+                    }
                 }
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());

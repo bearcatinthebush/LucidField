@@ -616,7 +616,8 @@ inline double overOtherSoundsDb (const std::vector<double>& fromLeft, size_t atL
 
 // partly: a pose in which the sound broke off is left out (PositionResult::ok) instead of refusing the whole recording
 inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const Sequence& s, double windowMs = 6.0,
-                         const std::atomic<bool>* cancel = nullptr, bool partly = false)
+                         const std::atomic<bool>* cancel = nullptr, bool partly = false,
+                         double halfAngleDeg = 25.9, double speakerDistCm = 200.0)
 {
     Analysis a;
     a.protocol = s.protocol;
@@ -1197,13 +1198,15 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             a.commonTime = true;
 
             // 3b) Acoustically self-calibrate every position's physical (xCm, zCm, yawDeg) from 4-path arrival times
+            const double safeAngle   = std::clamp (std::abs (halfAngleDeg), 8.0, 55.0);
+            const double safeDistCm  = std::clamp (speakerDistCm, 45.0, 500.0);
             const double frontLagUs  = 0.5 * (a.pos[k0].spkLagUs + a.pos[k1].spkLagUs);
             const double frontItdL   = 0.5 * (a.pos[k0].itdL     + a.pos[k1].itdL);
             const double frontItdR   = 0.5 * (a.pos[k0].itdR     + a.pos[k1].itdR);
-            const double frontMeanItd= std::clamp (0.5 * (frontItdL + frontItdR), 150.0, 420.0);
-            const double usPerDegOne = frontMeanItd / 25.9;   // listener's personal head-radius ITD slope (~8.5..11.5 us/deg)
-            const double sinHalf     = std::sin (25.9 * kPi / 180.0);
-            const double cosHalf     = std::cos (25.9 * kPi / 180.0);
+            const double frontMeanItd= std::clamp (0.5 * (frontItdL + frontItdR), 100.0, 460.0);
+            const double usPerDegOne = frontMeanItd / safeAngle;   // listener's personal head-radius ITD slope (~8.5..11.5 us/deg)
+            const double sinHalf     = std::sin (safeAngle * kPi / 180.0);
+            const double cosHalf     = std::cos (safeAngle * kPi / 180.0);
             const double spanSec     = std::max (1e-3, s.startL ((int) k1) - s.startL ((int) k0));
 
             for (size_t k = 0; k < a.pos.size(); ++k)
@@ -1222,7 +1225,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
                 const double xCm = (34300.0 * (dMeanLSec - dMeanRSec)) / (2.0 * sinHalf);
                 const double zCm = -(34300.0 * (dMeanLSec + dMeanRSec)) / (2.0 * cosHalf);
-                const double geomAzDeg = (xCm * cosHalf / 200.0) * (180.0 / kPi);
+                const double geomAzDeg = (xCm * cosHalf / safeDistCm) * (180.0 / kPi);
                 const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - (frontItdL - frontItdR);
                 const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
@@ -1382,11 +1385,12 @@ private:
 // hintSeq), the fixed cadence of the tracking poses (eight, or seven in older recordings), legacy 5-position, and 2-front quick measurements.
 inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec, double fs,
                                      double windowMs = 6.0, const std::atomic<bool>* cancel = nullptr,
-                                     const Sequence* hintSeq = nullptr)
+                                     const Sequence* hintSeq = nullptr,
+                                     double halfAngleDeg = 25.9, double speakerDistCm = 200.0)
 {
     if (hintSeq != nullptr && hintSeq->positions > 0 && hintSeq->hasCustomSchedule())
     {
-        auto res = analyze (rec, fs, *hintSeq, windowMs, cancel);
+        auto res = analyze (rec, fs, *hintSeq, windowMs, cancel, false, halfAngleDeg, speakerDistCm);
         if (res.error.empty())
         {
             res.matchedHintSchedule = true;
@@ -1410,7 +1414,7 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     int tailPoseDropped = 0;
     for (const auto& seqCand : candidates)
     {
-        auto res = analyze (rec, fs, seqCand, windowMs, cancel);
+        auto res = analyze (rec, fs, seqCand, windowMs, cancel, false, halfAngleDeg, speakerDistCm);
         if (res.error.empty())
         {
             if (seqCand.protocol == Protocol::tracking7 && ! tailPoseError.empty())
@@ -1438,7 +1442,7 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     {
         if (cancel != nullptr && cancel->load())
             break;
-        auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true);
+        auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true, halfAngleDeg, speakerDistCm);
         if (res.error.empty() && res.pos.back().ok)         // without the last pose: read as the shorter protocol
             return res;
         if (res.error.empty() && poses == Sequence::kDeskPose)
@@ -2096,7 +2100,7 @@ inline void appendLongAndCache (std::ostream& o, uint32_t longTaps,
 // Precomputes full 150 ms delay-normalized off-center pose spectra (XTPM) from a tracking7 measurement.
 // Every zone keeps the pose the head really had there (moving to the left also turns and leans a little), and its filter
 // is fitted to what the engine makes of the loudspeakers in that pose: the near one delayed below 1.1 kHz (HeadAlign.h).
-inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis& a, double angle)
+inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis& a, double angle, double speakerDistCm = 200.0)
 {
     std::vector<CachedPoseSpectrum> out;
     if (a.protocol != Protocol::tracking7 || ! a.commonTime || a.longTaps <= 0 || a.pos.size() < 7 || angle == 0.0)
@@ -2134,7 +2138,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
                 continue;
         }
 
-        const double lag = std::clamp (headDelaySeconds (xCm, zCm, 200.0, std::abs (angle)),
+        const double lag = std::clamp (headDelaySeconds (xCm, zCm, std::clamp (speakerDistCm, 45.0, 500.0), std::abs (angle)),
                                        -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
         const bool rightIsNear = lag > 0.0;
         for (auto* h : { rightIsNear ? &pr.lFromR    : &pr.lFromL,    rightIsNear ? &pr.rFromR    : &pr.rFromL,
@@ -2171,7 +2175,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     return out;
 }
 
-inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
+inline bool writeXtch (const std::string& path, const Analysis& a, double angle, double speakerDistCm = 200.0)
 {
     std::ofstream o (pathOf (path), std::ios::binary);
     if (! o) return false;
@@ -2210,7 +2214,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle)
                 longFront.push_back ({ { p.longIR[2], p.longIR[3], p.longIR[0], p.longIR[1] } });
             }
         }
-        const auto offPoses = buildOffCenterPoseSpectra (a, angle);
+        const auto offPoses = buildOffCenterPoseSpectra (a, angle, speakerDistCm);
         appendLongAndCache (o, (uint32_t) a.longTaps, front6, longFront, a.fs, &offPoses);
     }
     return (bool) o;
@@ -2640,7 +2644,7 @@ inline std::string format (const char* f, ...)
 }
 
 // Compares a newly analyzed sitting against an existing XTCH file on disk (returns concise Korean seating comparison line).
-inline std::string compareSeatingToExisting (const Analysis& a, const std::string& existingXtchPath)
+inline std::string compareSeatingToExisting (const Analysis& a, const std::string& existingXtchPath, double halfAngleDeg = 25.9)
 {
     RawFile prev;
     if (! a.commonTime || existingXtchPath.empty() || ! readXtch (existingXtchPath, prev) || (double) prev.fs != a.fs)
@@ -2655,14 +2659,15 @@ inline std::string compareSeatingToExisting (const Analysis& a, const std::strin
 
     // moving to the right (+x) brings the right loudspeaker nearer: it arrives earlier
     const auto m = matchSetups (now, before, a.fs);
-    const double cm = -(m.speakerLagUs * 1.0e-6 * kSpeedOfSound * 100.0) / (2.0 * std::sin (25.9 * kPi / 180.0));
+    const double safeAngle = std::clamp (std::abs (halfAngleDeg), 8.0, 55.0);
+    const double cm = -(m.speakerLagUs * 1.0e-6 * kSpeedOfSound * 100.0) / (2.0 * std::sin (safeAngle * kPi / 180.0));
     return format ("지금 쓰는 측정과 견준 자리: 좌우 도달차 %+.0f us (가로 약 %+.1f cm, %s), 배치가 닮은 정도 %.0f%%\n",
                    m.speakerLagUs, cm, std::abs (cm) < 0.25 ? "같은 자리" : (cm > 0 ? "오른쪽" : "왼쪽"), m.similarity * 100.0);
 }
 
 // the per-position values, warnings and a verdict (Korean text, one item per line).
 // good: false when re-measuring is advised.
-inline std::string report (const Analysis& a, bool* good = nullptr, const std::string& existingXtchPath = {})
+inline std::string report (const Analysis& a, bool* good = nullptr, const std::string& existingXtchPath = {}, double halfAngleDeg = 25.9)
 {
     const std::string modeName = a.protocol == Protocol::tracking7   ? std::to_string (a.pos.size()) + "자세 측정"
                                : a.protocol == Protocol::quickFront2 ? std::string ("빠른 정면 측정")
@@ -2735,7 +2740,7 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
         t += format ("정면에서 오른쪽 스피커의 소리가 %.0f us %s 닿음(거리로 약 %.1f cm), 녹음기 시계의 차이 %+.0f ppm\n",
                      std::abs (lag), lag >= 0 ? "늦게" : "먼저", std::abs (lag) * 1e-6 * kSpeedOfSound * 100.0, a.clockPpm);
     }
-    const auto seatCmp = compareSeatingToExisting (a, existingXtchPath);
+    const auto seatCmp = compareSeatingToExisting (a, existingXtchPath, halfAngleDeg);
     if (! seatCmp.empty())
         t += seatCmp;
     if (! a.reflections.empty())

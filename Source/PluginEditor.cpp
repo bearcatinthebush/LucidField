@@ -688,6 +688,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
+        add (proc.getSpeakerHalfAngleDeg(), 0.2f); add (proc.getSpeakerDistCm(), 2.0f);
         look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60);
     }
     else
@@ -820,6 +821,13 @@ juce::String SidePanel::getTooltip()
     if (aimPanel.isVisible() || at.y < 40) return {};
     if (tab == Tab::position)
     {
+        if (at.y >= 40 && at.y <= 92)
+        {
+            const float ang = proc.getSpeakerHalfAngleDeg();
+            const float dist = proc.getSpeakerDistCm();
+            return K ("스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1)
+                 + K ("°) · 거리 ") + juce::String ((int) std::lround (dist)) + K (" cm (프로필 메뉴에서 바꿀 수 있어요)");
+        }
         if (habits.totalSec >= 60 && at.y >= bottom - 108)
         {
             const int mins = (int) (habits.totalSec / 60);
@@ -942,12 +950,15 @@ void SidePanel::paintPosition (juce::Graphics& g)
     g.fillRect (c.x - 4.0f, c.y - 0.5f, 8.0f, 1.0f);
     g.fillRect (c.x - 0.5f, c.y - 4.0f, 1.0f, 8.0f);
     const auto speaker = trackingOn ? ui::ink() : ui::mute();
+    const float drawDeg = juce::jlimit (10.0f, 44.0f, proc.getSpeakerHalfAngleDeg());
+    const float spkRad  = juce::degreesToRadians (drawDeg);
+    const float spkDx   = juce::jmin (0.45f * width - 16.0f, juce::jlimit (0.34f * r, 1.45f * r, 1.42f * r * std::tan (spkRad)));
     for (const float s : { -1.0f, 1.0f })
     {
         juce::Path box, front;
         box.addRoundedRectangle (-11.0f, -6.0f, 22.0f, 12.0f, 1.5f);
         front.addRectangle (-6.0f, 4.7f, 12.0f, 2.6f);
-        const auto turned = juce::AffineTransform::rotation (juce::degreesToRadians (26.0f * s)).translated (c.x + 0.78f * r * s, c.y - 1.42f * r);
+        const auto turned = juce::AffineTransform::rotation (spkRad * s).translated (c.x + spkDx * s, c.y - 1.42f * r);
         g.setColour (speaker);
         g.strokePath (box, juce::PathStrokeType (1.3f), turned);
         g.fillPath (front, turned);
@@ -1295,7 +1306,7 @@ ClearXtcEditor::~ClearXtcEditor()
 {
     stopTimer();
     stopHelper();
-    if (compareOffState) setCompareOff (false);
+    if (compareOwnedByEditor) setCompareOff (false);
     if (sizeAtStart != juce::Point<int> (getWidth(), getHeight()))
         ClearXtcProcessor::writeSignalFile (windowFile(), juce::String (getWidth()) + " " + juce::String (getHeight()));
     proc.editorClosed();
@@ -1341,13 +1352,35 @@ void ClearXtcEditor::openProfileMenu()
         menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
     }
     menu.addSeparator();
+    const float curAng  = proc.getSpeakerHalfAngleDeg();
+    const float curDist = proc.getSpeakerDistCm();
+    struct SpkPreset { int id; const char* label; float ang; float dist; };
+    static constexpr SpkPreset kSpkPresets[] = {
+        { 2001, "표준 (25.9° · 2.0 m)",        25.9f, 200.0f },
+        { 2002, "좁은 다이폴 (15° · 2.0 m)",    15.0f, 200.0f },
+        { 2003, "책상 니어필드 (30° · 0.9 m)",  30.0f,  90.0f },
+        { 2004, "정삼각 배치 (30° · 2.0 m)",    30.0f, 200.0f },
+        { 2005, "넓은 거실 (35° · 2.5 m)",      35.0f, 250.0f }
+    };
+    juce::PopupMenu spkMenu;
+    bool matchedPreset = false;
+    for (const auto& sp : kSpkPresets)
+    {
+        const bool sel = std::abs (curAng - sp.ang) < 0.25f && std::abs (curDist - sp.dist) < 2.0f;
+        if (sel) matchedPreset = true;
+        spkMenu.addItem (sp.id, K (sp.label), true, sel);
+    }
+    spkMenu.addSeparator();
+    spkMenu.addItem (2010, K ("직접 입력..."), true, ! matchedPreset);
+    menu.addSubMenu (K ("스피커 배치 (") + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
+    menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
     menu.addItem (1002, K ("이름 바꾸기..."));
     menu.addItem (1003, K ("현재 프로필 삭제"), st.list.size() > 1);
 
     juce::Component::SafePointer<ClearXtcEditor> safe (this);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (160),
-                        [safe, st] (int choice)
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (180),
+                        [safe, st, curAng, curDist] (int choice)
                         {
                             if (safe == nullptr || choice == 0) return;
                             if (choice >= 1 && choice <= (int) st.list.size())
@@ -1362,6 +1395,17 @@ void ClearXtcEditor::openProfileMenu()
                                 }
                                 else if (err.isNotEmpty())
                                     safe->tell (err, true);
+                            }
+                            else if (choice >= 2001 && choice <= 2005)
+                            {
+                                const auto& sp = kSpkPresets[choice - 2001];
+                                safe->proc.setSpeakerGeometry (sp.ang, sp.dist);
+                                safe->tell (K ("스피커 배치를 ") + juce::String (sp.ang, 1) + K ("° · ")
+                                            + juce::String ((int) std::lround (sp.dist)) + K (" cm로 맞췄어요."));
+                            }
+                            else if (choice == 2010)
+                            {
+                                safe->beginProfilePrompt (4, juce::String (curAng, 1) + ", " + juce::String ((int) std::lround (curDist)));
                             }
                             else if (choice == 1001)
                             {
@@ -1395,10 +1439,19 @@ void ClearXtcEditor::beginProfilePrompt (int mode, const juce::String& initial)
         profileConfirmButton.setButtonText (K ("삭제"));
         profileEdit.setVisible (false);
     }
+    else if (mode == 4)
+    {
+        profilePromptLabel = K ("각도°, 거리cm");
+        profileConfirmButton.setButtonText (K ("적용"));
+        profileEdit.setTextToShowWhenEmpty (K ("예: 25.9, 200"), ui::mute());
+        profileEdit.setText (initial, false);
+        profileEdit.setVisible (true);
+    }
     else
     {
         profilePromptLabel = mode == 1 ? K ("복제 이름") : K ("새 이름");
         profileConfirmButton.setButtonText (K ("저장"));
+        profileEdit.setTextToShowWhenEmpty (K ("프로필 이름"), ui::mute());
         profileEdit.setText (initial, false);
         profileEdit.setVisible (true);
     }
@@ -1432,7 +1485,7 @@ void ClearXtcEditor::commitProfilePrompt()
     const auto text = profileEdit.getText().trim();
     const auto targetId = profilePromptTargetId;
     if (mode == 0) return;
-    if ((mode == 1 || mode == 2) && text.isEmpty())
+    if ((mode == 1 || mode == 2 || mode == 4) && text.isEmpty())
     {
         profileEdit.grabKeyboardFocus();
         return;
@@ -1440,6 +1493,31 @@ void ClearXtcEditor::commitProfilePrompt()
     cancelProfilePrompt();
 
     juce::String err;
+    if (mode == 4)
+    {
+        const auto toks = juce::StringArray::fromTokens (text.replaceCharacter (',', ' ').replaceCharacter ('/', ' '), " \t", "");
+        if (toks.isEmpty() || ! toks[0].containsAnyOf ("0123456789"))
+        {
+            tell (K ("'각도, 거리cm' 형식으로 입력해 주세요 (예: 25.9, 200)."), true);
+            return;
+        }
+        const float ang = toks[0].getFloatValue();
+        float dist = proc.getSpeakerDistCm();
+        if (toks.size() >= 2 && toks[1].containsAnyOf ("0123456789"))
+        {
+            dist = toks[1].getFloatValue();
+            if (dist >= 0.45f && dist <= 5.5f)
+                dist *= 100.0f;   // accept meters like "2.0" seamlessly
+        }
+        if (! std::isfinite (ang) || ang < 8.0f || ang > 55.0f || ! std::isfinite (dist) || dist < 45.0f || dist > 500.0f)
+        {
+            tell (K ("각도는 8~55°, 거리는 45~500 cm 범위로 입력해 주세요."), true);
+            return;
+        }
+        proc.setSpeakerGeometry (ang, dist);
+        tell (K ("스피커 배치를 ") + juce::String (ang, 1) + K ("° · ") + juce::String ((int) std::lround (dist)) + K (" cm로 맞췄어요."));
+        return;
+    }
     if (mode == 1)
     {
         if (proc.duplicateCurrentEarProfile (text, err))
@@ -1568,6 +1646,7 @@ void ClearXtcEditor::runLoopbackVerify()
 void ClearXtcEditor::setCompareOff (bool off)
 {
     compareOffState = off;
+    compareOwnedByEditor = off;
     compareSwitchedAt = juce::Time::currentTimeMillis();
     proc.setCompareOff (off);
     compareFlagWritten = 0;
@@ -1630,7 +1709,7 @@ void ClearXtcEditor::timerCallback()
         tell (result, warns);
     }
 
-    if (compareOffState)
+    if (compareOwnedByEditor)
     {
         if (juce::Time::currentTimeMillis() - compareFlagWritten > 2000)
             renewCompareFlag();
@@ -1655,6 +1734,24 @@ void ClearXtcEditor::timerCallback()
     const bool havePrec = proc.getHeadTrackPrecision (prec);
     if (control.enabled == 0 && juce::Time::currentTimeMillis() - trackingSwitchedAt < 1000)     // just switched off: the engine
         tel.flags &= ~(uint32_t) (xtc::bridge::kFlagHeadTrackOn | xtc::bridge::kFlagHeadTrackLocked);   // says so a moment later
+    if (juce::Time::currentTimeMillis() - compareSwitchedAt > 1500)
+    {
+        const bool extCompareOff = proc.isCompareOff()
+                                || (fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0
+                                    && (tel.flags & xtc::bridge::kFlagCompareOff) != 0);
+        if (compareOwnedByEditor && ! extCompareOff && ! ClearXtcProcessor::getCompareFlagFile().existsAsFile())
+        {
+            compareOwnedByEditor = false;
+            compareOffState = false;
+            proc.setCompareOff (false);
+            updateSwitches();
+        }
+        else if (! compareOwnedByEditor && extCompareOff != compareOffState)
+        {
+            compareOffState = extCompareOff;
+            updateSwitches();
+        }
+    }
     side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr);
 
     bool trouble = false;

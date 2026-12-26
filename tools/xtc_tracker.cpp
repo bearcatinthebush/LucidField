@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -30,6 +31,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include "HeadTrackBridge.h"
+#include "EarProfiles.h"
 #include "HeadFit.h"
 #include "DrawnHead.h"
 #include "RoomKeeper.h"
@@ -672,7 +674,9 @@ struct DarkRoom
         on = span < (on ? 75.0f : 60.0f);
         if (! on)
         {
-            blank = false;
+            blankFrames = 0;
+            blank       = false;
+            hasRange    = false;
             return;
         }
         if (all.size() == work.size())
@@ -681,12 +685,35 @@ struct DarkRoom
             fine.assign (work.begin(), work.end());
         int hist4[1024] = {};
         for (float v : fine) ++hist4[std::clamp ((int) (v * 4.0f), 0, 1023)];
-        lo = (float) percentile (hist4, 1024, n, 0.04) * 0.25f;
-        hi = (float) percentile (hist4, 1024, n, 0.98) * 0.25f;
-        const float top = (float) percentile (hist4, 1024, n, 0.997) * 0.25f;
-        blank = top - lo < (blank ? 8.5f : 7.2f);   // the covered lens gives 6.5 from the darkest to the brightest point
-        if (wide)
-            hi = std::max (hi, lo + 0.75f * (top - lo));
+        const float rawLo = (float) percentile (hist4, 1024, n, 0.04) * 0.25f;
+        const float rawHi = (float) percentile (hist4, 1024, n, 0.98) * 0.25f;
+        const float top   = (float) percentile (hist4, 1024, n, 0.997) * 0.25f;
+        // Require 12 consecutive blank frames (~0.20 s at 60 fps) before flagging a covered lens so brief
+        // fade-to-black movie scene cuts never drop face lock or trigger a false lens-cover alert.
+        const bool rawBlank = (top - rawLo) < (blank ? 8.5f : 7.2f);   // covered lens gives ~6.5
+        if (rawBlank)
+        {
+            if (++blankFrames >= 12)
+                blank = true;
+        }
+        else
+        {
+            blankFrames = 0;
+            blank       = false;
+        }
+        const float tgtHi = wide ? std::max (rawHi, rawLo + 0.75f * (top - rawLo)) : rawHi;
+        if (! hasRange || std::abs (rawLo - lo) > 25.0f || std::abs (tgtHi - hi) > 25.0f)
+        {
+            lo       = rawLo;
+            hi       = tgtHi;
+            hasRange = true;
+        }
+        else
+        {
+            // Smooth gain envelope so monitor/TV flicker in a dark room does not pump contrast frame-to-frame
+            lo += 0.25f * (rawLo - lo);
+            hi += 0.25f * (tgtHi - hi);
+        }
         toLitRange (fine, view);
     }
 
@@ -750,6 +777,48 @@ private:
     std::vector<float> fine, soft, row;
     float   lo = 0.0f, hi = 0.0f, seenX = 0.0f, seenY = 0.0f, seenW = 0.0f;
     int64_t seenUs = -10000000;
+    int     blankFrames = 0;
+    bool    hasRange    = false;
+};
+
+// Detects sudden room/monitor brightness transients and camera auto-exposure (AE) ramps in dark rooms.
+// Holds monocular depth slew & online shape/room learning for 0.45 s while keeping horizontal cx 0-ms responsive.
+struct LumaStabilityGuard
+{
+    bool    init            = false;
+    bool    prevDarkOn      = false;
+    float   prevLuma        = 0.0f;
+    float   emaLuma         = 0.0f;
+    int64_t unstableUntilUs = 0;
+
+    void reset() noexcept
+    {
+        init = false;
+        prevDarkOn = false;
+        prevLuma = emaLuma = 0.0f;
+        unstableUntilUs = 0;
+    }
+
+    bool update (float meanLuma, bool darkOn, int64_t nowUs) noexcept
+    {
+        if (! init)
+        {
+            init       = true;
+            prevLuma   = meanLuma;
+            emaLuma    = meanLuma;
+            prevDarkOn = darkOn;
+            return false;
+        }
+        const float dStep    = std::abs (meanLuma - prevLuma);
+        const float dEma     = std::abs (meanLuma - emaLuma);
+        const bool  modeFlip = (darkOn != prevDarkOn);
+        if (dStep > 7.0f || dEma > 10.0f || modeFlip)
+            unstableUntilUs = std::max (unstableUntilUs, nowUs + 450000);   // 0.45 s AE transient guard
+        prevLuma   = meanLuma;
+        prevDarkOn = darkOn;
+        emaLuma   += 0.08f * (meanLuma - emaLuma);
+        return nowUs < unstableUntilUs;
+    }
 };
 
 //------------------------------------------------------------------------------
@@ -854,6 +923,7 @@ struct OpticalPoseVision
     // Separates 3D neck/head silhouette pivot (cxPx) from facial feature centroid (featCxPx) so head turns
     // never induce fake lateral translation and yaw parallax is measured directly!
     bool  trackingLocked = false;
+    bool  lumaUnstable   = false;   // set by LumaStabilityGuard during monitor flashes / AE ramps
     int   framesSinceDetect = 0;
     int   missedDetects = 0;
     bool  silLocked = false;   // outer head edges found in the last frame
@@ -1127,8 +1197,11 @@ struct OpticalPoseVision
         const bool wasOwn = onOwn, was = onFace() && sinceFound > 20;      // just found it may still be in the wrong place
         fitZeroPicture (img, look);
         followOwnView (img, look);
-        if (fitLocked)  observeFrontShape (zeroFrontShape, fit, pointShape);
-        if (own.locked) observeFrontShape (own.frontShape, own.fit, pointShape);
+        if (! lumaUnstable)
+        {
+            if (fitLocked)  observeFrontShape (zeroFrontShape, fit, pointShape);
+            if (own.locked) observeFrontShape (own.frontShape, own.fit, pointShape);
+        }
         if (look)
             unseen = 0;
         else if (++unseen % (onFace() ? 4 : 2) == 0 && (! onFace() || laid().like < 0.80f || std::abs (laid().turnRad) > 0.70f))
@@ -1147,7 +1220,7 @@ struct OpticalPoseVision
             else     glideTurn = glideX = glideY = glideSize = 0.0f;
         }
         sinceFound = onFace() ? sinceFound + 1 : 0;
-        if (look && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
+        if (look && ! lumaUnstable && fitLocked && ! onOwn && std::abs (fit.turnRad) < 0.20f)
         {
             const float fw  = yawDepthWidth (fit, zeroFrontShape, pointShape);
             const float raw = boxWPx / refSize.box / (fw / refSize.picture);
@@ -1782,8 +1855,8 @@ struct OpticalPoseVision
             const float newSpan = oldSpan + (anchorDx[1] - anchorDx[0]) * cr + (anchorDy[1] - anchorDy[0]) * sr;
             if (oldSpan > 6.0f && newSpan > 4.0f)
             {
-                // It also shrinks when the head turns, so it counts only without the zero picture
-                const float sRatio = onFace() || holding() ? 1.0f : std::clamp (newSpan / oldSpan, 0.96f, 1.04f);
+                // It also shrinks when the head turns, so it counts only without the zero picture (and not during AE flashes)
+                const float sRatio = (onFace() || holding() || lumaUnstable) ? 1.0f : std::clamp (newSpan / oldSpan, 0.96f, 1.04f);
                 bwPx = std::clamp (bwPx * (0.75f + 0.25f * sRatio), 20.0f, kWorkW * 0.75f);
                 bhPx = std::clamp (bhPx * (0.75f + 0.25f * sRatio), 24.0f, kWorkH * 0.90f);
                 const float dPerp = -(anchorDx[1] - anchorDx[0]) * sr + (anchorDy[1] - anchorDy[0]) * cr;
@@ -1853,15 +1926,18 @@ struct OpticalPoseVision
         cyPx     = std::clamp (cyPx + (medDy - dParX * tanR), bhPx * 0.35f, (float) kWorkH - bhPx * 0.35f);
         featCxPx = std::clamp (featCxPx, cxPx - 0.45f * bwPx, cxPx + 0.45f * bwPx);
         rawYawDeg = estimateYawRawSensorDeg (cur);
-        if (float w = 0.0f; widthByRulers (w))
+        if (! lumaUnstable)
         {
-            // Noise in a dark room makes it unsteady. On a turned head the common head is a few per cent off, up to 10 cm of
-            // distance, so there it is corrected within a second or two only: nobody comes closer by turning.
-            const bool  on    = onFace();
-            const float sure  = on ? std::clamp ((laid().like - 0.70f) / 0.25f, 0.1f, 1.0f) : 0.4f;
-            const float front = on ? std::clamp (1.0f - std::hypot (laid().turnRad / 0.35f, laid().nodRad / 0.50f), 0.0f, 1.0f) : 1.0f;
-            const float least = on && laid().like > 0.60f ? 0.012f : 0.003f;
-            bwPx += std::max (least, 0.30f * sure * sure * front) * (w - bwPx);
+            if (float w = 0.0f; widthByRulers (w))
+            {
+                // Noise in a dark room makes it unsteady. On a turned head the common head is a few per cent off, up to 10 cm of
+                // distance, so there it is corrected within a second or two only: nobody comes closer by turning.
+                const bool  on    = onFace();
+                const float sure  = on ? std::clamp ((laid().like - 0.70f) / 0.25f, 0.1f, 1.0f) : 0.4f;
+                const float front = on ? std::clamp (1.0f - std::hypot (laid().turnRad / 0.35f, laid().nodRad / 0.50f), 0.0f, 1.0f) : 1.0f;
+                const float least = on && laid().like > 0.60f ? 0.012f : 0.003f;
+                bwPx += std::max (least, 0.30f * sure * sure * front) * (w - bwPx);
+            }
         }
 
         float meanCorr = 0.0f;
@@ -1910,16 +1986,20 @@ struct OpticalPoseVision
             if (! onPicture)
             {
                 cyPx += alphaPos * (detCy - cyPx);
-                bhPx += 0.12f * (bh - bhPx);
+                if (! lumaUnstable) bhPx += 0.12f * (bh - bhPx);
             }
-            boxWPx   += 0.12f * (bw - boxWPx);
-            if (float w = 0.0f; ! widthByRulers (w) && ! holding())
-                bwPx += 0.12f * (bw - bwPx);
+            if (! lumaUnstable)
+            {
+                boxWPx += 0.12f * (bw - boxWPx);
+                if (float w = 0.0f; ! widthByRulers (w) && ! holding())
+                    bwPx += 0.12f * (bw - bwPx);
+            }
         }
         const bool wasOn = onFace();
         rawYawDeg = estimateYawRawSensorDeg (curLuma.data(), true);
-        if (float w = 0.0f; onFace() && ! wasOn && widthByRulers (w))
-            bwPx = w;
+        if (! lumaUnstable)
+            if (float w = 0.0f; onFace() && ! wasOn && widthByRulers (w))
+                bwPx = w;
         widthThen = bwPx;
         confidence    = std::max (confidence, 0.85f);
         prevLuma      = curLuma;
@@ -2176,11 +2256,13 @@ struct FaceFollower
 {
     FindFaces         findFaces;
     AsyncFaceWorker   asyncAnchor;
-    OpticalPoseVision vision;
-    DarkRoom          dark;
-    Window            window;
-    bool              tracked  = false;   // in the last picture
-    float             meanLuma = 0.0f;
+    OpticalPoseVision  vision;
+    DarkRoom           dark;
+    LumaStabilityGuard lumaGuard;
+    Window             window;
+    bool               tracked      = false;   // in the last picture
+    bool               lumaUnstable = false;   // monitor flash / AE transient guard active
+    float              meanLuma     = 0.0f;
 
     // The zero point in parts of the picture: of several faces the one there is the listener's
     bool  hasSeat = false;
@@ -2197,6 +2279,9 @@ struct FaceFollower
     {
         asyncAnchor.flush();
         vision.reset (vision.hasRefTpl);
+        lumaGuard.reset();
+        lumaUnstable = false;
+        vision.lumaUnstable = false;
         window  = window.all();
         tracked = false;
     }
@@ -2212,6 +2297,8 @@ struct FaceFollower
         if (! vision.trackingLocked)
             window = window.all();
         look (pic);
+        lumaUnstable        = lumaGuard.update (meanLuma, dark.on, nowUs);
+        vision.lumaUnstable = lumaUnstable;
         if (blank())
             vision.trackingLocked = false;
 
@@ -2426,7 +2513,7 @@ private:
         {
             // Turned or lowered too far for the detector, but the picture on it still tells where it is
         }
-        else if (++vision.missedDetects >= (vision.holding() ? 40 : 8))
+        else if (++vision.missedDetects >= (vision.holding() ? 40 : (lumaUnstable || dark.on ? 16 : 8)))
         {
             vision.trackingLocked = false;
             vision.confidence     = 0.0f;
@@ -2458,7 +2545,7 @@ private:
         else if (vision.onFace() && vision.laid().like > 0.55f)
         {
         }
-        else if (++vision.missedDetects >= (vision.holding() ? 40 : 8))
+        else if (++vision.missedDetects >= (vision.holding() ? 40 : (lumaUnstable || dark.on ? 16 : 8)))
         {
             vision.trackingLocked = false;
             vision.confidence     = 0.0f;
@@ -2790,7 +2877,12 @@ struct PendingZeroSnapshot
             std::filesystem::remove (std::filesystem::u8path (pendingTplPath), ec);
         }
         if (! sigFolder.empty())
+        {
+            const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
+            pcfg.speakerHalfAngleDeg = disk.speakerHalfAngleDeg;
+            pcfg.speakerDistCm       = disk.speakerDistCm;
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        }
         active           = false;
         capturing        = false;
         waitingToCapture = false;
@@ -3163,6 +3255,204 @@ LongRun postureAfterPosture (const char* what, TestRoom::Before before, float fr
     }
     return out;
 }
+
+//------------------------------------------------------------------------------
+// System Tray Quick Control (pure-C++ testable actions; GUI host follows runSelfTest)
+struct TrayActions
+{
+    struct SpeakerPreset { const char* label; float halfAngleDeg; float distCm; };
+    static constexpr SpeakerPreset kSpeakerPresets[5] = {
+        { "표준 (25.9° · 2.0 m)",        25.9f, 200.0f },
+        { "좁은 다이폴 (15° · 2.0 m)",    15.0f, 200.0f },
+        { "책상 니어필드 (30° · 0.9 m)",  30.0f,  90.0f },
+        { "정삼각 배치 (30° · 2.0 m)",    30.0f, 200.0f },
+        { "넓은 거실 (35° · 2.5 m)",      35.0f, 250.0f }
+    };
+
+    static int64_t readLeaseFile (const std::filesystem::path& p)
+    {
+        std::ifstream in (p, std::ios::binary);
+        if (! in) return 0;
+        std::string s ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t start = 0;
+        while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+        if (start >= s.size()) return 0;
+        for (size_t i = start; i < s.size(); ++i)
+            if (s[i] < '0' || s[i] > '9') return 0;
+        return std::strtoll (s.c_str() + start, nullptr, 10);
+    }
+
+    static bool isMeasuringActive (const std::string& sigFolder)
+    {
+        return readLeaseFile (std::filesystem::u8path (sigFolder) / "LucidField-measuring.flag") > xtc::ht::nowEpochMs();
+    }
+
+    static bool isCompareOffActive (const std::string& sigFolder)
+    {
+        return readLeaseFile (std::filesystem::u8path (sigFolder) / "LucidField-compare-off.flag") > xtc::ht::nowEpochMs();
+    }
+
+    static bool writeCompareOffLease (const std::string& sigFolder, int64_t durationMs = 8000)
+    {
+        const int64_t until = xtc::ht::nowEpochMs() + std::max<int64_t> (1500, durationMs);
+        return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / "LucidField-compare-off.flag",
+                                               std::to_string (until));
+    }
+
+    static void clearCompareOffLease (const std::string& sigFolder)
+    {
+        const auto p = std::filesystem::u8path (sigFolder) / "LucidField-compare-off.flag";
+        const auto w = p.wstring();
+        std::error_code ec;
+        for (int attempt = 0; attempt < 15 && std::filesystem::exists (p, ec); ++attempt)
+        {
+            if (DeleteFileW (w.c_str()))
+                return;
+            Sleep (5);
+        }
+        if (std::filesystem::exists (p, ec))
+            xtc::profiles::atomicWriteText (p, "0");
+    }
+
+    // Renews the compare-off lease only if it has not been cleared externally (e.g. from the VST3 Editor).
+    static bool renewOwnedCompareOff (const std::string& sigFolder, bool& trayOwnsOff)
+    {
+        if (! trayOwnsOff) return false;
+        if (! isCompareOffActive (sigFolder))
+        {
+            trayOwnsOff = false;
+            return false;
+        }
+        return writeCompareOffLease (sigFolder, 8000);
+    }
+
+    static void bumpEarsStamp (const std::string& sigFolder)
+    {
+        const auto sf = std::filesystem::u8path (sigFolder) / "LucidField-ears-stamp.txt";
+        const int64_t prev = readLeaseFile (sf);
+        const int64_t next = std::max<int64_t> (prev + 1, xtc::ht::nowEpochMs());
+        xtc::profiles::atomicWriteText (sf, std::to_string (next));
+    }
+
+    static void readOrInitCtrl (xtc::ht::HeadTrackSharedMap& shm, const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl)
+    {
+        if (shm.readControl (ctrl))
+            return;
+        ctrl = xtc::ht::ControlBlock {};
+        ctrl.updatedMs           = xtc::ht::nowEpochMs();
+        ctrl.enabled             = pcfg.enabled ? 1u : 0u;
+        ctrl.mirrorX             = pcfg.mirrorX ? 1u : 0u;
+        ctrl.cameraDistCm        = pcfg.cameraDistCm;
+        ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        ctrl.recenterToken       = pcfg.recenterToken;
+        if (pcfg.hasZero)
+        {
+            ctrl.zeroCx     = pcfg.zeroCx;
+            ctrl.zeroCy     = pcfg.zeroCy;
+            ctrl.zeroFaceW  = pcfg.zeroFaceW;
+            ctrl.zeroYawDeg = pcfg.zeroYawDeg;
+        }
+        std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
+    }
+
+    static bool switchProfile (const std::string& sigFolder, const std::string& earsPath,
+                               xtc::ht::HeadTrackSharedMap& shm, const std::string& profileId,
+                               std::string* outName = nullptr)
+    {
+        if (isMeasuringActive (sigFolder) || earsPath.empty())
+            return false;
+        xtc::profiles::ProfileHeadTrack ht;
+        bool hasRefTpl = false;
+        if (! xtc::profiles::activateProfile (sigFolder, earsPath, profileId, ht, hasRefTpl))
+            return false;
+        (void) hasRefTpl;
+
+        auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        pcfg.hasZero             = ht.hasZero;
+        pcfg.acousticScaleFactor = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
+        pcfg.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
+        pcfg.speakerDistCm       = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+        if (ht.hasZero)
+        {
+            pcfg.zeroCx       = std::clamp (ht.zeroCx, 0.05f, 0.95f);
+            pcfg.zeroCy       = std::clamp (ht.zeroCy, 0.05f, 0.95f);
+            pcfg.zeroFaceW    = std::clamp (ht.zeroFaceW, 0.02f, 0.85f);
+            pcfg.zeroYawDeg   = std::clamp (ht.zeroYawDeg, -45.0f, 45.0f);
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+        }
+        else
+        {
+            pcfg.zeroCx       = 0.5f;
+            pcfg.zeroCy       = 0.5f;
+            pcfg.zeroFaceW    = 0.18f;
+            pcfg.zeroYawDeg   = 0.0f;
+            pcfg.cameraDistCm = 90.0f;
+        }
+        xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        bumpEarsStamp (sigFolder);
+
+        xtc::ht::ControlBlock ctrl {};
+        readOrInitCtrl (shm, pcfg, ctrl);
+        ctrl.updatedMs           = xtc::ht::nowEpochMs();
+        ctrl.cameraDistCm        = pcfg.cameraDistCm;
+        ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        ++ctrl.customZeroToken;
+        if (ctrl.customZeroToken == 0u) ctrl.customZeroToken = 1u;
+        ctrl.zeroCx     = pcfg.zeroCx;
+        ctrl.zeroCy     = pcfg.zeroCy;
+        ctrl.zeroFaceW  = pcfg.hasZero ? pcfg.zeroFaceW : 0.0f;
+        ctrl.zeroYawDeg = pcfg.hasZero ? pcfg.zeroYawDeg : 0.0f;
+        shm.writeControl (ctrl);
+
+        if (outName != nullptr)
+        {
+            const auto st = xtc::profiles::loadIndex (sigFolder);
+            if (const auto* act = st.active())
+                *outName = act->name;
+        }
+        return true;
+    }
+
+    static bool setSpeakerGeometry (const std::string& sigFolder, const std::string& earsPath,
+                                    float halfAngleDeg, float distCm)
+    {
+        auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        pcfg.speakerHalfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
+        pcfg.speakerDistCm       = xtc::ht::clampSpeakerDistCm (distCm);
+        if (! xtc::ht::savePersistedConfig (pcfg, sigFolder))
+            return false;
+        if (! earsPath.empty())
+            xtc::profiles::syncActiveProfile (sigFolder, earsPath);
+        return true;
+    }
+
+    static void setHeadTrackingEnabled (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm, bool enable)
+    {
+        auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        pcfg.enabled = enable;
+        xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        xtc::ht::ControlBlock ctrl {};
+        readOrInitCtrl (shm, pcfg, ctrl);
+        ctrl.updatedMs = xtc::ht::nowEpochMs();
+        ctrl.enabled   = enable ? 1u : 0u;
+        shm.writeControl (ctrl);
+    }
+
+    static uint32_t triggerRecenter (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm)
+    {
+        auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+        xtc::ht::ControlBlock ctrl {};
+        readOrInitCtrl (shm, pcfg, ctrl);
+        ctrl.updatedMs = xtc::ht::nowEpochMs();
+        ++ctrl.recenterToken;
+        if (ctrl.recenterToken == 0u) ctrl.recenterToken = 1u;
+        pcfg.recenterToken = ctrl.recenterToken;
+        xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        shm.writeControl (ctrl);
+        return ctrl.recenterToken;
+    }
+};
 
 int runSelfTest()
 {
@@ -4068,6 +4358,118 @@ int runSelfTest()
             check ("ownRatioContinuity: preserves picBoxRatio across fit->own handoff with 0.00 cm depth jump",
                    std::abs (pbOwn - pbFit) < 1.0e-4f && std::abs (zOwn - zFit) < 0.01f && zOwn < 0.8f);
         }
+        // Feature #3 selftest: dark-room monitor flicker + 5-frame fade-to-black movie cut
+        // Verifies LumaStabilityGuard suppresses monocular depth spikes during sudden brightness flashes while
+        // keeping lateral xCm responsive, and DarkRoom blank hysteresis ignores 5-frame black cuts (while 60-frame covered lens still flags).
+        {
+            const DrawnHead seat { 0.0f, -6.0f, 195.0f };
+            TestRoom r (1920, 1080, 195.0f, 0.58f);
+            r.heads = { seat };
+            r.light = 0.12f;
+            r.rest (60);
+            r.takeZero();
+            r.rest (20);
+
+            int lostFrames = 0;
+            bool guardTripped = false;
+            float maxAbsZ = 0.0f;
+            const float flashes[] = { 0.55f, 0.09f, 0.48f, 0.10f, 0.52f, 0.12f };
+            for (float lvl : flashes)
+            {
+                r.light = lvl;
+                for (int k = 0; k < 12; ++k)
+                {
+                    if (! r.step()) ++lostFrames;
+                    if (r.fol.lumaUnstable) guardTripped = true;
+                    maxAbsZ = std::max (maxAbsZ, std::abs (r.zCm));
+                }
+            }
+            // Brief 5-frame pure-black movie cut must NOT flag blank() or drop face lock!
+            r.light = 0.0f;
+            bool cutFlaggedBlank = false;
+            for (int k = 0; k < 5; ++k)
+            {
+                r.step();
+                if (r.fol.blank()) cutFlaggedBlank = true;
+            }
+            r.light = 0.12f;
+            bool recoveredAfterCut = r.rest (10);
+
+            // Lateral responsiveness during a live bright flash: moving +8 cm right must track immediately (<1.5 cm err)
+            r.light = 0.55f;
+            bool movedOk = r.run (20, [&] (float s) { r.heads[0].x = seat.x + 8.0f * s; }) && r.rest (10);
+            const float errX = std::abs (r.xCm - 8.0f);
+            std::printf ("     darkFlicker: lost=%d guard=%d maxAbsZ=%.2fcm cutBlank=%d rec=%d flashMoveX=%.2fcm (err=%.2f)\n",
+                         lostFrames, guardTripped ? 1 : 0, maxAbsZ, cutFlaggedBlank ? 1 : 0, recoveredAfterCut ? 1 : 0, r.xCm, errX);
+            check ("darkFlicker: holds depth steady across monitor flashes, ignores 5-frame black cut, and keeps lateral tracking live",
+                   lostFrames == 0 && guardTripped && maxAbsZ < 4.5f && ! cutFlaggedBlank && recoveredAfterCut && movedOk && errX < 1.5f);
+        }
+
+        // Feature #1 selftest: TrayActions compare-off lease, external clear yield, measuring guard, profile switch & speaker presets
+        {
+            std::error_code ec;
+            const auto tmpDir = std::filesystem::temp_directory_path (ec) / ("LucidField-tray-selftest-" + std::to_string (GetCurrentProcessId()));
+            std::filesystem::remove_all (tmpDir, ec);
+            std::filesystem::create_directories (tmpDir, ec);
+            const std::string sig = tmpDir.u8string();
+            const std::string earsPath = (tmpDir / "LucidField-my-ears.xtch").u8string();
+            const std::string shmPath  = xtc::ht::sharedMapFilePathUtf8 (sig);
+
+            xtc::ht::HeadTrackSharedMap shm;
+            const bool shmOk = shm.open (shmPath, true);
+            xtc::ht::ControlBlock initCtrl {};
+            initCtrl.enabled = 1u; initCtrl.recenterToken = 1u;
+            shm.writeControl (initCtrl);
+
+            // 1. Compare-off lease lifecycle & external clear non-fighting invariant
+            bool owns = TrayActions::writeCompareOffLease (sig, 8000);
+            const bool active1 = TrayActions::isCompareOffActive (sig);
+            const bool renew1  = TrayActions::renewOwnedCompareOff (sig, owns);
+            TrayActions::clearCompareOffLease (sig);   // simulate VST3 Editor turning XTC back ON
+            const bool activeAfterClear = TrayActions::isCompareOffActive (sig);
+            const bool renewAfterExt    = TrayActions::renewOwnedCompareOff (sig, owns);
+            const bool yieldedCleanly   = (! owns && ! renewAfterExt && ! TrayActions::isCompareOffActive (sig));
+
+            // 2. Two profiles with distinct ears bytes + distinct speaker geometry
+            xtc::profiles::atomicWriteText (std::filesystem::u8path (earsPath), "EARS_ALPHA_V1");
+            TrayActions::setSpeakerGeometry (sig, earsPath, 25.9f, 200.0f);
+            auto st = xtc::profiles::ensureInitialized (sig, earsPath);
+            const std::string idA = st.activeId;
+            std::string idB;
+            xtc::profiles::createProfileFromActive (sig, earsPath, "게스트", idB, true);
+            xtc::profiles::atomicWriteText (std::filesystem::u8path (earsPath), "EARS_BETA_V2");
+            TrayActions::setSpeakerGeometry (sig, earsPath, 15.0f, 180.0f);
+
+            // Measuring-flag guard blocks profile switch
+            xtc::profiles::atomicWriteText (tmpDir / "LucidField-measuring.flag", std::to_string (xtc::ht::nowEpochMs() + 8000));
+            const bool blockedWhileMeas = ! TrayActions::switchProfile (sig, earsPath, shm, idA);
+            std::filesystem::remove (tmpDir / "LucidField-measuring.flag", ec);
+
+            // Switch back to Profile A -> verifies ears swapped, stamp bumped, geometry restored, customZeroToken bumped
+            const int64_t stampBefore = TrayActions::readLeaseFile (tmpDir / "LucidField-ears-stamp.txt");
+            std::string switchedName;
+            const bool swOk = TrayActions::switchProfile (sig, earsPath, shm, idA, &switchedName);
+            const int64_t stampAfter = TrayActions::readLeaseFile (tmpDir / "LucidField-ears-stamp.txt");
+            const auto cfgA = xtc::ht::loadPersistedConfig (sig);
+            xtc::ht::ControlBlock ctrlAfter {};
+            shm.readControl (ctrlAfter);
+            std::ifstream ef (std::filesystem::u8path (earsPath), std::ios::binary);
+            std::string earsNow ((std::istreambuf_iterator<char> (ef)), std::istreambuf_iterator<char>());
+
+            // Recenter + head-tracking toggle via TrayActions
+            const uint32_t recTok = TrayActions::triggerRecenter (sig, shm);
+            TrayActions::setHeadTrackingEnabled (sig, shm, false);
+            xtc::ht::ControlBlock ctrlOff {};
+            shm.readControl (ctrlOff);
+
+            shm.close();
+            std::filesystem::remove_all (tmpDir, ec);
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, stamp & SHM tokens",
+                   shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
+                   && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
+                   && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && ctrlOff.enabled == 0u);
+        }
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -4075,8 +4477,595 @@ int runSelfTest()
 }
 
 //------------------------------------------------------------------------------
+// Dedicated Win32 System Tray UI thread (uses TrayActions defined above)
+class TrayController
+{
+public:
+    TrayController (std::string folder, std::string ears, xtc::ht::HeadTrackSharedMap& sharedMap)
+        : sigFolder (std::move (folder)), earsPath (std::move (ears)), shm (sharedMap) {}
+
+    ~TrayController() { stop(); }
+
+    void start()
+    {
+        stop();
+        quitFlag.store (false, std::memory_order_relaxed);
+        readyDone = false;
+        running.store (false, std::memory_order_relaxed);
+        uiThread = std::thread ([this] { runLoop(); });
+        std::unique_lock<std::mutex> lk (readyMtx);
+        readyCv.wait_for (lk, std::chrono::milliseconds (1500), [this] { return readyDone; });
+    }
+
+    void stop()
+    {
+        quitFlag.store (true, std::memory_order_release);
+        const HWND h = hwnd.load (std::memory_order_acquire);
+        if (h != nullptr)
+            PostMessageW (h, WM_CLOSE, 0, 0);
+        if (uiThread.joinable())
+            uiThread.join();
+        running.store (false, std::memory_order_relaxed);
+    }
+
+    bool isRunning() const noexcept  { return running.load (std::memory_order_acquire); }
+    bool shouldQuit() const noexcept { return quitFlag.load (std::memory_order_acquire); }
+
+    void setLiveStatus (uint32_t status, uint32_t zeroCalibrated, bool lensBlank) noexcept
+    {
+        liveStatus.store (status, std::memory_order_relaxed);
+        liveZeroCal.store (zeroCalibrated, std::memory_order_relaxed);
+        liveBlank.store (lensBlank, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr UINT     kWmTrayIcon   = WM_APP + 101;
+    static constexpr UINT_PTR kTimerId      = 1;
+    static constexpr UINT     kTrayUid      = 0x4C465452u;
+    static constexpr UINT     kCmdToggleXtc = 100;
+    static constexpr UINT     kCmdToggleHt  = 101;
+    static constexpr UINT     kCmdRecenter  = 102;
+    static constexpr UINT     kCmdExit      = 109;
+    static constexpr UINT     kCmdProfBase  = 200;
+    static constexpr UINT     kCmdSpkBase   = 300;
+
+    static HICON createBadgeIcon (uint8_t bgR, uint8_t bgG, uint8_t bgB, bool paused, bool warnDot) noexcept
+    {
+        constexpr int S = 32;
+        BITMAPV5HEADER bi {};
+        bi.bV5Size        = sizeof (bi);
+        bi.bV5Width       = S;
+        bi.bV5Height      = -S;   // top-down
+        bi.bV5Planes      = 1;
+        bi.bV5BitCount    = 32;
+        bi.bV5Compression = BI_BITFIELDS;
+        bi.bV5RedMask     = 0x00FF0000u;
+        bi.bV5GreenMask   = 0x0000FF00u;
+        bi.bV5BlueMask    = 0x000000FFu;
+        bi.bV5AlphaMask   = 0xFF000000u;
+
+        void* bits = nullptr;
+        HDC hdc = GetDC (nullptr);
+        HBITMAP hColor = CreateDIBSection (hdc, reinterpret_cast<const BITMAPINFO*> (&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (hdc != nullptr) ReleaseDC (nullptr, hdc);
+        if (hColor == nullptr || bits == nullptr)
+            return nullptr;
+
+        uint32_t* px = static_cast<uint32_t*> (bits);
+        auto pack = [] (float r, float g, float b, float a) -> uint32_t
+        {
+            const uint32_t ua = (uint32_t) std::clamp ((int) std::lround (a * 255.0f), 0, 255);
+            const uint32_t ur = (uint32_t) std::clamp ((int) std::lround (r * a), 0, 255);
+            const uint32_t ug = (uint32_t) std::clamp ((int) std::lround (g * a), 0, 255);
+            const uint32_t ub = (uint32_t) std::clamp ((int) std::lround (b * a), 0, 255);
+            return (ua << 24) | (ur << 16) | (ug << 8) | ub;
+        };
+        auto smooth = [] (float edge0, float edge1, float x) -> float
+        {
+            const float t = std::clamp ((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+        };
+
+        for (int y = 0; y < S; ++y)
+        {
+            for (int x = 0; x < S; ++x)
+            {
+                const float fx = (float) x + 0.5f, fy = (float) y + 0.5f;
+                const float dx = fx - 16.0f, dy = fy - 16.0f;
+                const float d  = std::hypot (dx, dy);
+                float a = 1.0f - smooth (13.6f, 15.0f, d);
+                float r = (float) bgR, g = (float) bgG, b = (float) bgB;
+
+                // Subtle top highlight for crispness on both dark and light taskbars
+                const float sheen = std::clamp ((16.0f - fy) / 28.0f, 0.0f, 1.0f) * 22.0f;
+                r = std::min (255.0f, r + sheen);
+                g = std::min (255.0f, g + sheen);
+                b = std::min (255.0f, b + sheen);
+
+                float fg = 0.0f;
+                if (paused)
+                {
+                    // Clean white pause bars "||"
+                    const bool inY = (fy >= 9.5f && fy <= 22.5f);
+                    const bool barL = inY && (fx >= 10.5f && fx <= 13.8f);
+                    const bool barR = inY && (fx >= 18.2f && fx <= 21.5f);
+                    if (barL || barR) fg = 0.96f;
+                }
+                else
+                {
+                    // Listener center dot + symmetric acoustic sound-field arcs (left & right)
+                    fg = std::max (fg, 1.0f - smooth (2.0f, 3.0f, d));
+                    const float ang = std::atan2 (std::abs (dy), std::abs (dx));
+                    if (ang < 0.85f)
+                    {
+                        const float arc1 = 1.0f - smooth (0.75f, 1.55f, std::abs (d - 6.6f));
+                        const float arc2 = 1.0f - smooth (0.75f, 1.55f, std::abs (d - 10.6f));
+                        const float angFade = 1.0f - smooth (0.62f, 0.85f, ang);
+                        fg = std::max (fg, std::max (arc1, arc2) * angFade);
+                    }
+                }
+                r = r * (1.0f - fg) + 255.0f * fg;
+                g = g * (1.0f - fg) + 255.0f * fg;
+                b = b * (1.0f - fg) + 255.0f * fg;
+
+                if (warnDot)
+                {
+                    const float wd = std::hypot (fx - 25.2f, fy - 25.2f);
+                    const float halo = 1.0f - smooth (4.6f, 5.7f, wd);
+                    const float dot  = 1.0f - smooth (3.3f, 4.3f, wd);
+                    if (halo > 0.0f)
+                    {
+                        a = std::max (a, halo);
+                        r = r * (1.0f - halo) + 24.0f * halo;
+                        g = g * (1.0f - halo) + 24.0f * halo;
+                        b = b * (1.0f - halo) + 28.0f * halo;
+                    }
+                    if (dot > 0.0f)
+                    {
+                        r = r * (1.0f - dot) + 245.0f * dot;
+                        g = g * (1.0f - dot) + 158.0f * dot;
+                        b = b * (1.0f - dot) + 11.0f  * dot;
+                    }
+                }
+                px[y * S + x] = pack (r, g, b, a);
+            }
+        }
+
+        HBITMAP hMask = CreateBitmap (S, S, 1, 1, nullptr);
+        ICONINFO ii {};
+        ii.fIcon    = TRUE;
+        ii.hbmMask  = hMask;
+        ii.hbmColor = hColor;
+        HICON icon  = CreateIconIndirect (&ii);
+        DeleteObject (hColor);
+        if (hMask != nullptr) DeleteObject (hMask);
+        return icon;
+    }
+
+    static std::wstring utf8W (const std::string& s) { return xtc::ht::toWide (s); }
+
+    bool registerIcon (HWND h)
+    {
+        NOTIFYICONDATAW nid {};
+        nid.cbSize           = sizeof (nid);
+        nid.hWnd             = h;
+        nid.uID              = kTrayUid;
+        nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = kWmTrayIcon;
+        nid.hIcon            = iconNormal != nullptr ? iconNormal : LoadIconW (nullptr, MAKEINTRESOURCEW (32512));
+        wcsncpy_s (nid.szTip, L"LucidField", _TRUNCATE);
+        iconAdded = (Shell_NotifyIconW (NIM_ADD, &nid) != FALSE);
+        if (iconAdded)
+        {
+            lastIconKind = -1;
+            lastTip.clear();
+            refreshTrayVisuals (h);
+        }
+        return iconAdded;
+    }
+
+    void removeIcon (HWND h)
+    {
+        if (! iconAdded) return;
+        NOTIFYICONDATAW nid {};
+        nid.cbSize = sizeof (nid);
+        nid.hWnd   = h;
+        nid.uID    = kTrayUid;
+        Shell_NotifyIconW (NIM_DELETE, &nid);
+        iconAdded = false;
+    }
+
+    void refreshTrayVisuals (HWND h)
+    {
+        if (! iconAdded) return;
+        const int64_t nowMs = xtc::ht::nowEpochMs();
+        const bool cmpOff   = TrayActions::isCompareOffActive (sigFolder);
+        const uint32_t st   = liveStatus.load (std::memory_order_relaxed);
+        const uint32_t zc   = liveZeroCal.load (std::memory_order_relaxed);
+        const bool blank    = liveBlank.load (std::memory_order_relaxed);
+        const bool warn     = (st == xtc::ht::kStatusCameraError)
+                           || (st == xtc::ht::kStatusSearchingFace && blank)
+                           || (st == xtc::ht::kStatusTracking && (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach));
+
+        const int iconKind = cmpOff ? 1 : (warn ? 2 : 0);
+        std::string tip = "LucidField";
+        if (recenterDueMs > nowMs)
+        {
+            const int sec = std::max (1, (int) ((recenterDueMs - nowMs + 999) / 1000));
+            tip += " · 정면을 봐 주세요 (" + std::to_string (sec) + "초)";
+        }
+        else if (cmpOff)
+        {
+            tip += " · XTC 꺼짐 (일시 정지)";
+        }
+        else
+        {
+            tip += " · XTC 켜짐";
+            if      (st == xtc::ht::kStatusOff)           tip += " · 헤드트래킹 꺼짐";
+            else if (st == xtc::ht::kStatusTracking)      tip += (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach) ? " · 영점 필요" : " · 추적 중";
+            else if (st == xtc::ht::kStatusSearchingFace) tip += blank ? " · 렌즈 덮개 확인" : " · 얼굴 찾는 중";
+            else if (st == xtc::ht::kStatusCameraError)   tip += " · 카메라 오류";
+            else                                          tip += " · 웹캠 기다리는 중";
+        }
+
+        if (iconKind == lastIconKind && tip == lastTip)
+            return;
+        lastIconKind = iconKind;
+        lastTip      = tip;
+
+        NOTIFYICONDATAW nid {};
+        nid.cbSize = sizeof (nid);
+        nid.hWnd   = h;
+        nid.uID    = kTrayUid;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        HICON chosen = iconKind == 1 ? iconPaused : (iconKind == 2 ? iconWarn : iconNormal);
+        nid.hIcon  = chosen != nullptr ? chosen : LoadIconW (nullptr, MAKEINTRESOURCEW (32512));
+        const auto wtip = utf8W (tip);
+        wcsncpy_s (nid.szTip, wtip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW (NIM_MODIFY, &nid);
+    }
+
+    void showMenu (HWND h)
+    {
+        const int64_t nowMs   = xtc::ht::nowEpochMs();
+        const bool cmpOff     = TrayActions::isCompareOffActive (sigFolder);
+        const bool measuring  = TrayActions::isMeasuringActive (sigFolder);
+        const auto pcfg       = xtc::ht::loadPersistedConfig (sigFolder);
+        xtc::ht::ControlBlock ctrl {};
+        const bool htOn       = shm.readControl (ctrl) ? (ctrl.enabled != 0) : pcfg.enabled;
+        const auto profState  = xtc::profiles::ensureInitialized (sigFolder, earsPath);
+
+        HMENU menu = CreatePopupMenu();
+        if (menu == nullptr) return;
+
+        // Status header
+        std::string hdr = "LucidField · ";
+        if (measuring)     hdr += "귀 측정 중";
+        else if (cmpOff)   hdr += "XTC 꺼짐 (일시 정지)";
+        else               hdr += "XTC 켜짐";
+        AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, utf8W (hdr).c_str());
+        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
+
+        // XTC On/Off toggle
+        AppendMenuW (menu, MF_STRING | (measuring ? (MF_DISABLED | MF_GRAYED) : (cmpOff ? MF_UNCHECKED : MF_CHECKED)),
+                     kCmdToggleXtc, utf8W ("XTC 켜기").c_str());
+
+        // Head-tracking On/Off toggle
+        AppendMenuW (menu, MF_STRING | (htOn ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdToggleHt, utf8W ("헤드트래킹 켜기").c_str());
+
+        // 3-second countdown recenter
+        const bool counting = (recenterDueMs > nowMs);
+        AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
+                     kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
+
+        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
+
+        // Listener profile submenu
+        HMENU profMenu = nullptr;
+        if (! profState.list.empty())
+        {
+            profMenu = CreatePopupMenu();
+            const size_t nProf = std::min<size_t> (profState.list.size(), 90);
+            for (size_t i = 0; i < nProf; ++i)
+            {
+                const auto& p = profState.list[i];
+                const UINT fl = MF_STRING | (p.id == profState.activeId ? MF_CHECKED : MF_UNCHECKED)
+                              | (measuring ? (MF_DISABLED | MF_GRAYED) : 0);
+                AppendMenuW (profMenu, fl, kCmdProfBase + (UINT) i, utf8W (p.name).c_str());
+            }
+            const auto* act = profState.active();
+            const std::string label = "청취자 프로필 (" + (act != nullptr ? act->name : xtc::profiles::defaultProfileNameUtf8()) + ")";
+            AppendMenuW (menu, MF_POPUP, reinterpret_cast<UINT_PTR> (profMenu), utf8W (label).c_str());
+        }
+
+        // Speaker geometry submenu
+        HMENU spkMenu = CreatePopupMenu();
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto& sp = TrayActions::kSpeakerPresets[i];
+            const bool sel = std::abs (pcfg.speakerHalfAngleDeg - sp.halfAngleDeg) < 0.25f
+                          && std::abs (pcfg.speakerDistCm - sp.distCm) < 2.0f;
+            AppendMenuW (spkMenu, MF_STRING | (sel ? MF_CHECKED : MF_UNCHECKED),
+                         kCmdSpkBase + (UINT) i, utf8W (sp.label).c_str());
+        }
+        char spkHdr[96];
+        std::snprintf (spkHdr, sizeof (spkHdr), "스피커 배치 (%.1f° · %.2f m)", pcfg.speakerHalfAngleDeg, pcfg.speakerDistCm * 0.01f);
+        AppendMenuW (menu, MF_POPUP, reinterpret_cast<UINT_PTR> (spkMenu), utf8W (spkHdr).c_str());
+
+        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW (menu, MF_STRING, kCmdExit, utf8W ("종료").c_str());
+
+        POINT pt {};
+        GetCursorPos (&pt);
+        SetForegroundWindow (h);
+        const UINT cmd = (UINT) TrackPopupMenuEx (menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, h, nullptr);
+        PostMessageW (h, WM_NULL, 0, 0);
+        DestroyMenu (menu);   // also destroys attached submenus profMenu & spkMenu
+
+        if (cmd == kCmdToggleXtc)
+        {
+            if (cmpOff)
+            {
+                trayOwnsCompareOff = false;
+                TrayActions::clearCompareOffLease (sigFolder);
+            }
+            else
+            {
+                trayOwnsCompareOff = TrayActions::writeCompareOffLease (sigFolder, 8000);
+                lastCompareRenewMs = xtc::ht::nowEpochMs();
+            }
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdToggleHt)
+        {
+            if (htOn) recenterDueMs = 0;
+            TrayActions::setHeadTrackingEnabled (sigFolder, shm, ! htOn);
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdRecenter)
+        {
+            if (counting)
+                recenterDueMs = 0;
+            else if (htOn)
+                recenterDueMs = xtc::ht::nowEpochMs() + 3000;
+            refreshTrayVisuals (h);
+        }
+        else if (cmd >= kCmdProfBase && cmd < kCmdProfBase + 90)
+        {
+            const size_t idx = (size_t) (cmd - kCmdProfBase);
+            if (idx < profState.list.size() && profState.list[idx].id != profState.activeId)
+            {
+                recenterDueMs = 0;
+                TrayActions::switchProfile (sigFolder, earsPath, shm, profState.list[idx].id);
+                refreshTrayVisuals (h);
+            }
+        }
+        else if (cmd >= kCmdSpkBase && cmd < kCmdSpkBase + 5)
+        {
+            const auto& sp = TrayActions::kSpeakerPresets[cmd - kCmdSpkBase];
+            TrayActions::setSpeakerGeometry (sigFolder, earsPath, sp.halfAngleDeg, sp.distCm);
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdExit)
+        {
+            if (trayOwnsCompareOff)
+            {
+                trayOwnsCompareOff = false;
+                TrayActions::clearCompareOffLease (sigFolder);
+            }
+            quitFlag.store (true, std::memory_order_release);
+            DestroyWindow (h);
+        }
+    }
+
+    void onTimer (HWND h)
+    {
+        const int64_t nowMs = xtc::ht::nowEpochMs();
+        if (trayOwnsCompareOff && nowMs - lastCompareRenewMs >= 2000)
+        {
+            lastCompareRenewMs = nowMs;
+            TrayActions::renewOwnedCompareOff (sigFolder, trayOwnsCompareOff);
+        }
+        if (recenterDueMs > 0)
+        {
+            xtc::ht::ControlBlock c {};
+            if (shm.readControl (c) && c.enabled == 0)
+                recenterDueMs = 0;
+            else if (nowMs >= recenterDueMs)
+            {
+                recenterDueMs = 0;
+                pendingRecenterTok    = TrayActions::triggerRecenter (sigFolder, shm);
+                pendingRecenterSentMs = nowMs;
+            }
+        }
+        if (pendingRecenterTok != 0)
+        {
+            xtc::ht::PoseBlock p {};
+            if (shm.readPose (p) && p.appliedRecenterTok == pendingRecenterTok)
+            {
+                pendingRecenterTok = 0;
+                if (! earsPath.empty())
+                    xtc::profiles::syncActiveProfile (sigFolder, earsPath);
+            }
+            else if (nowMs - pendingRecenterSentMs > 6000)
+            {
+                pendingRecenterTok = 0;
+            }
+        }
+        refreshTrayVisuals (h);
+    }
+
+    static LRESULT CALLBACK wndProc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto* self = reinterpret_cast<TrayController*> (GetWindowLongPtrW (h, GWLP_USERDATA));
+        if (msg == WM_NCCREATE)
+        {
+            auto* cs = reinterpret_cast<const CREATESTRUCTW*> (lp);
+            self = static_cast<TrayController*> (cs->lpCreateParams);
+            SetWindowLongPtrW (h, GWLP_USERDATA, reinterpret_cast<LONG_PTR> (self));
+            return DefWindowProcW (h, msg, wp, lp);
+        }
+        if (self == nullptr)
+            return DefWindowProcW (h, msg, wp, lp);
+
+        if (self->wmTaskbarCreated != 0 && msg == self->wmTaskbarCreated)
+        {
+            self->iconAdded = false;
+            self->registerIcon (h);
+            return 0;
+        }
+        switch (msg)
+        {
+            case kWmTrayIcon:
+                if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU)
+                    self->showMenu (h);
+                return 0;
+            case WM_TIMER:
+                if (wp == kTimerId)
+                    self->onTimer (h);
+                return 0;
+            case WM_QUERYENDSESSION:
+                return TRUE;
+            case WM_ENDSESSION:
+                if (wp != 0)
+                {
+                    if (self->trayOwnsCompareOff)
+                    {
+                        self->trayOwnsCompareOff = false;
+                        TrayActions::clearCompareOffLease (self->sigFolder);
+                    }
+                    self->quitFlag.store (true, std::memory_order_release);
+                    self->removeIcon (h);
+                }
+                return 0;
+            case WM_CLOSE:
+                DestroyWindow (h);
+                return 0;
+            case WM_DESTROY:
+                KillTimer (h, kTimerId);
+                if (self->trayOwnsCompareOff)
+                {
+                    self->trayOwnsCompareOff = false;
+                    TrayActions::clearCompareOffLease (self->sigFolder);
+                }
+                self->removeIcon (h);
+                PostQuitMessage (0);
+                return 0;
+            default:
+                return DefWindowProcW (h, msg, wp, lp);
+        }
+    }
+
+    void runLoop()
+    {
+        const HINSTANCE hInst = GetModuleHandleW (nullptr);
+        wmTaskbarCreated = RegisterWindowMessageW (L"TaskbarCreated");
+
+        iconNormal = createBadgeIcon (31, 122, 140, false, false);
+        iconPaused = createBadgeIcon (107, 114, 128, true,  false);
+        iconWarn   = createBadgeIcon (31, 122, 140, false, true);
+
+        static constexpr wchar_t kCls[] = L"LucidFieldTrayHostWnd_v1";
+        WNDCLASSEXW wc {};
+        wc.cbSize        = sizeof (wc);
+        wc.lpfnWndProc   = &TrayController::wndProc;
+        wc.hInstance     = hInst;
+        wc.lpszClassName = kCls;
+        RegisterClassExW (&wc);
+
+        // Top-level invisible WS_EX_TOOLWINDOW receives WM_TASKBARCREATED when Explorer restarts
+        HWND h = CreateWindowExW (WS_EX_TOOLWINDOW, kCls, L"LucidFieldTray", 0,
+                                  0, 0, 0, 0, nullptr, nullptr, hInst, this);
+        if (h != nullptr)
+        {
+            hwnd.store (h, std::memory_order_release);
+            if (registerIcon (h))
+            {
+                SetTimer (h, kTimerId, 500, nullptr);
+                running.store (true, std::memory_order_release);
+            }
+            else
+            {
+                DestroyWindow (h);
+                h = nullptr;
+                hwnd.store (nullptr, std::memory_order_release);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk (readyMtx);
+            readyDone = true;
+        }
+        readyCv.notify_all();
+
+        if (h != nullptr)
+        {
+            MSG msg {};
+            while (GetMessageW (&msg, nullptr, 0, 0) > 0)
+            {
+                TranslateMessage (&msg);
+                DispatchMessageW (&msg);
+            }
+            hwnd.store (nullptr, std::memory_order_release);
+        }
+        running.store (false, std::memory_order_release);
+        if (iconNormal != nullptr) { DestroyIcon (iconNormal); iconNormal = nullptr; }
+        if (iconPaused != nullptr) { DestroyIcon (iconPaused); iconPaused = nullptr; }
+        if (iconWarn   != nullptr) { DestroyIcon (iconWarn);   iconWarn   = nullptr; }
+    }
+
+    std::string                  sigFolder;
+    std::string                  earsPath;
+    xtc::ht::HeadTrackSharedMap& shm;
+    std::thread                  uiThread;
+    std::atomic<HWND>            hwnd { nullptr };
+    std::atomic<bool>            running { false };
+    std::atomic<bool>            quitFlag { false };
+    std::atomic<uint32_t>        liveStatus { xtc::ht::kStatusOff };
+    std::atomic<uint32_t>        liveZeroCal { xtc::ht::kZeroNone };
+    std::atomic<bool>            liveBlank { false };
+    std::mutex                   readyMtx;
+    std::condition_variable      readyCv;
+    bool                         readyDone = false;
+
+    UINT        wmTaskbarCreated = 0;
+    HICON       iconNormal = nullptr, iconPaused = nullptr, iconWarn = nullptr;
+    bool        iconAdded = false;
+    int         lastIconKind = -1;
+    std::string lastTip;
+    bool        trayOwnsCompareOff = false;
+    int64_t     lastCompareRenewMs = 0;
+    int64_t     recenterDueMs = 0;
+    uint32_t    pendingRecenterTok = 0;
+    int64_t     pendingRecenterSentMs = 0;
+};
+
+static bool envEqualsOne (const char* key)
+{
+    char buf[16] = {};
+    const DWORD n = GetEnvironmentVariableA (key, buf, (DWORD) sizeof (buf));
+    return n == 1 && buf[0] == '1';
+}
+
+static bool envIsSet (const char* key)
+{
+    char buf[8] = {};
+    return GetEnvironmentVariableA (key, buf, (DWORD) sizeof (buf)) > 0;
+}
+
+static bool shouldStartTray (bool noTrayArg)
+{
+    if (noTrayArg || envEqualsOne ("CLEARXTC_NO_TRAY") || envEqualsOne ("LUCIDFIELD_NO_TRAY"))
+        return false;
+    if ((envIsSet ("CLEARXTC_SIGNAL_DIR") || envIsSet ("LUCIDFIELD_SIGNAL_DIR"))
+        && ! envEqualsOne ("LUCIDFIELD_ALLOW_TRAY"))
+        return false;
+    return true;
+}
+
+//------------------------------------------------------------------------------
 // Main Tracker Loop
-int runTrackerDaemon()
+int runTrackerDaemon (bool noTrayArg = false)
 {
     HANDLE singleton = CreateMutexW (nullptr, TRUE, L"Local\\ClearXTC_Tracker_Singleton_v1");
     if (singleton == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
@@ -4093,6 +5082,7 @@ int runTrackerDaemon()
     }
 
     const std::string sigFolder = xtc::ht::defaultSignalFolderUtf8();
+    const std::string activeEarsPath = xtc::ht::findActiveEarsFileUtf8 (sigFolder);
     xtc::ht::HeadTrackSharedMap shm;
     if (! shm.open (xtc::ht::sharedMapFilePathUtf8 (sigFolder), true))
     {
@@ -4101,7 +5091,19 @@ int runTrackerDaemon()
         return 1;
     }
 
+    TrayController tray (sigFolder, activeEarsPath, shm);
+    if (shouldStartTray (noTrayArg))
+        tray.start();
+
     xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    auto saveDaemonConfig = [&] ()
+    {
+        // Preserve per-profile speaker geometry updated externally by the VST3 Editor or System Tray
+        const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
+        pcfg.speakerHalfAngleDeg = disk.speakerHalfAngleDeg;
+        pcfg.speakerDistCm       = disk.speakerDistCm;
+        xtc::ht::savePersistedConfig (pcfg, sigFolder);
+    };
     xtc::ht::ControlBlock ctrl {};
     if (! shm.readControl (ctrl) && ! shm.isControlInitialized())
     {
@@ -4180,7 +5182,7 @@ int runTrackerDaemon()
         if (xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize))
         {
             pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            saveDaemonConfig();
             xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
         }
     }
@@ -4242,7 +5244,7 @@ int runTrackerDaemon()
     };
 
     int idleOffTicks = 0;
-    while (true)
+    while (! tray.shouldQuit())
     {
         const int64_t nowMs = xtc::ht::nowEpochMs();
         shm.readControl (ctrl);
@@ -4318,7 +5320,7 @@ int runTrackerDaemon()
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
             taker.busy = false;
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            saveDaemonConfig();
             if (pcfg.hasZero && ! promotedFromPending)
                 room.adoptLoadedZero (pcfg);
         }
@@ -4333,7 +5335,7 @@ int runTrackerDaemon()
             pcfg.mirrorX             = (ctrl.mirrorX != 0);
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
             pcfg.preferredCamera     = ctrl.preferredCamera;
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            saveDaemonConfig();
         }
 
         if (ctrl.enabled == 0 || ! (ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs))
@@ -4356,18 +5358,27 @@ int runTrackerDaemon()
             for (uint32_t i = 0; i < offPose.cameraCount; ++i)
                 std::snprintf (offPose.cameras[i], sizeof (offPose.cameras[i]), "%s", camList[i].name.c_str());
             shm.writePose (offPose);
+            tray.setLiveStatus (xtc::ht::kStatusOff, xtc::ht::kZeroNone, false);
 
-            if (++idleOffTicks > 15)   // 1.5 s after disable -> exit cleanly unless user re-enabled just now!
+            if (! tray.isRunning())
             {
-                shm.readControl (ctrl);
-                if (ctrl.enabled != 0)
+                if (++idleOffTicks > 15)   // 1.5 s after disable (headless mode) -> exit cleanly unless re-enabled!
                 {
-                    idleOffTicks = 0;
-                    continue;
+                    shm.readControl (ctrl);
+                    if (ctrl.enabled != 0)
+                    {
+                        idleOffTicks = 0;
+                        continue;
+                    }
+                    break;
                 }
-                break;
+                std::this_thread::sleep_for (std::chrono::milliseconds (100));
             }
-            std::this_thread::sleep_for (std::chrono::milliseconds (100));
+            else
+            {
+                // System Tray stays resident at ~0% CPU with camera LED OFF so user can still toggle XTC or switch profiles
+                std::this_thread::sleep_for (std::chrono::milliseconds (200));
+            }
             continue;
         }
         idleOffTicks = 0;
@@ -4437,6 +5448,7 @@ int runTrackerDaemon()
             for (uint32_t i = 0; i < waitPose.cameraCount; ++i)
                 std::snprintf (waitPose.cameras[i], sizeof (waitPose.cameras[i]), "%s", camList[i].name.c_str());
             shm.writePose (waitPose);
+            tray.setLiveStatus (waitPose.status, xtc::ht::kZeroNone, false);
             std::this_thread::sleep_for (std::chrono::milliseconds (250));
             continue;
         }
@@ -4525,21 +5537,21 @@ int runTrackerDaemon()
             pcfg.recenterToken = lastRecenterTok;
             if (vision.hasRefTpl)
                 xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            saveDaemonConfig();
             appliedRecenterTok = lastRecenterTok;
         }
 
-        // Step 3d: the zero stays at its place in the room when the webcam is turned
-        if (room.wantsPicture (curTickUs))
+        // Step 3d: the zero stays at its place in the room when the webcam is turned (skip during AE/monitor flashes)
+        if (! follower.lumaUnstable && room.wantsPicture (curTickUs))
         {
             const int k = std::max (1, pic.width / 640);
             pic.shrink (0, 0, k, pic.width / k, pic.height / k, roomPicture);
             room.add (roomPicture, pic.width / k, pic.height / k, { following, follower.cx(), follower.cy(), follower.faceW(), follower.faceH() }, curTickUs);
         }
-        if (room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
+        if (! follower.lumaUnstable && room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
         {
             pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            saveDaemonConfig();
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
 
@@ -4568,7 +5580,8 @@ int runTrackerDaemon()
 
             const bool wasOut = reach.out;
             const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw);
-            reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, room.stands (curTickUs) ? ZeroReach::stands : room.asks() ? ZeroReach::asked : ZeroReach::unknown, curTickUs);
+            if (! follower.lumaUnstable)
+                reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, room.stands (curTickUs) ? ZeroReach::stands : room.asks() ? ZeroReach::asked : ZeroReach::unknown, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
             float xRaw = 0.0f, zRaw = 0.0f, yawRaw = 0.0f;
             // Counted in the room, so that forward and sideways stay what they were at the zero
@@ -4581,7 +5594,7 @@ int runTrackerDaemon()
                                  : roomZero.hasZero ? xtc::ht::distanceByFaceCm (roomZero.zeroFaceW) : away;
             computeMetricPose (at.cx, at.w, vision.rawYawDeg, roomZero, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
 
-            seatStats.record (sigFolder, true, pcfg, follower, xRaw, zRaw, ! taker.busy && ! pending.active && ! reach.out && ! room.carried(), nowMs);
+            seatStats.record (sigFolder, true, pcfg, follower, xRaw, zRaw, ! taker.busy && ! pending.active && ! reach.out && ! room.carried() && ! follower.lumaUnstable, nowMs);
 
             outPose.status     = xtc::ht::kStatusTracking;
             outPose.xCm        = filtX.filter (xRaw, dtSec);
@@ -4623,6 +5636,7 @@ int runTrackerDaemon()
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);
+        tray.setLiveStatus (outPose.status, outPose.zeroCalibrated, follower.blank());
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)
         {
@@ -4633,6 +5647,7 @@ int runTrackerDaemon()
         cam.done();
     }
 
+    tray.stop();
     cam.close();
     shm.clearPreview();
     shm.close();
@@ -4646,15 +5661,21 @@ int runTrackerDaemon()
 
 int main (int argc, char** argv)
 {
+    bool noTray = false;
     for (int i = 1; i < argc; ++i)
+    {
         if (std::strcmp (argv[i], "--selftest") == 0)
             return runSelfTest();
-    return runTrackerDaemon();
+        if (std::strcmp (argv[i], "--no-tray") == 0)
+            noTray = true;
+    }
+    return runTrackerDaemon (noTray);
 }
 
 int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR cmdLine, int)
 {
     if (cmdLine != nullptr && std::strstr (cmdLine, "--selftest") != nullptr)
         return runSelfTest();
-    return runTrackerDaemon();
+    const bool noTray = (cmdLine != nullptr && std::strstr (cmdLine, "--no-tray") != nullptr);
+    return runTrackerDaemon (noTray);
 }

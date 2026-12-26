@@ -153,8 +153,10 @@ void EarAimPanel::work (std::string device)
     }
     const auto ctrl = cam.ctrl;
     const bool mir = ctrl.mirrorX != 0;
+    const double spkAngle = (double) proc.getSpeakerHalfAngleDeg();
+    const double spkDist  = (double) proc.getSpeakerDistCm();
 
-    Run trials (probe, ref, mir, cam.distCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt());
+    Run trials (probe, ref, mir, cam.distCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt(), spkAngle, spkDist);
     std::string error;
     bool played = false;
     {
@@ -195,7 +197,7 @@ void EarAimPanel::work (std::string device)
         mirror = mir;
         scale = ctrl.acousticScaleFactor;
     }
-    const double cm = lateralCmFor (est.mean());
+    const double cm = lateralCmFor (est.mean(), spkAngle, spkDist);
     finish (Phase::done, (std::abs (cm) < 0.3 ? K ("지금 자리가 거의 정확했어요.")
                                              : (cm > 0.0 ? K ("오른쪽으로 ") : K ("왼쪽으로 ")) + juce::String (std::abs (cm), 1) + K (" cm 어긋나 있었어요."))
                          + K (" 이제 웹캠이 알아서 맞춰요."));

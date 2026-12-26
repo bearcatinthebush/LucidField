@@ -226,7 +226,7 @@ private:
     ui::ProfileButton profileButton;                            // listener profile switcher in header
     juce::TextEditor  profileEdit;
     juce::TextButton  profileConfirmButton, profileCancelButton;
-    int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete
+    int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete, 4=speakerGeometry
     int profilePollTick = 0;
     std::string profilePromptTargetId;
     juce::String profilePromptLabel, lastProfileLabel;
@@ -237,7 +237,7 @@ private:
     ui::Switch compareSwitch  { "XTC" };
     ui::Switch trackingSwitch { juce::String::fromUTF8 ("헤드트래킹") };
 
-    bool compareOffState = false;
+    bool compareOffState = false, compareOwnedByEditor = false;
     bool trackingShown = false, trackingTrouble = false;
     juce::String trackingText;
     juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0;

@@ -2434,11 +2434,12 @@ inline Result design (const Params& p)
             if (kind < 9u && zone[kind] > 0 && q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
         if (s == nullptr) return;
         double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
+        const double spkDistCm = std::clamp (p.distanceM * 100.0, 45.0, 500.0);
         if (pose.truePose)
-            lag = std::clamp (headDelaySeconds (pose.xCm, pose.zCm, 200.0, p.halfAngleDeg), -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+            lag = std::clamp (headDelaySeconds (pose.xCm, pose.zCm, spkDistCm, p.halfAngleDeg), -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
         else if (kind >= 4u)
         {
-            const double a = p.halfAngleDeg * kPi / 180.0, sx = 200.0 * std::sin (a), sz = 200.0 * std::cos (a);
+            const double a = p.halfAngleDeg * kPi / 180.0, sx = spkDistCm * std::sin (a), sz = spkDistCm * std::cos (a);
             const double dL = std::hypot (sx + pose.xCm, sz), dR = std::hypot (sx - pose.xCm, sz);
             lag  = (dL - dR) / 34300.0;
             gain = std::clamp (dR / dL, 0.75, 1.33);
