@@ -87,7 +87,6 @@ public:
     void setCheckEnabled (bool on) { checkButton.setEnabled (on); }
     float getDisplayedXCm() const noexcept { return xCm; }
     juce::Rectangle<int> getGuardSwitchBounds() const noexcept { return guardSwitch.getBounds(); }
-    juce::Rectangle<int> getStageSwitchBounds() const noexcept { return stageSwitch.getBounds(); }
     juce::Rectangle<int> getCheckButtonBounds() const noexcept { return checkButton.getBounds(); }
 
     void paint (juce::Graphics&) override;
@@ -116,7 +115,6 @@ private:
     juce::ComboBox   cameraCombo;
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
     ui::Switch       guardSwitch  { juce::String::fromUTF8 ("역위상 보호"), false };
-    ui::Switch       stageSwitch  { juce::String::fromUTF8 ("3D 입체 무대"), false };
     EarAimPanel      aimPanel;
     int left = 0, right = 0, bottom = 0;                            // of what is drawn; the panel itself is a little larger
     float rowTop = 0.0f, rowHeight = 0.0f, meterHeight = 0.0f;
@@ -133,8 +131,8 @@ private:
     bool   zeroIsSeat = false;
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;
-    bool   guardOn = false, stageOn = false;
-    int64_t guardSwitchedAt = 0, stageSwitchedAt = 0;
+    bool   guardOn = false;
+    int64_t guardSwitchedAt = 0;
     float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;
     xtc::habits::ListeningHabits habits {};
     int64_t lastHabitsReadMs = 0;

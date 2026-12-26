@@ -3,9 +3,19 @@
 #   The Windows audio engine (LOCAL SERVICE) is allowed to read that folder, and Equalizer APO-XT updates keep it.
 # - Uses a new timestamped folder name each time so audiodg.exe loads the fresh DLL cleanly.
 # - Seamlessly migrates existing ClearXTC or LucidField lines in config.txt (preserving output gain & state).
-param([string]$Build = (Join-Path $PSScriptRoot 'build\ClearXTC_artefacts\Release\VST3\LucidField.vst3'))
+param([string]$Build = '', [string]$BuildDir = '', [switch]$SkipBuild)
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($Build)) {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($BuildDir)) {
+        $candidates += (Join-Path $BuildDir 'ClearXTC_artefacts\Release\VST3\LucidField.vst3')
+    }
+    $candidates += (Join-Path $PSScriptRoot 'LucidField.vst3')
+    $candidates += (Join-Path $PSScriptRoot 'build\ClearXTC_artefacts\Release\VST3\LucidField.vst3')
+    $Build = $candidates | Where-Object { Test-Path (Join-Path $_ 'Contents\x86_64-win\LucidField.vst3') } | Select-Object -First 1
+    if (-not $Build) { $Build = $candidates[-1] }
+}
 $eq = Get-ItemProperty 'HKLM:\SOFTWARE\EqualizerAPO'
 $vstDir = Join-Path $eq.ConfigPath 'VST3'
 $oldVstDirs = @($vstDir, (Join-Path $eq.InstallPath 'VST3'))

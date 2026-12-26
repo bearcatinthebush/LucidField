@@ -1,4 +1,30 @@
-# LucidField (구 ClearXTC) — 순수 선형(LTI) · 센터 0.000 dB 순수 지연 XTC VST3 (`LF03`)
+# LucidField — 개인 인이어 측정 기반 순수 선형(LTI) XTC & 4D 광학 헤드트래킹 VST3
+
+**LucidField**는 스테레오 스피커에서 반대쪽 귀로 새어 들어가는 크로스토크(Crosstalk)를 **내 귀의 실제 인이어 측정값**으로 정밀 상쇄하는 Windows 64비트 VST3 플러그인 및 60–120 fps 광학 헤드트래킹 엔진입니다.
+
+## 한눈에 보는 핵심 특징
+- **센터(`L = R`) `0.000 dB` 순수 지연 · 100% 순수 선형(LTI):** 보컬·킥·중앙 악기는 어떤 EQ나 비선형 처리도 없이 순수 지연만 통과합니다. 1.25 kHz 이상 옆 소리도 자연스럽게 통과시켜 고역 착색을 막고, 총 지연 **`9.50 ms`** (`456샘플 @ 48 kHz`)를 유지합니다.
+- **4096탭(85 ms) 실측 방 반사 상쇄(`LF03`):** 단순 직접음뿐 아니라 방 초기·중기 반사까지 좌·우 귀 비대칭으로 최적화하며, 리미터가 작동할 때도 전체가 출렁이지 않고 XTC가 더한 저음만 먼저 덜어 냅니다.
+- **9자세 다점 인이어 측정 & 15초 `빠른 정면`:** USB 인이어 마이크 직결 또는 외장 녹음기 WAV 모두 지원합니다. 웹캠과 연동해 정면·좌우 고개 돌림·앞숙임·좌우 이동·책상·등받이 기대기(9자세)를 안내하며, 소음·끊김·머리 움직임이 감지된 자세만 즉시 다시 잽니다.
+- **외부 DLL 없는 4D 광학 헤드트래킹 (`LucidFieldTracker.exe`):** Windows 기본 Media Foundation과 FaceAnalysis만으로 `가로(x) · 높이(y) · 앞뒤(z) · 고개 회전(yaw)` 4D 크리깅 필터 보간과 32탭 카이저-싱크 저역 파면 정렬을 수행합니다. 방 배경 모서리(`RoomKeeper`)를 기억해 웹캠을 건드려 돌아가도 영점이 저절로 따라갑니다.
+- **`역위상 보호` (옵트인, 기본 OFF):** 일반 스테레오·바이노럴·클래식 데카트리·ORTF/AB 녹음은 `0.000` 무손실로 통과시키면서, 인위적으로 극성을 뒤집은 역위상(`L ≈ −R`) 음원의 저음 뭉침과 귀 압박만 완화합니다.
+
+## 빠른 시작 (Release ZIP 설치)
+1. [Releases](https://github.com/bearcatinthebush/LucidField/releases)에서 최신 `LucidField-v*-win64.zip`을 내려받아 압축을 풉니다.
+2. 환경에 맞는 PowerShell 설치 스크립트를 실행합니다:
+   - **Equalizer APO-XT (사용자 폴더, 관리자 권한 불필요):** `powershell -ExecutionPolicy Bypass -File deploy_eqapo.ps1`
+   - **일반 Equalizer APO (Program Files, 관리자 권한):** `powershell -ExecutionPolicy Bypass -File install_eqapo.ps1`
+   - **DAW (일반 VST3 호스트):** `powershell -ExecutionPolicy Bypass -File install.ps1` *(시스템 폴더 설치는 `-System` 추가)*
+3. Equalizer APO 또는 DAW에서 `LucidField`를 열고 **[귀 측정]** 으로 내 귀 응답을 잰 뒤 적용하면 XTC가 켜집니다. *(내 귀 측정 파일이 없으면 안전하게 바이패스됩니다.)*
+
+---
+
+## 2026-12-26 주요 업데이트 (`v1.0.0`)
+- **9자세 측정(등받이 기대기 추가) + 4D 크리깅 보간 (`x · y · z · yaw`):** `Recline` 9번째 자세를 추가해 뒤로 기대어 들을 때도 필터가 정확히 맞도록 4차원 보간으로 확장했고, 광축(`0.5`) 핀홀 높이 계산과 UI 닫힘 시 `AUDIODG.EXE` 높이 영점(`zeroCy`) 자동 동기화를 적용했습니다.
+- **실시간 지연·CPU 최적화:** 트래커 `MF_LOW_LATENCY` + 100 ns 타임스탬프 기반 스무딩, `DynamicSideConvolver` 이중 뱅크 합산 처리(`processPair`) 및 스펙트럼 캐시 기준점 고정, 커널 디렉터리 감시(`FindFirstChangeNotificationW`)로 `AUDIODG.EXE` 블록 처리 부하와 토글 반응 속도를 크게 개선했습니다.
+- **레이더 · 오디오 엔진 신뢰 깊이/좌우 정합 (`trustedDepthCm` / `trustedLateralCm`):** 원거리 조명·고개 회전에 따른 단안 얼굴 폭 흔들림이 레이더·엔진·효과 확인·귀로 맞추기·9자세 보정에 가짜 앞뒤·좌우 시차를 만들지 않도록 전 경로를 통일했습니다.
+- **`역위상 보호` V7 (`Source/ContentPhaseGuard.h`):** 저역(`30–220 Hz`)·중역(`520/735/1040 Hz`) 모두에 무편향 반대칭 직교 교차상관 게이트를 적용해 데카트리 첼로(`2.55 ms`), Haas 베이스(`3.40 ms`), 연속 대역 바이노럴(`0.56 ms`), ORTF/AB(`0.80 ms`), 3센트 더블트랙 기타를 모두 `1.000`으로 통과시키고, 역위상 종료 후 와이드 스테레오 코러스 복귀를 `~0.9초`로 단축했습니다.
+- **청취 습관 v2 & UI 정밀화:** 무음·이석 구간을 제외한 상호배타 착석 통계(`LucidField-habits.txt` v2), 최소 창(`820×510`) `[신호 모니터]`/`[위치]` 무겹침 레이아웃, `1080p` 고주사율 웹캠 원거리 재오픈 방지, 배포 스크립트(`install.ps1`·`install_eqapo.ps1`·`deploy_eqapo.ps1`) ZIP 폴더 자동 인식을 완료했습니다.
 
 ## 2026-12-25 귀를 잴 때 다른 소리가 섞이면 알아챈다
 - **섞인 자세만 다시 잰다** (`Source/Measure.h`의 `overOtherSoundsDb`): 재는 도중에 켜진 기계 같은 소리가 네 자세를 덮었는데도 "좋음"이라고 한 일이 있었다. 모든 높이를 합치면 측정음이 33 dB 컸지만, 좌우를 나누는 데 쓰는 500–1000 Hz에서는 2–5 dB뿐이었다. 이제 250 Hz부터 2 kHz까지 세 옥타브를 따로 보고, 가장 나쁜 곳이 8.5 dB보다 낮으면 그 자세를 바로 한 번 더 잰다. 세 번 이어지면 멈추고 까닭을 말한다. 따로 녹음해서 재면 그 자세만 빼고 만든다.
@@ -545,13 +571,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 `-System` 옵션을 주면 `C:\Program Files\Common Files\VST3`에 설치합니다(관리자 권한 필요).
 
 **Equalizer APO-XT(사용자 폴더 설치)**: Equalizer APO 편집기를 닫고 `deploy_eqapo.ps1`을 실행합니다(관리자 권한 불필요).
-- 소리는 Windows 오디오 엔진(audiodg.exe, LOCAL SERVICE 계정) 안의 ClearXTC가 처리합니다. 이 계정은 Equalizer APO의 폴더만 읽을 수 있어서, 설정 폴더(`config.txt`가 있는 곳)의 `VST3` 안에 설치합니다.
-  - 예전에는 설치 폴더의 `VST3`에 넣었지만, Equalizer APO-XT는 업데이트할 때마다 설치 폴더를 통째로 바꿉니다. 2026-12-09 2.97.5 업데이트 때 ClearXTC가 지워져 꺼졌습니다. 설정 폴더는 업데이트가 건드리지 않습니다.
-- 오디오 엔진이 이전 파일을 잡고 있기 때문에, 매번 새 이름의 폴더(`ClearXTC-날짜-시간.vst3`)에 설치합니다.
-  그다음 config.txt의 ClearXTC 줄 경로를 새 파일의 전체 경로로 바꾸고(설정값과 켜짐/꺼짐은 유지, 백업 `config.txt.bak-날짜-시간`), 안 쓰는 예전 폴더를 지웁니다.
+- 소리는 Windows 오디오 엔진(audiodg.exe, LOCAL SERVICE 계정) 안의 LucidField가 처리합니다. 이 계정은 Equalizer APO의 폴더만 읽을 수 있어서, 설정 폴더(`config.txt`가 있는 곳)의 `VST3` 안에 설치합니다.
+  - 예전에는 설치 폴더의 `VST3`에 넣었지만, Equalizer APO-XT는 업데이트할 때마다 설치 폴더를 통째로 바꿉니다. 설정 폴더는 업데이트가 건드리지 않습니다.
+- 오디오 엔진이 이전 파일을 잡고 있기 때문에, 매번 새 이름의 폴더(`LucidField-날짜-시간.vst3`)에 설치합니다.
+  그다음 config.txt의 LucidField(또는 구 ClearXTC) 줄 경로를 새 파일의 전체 경로로 바꾸고(설정값과 켜짐/꺼짐은 유지, 백업 `config.txt.bak-날짜-시간`), 안 쓰는 예전 폴더를 지웁니다.
 - 일반 Equalizer APO(Program Files 설치)용: `install_eqapo.ps1`(관리자 권한 필요, Windows 오디오를 약 2초 멈춤).
-- **출력 장치**: 기본은 제한이 없어서, Equalizer APO가 걸린 모든 출력 장치에 ClearXTC가 적용됩니다.
-  - 한 장치에서만 켜려면 config.txt에서 ClearXTC 줄 앞에 `Device: 장치 이름`(예: `Device: Speakers`), 뒤에 `Device: all`을 둡니다.
+- **출력 장치**: 기본은 제한이 없어서, Equalizer APO가 걸린 모든 출력 장치에 LucidField가 적용됩니다.
+  - 한 장치에서만 켜려면 config.txt에서 LucidField 줄 앞에 `Device: 장치 이름`(예: `Device: Speakers`), 뒤에 `Device: all`을 둡니다.
   - 장치 ID(GUID) 대신 이름으로 맞추는 편이 낫습니다. Windows는 드라이버 업데이트 뒤 같은 오디오 장치를 새 ID로 다시 등록할 수 있기 때문입니다.
 
 **실제 출력 검수**: `build\Release\loopback_check.exe`는 작은 테스트 잡음(−26 dBFS, 약 6초)을 왼쪽만, 오른쪽만 재생합니다.

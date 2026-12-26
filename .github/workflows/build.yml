@@ -1,5 +1,12 @@
 name: build
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows:
@@ -26,7 +33,54 @@ jobs:
         env:
           CLEARXTC_TEST_RECORDING: build/fake_recording.wav   # the panel analyses the self-test's fake recording
         run: build/processor_test_artefacts/Release/processor_test.exe
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          $stage = "build/release_pkg"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "build/ClearXTC_artefacts/Release/VST3/LucidField.vst3" "$stage/LucidField.vst3"
+          Copy-Item -Force "build/ClearXTC_artefacts/Release/Standalone/LucidField.exe" "$stage/LucidField.exe"
+          foreach ($f in @("install.ps1","install_eqapo.ps1","deploy_eqapo.ps1","README.md","LICENSE","THIRD_PARTY.md")) {
+            Copy-Item -Force $f "$stage/$f"
+          }
+          Copy-Item -Force "assets/OFL.txt" "$stage/OFL.txt"
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'win64' }
+          $zipName = "LucidField-$tag-win64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "build/$zipName" -Force
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - uses: actions/upload-artifact@v4
         with:
           name: LucidField-VST3-win64
-          path: build/ClearXTC_artefacts/Release/VST3
+          path: |
+            build/ClearXTC_artefacts/Release/VST3
+            build/${{ env.ZIP_NAME }}
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = @'
+          ## LucidField ${{ github.ref_name }} (Windows x64)
+
+          개인 인이어 측정 기반 **순수 선형(LTI) 4096탭 방 반사 XTC + 4D 광학 헤드트래킹 VST3**입니다.
+
+          ### 포함 파일 (`${{ env.ZIP_NAME }}`)
+          - `LucidField.vst3` (Windows 64비트 VST3 플러그인 + `LucidFieldTracker.exe` 헤드트래커 내장)
+          - `LucidField.exe` (독립 실행 앱)
+          - `install.ps1` (DAW 일반 설치) / `install_eqapo.ps1` (Program Files Equalizer APO) / `deploy_eqapo.ps1` (Equalizer APO-XT 무권한 설치)
+          - `README.md`, `LICENSE`, `THIRD_PARTY.md`, `OFL.txt`
+
+          ### 빠른 설치
+          1. `${{ env.ZIP_NAME }}` 압축을 풉니다.
+          2. 사용 환경에 맞는 설치 스크립트를 PowerShell에서 실행합니다:
+             - **Equalizer APO-XT**: `powershell -ExecutionPolicy Bypass -File deploy_eqapo.ps1`
+             - **일반 Equalizer APO (Program Files)**: `powershell -ExecutionPolicy Bypass -File install_eqapo.ps1`
+             - **DAW (VST3)**: `powershell -ExecutionPolicy Bypass -File install.ps1`
+          3. Equalizer APO 또는 DAW에서 `LucidField`를 열고 **[귀 측정]** 으로 내 귀 응답을 잰 뒤 사용하세요.
+
+          > **라이선스 안내**: LucidField 소스 코드는 MIT 라이선스이며, 빌드된 바이너리는 JUCE 8(AGPLv3) 및 Steinberg VST3 SDK(GPLv3)를 포함하므로 바이너리 배포 조건은 AGPLv3를 따릅니다. 자세한 내용은 `THIRD_PARTY.md`를 참고하세요.
+          '@
+          $notes | Set-Content -Path build/release_notes.md -Encoding utf8
+          gh release create "${{ github.ref_name }}" "build/${{ env.ZIP_NAME }}" --title "LucidField ${{ github.ref_name }}" --notes-file build/release_notes.md

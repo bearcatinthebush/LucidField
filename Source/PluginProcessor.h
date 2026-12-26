@@ -9,7 +9,6 @@
 #include "EarAim.h"
 #include "DynamicConvolver.h"
 #include "ContentPhaseGuard.h"
-#include "LucidStage.h"
 #include "ListeningHabits.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
@@ -63,9 +62,6 @@ public:
     bool isPhaseGuardEnabled() const { return phaseGuardEnabled.load (std::memory_order_relaxed); }
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
-    bool isStage3dEnabled() const { return stage3dEnabled.load (std::memory_order_relaxed); }
-    void setStage3dEnabled (bool enable, bool persist = true);
-    static juce::File getStage3dFile();
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -135,7 +131,6 @@ private:
     void checkMeasuringFlag();
     void checkCompareFlag();
     void checkPhaseGuardFlag();
-    void checkStage3dFlag();
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -159,8 +154,6 @@ private:
     xtc::dyn::ContentPhaseGuard phaseGuard;
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<float> meterGuardShare { 1.0f };
-    xtc::dyn::LucidStage lucidStage;
-    std::atomic<bool> stage3dEnabled { false };
 
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;

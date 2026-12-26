@@ -380,18 +380,9 @@ SidePanel::SidePanel (ClearXtcProcessor& processor)
         updateChildren();
         repaint();
     };
-    stageOn = proc.isStage3dEnabled();
-    stageSwitch.onClick = [this]
-    {
-        stageOn = ! stageOn;
-        stageSwitchedAt = juce::Time::currentTimeMillis();
-        proc.setStage3dEnabled (stageOn, true);
-        updateChildren();
-        repaint();
-    };
 
     for (juce::Component* c : { (juce::Component*) &checkButton, (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
-                                (juce::Component*) &mirrorSwitch, (juce::Component*) &guardSwitch, (juce::Component*) &stageSwitch, (juce::Component*) &aimPanel })
+                                (juce::Component*) &mirrorSwitch, (juce::Component*) &guardSwitch, (juce::Component*) &aimPanel })
         addChildComponent (c);
     setTab (Tab::position);
 }
@@ -449,20 +440,16 @@ void SidePanel::updateChildren()
     for (auto& b : tabs) b.setVisible (! aiming);
     checkButton.setVisible (tab == Tab::signal);
     guardSwitch.setVisible (tab == Tab::signal);
-    stageSwitch.setVisible (tab == Tab::signal);
     for (auto* b : { &zeroButton, &aimButton }) b->setVisible (tab == Tab::position && ! aiming);
     for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &mirrorSwitch })
         c->setVisible (tab == Tab::camera);
     if (tab == Tab::signal)
     {
-        const int gRow  = monitorRows().size();
-        const int swH   = juce::jlimit (15, 22, (int) std::floor (rowHeight) - 1);
-        const int midY  = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
+        const int gRow = monitorRows().size();
+        const int swH  = juce::jlimit (18, 22, (int) std::floor (rowHeight) - 1);
+        const int midY = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
         guardSwitch.setBounds (right - 34, midY - swH / 2, 34, swH);
         guardSwitch.setOn (guardOn);
-        const int sMidY = (int) std::lround (rowTop + ((float) (gRow + 1) + 0.5f) * rowHeight);
-        stageSwitch.setBounds (right - 34, sMidY - swH / 2, 34, swH);
-        stageSwitch.setOn (stageOn);
     }
 
     const int count = zeroCountdown();
@@ -491,9 +478,9 @@ void SidePanel::resized()
     aimButton.setBounds (buttons.withTrimmedLeft ((width - 8) / 2 + 8));
     aimPanel.setBounds (getLocalBounds());
 
-    // Signal monitor: four meters, a gap, five lines + two switches, a note — fits cleanly at 820x510 min window
-    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 375.0f);
-    meterHeight = juce::jmax (24.0f, 34.0f * scale);
+    // Signal monitor: four meters, a gap, five lines + anti-phase switch, a note — fits cleanly at 820x510 min window
+    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 360.0f);
+    meterHeight = juce::jmax (25.0f, 35.0f * scale);
 
     // Webcam: the picture in the shape of the webcam's own, and two lines
     if (tab == Tab::camera)
@@ -508,8 +495,8 @@ void SidePanel::resized()
     }
     else
     {
-        rowTop = 40.0f + 4.0f * meterHeight + juce::jmax (6.0f, 8.0f * scale);
-        rowHeight = juce::jmax (17.5f, 24.5f * scale);
+        rowTop = 40.0f + 4.0f * meterHeight + juce::jmax (7.0f, 9.0f * scale);
+        rowHeight = juce::jmax (20.0f, 25.0f * scale);
     }
     updateChildren();
 }
@@ -650,8 +637,6 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     upCm += 0.45f * (up - upCm);
     if (juce::Time::currentTimeMillis() - guardSwitchedAt > 1200)
         guardOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagPhaseGuardOn) != 0 : proc.isPhaseGuardEnabled();
-    if (juce::Time::currentTimeMillis() - stageSwitchedAt > 1200)
-        stageOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagStage3dOn) != 0 : proc.isStage3dEnabled();
     const float gTarget = guardOn ? juce::jlimit (0.0f, 1.0f, tel.phaseGuardShare) : 1.0f;
     guardShare += (gTarget < guardShare ? 0.55f : 0.25f) * (gTarget - guardShare);
     if ((tab == Tab::position || tab == Tab::signal) && (lastHabitsReadMs == 0 || juce::Time::currentTimeMillis() - lastHabitsReadMs > 4000))
@@ -678,7 +663,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     // A new picture only when something in it is different
     juce::String look;
     auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
-    look << (int) trackingOn << (int) headSeen << (int) seat.off << (int) guardOn << (int) stageOn << ' ';
+    look << (int) trackingOn << (int) headSeen << (int) seat.off << (int) guardOn << ' ';
     if (tab == Tab::signal)
     {
         for (const float v : { midDb, sideDb, cancelDb, limiterDb }) add (v, 0.1f);
@@ -847,9 +832,6 @@ juce::String SidePanel::getTooltip()
             tip << K (" (누적 작동 ") << juce::String ((int) habits.guardActiveSec) << K ("초)");
         return tip;
     }
-    const float sy = gy + rowHeight;
-    if (at.y >= sy && at.y <= sy + rowHeight)
-        return K ("일반 스테레오 패닝 악기에만 자연 귀 시간차(ITD)·고개 연동 공간 고정·외이 고역 외재화를 더해 3D 무대를 만들어요. 가운데 보컬과 바이노럴 음원은 그대로 둡니다.");
     return {};
 }
 
@@ -921,10 +903,6 @@ void SidePanel::paintSignal (juce::Graphics& g)
             const int pct = juce::jlimit (1, 99, (int) std::lround (100.0f * (1.0f - guardShare)));
             ui::say (g, ui::font (11.5f), ui::accent(), K ("완화 ") + juce::String (pct) + "%", x1 - 44.0f, base, 1.0f);
         }
-        const float sy = gy + rowHeight, sBase = sy + 0.5f * rowHeight + 4.75f;
-        g.setColour (ui::line());
-        g.fillRect (x0, sy, x1 - x0, 1.0f);
-        ui::say (g, f, ui::sub(), K ("3D 입체 무대"), x0, sBase);
     }
     ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 41.0f, x1 - x0);
 }
@@ -1403,9 +1381,10 @@ void ClearXtcEditor::setCompareOff (bool off)
     else
     {
         const auto cf = ClearXtcProcessor::getCompareFlagFile();
-        ClearXtcProcessor::writeSignalFile (cf, "0");
-        for (int attempt = 0; attempt < 5 && cf.existsAsFile(); ++attempt)
-            if (! cf.deleteFile()) juce::Thread::sleep (2);
+        for (int attempt = 0; attempt < 25 && cf.existsAsFile(); ++attempt)
+            if (! cf.deleteFile()) juce::Thread::sleep (5);
+        if (cf.existsAsFile())
+            ClearXtcProcessor::writeSignalFile (cf, "0");
     }
     updateSwitches();
 }

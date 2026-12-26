@@ -2809,187 +2809,7 @@ int main()
                    && shAnti < 0.30f && antiBloatCutDb > 2.5
                    && shNight < 0.30f && nightBloatCutDb > 2.5
                    && shMix < 0.30f && bassBloatCutDb > 4.0 && midErr < 1e-6,
-                   "ContentPhaseGuard V6 defaults OFF, passes all natural/binaural(0.58ms)/ORTF(0.80ms)/AB/duet/trio/3-cent-beat stereo, releases wide chorus <=1.4s, anchors convolver cache, and catches all anti-phase");
-
-            // Head-Locked 3D Holographic Stage (LucidStage V1) comprehensive verification:
-            //   1. Default OFF (0.00e+00 bit-exact), pure mono L==R (0.00e+00 interaural error + 0.000 dB flat),
-            //   2. Studio pan-pot 75/25 restores real physical ITD (>+180 us) & shifts symmetrically with head yaw (-15/0/+15 deg),
-            //   3. Auto-bypasses real binaural (0.58 ms, 1.8 dB ILD), diffuse reverb, and anti-phase (L=-R) — including Band-7 pinna!
-            //   4. End-to-end ClearXtcProcessor with Stage3D + HeadTrack ON stays zero-overrun, click-free, peak-limited.
-            {
-                const auto tmpStDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_stage_default_test");
-                tmpStDir.deleteRecursively();
-                tmpStDir.createDirectory();
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", tmpStDir.getFullPathName().toRawUTF8());
-                auto pSt = make (48000.0, 480);
-                auto& cpSt = dynamic_cast<ClearXtcProcessor&> (*pSt);
-                const bool stageDefaultOff = ! cpSt.isStage3dEnabled();
-                xtc::dyn::LucidStage st;
-                st.prepare (48000.0);
-
-                // (a) Pure mono L==R invariance
-                float maxMonoDiff = 0.0f;
-                for (int i = 0; i < 48000; ++i)
-                {
-                    const float x = (float) (0.25 * std::sin (twoPi * 520.0 * (double) i / 48000.0)
-                                           + 0.15 * std::sin (twoPi * 4200.0 * (double) i / 48000.0));
-                    float l = x, r = x;
-                    st.step (l, r, true, +15.0f);
-                    maxMonoDiff = std::max (maxMonoDiff, std::abs (l - r));
-                }
-
-                // Helper: measure broadband GCC ITD (us, + = Left leads) on second half of 2-sec test signal
-                auto measureItdUs = [&] (const std::vector<float>& oL, const std::vector<float>& oR) -> float
-                {
-                    const int len = (int) oL.size(), start = len / 2;
-                    double bestC = -1.0e30; int bestLag = 0;
-                    double vals[121] = {};
-                    for (int lag = -60; lag <= 60; ++lag)
-                    {
-                        double acc = 0.0;
-                        for (int i = start + 60; i < len - 60; ++i)
-                            acc += (double) oL[(size_t) i] * (double) oR[(size_t) (i + lag)];
-                        vals[lag + 60] = acc;
-                        if (acc > bestC) { bestC = acc; bestLag = lag; }
-                    }
-                    double sub = 0.0;
-                    if (bestLag > -60 && bestLag < 60)
-                    {
-                        const double y0 = vals[bestLag + 59], y1 = vals[bestLag + 60], y2 = vals[bestLag + 61];
-                        sub = 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2 + 1.0e-18);
-                    }
-                    return (float) ((bestLag + sub) * 1.0e6 / 48000.0);
-                };
-
-                // (b) Studio 75/25 panned guitar (200-1100 Hz multi-tone) at head yaw -15 / 0 / +15 deg
-                auto runPanItd = [&] (float gL, float gR, float yawDeg) -> float
-                {
-                    xtc::dyn::LucidStage s; s.prepare (48000.0);
-                    const int len = 48000 * 2;
-                    std::vector<float> oL ((size_t) len), oR ((size_t) len);
-                    for (int i = 0; i < len; ++i)
-                    {
-                        const double t = (double) i / 48000.0;
-                        double v = 0.0;
-                        for (int m = 0; m < 18; ++m)
-                            v += 0.025 * std::sin (twoPi * (220.0 * std::pow (5.0, (double) m / 17.0)) * t + 1.3 * m * m);
-                        float l = (float) (gL * v), r = (float) (gR * v);
-                        s.step (l, r, true, yawDeg);
-                        oL[(size_t) i] = l; oR[(size_t) i] = r;
-                    }
-                    return measureItdUs (oL, oR);
-                };
-                const float itdYawNeg = runPanItd (0.75f, 0.25f, -15.0f);
-                const float itdYaw0   = runPanItd (0.75f, 0.25f,   0.0f);
-                const float itdYawPos = runPanItd (0.75f, 0.25f, +15.0f);
-                const float itdRight  = runPanItd (0.25f, 0.75f,   0.0f);
-
-                // (c) Real binaural 0.58 ms (1.8 dB ILD, 200-8000 Hz) AND 20-deg small-ITD binaural (180 us, 2.5 dB ILD) auto-bypass
-                auto runBinBypassErr = [&] (double tauSec, double ildDb) -> float
-                {
-                    xtc::dyn::LucidStage s; s.prepare (48000.0);
-                    const int binN = 48000 * 2;
-                    std::vector<float> inL ((size_t) binN), inR ((size_t) binN), oL ((size_t) binN), oR ((size_t) binN);
-                    const double gain = std::pow (10.0, -ildDb / 20.0);
-                    for (int i = 0; i < binN; ++i)
-                    {
-                        const double t = (double) i / 48000.0;
-                        double vL = 0.0, vR = 0.0;
-                        for (int m = 0; m < 24; ++m)
-                        {
-                            const double fm = 200.0 * std::pow (40.0, (double) m / 23.0);
-                            const double ph = 1.7 * m * m;
-                            vL += 0.02 * std::sin (twoPi * fm * t + ph);
-                            vR += 0.02 * std::sin (twoPi * fm * (t - tauSec) + ph);
-                        }
-                        inL[(size_t) i] = (float) vL; inR[(size_t) i] = (float) (gain * vR);
-                        float l = inL[(size_t) i], r = inR[(size_t) i];
-                        s.step (l, r, true, +15.0f);
-                        oL[(size_t) i] = l; oR[(size_t) i] = r;
-                    }
-                    return std::abs (measureItdUs (oL, oR) - measureItdUs (inL, inR));
-                };
-                const float binItdDiff   = runBinBypassErr (0.00058, 1.8);
-                const float bin20ItdDiff = runBinBypassErr (0.00018, 2.5);
-
-                // (c2) 22-B: 95/5 and 65/35 pan-pot comb-ripple immunity (|betaSm| >= 1.0 invariant -> no polarity inversion!)
-                auto measurePanMaxDevDb = [&] (float gL, float gR) -> float
-                {
-                    xtc::dyn::LucidStage s; s.prepare (48000.0);
-                    const int n = 48000 * 2;
-                    double inEL = 0.0, inER = 0.0, outEL = 0.0, outER = 0.0;
-                    for (int i = 0; i < n; ++i)
-                    {
-                        const double t = (double) i / 48000.0;
-                        double v = 0.0;
-                        for (int m = 0; m < 20; ++m)
-                            v += 0.02 * std::sin (twoPi * (220.0 * std::pow (5.0, (double) m / 19.0)) * t + 1.1 * m * m);
-                        const float iL = (float) (gL * v), iR = (float) (gR * v);
-                        float l = iL, r = iR;
-                        s.step (l, r, true, 0.0f);
-                        if (i >= n / 2)
-                        {
-                            inEL += (double) iL * iL; inER += (double) iR * iR;
-                            outEL += (double) l * l;  outER += (double) r * r;
-                        }
-                    }
-                    const double dL = std::abs (10.0 * std::log10 ((outEL + 1e-18) / (inEL + 1e-18)));
-                    const double dR = std::abs (10.0 * std::log10 ((outER + 1e-18) / (inER + 1e-18)));
-                    return (float) std::max (dL, dR);
-                };
-                const float pan95DevDb = measurePanMaxDevDb (0.95f, 0.05f);
-                const float pan65DevDb = measurePanMaxDevDb (0.65f, 0.35f);
-
-                // (c3) 22-E: Live toggle OFF smoothly zeros ITD first then returns to 0-CPU bit-exact bypass
-                bool stageBypassClean = false;
-                {
-                    xtc::dyn::LucidStage s; s.prepare (48000.0);
-                    for (int i = 0; i < 24000; ++i)
-                    {
-                        const float v = 0.2f * std::sin ((float) (twoPi * 520.0 * (double) i / 48000.0));
-                        float l = 0.75f * v, r = 0.25f * v;
-                        s.step (l, r, true, 10.0f);
-                    }
-                    for (int i = 0; i < 24000; ++i)
-                    {
-                        const float v = 0.2f * std::sin ((float) (twoPi * 520.0 * (double) i / 48000.0));
-                        float l = 0.75f * v, r = 0.25f * v;
-                        s.step (l, r, false, 10.0f);
-                    }
-                    float l = 0.3125f, r = -0.1875f;
-                    s.step (l, r, false, 0.0f);
-                    stageBypassClean = (s.getActiveMix() == 0.0f && l == 0.3125f && r == -0.1875f);
-                }
-
-                // (d) End-to-end processor real-time check with Stage3D enabled
-                cpSt.setStage3dEnabled (true, false);
-                auto stOut = run (*pSt, noise (24000, true, 0.25f), 480);
-                cpSt.setStage3dEnabled (false, false);
-                pSt.reset();
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
-                tmpStDir.deleteRecursively();
-
-                bool stFinite = true; float stPeak = 0.0f;
-                for (int ch = 0; ch < 2; ++ch)
-                    for (int i = 0; i < stOut.getNumSamples(); ++i)
-                    {
-                        const float v = stOut.getSample (ch, i);
-                        if (! std::isfinite (v)) stFinite = false;
-                        stPeak = std::max (stPeak, std::abs (v));
-                    }
-
-                std::printf ("[lucid stage] defaultOff=%d monoDiff=%.1e | 75/25 ITD yaw(-15/0/+15)=(%+.1f / %+.1f / %+.1f us) right=%+.1f us | "
-                             "bin58Err=%.1f us bin20Err=%.1f us | dev95=%.2f dB dev65=%.2f dB bypass=%d | e2ePeak=%.3f\n",
-                             stageDefaultOff ? 1 : 0, maxMonoDiff, itdYawNeg, itdYaw0, itdYawPos, itdRight,
-                             binItdDiff, bin20ItdDiff, pan95DevDb, pan65DevDb, stageBypassClean ? 1 : 0, stPeak);
-                check (stageDefaultOff && maxMonoDiff == 0.0f
-                       && itdYaw0 > 180.0f && itdYawPos > itdYaw0 + 40.0f && itdYawNeg < itdYaw0 - 40.0f
-                       && itdRight < -180.0f
-                       && binItdDiff < 12.0f && bin20ItdDiff < 12.0f
-                       && pan95DevDb < 0.6f && pan65DevDb < 0.8f && stageBypassClean
-                       && stFinite && stPeak <= std::pow (10.0, -0.3 / 20.0) + 1e-4,
-                       "LucidStage V2 defaults OFF, preserves mono bit-exactly, eliminates 95/5 & 65/35 comb ripple, restores room-locked ITD, auto-bypasses 20-deg/70-deg binaural, and toggles cleanly");
-            }
+                   "ContentPhaseGuard V7 defaults OFF, passes all natural/binaural(0.58ms)/ORTF(0.80ms)/AB/duet/trio/3-cent-beat stereo, releases wide chorus <=1.4s, anchors convolver cache, and catches all anti-phase");
         }
     }
 
@@ -3338,20 +3158,17 @@ int main()
                 const float zOffAxisTr   = xtc::ht::trustedDepthCm (+15.0f, 178.25f, (float) xtc::lookingAtCameraDeg (rawXOffAxis, +15.0f, 178.25f));
                 const float xOffAxisExp  = xtc::ht::trustedLateralCm (rawXOffAxis, +15.0f, zOffAxisTr, 0.60f, false, 0.95f);
 
-                // 22-A: Signal tab 7-row zero-overlap geometry at BOTH 820x510 min and 980x610 default window
+                // Signal tab 6-row zero-overlap at BOTH 820x510 min and 980x610 default window
                 ce->getSidePanel().setTab (SidePanel::Tab::signal);
-                auto checkSignalFit = [&] (int w, int h)
+                auto checkUiFit = [&] (int w, int h)
                 {
                     ed->setSize (w, h);
                     const auto gb = ce->getSidePanel().getGuardSwitchBounds();
-                    const auto sb = ce->getSidePanel().getStageSwitchBounds();
                     const auto cb = ce->getSidePanel().getCheckButtonBounds();
-                    return gb.getHeight() >= 15 && sb.getHeight() >= 15
-                        && gb.getBottom() < sb.getY()
-                        && sb.getBottom() + 18 <= cb.getY();
+                    return gb.getHeight() >= 18 && gb.getBottom() + 18 <= cb.getY();
                 };
-                const bool signalFit820 = checkSignalFit (820, 510);
-                const bool signalFit980 = checkSignalFit (980, 610);
+                const bool signalFit820 = checkUiFit (820, 510);
+                const bool signalFit980 = checkUiFit (980, 610);
 
                 radarOk = zSeatDrift < 2.0f && std::abs (zSeatDrift - expSeat) < 0.05f
                        && std::abs (zYawDrift - expYaw) < 0.05f && zYawDrift < 14.0f

@@ -14,7 +14,6 @@ constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
-constexpr const char* kStage3dFileName       = "LucidField-stage.txt";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
@@ -130,7 +129,6 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkMeasuringFlag();
     checkCompareFlag();
     checkPhaseGuardFlag();
-    checkStage3dFlag();
     checkCandidateAbFile();
     if (engineStatusWriter)
         publishTelemetry (false, juce::Time::currentTimeMillis());
@@ -373,7 +371,6 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
-juce::File ClearXtcProcessor::getStage3dFile()       { return getSignalFolder().getChildFile (kStage3dFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
 juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
@@ -1091,7 +1088,6 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
-    if (stage3dEnabled.load (std::memory_order_relaxed))    fl |= xtc::bridge::kFlagStage3dOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -1177,7 +1173,6 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
-    if (stage3dEnabled.load (std::memory_order_relaxed))    fl |= xtc::bridge::kFlagStage3dOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -1313,25 +1308,6 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
     phaseGuardEnabled.store (enable, std::memory_order_relaxed);
     if (persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
-}
-
-void ClearXtcProcessor::checkStage3dFlag()
-{
-    const auto f = getStage3dFile();
-    if (f == juce::File() || ! f.existsAsFile())
-        return;
-    const auto t = f.loadFileAsString().trim();
-    if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
-        stage3dEnabled.store (false, std::memory_order_relaxed);
-    else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
-        stage3dEnabled.store (true, std::memory_order_relaxed);
-}
-
-void ClearXtcProcessor::setStage3dEnabled (bool enable, bool persist)
-{
-    stage3dEnabled.store (enable, std::memory_order_relaxed);
-    if (persist)
-        writeSignalFile (getStage3dFile(), enable ? "1" : "0");
 }
 
 void ClearXtcProcessor::checkMeasuringFlag()
@@ -1500,7 +1476,6 @@ void ClearXtcProcessor::run()
             checkCompareFlag();
             checkMeasuringFlag();
             checkPhaseGuardFlag();
-            checkStage3dFlag();
             checkCandidateAbFile();
             checkMyEarsFile();
             if (engineStatusWriter)
@@ -1582,7 +1557,6 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     guardLo.assign ((size_t) maxBlock, 1.0f);
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
-    lucidStage.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
     redesign (true);
     dynamicConvolver.reset();
@@ -1765,8 +1739,6 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
     outDeltaSum2 = 0.0;
     float minGain = 1.0f, minShare = 1.0f, minGuard = 1.0f;
     const bool guardOn = phaseGuardEnabled.load (std::memory_order_relaxed);
-    const bool stageOn = stage3dEnabled.load (std::memory_order_relaxed);
-    const float stageYawDeg = heldRoomYawDeg;
 
     outGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
     for (int pos = 0; pos < n; pos += maxBlock)
@@ -1779,10 +1751,9 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         float* addR = bassBuf.getWritePointer (1);
         for (int i = 0; i < m; ++i)
         {
-            float rawL = L[pos + i];
-            float rawR = R[pos + i];
+            const float rawL = L[pos + i];
+            const float rawR = R[pos + i];
             phaseGuard.step (rawL, rawR, guardOn, guardLo[(size_t) i], guardMd[(size_t) i]);
-            lucidStage.step (rawL, rawR, stageOn, stageYawDeg);
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
