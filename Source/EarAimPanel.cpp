@@ -159,7 +159,16 @@ void EarAimPanel::work (std::string device)
     bool played = false;
     {
         MeasurePanel::MeasuringFlagLease aside;
-        juce::Thread::sleep (400);
+        for (int waited = 0; waited < 350; waited += 10)
+        {
+            bool fromExt = false;
+            const auto tel = proc.getLiveTelemetry (fromExt);
+            if (! fromExt || (tel.flags & xtc::bridge::kFlagEngineNotRunning) != 0)
+                { juce::Thread::sleep (40); break; }
+            if ((tel.flags & xtc::bridge::kFlagMeasuring) != 0)
+                { juce::Thread::sleep (30); break; }
+            juce::Thread::sleep (10);
+        }
         cam.seenMs = xtc::ht::nowEpochMs();
         { const std::lock_guard<std::mutex> l (runLock); run = &trials; }
         phase = (int) Phase::listening;

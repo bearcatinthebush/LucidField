@@ -1370,8 +1370,10 @@ void ClearXtcEditor::setCompareOff (bool off)
     }
     else
     {
-        ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getCompareFlagFile(), "0");
-        ClearXtcProcessor::getCompareFlagFile().deleteFile();
+        const auto cf = ClearXtcProcessor::getCompareFlagFile();
+        ClearXtcProcessor::writeSignalFile (cf, "0");
+        for (int attempt = 0; attempt < 5 && cf.existsAsFile(); ++attempt)
+            if (! cf.deleteFile()) juce::Thread::sleep (2);
     }
     updateSwitches();
 }

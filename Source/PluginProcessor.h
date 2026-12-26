@@ -118,7 +118,7 @@ public:
     static juce::File getHabitsFile();
 
     bool isMeasureBypassed() const { return measureBypass.load(); }
-    void setCompareOff (bool off) { localCompareOff = off; }
+    void setCompareOff (bool off) { localCompareOff = off; if (! off) compareOff = false; }
     bool isCompareOff() const { return localCompareOff.load() || compareOff.load(); }
     void editorOpened() noexcept { activeEditors.fetch_add (1, std::memory_order_relaxed); }
     void editorClosed() noexcept { activeEditors.fetch_sub (1, std::memory_order_relaxed); }
@@ -141,7 +141,7 @@ private:
     juce::CriticalSection designLock;
     xtc::Params readParams (double sampleRate, const xtc::MeasuredSet* setOverride = nullptr) const;
     void redesign (bool loadNow = false);
-    void updateAudioHeadPose (int64_t nowMs) noexcept;
+    void updateAudioHeadPose (int64_t nowMs, int blockSamples = 0) noexcept;
 
     float processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit);
     float processChain (float* L, float* R, int n, double& outDeltaSum2);
@@ -216,6 +216,8 @@ private:
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f;
+    bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
+    float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
 
     xtc::habits::ListeningHabits listeningHabits;
@@ -227,7 +229,7 @@ private:
     xtc::dyn::DynamicSideConvolver bassConvolver;       // the bass XTC adds, alone: the limiter takes it back first (Limiter.h)
     xtc::dyn::SpeakerWavefrontTracker bassTracker;
     juce::AudioBuffer<float> bassBuf;
-    void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f) noexcept;
+    void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };

@@ -914,22 +914,30 @@ void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm,
     simPoseEnabled.store (enable, std::memory_order_release);
 }
 
-void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm) noexcept
+void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm, bool bypassHysteresis) noexcept
 {
+    const bool returningToZero = (xCm == 0.0f && yCm == 0.0f && zCm == 0.0f && yawDeg == 0.0f)
+                              && (sentXCm != 0.0f || sentYCm != 0.0f || sentZCm != 0.0f || sentYawDeg != 0.0f);
+    if (! bypassHysteresis && hasSentPose && hiBand == sentHiBand && align == sentAlign && ! returningToZero
+        && std::abs (xCm - sentXCm) <= 0.15f && std::abs (yCm - sentYCm) <= 0.15f
+        && std::abs (zCm - sentZCm) <= 0.25f && std::abs (yawDeg - sentYawDeg) <= 0.35f)
+        return;
+    hasSentPose = true; sentHiBand = hiBand; sentAlign = align;
+    sentXCm = xCm; sentYCm = yCm; sentZCm = zCm; sentYawDeg = yawDeg;
     dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
     bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
     wavefrontTracker.setHeadOffset (align, xCm, zCm);
     bassTracker.setHeadOffset (align, xCm, zCm);
 }
 
-void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
+void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) noexcept
 {
     if (measureBypass.load (std::memory_order_relaxed))
     {
         heldXCm = heldYCm = heldZCm = heldYawDeg = 0.0f;
         liveHtOn.store (false, std::memory_order_relaxed);
         liveHtLocked.store (false, std::memory_order_relaxed);
-        setEnginePose (0.0f, 0.0f, 0.0f, false, false, 0.0f);
+        setEnginePose (0.0f, 0.0f, 0.0f, false, false, 0.0f, true);
         liveTrackXCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYCm.store (0.0f, std::memory_order_relaxed);
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
@@ -948,7 +956,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         liveHtOn.store (true, std::memory_order_relaxed);
         liveHtLocked.store (true, std::memory_order_relaxed);
         liveTrackFps.store (120.0f, std::memory_order_relaxed);
-        setEnginePose (heldXCm, heldZCm, heldYawDeg, ! cmpBypass, ! cmpBypass, heldYCm);
+        setEnginePose (heldXCm, heldZCm, heldYawDeg, ! cmpBypass, ! cmpBypass, heldYCm, true);
         liveTrackXCm.store (heldXCm, std::memory_order_relaxed);
         liveTrackYCm.store (heldYCm, std::memory_order_relaxed);
         liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
@@ -980,7 +988,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
         lastValidPoseMs = 0;
         liveHtLocked.store (false, std::memory_order_relaxed);
         liveTrackFps.store (0.0f, std::memory_order_relaxed);
-        setEnginePose (0.0f, 0.0f, 0.0f, false, false, 0.0f);
+        setEnginePose (0.0f, 0.0f, 0.0f, false, false, 0.0f, true);
         liveTrackXCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYCm.store (0.0f, std::memory_order_relaxed);
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
@@ -1004,7 +1012,10 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
             const float zCurTrusted = std::clamp (z0 - heldZCm / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
             const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, ctrl.zeroCy, z0,
                                                                        ctrl.acousticScaleFactor);
-            heldYCm += 0.25f * (rawY - heldYCm);
+            const float srNow       = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
+            const float dtSec       = blockSamples > 0 ? std::clamp ((float) blockSamples / srNow, 0.0005f, 0.10f) : 0.030f;
+            const float alphaY      = 1.0f - std::exp (-dtSec / 0.022f);
+            heldYCm += alphaY * (rawY - heldYCm);
         }
         heldYawDeg      = pose.yawDeg;
         lastValidPoseMs = nowMs;
@@ -1382,13 +1393,79 @@ void ClearXtcProcessor::checkMyEarsFile()
 
 void ClearXtcProcessor::run()
 {
+   #if JUCE_WINDOWS
+    HANDLE dirWatch = INVALID_HANDLE_VALUE;
+    juce::String watchedDir;
+    auto ensureDirWatch = [&] ()
+    {
+        const auto sig = getSignalFolder();
+        const auto path = sig.getFullPathName();
+        if (path == watchedDir && dirWatch != INVALID_HANDLE_VALUE)
+            return;
+        if (dirWatch != INVALID_HANDLE_VALUE)
+        {
+            FindCloseChangeNotification (dirWatch);
+            dirWatch = INVALID_HANDLE_VALUE;
+        }
+        sig.createDirectory();
+        watchedDir = path;
+        dirWatch = FindFirstChangeNotificationW (path.toWideCharPointer(), FALSE,
+                                                 FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+    };
+    ensureDirWatch();
+   #endif
+
     for (int tick = 0; ! threadShouldExit(); ++tick)
     {
-        wait (40);
-        if (tick % 6 == 0)  { checkMeasuringFlag(); checkPhaseGuardFlag(); }
-        if (tick % 3 == 0)  checkCandidateAbFile();
-        if (tick % 12 == 0)
+        wait (15);   // 15 ms tick; stopThread() wakes immediately via notify() with 0 ms blocking
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+
+        // Zero-I/O in-memory expiry for compare_off and measuring leases
+        bool flagExpired = false;
+        if (compareOff.load (std::memory_order_relaxed) && compareUntil > 0 && nowMs >= compareUntil)
         {
+            compareOff.store (false, std::memory_order_relaxed);
+            flagExpired = true;
+        }
+        if (measureBypass.load (std::memory_order_relaxed) && measureUntil > 0 && nowMs >= measureUntil)
+        {
+            measureBypass.store (false, std::memory_order_relaxed);
+            flagExpired = true;
+        }
+
+        bool dirChanged = false;
+       #if JUCE_WINDOWS
+        if (tick % 32 == 0)
+            ensureDirWatch();
+        if (dirWatch != INVALID_HANDLE_VALUE)
+        {
+            while (WaitForSingleObject (dirWatch, 0) == WAIT_OBJECT_0)
+            {
+                dirChanged = true;
+                if (! FindNextChangeNotification (dirWatch))
+                {
+                    FindCloseChangeNotification (dirWatch);
+                    dirWatch = INVALID_HANDLE_VALUE;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            dirChanged = (tick % 4 == 0);   // fallback if directory notification unavailable
+        }
+       #else
+        dirChanged = (tick % 4 == 0);
+       #endif
+
+        const bool fallback2s = (tick % 133 == 0);
+        if (dirChanged || fallback2s)
+        {
+            checkCompareFlag();
+            checkMeasuringFlag();
+            checkPhaseGuardFlag();
+            checkCandidateAbFile();
+            checkMyEarsFile();
             if (engineStatusWriter)
             {
                 if (! headTrackAudioShm.isOpen())
@@ -1401,26 +1478,40 @@ void ClearXtcProcessor::run()
                 checkHeadTrackBridge();
             }
         }
-        if (tick % 25 == 0)
+        else
         {
-            checkMyEarsFile();
-            stepListeningHabits (juce::Time::currentTimeMillis());
+            if (candidateAbActive.load (std::memory_order_relaxed) && tick % 8 == 0)
+                checkCandidateAbFile();
+            if (tick % 20 == 0)
+                checkMyEarsFile();   // catches direct external edits to .xtch outside the signal folder within 300 ms
+            if (! engineStatusWriter && activeEditors.load (std::memory_order_relaxed) > 0 && tick % 32 == 0)
+                checkHeadTrackBridge();
+            if (engineStatusWriter && ! headTrackAudioShm.isOpen() && tick % 32 == 0)
+                headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);
         }
+
+        if (tick % 66 == 0)
+            stepListeningHabits (nowMs);
+
         if (dirty.load())
             redesign();
-        if (tick % 2 == 0)
+
+        if (dirChanged || flagExpired || tick % 4 == 0)
         {
-            checkCompareFlag();
             writeEngineStatus();
             if (engineStatusWriter)
             {
-                const int64_t nowMs = juce::Time::currentTimeMillis();
                 if (nowMs - lastAudioBlockMs.load (std::memory_order_relaxed) > 250)
-                    updateAudioHeadPose (nowMs);
+                    updateAudioHeadPose (nowMs, 0);
                 publishTelemetry (false, nowMs);
             }
         }
     }
+
+   #if JUCE_WINDOWS
+    if (dirWatch != INVALID_HANDLE_VALUE)
+        FindCloseChangeNotification (dirWatch);
+   #endif
 }
 
 void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
@@ -1454,6 +1545,7 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     redesign (true);
     dynamicConvolver.reset();
     bassConvolver.reset();
+    hasSentPose = false;
 
     centreDelay.prepare (mono);
     centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
@@ -1521,10 +1613,9 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     ++blocksProcessed;
     hostBypassActive.store (false, std::memory_order_relaxed);
 
-    const int64_t nowMs = juce::Time::currentTimeMillis();
-    updateAudioHeadPose (nowMs);
-
     const int n = buffer.getNumSamples();
+    const int64_t nowMs = juce::Time::currentTimeMillis();
+    updateAudioHeadPose (nowMs, n);
     double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
     float blkPeak = 0.0f;
     float blkMinGain = 1.0f;
@@ -1655,8 +1746,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
             dIn[i]     = d;
         }
-        dynamicConvolver.process (dIn, sbL, sbR, m);
-        bassConvolver.process (dIn, addL, addR, m);
+        dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, addL, addR, m);
         for (int i = 0; i < m; ++i)
         {
             const float g    = outGain.getNextValue();
@@ -1706,7 +1796,7 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     hostBypassActive.store (true, std::memory_order_relaxed);
 
     const int64_t nowMs = juce::Time::currentTimeMillis();
-    updateAudioHeadPose (nowMs);
+    updateAudioHeadPose (nowMs, buffer.getNumSamples());
 
     const int n = buffer.getNumSamples();
     double sumMid2 = 0.0, sumSide2 = 0.0;

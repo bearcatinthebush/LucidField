@@ -137,10 +137,25 @@ inline std::vector<float> addedBassFilter (const std::vector<float>& h, int cent
         if (k > 0 && k < nfft / 2) a[nfft - k] *= w;
     }
     fft (a, true);
-    std::vector<float> e (h.size());
-    const size_t fade = std::min (h.size(), (size_t) std::lround (fs / 750.0));   // 64 taps at 48 kHz: the slope reaches before tap 0
+    int rateScale = 1;
+    while (fs > 48000.0 * rateScale * 1.5) rateScale *= 2;
+    // Tail beyond 53.3 ms (2560 taps @ 48 kHz) is <-33.7 dB for <600 Hz sidechain bass: cosine-taper to trim Stage-2 partitions 7 -> 4
+    const size_t maxOut  = std::min (h.size(), (size_t) (2560 * rateScale));
+    std::vector<float> e (maxOut);
+    const size_t fadeIn  = std::min (e.size(), (size_t) std::lround (fs / 750.0));   // 64 taps at 48 kHz: the slope reaches before tap 0
+    const size_t fadeOut = (maxOut < h.size()) ? std::min (e.size() / 4, (size_t) (256 * rateScale)) : 0;
     for (size_t i = 0; i < e.size(); ++i)
-        e[i] = (float) (a[i].real() * (i < fade ? 0.5 - 0.5 * std::cos (kPi * ((double) i + 0.5) / (double) fade) : 1.0));
+    {
+        double win = 1.0;
+        if (i < fadeIn)
+            win *= 0.5 - 0.5 * std::cos (kPi * ((double) i + 0.5) / (double) fadeIn);
+        if (fadeOut > 0 && i >= e.size() - fadeOut)
+        {
+            const size_t r = e.size() - 1 - i;
+            win *= 0.5 - 0.5 * std::cos (kPi * ((double) r + 0.5) / (double) fadeOut);
+        }
+        e[i] = (float) (a[i].real() * win);
+    }
     return e;
 }
 

@@ -290,9 +290,10 @@ struct CameraPicture
 {
     const BYTE* top    = nullptr;   // first row
     ptrdiff_t   pitch  = 0;         // bytes from one row to the next (negative: stored upside down)
-    int         width  = 0;
-    int         height = 0;
-    int         step   = 1;         // bytes from one pixel to the next: 1 = NV12, 2 = YUY2, 4 = RGB32
+    int         width   = 0;
+    int         height  = 0;
+    int         step    = 1;        // bytes from one pixel to the next: 1 = NV12, 2 = YUY2, 4 = RGB32
+    int64_t     ts100ns = 0;        // Media Foundation UVC hardware capture timestamp (100 ns units)
 
     int sumRow (const BYTE* q, int n) const noexcept
     {
@@ -408,7 +409,10 @@ struct CameraStream
         IMFAttributes* rdAttr = nullptr;
         MFCreateAttributes (&rdAttr, 2);
         if (rdAttr != nullptr)
+        {
             rdAttr->SetUINT32 (MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+            rdAttr->SetUINT32 (MF_LOW_LATENCY, TRUE);   // eliminate 1-2 frame MFT internal buffering (-16..18 ms)
+        }
 
         hr = MFCreateSourceReaderFromMediaSource (mediaSrc, rdAttr, &reader);
         if (rdAttr != nullptr) rdAttr->Release();
@@ -439,7 +443,8 @@ struct CameraStream
             if (w >= 320 && w <= 1920 && h >= 180 && h <= 1080 && fps >= 15.0)
             {
                 const bool plain = sub == MFVideoFormat_NV12 || sub == MFVideoFormat_YUY2;
-                double score = std::min (fps, farAway ? 60.0 : 150.0) * 10.0;   // FPS is king for head tracking
+                const double fpsCap = (farAway && w < 1920) ? 60.0 : 150.0;
+                double score = std::min (fps, fpsCap) * 10.0;   // FPS is king; keep 1080p high-FPS even far away
                 if (w == 1920 && h == 1080)      score += farAway || plain ? 230.0 : 70.0;
                 else if (w == 1280 && h == 720)  score += 180.0;
                 else if (w == 960 && h == 540)   score += 165.0;
@@ -547,6 +552,7 @@ struct CameraStream
             return false;
         if (sample == nullptr)
             return true;   // transient empty tick
+        p.ts100ns = (int64_t) ts;
         if (FAILED (sample->ConvertToContiguousBuffer (&buf)) || buf == nullptr)
             return false;
 
@@ -3701,6 +3707,7 @@ int runTrackerDaemon()
     bool lastOpenFailed = false;
     int64_t lastCamEnumMs = 0;
     int64_t prevFrameTickUs = 0;
+    int64_t prevSampleTs100ns = 0;
     float   smoothedFps = 0.0f;
     uint32_t lastRecenterTok   = pcfg.recenterToken, appliedRecenterTok = pcfg.recenterToken, askedRecenterTok = pcfg.recenterToken;
     int64_t  zeroAskedMs = 0, followedSinceMs = 0;
@@ -3762,6 +3769,7 @@ int runTrackerDaemon()
             if (cam.reader != nullptr)
             {
                 cam.close();
+                prevSampleTs100ns = 0;
                 follower.forget();
             }
             xtc::ht::PoseBlock offPose {};
@@ -3863,6 +3871,7 @@ int runTrackerDaemon()
         {
             // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
             cam.close();
+            prevSampleTs100ns = 0;
             lastOpenFailed = false;
             follower.forget();
             continue;
@@ -3871,8 +3880,15 @@ int runTrackerDaemon()
             continue;
 
         const int64_t curTickUs = qpcUs();
-        const float dtSec = prevFrameTickUs > 0 ? std::clamp ((float) (curTickUs - prevFrameTickUs) * 1.0e-6f, 0.002f, 0.25f) : (1.0f / 60.0f);
-        prevFrameTickUs = curTickUs;
+        float dtSec = prevFrameTickUs > 0 ? std::clamp ((float) (curTickUs - prevFrameTickUs) * 1.0e-6f, 0.002f, 0.25f) : (1.0f / 60.0f);
+        if (prevSampleTs100ns > 0 && pic.ts100ns > prevSampleTs100ns)
+        {
+            const float dtHw = (float) (pic.ts100ns - prevSampleTs100ns) * 1.0e-7f;
+            if (dtHw >= 0.003f && dtHw <= 0.20f)
+                dtSec = dtHw;   // true UVC sensor frame interval without USB burst arrival jitter
+        }
+        prevSampleTs100ns = pic.ts100ns;
+        prevFrameTickUs   = curTickUs;
         // The interval is averaged, not its reciprocal: frames arrive unevenly (3 ms, then 30 ms), and the mean of 1 / dt
         // showed 75 to 108 for a camera that gives 60
         smoothedFps = smoothedFps > 1.0f ? 1.0f / (0.92f / smoothedFps + 0.08f * dtSec) : 1.0f / dtSec;

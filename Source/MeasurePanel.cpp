@@ -1082,6 +1082,9 @@ void MeasurePanel::useMeasurement()
         return;
     }
     applied = true;
+    // Notify engine signal-folder watcher so .xtch outside the signal folder reloads in < 15 ms
+    ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-ears-stamp.txt"),
+                                        juce::String (juce::Time::currentTimeMillis()));
     outcome = Outcome::inUse;
     usedNote = how.keptPoses  ? K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
              : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
@@ -1336,7 +1339,16 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         bool tplCaptured = false;
         {
             MeasuringFlagLease flag;
-            juce::Thread::sleep (400);
+            for (int waited = 0; waited < 350; waited += 10)
+            {
+                bool fromExt = false;
+                const auto tel = proc.getLiveTelemetry (fromExt);
+                if (! fromExt || (tel.flags & xtc::bridge::kFlagEngineNotRunning) != 0)
+                    { juce::Thread::sleep (40); break; }
+                if ((tel.flags & xtc::bridge::kFlagMeasuring) != 0)
+                    { juce::Thread::sleep (30); break; }   // 20 ms dry/wet fade-out completion guarantee
+                juce::Thread::sleep (10);
+            }
             err.clear();
 
             if (poseByPose)
