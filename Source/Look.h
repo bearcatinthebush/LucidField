@@ -256,6 +256,35 @@ public:
     }
 };
 
+// Listener profile selector in the header: bare words + crisp geometric chevron (100% font-subset safe)
+class ProfileButton : public juce::TextButton
+{
+public:
+    int idealWidth() const
+    {
+        const int tw = (int) std::ceil (textWidth (font (12.5f), getButtonText()));
+        return juce::jlimit (44, 152, tw + 14 + 2 * kReach);
+    }
+
+    void paintButton (juce::Graphics& g, bool over, bool) override
+    {
+        const auto r = getLocalBounds().toFloat();
+        const float a = isEnabled() ? 1.0f : 0.38f;
+        const auto fg = (over && isEnabled() ? sub() : ink()).withMultipliedAlpha (a);
+        const auto f = font (12.5f);
+        const float maxTextW = juce::jmax (16.0f, r.getWidth() - (float) (2 * kReach + 14));
+        const float drawnW = sayIn (g, f, fg, getButtonText(), r.getX() + (float) kReach, r.getCentreY() + 0.38f * 12.5f, maxTextW, 0.0f);
+
+        juce::Path v;
+        const float cx = r.getX() + (float) kReach + drawnW + 6.0f, cy = r.getCentreY();
+        v.startNewSubPath (cx, cy - 1.8f);
+        v.lineTo (cx + 3.2f, cy + 1.8f);
+        v.lineTo (cx + 6.4f, cy - 1.8f);
+        g.setColour ((over && isEnabled() ? ink() : mute()).withMultipliedAlpha (a));
+        g.strokePath (v, juce::PathStrokeType (1.3f));
+    }
+};
+
 // Text to be warned by: a red dot in front, the words themselves plain
 inline void warnDot (juce::Graphics& g, float x, float baseline, float px)
 {

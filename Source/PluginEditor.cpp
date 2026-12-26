@@ -1169,6 +1169,8 @@ void ClearXtcEditor::applyTheme()
     themeButton.setButtonText (ui::isDark() ? K ("밝게") : K ("어둡게"));
     if (output != nullptr)
         output->applyTheme();
+    profileEdit.applyColourToAllText (ui::ink(), true);
+    profileEdit.setTextToShowWhenEmpty (K ("프로필 이름"), ui::mute());
     measurePanel.applyTheme();
     sendLookAndFeelChange();
     repaint();
@@ -1204,10 +1206,30 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     measureButton.setButtonText (K ("귀 측정"));
     measureButton.onClick = [this] { showMeasurement (! measurePanel.isVisible()); };
     themeButton.onClick = [this] { setDarkTheme (! ui::isDark()); };
+    profileButton.onClick = [this] { openProfileMenu(); };
+    profileButton.setTooltip (K ("측정 프로필을 바꾸거나 관리해요."));
+    profileConfirmButton.setButtonText (K ("저장"));
+    profileCancelButton.setButtonText  (K ("취소"));
+    profileConfirmButton.onClick = [this] { commitProfilePrompt(); };
+    profileCancelButton.onClick  = [this] { cancelProfilePrompt(); };
+    ui::style (profileConfirmButton, Kind::text);
+    ui::style (profileCancelButton,  Kind::text);
+    profileCancelButton.getProperties().set ("subdued", true);
+    profileEdit.setMultiLine (false);
+    profileEdit.setReturnKeyStartsNewLine (false);
+    profileEdit.setFont (ui::font (12.5f));
+    profileEdit.setInputRestrictions (32);
+    profileEdit.setTextToShowWhenEmpty (K ("프로필 이름"), ui::mute());
+    profileEdit.onReturnKey = [this] { commitProfilePrompt(); };
+    profileEdit.onEscapeKey = [this] { cancelProfilePrompt(); };
     for (auto* b : { &auditionButton, &measureButton }) ui::style (*b, Kind::text);
     addAndMakeVisible (auditionButton);
     addAndMakeVisible (measureButton);
     addAndMakeVisible (themeButton);
+    addChildComponent (profileButton);
+    addChildComponent (profileEdit);
+    addChildComponent (profileConfirmButton);
+    addChildComponent (profileCancelButton);
 
     noticeCloseButton.onClick = [this] { stopHelper(); tell ({}); };
     addChildComponent (noticeCloseButton);
@@ -1242,6 +1264,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
 
     measurePanel.onVisibilityChange = [this] { resized(); repaint(); };
     measurePanel.onDone = [this] { showMeasurement (false); };
+    measurePanel.onProfileChanged = [this] { syncProfileUi(); };
     measurePanel.onZeroHere = [this]
     {
         showMeasurement (false);
@@ -1278,11 +1301,169 @@ void ClearXtcEditor::showMeasurement (bool open)
         return;
     if (open)
     {
+        cancelProfilePrompt();
         side.stopAim();
         stopHelper();
         tell ({});
     }
     measurePanel.setVisible (open);
+}
+
+void ClearXtcEditor::syncProfileUi()
+{
+    const auto name = hasFileNow ? proc.getActiveEarProfileName() : juce::String();
+    if (name != lastProfileLabel)
+    {
+        lastProfileLabel = name;
+        profileButton.setButtonText (name);
+        resized();
+        repaint (0, 0, getWidth(), 2 * kHeader);
+    }
+}
+
+void ClearXtcEditor::openProfileMenu()
+{
+    if (measurePanel.isBusy()) return;
+    const auto st = proc.getEarProfiles();
+    if (st.list.empty()) return;
+
+    juce::PopupMenu menu;
+    for (int i = 0; i < (int) st.list.size(); ++i)
+    {
+        const auto& p = st.list[(size_t) i];
+        menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
+    }
+    menu.addSeparator();
+    menu.addItem (1001, K ("새 이름으로 복제 저장..."));
+    menu.addItem (1002, K ("이름 바꾸기..."));
+    menu.addItem (1003, K ("현재 프로필 삭제"), st.list.size() > 1);
+
+    juce::Component::SafePointer<ClearXtcEditor> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (160),
+                        [safe, st] (int choice)
+                        {
+                            if (safe == nullptr || choice == 0) return;
+                            if (choice >= 1 && choice <= (int) st.list.size())
+                            {
+                                const auto& chosen = st.list[(size_t) (choice - 1)];
+                                if (chosen.id == st.activeId) return;
+                                juce::String err;
+                                if (safe->proc.switchEarProfile (chosen.id, err))
+                                {
+                                    safe->syncProfileUi();
+                                    safe->tell (K ("'") + juce::String::fromUTF8 (chosen.name.c_str()) + K ("' 프로필로 바꿨어요."));
+                                }
+                                else if (err.isNotEmpty())
+                                    safe->tell (err, true);
+                            }
+                            else if (choice == 1001)
+                            {
+                                const auto defName = xtc::profiles::makeUniqueName (st, "\xED\x94\x84\xEB\xA1\x9C\xED\x95\x84 " + std::to_string (st.list.size() + 1));
+                                safe->beginProfilePrompt (1, juce::String::fromUTF8 (defName.c_str()));
+                            }
+                            else if (choice == 1002)
+                            {
+                                if (const auto* act = st.active())
+                                    safe->beginProfilePrompt (2, juce::String::fromUTF8 (act->name.c_str()));
+                            }
+                            else if (choice == 1003)
+                            {
+                                if (const auto* act = st.active())
+                                {
+                                    safe->profilePromptTargetId = act->id;
+                                    safe->beginProfilePrompt (3, juce::String::fromUTF8 (act->name.c_str()));
+                                }
+                            }
+                        });
+}
+
+void ClearXtcEditor::beginProfilePrompt (int mode, const juce::String& initial)
+{
+    stopHelper();
+    tell ({});
+    profilePromptMode = mode;
+    if (mode == 3)
+    {
+        profilePromptLabel = K ("'") + initial + K ("' 프로필을 삭제할까요?");
+        profileConfirmButton.setButtonText (K ("삭제"));
+        profileEdit.setVisible (false);
+    }
+    else
+    {
+        profilePromptLabel = mode == 1 ? K ("복제 이름") : K ("새 이름");
+        profileConfirmButton.setButtonText (K ("저장"));
+        profileEdit.setText (initial, false);
+        profileEdit.setVisible (true);
+    }
+    profileConfirmButton.setVisible (true);
+    profileCancelButton.setVisible (true);
+    resized();
+    if (profileEdit.isVisible())
+    {
+        profileEdit.grabKeyboardFocus();
+        profileEdit.selectAll();
+    }
+    repaint (0, 0, getWidth(), 2 * kHeader);
+}
+
+void ClearXtcEditor::cancelProfilePrompt()
+{
+    if (profilePromptMode == 0) return;
+    profilePromptMode = 0;
+    profilePromptTargetId.clear();
+    profilePromptLabel.clear();
+    profileEdit.setVisible (false);
+    profileConfirmButton.setVisible (false);
+    profileCancelButton.setVisible (false);
+    resized();
+    repaint (0, 0, getWidth(), 2 * kHeader);
+}
+
+void ClearXtcEditor::commitProfilePrompt()
+{
+    const int mode = profilePromptMode;
+    const auto text = profileEdit.getText().trim();
+    const auto targetId = profilePromptTargetId;
+    if (mode == 0) return;
+    if ((mode == 1 || mode == 2) && text.isEmpty())
+    {
+        profileEdit.grabKeyboardFocus();
+        return;
+    }
+    cancelProfilePrompt();
+
+    juce::String err;
+    if (mode == 1)
+    {
+        if (proc.duplicateCurrentEarProfile (text, err))
+        {
+            syncProfileUi();
+            tell (K ("'") + proc.getActiveEarProfileName() + K ("' 프로필을 저장했어요."));
+        }
+        else if (err.isNotEmpty())
+            tell (err, true);
+    }
+    else if (mode == 2)
+    {
+        const auto st = proc.getEarProfiles();
+        if (proc.renameEarProfile (st.activeId, text, err))
+        {
+            syncProfileUi();
+            tell (K ("프로필 이름을 '") + proc.getActiveEarProfileName() + K ("'으로 바꿨어요."));
+        }
+        else if (err.isNotEmpty())
+            tell (err, true);
+    }
+    else if (mode == 3)
+    {
+        if (proc.deleteEarProfile (targetId, err))
+        {
+            syncProfileUi();
+            tell (K ("프로필을 삭제하고 '") + proc.getActiveEarProfileName() + K ("' 프로필로 바꿨어요."));
+        }
+        else if (err.isNotEmpty())
+            tell (err, true);
+    }
 }
 
 //==============================================================================
@@ -1298,8 +1479,8 @@ void ClearXtcEditor::tell (const juce::String& text, bool warn)
 void ClearXtcEditor::updateNotice()
 {
     const auto trouble = side.engineTrouble();
-    const auto want = measurePanel.isVisible() ? juce::String() : helperText.isNotEmpty() ? helperText : trouble;
-    const bool warn = helperText.isNotEmpty() ? helperWarns : true, closable = want.isNotEmpty() && helperText.isNotEmpty();
+    const auto want = (measurePanel.isVisible() || profilePromptMode != 0) ? juce::String() : helperText.isNotEmpty() ? helperText : trouble;
+    const bool warn = helperText.isNotEmpty() ? helperWarns : true, closable = (profilePromptMode == 0) && want.isNotEmpty() && helperText.isNotEmpty();
     if (want == noticeText && warn == noticeWarns && closable == noticeCloseButton.isVisible())
         return;
     noticeText = want;
@@ -1489,7 +1670,13 @@ void ClearXtcEditor::timerCallback()
         hasFileNow = positions > 0;
         view.setHasFile (hasFileNow);
         updateSwitches();
+        syncProfileUi();
         resized();
+    }
+    else if (hasFileNow && ++profilePollTick >= 48)
+    {
+        profilePollTick = 0;
+        syncProfileUi();
     }
 
     const bool engineRests = (tel.flags & (xtc::bridge::kFlagEngineNotRunning | xtc::bridge::kFlagHostBypassed)) != 0;
@@ -1507,7 +1694,22 @@ void ClearXtcEditor::paint (juce::Graphics& g)
     g.fillAll (ui::bg());
     ui::say (g, ui::font (15.0f, Weight::medium), ui::ink(), "LucidField", (float) kEdge, (float) kHeader + 5.7f);
 
-    if (noticeText.isNotEmpty())
+    if (profilePromptMode != 0)
+    {
+        const float base = (float) kHeader + 4.75f;
+        if (profilePromptMode == 3)
+        {
+            ui::warnDot (g, (float) noticeArea.getX() - 13.0f, base, 12.5f);
+            ui::sayIn (g, ui::font (12.5f), ui::ink(), profilePromptLabel, (float) noticeArea.getX(), base, (float) noticeArea.getWidth());
+        }
+        else
+        {
+            ui::say (g, ui::font (12.5f), ui::sub(), profilePromptLabel, (float) noticeArea.getX(), base);
+            g.setColour (ui::line());
+            g.fillRect ((float) profileEdit.getX(), (float) profileEdit.getBottom() - 1.0f, (float) profileEdit.getWidth(), 1.0f);
+        }
+    }
+    else if (noticeText.isNotEmpty())
     {
         const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.5f);
         const float top = (float) kHeader - 0.5f * l.getHeight();
@@ -1536,12 +1738,40 @@ void ClearXtcEditor::resized()
 
     themeButton.setBounds (w - kEdge - 21, kHeader - 15, 28, 28);
     measureButton.setButtonText (measuring ? K ("닫기") : K ("귀 측정"));
-    auditionButton.setVisible (! measuring);
+    const bool prompting = (! measuring && profilePromptMode != 0);
+    auditionButton.setVisible (! measuring && ! prompting);
+    profileButton.setVisible  (! measuring && ! prompting && hasFileNow);
     int x = ui::placeWords (measureButton, w - kEdge - 40, kHeader, true);
-    if (! measuring)
-        x = ui::placeWords (auditionButton, x - 26, kHeader, true);
-    noticeArea = { 164, 0, juce::jmax (80, x - 26 - 28 - 164), 2 * kHeader };
-    if (noticeCloseButton.isVisible())
+    if (prompting)
+    {
+        x = ui::placeWords (profileCancelButton, x - 26, kHeader, true);
+        x = ui::placeWords (profileConfirmButton, x - 18, kHeader, true);
+        if (profilePromptMode == 3)
+        {
+            noticeArea = { 164, 0, juce::jmax (120, x - 24 - 164), 2 * kHeader };
+        }
+        else
+        {
+            const int labelW = (int) std::ceil (ui::textWidth (ui::font (12.5f), profilePromptLabel)) + 12;
+            const int editX  = 164 + labelW;
+            const int editW  = juce::jlimit (120, 240, x - 22 - editX);
+            noticeArea = { 164, 0, labelW, 2 * kHeader };
+            profileEdit.setBounds (editX, kHeader - 14, editW, 26);
+        }
+    }
+    else
+    {
+        if (! measuring)
+            x = ui::placeWords (auditionButton, x - 26, kHeader, true);
+        if (! measuring && hasFileNow)
+        {
+            const int pw = profileButton.idealWidth();
+            profileButton.setBounds (x - 20 - pw + ui::kReach, kHeader - 14, pw, 28);
+            x = profileButton.getX() + ui::kReach;
+        }
+        noticeArea = { 164, 0, juce::jmax (80, x - 26 - 28 - 164), 2 * kHeader };
+    }
+    if (noticeCloseButton.isVisible() && ! prompting)
     {
         const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.5f);
         noticeCloseButton.setBounds (noticeArea.getX() + (int) std::ceil (l.getWidth()) + 6, kHeader - 14, 28, 28);

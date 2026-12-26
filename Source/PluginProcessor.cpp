@@ -918,6 +918,222 @@ bool ClearXtcProcessor::getHeadTrackPrecision (xtc::ht::PosePrecisionBlock& outP
     return headTrackCtrlShm.isOpen() && headTrackCtrlShm.readPrecision (outPrec);
 }
 
+//==============================================================================
+// Multi-listener ear profiles
+void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::ProfileHeadTrack& ht)
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto mapFile   = getHeadTrackMapFile().getFullPathName().toStdString();
+    if (! headTrackCtrlShm.isOpenWritable())
+        headTrackCtrlShm.open (mapFile, true);
+    if (! headTrackAudioShm.isOpen())
+        headTrackAudioShm.open (mapFile, false);
+
+    // Preserve global hardware preferences (enabled, preferredCamera, mirrorX) and room map!
+    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    pcfg.hasZero             = ht.hasZero;
+    pcfg.acousticScaleFactor = juce::jlimit (0.35f, 2.8f, ht.acousticScaleFactor);
+    if (ht.hasZero)
+    {
+        pcfg.zeroCx       = juce::jlimit (0.05f, 0.95f, ht.zeroCx);
+        pcfg.zeroCy       = juce::jlimit (0.05f, 0.95f, ht.zeroCy);
+        pcfg.zeroFaceW    = juce::jlimit (0.02f, 0.85f, ht.zeroFaceW);
+        pcfg.zeroYawDeg   = juce::jlimit (-45.0f, 45.0f, ht.zeroYawDeg);
+        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+    }
+    else
+    {
+        pcfg.zeroCx       = 0.5f;
+        pcfg.zeroCy       = 0.5f;
+        pcfg.zeroFaceW    = 0.18f;
+        pcfg.zeroYawDeg   = 0.0f;
+        pcfg.cameraDistCm = 90.0f;
+    }
+    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+
+    cfgZeroCy.store    (pcfg.zeroCy, std::memory_order_relaxed);
+    cfgZeroFaceW.store (pcfg.zeroFaceW, std::memory_order_relaxed);
+    cfgScale.store     (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+    cfgHasZero.store   (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+
+    seatPendingToken = 0;
+    seatCheckedMs    = 0;
+    seatEarsStamp    = 0;
+    seatEarsId.clear();
+
+    xtc::ht::ControlBlock ctrl {};
+    readOrInitControlBlock (pcfg, ctrl);
+    ctrl.updatedMs           = xtc::ht::nowEpochMs();
+    ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+    ++ctrl.customZeroToken;
+    if (ctrl.customZeroToken == 0u) ctrl.customZeroToken = 1u;
+    ctrl.zeroCx     = pcfg.zeroCx;
+    ctrl.zeroCy     = pcfg.zeroCy;
+    ctrl.zeroFaceW  = pcfg.hasZero ? pcfg.zeroFaceW : 0.0f;   // 0.0f signals tracker to clear zero + refTpl
+    ctrl.zeroYawDeg = pcfg.hasZero ? pcfg.zeroYawDeg : 0.0f;
+    headTrackCtrlShm.writeControl (ctrl);
+}
+
+xtc::profiles::ProfileStoreState ClearXtcProcessor::getEarProfiles() const
+{
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto earsFile  = getMyEarsFile();
+    const auto earsPath  = earsFile != juce::File() ? earsFile.getFullPathName().toStdString() : std::string();
+    return xtc::profiles::ensureInitialized (sigFolder, earsPath);
+}
+
+juce::String ClearXtcProcessor::getActiveEarProfileName() const
+{
+    const auto st = getEarProfiles();
+    if (const auto* act = st.active())
+        return juce::String::fromUTF8 (act->name.c_str());
+    return juce::String::fromUTF8 (xtc::profiles::defaultProfileNameUtf8().c_str());
+}
+
+void ClearXtcProcessor::syncActiveEarProfile()
+{
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto earsFile  = getMyEarsFile();
+    if (earsFile == juce::File() || ! earsFile.existsAsFile())
+        return;
+    xtc::profiles::syncActiveProfile (sigFolder, earsFile.getFullPathName().toStdString());
+}
+
+void ClearXtcProcessor::clearHeadTrackZeroForProfile()
+{
+    xtc::profiles::ProfileHeadTrack emptyHt;
+    emptyHt.hasZero             = false;
+    emptyHt.acousticScaleFactor = 1.0f;
+    applyProfileHeadTrackState (emptyHt);
+}
+
+bool ClearXtcProcessor::registerCurrentAsNewProfile (const juce::String& name, juce::String& errOut)
+{
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto earsFile  = getMyEarsFile();
+    if (earsFile == juce::File() || ! earsFile.existsAsFile())
+    {
+        errOut = juce::String::fromUTF8 ("저장할 귀 측정 파일이 없어요.");
+        return false;
+    }
+    std::string newId;
+    if (! xtc::profiles::createProfileFromActive (sigFolder, earsFile.getFullPathName().toStdString(),
+                                                  name.toStdString(), newId, /*syncPreviousFirst=*/false))
+    {
+        errOut = juce::String::fromUTF8 ("새 프로필을 저장하지 못했어요.");
+        return false;
+    }
+    return true;
+}
+
+bool ClearXtcProcessor::duplicateCurrentEarProfile (const juce::String& name, juce::String& errOut)
+{
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    const auto earsFile  = getMyEarsFile();
+    if (earsFile == juce::File() || ! earsFile.existsAsFile())
+    {
+        errOut = juce::String::fromUTF8 ("복제할 귀 측정 파일이 없어요.");
+        return false;
+    }
+    std::string newId;
+    if (! xtc::profiles::createProfileFromActive (sigFolder, earsFile.getFullPathName().toStdString(),
+                                                  name.toStdString(), newId, /*syncPreviousFirst=*/true))
+    {
+        errOut = juce::String::fromUTF8 ("프로필을 복제하지 못했어요.");
+        return false;
+    }
+    return true;
+}
+
+bool ClearXtcProcessor::switchEarProfile (const std::string& profileId, juce::String& errOut)
+{
+    if (isMeasureBypassed())
+    {
+        errOut = juce::String::fromUTF8 ("측정 중에는 프로필을 바꿀 수 없어요.");
+        return false;
+    }
+    xtc::profiles::ProfileHeadTrack ht;
+    bool hasRefTpl = false;
+    {
+        const juce::ScopedLock sl (profileLock);
+        const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+        const auto earsFile  = getMyEarsFile();
+        if (earsFile == juce::File())
+        {
+            errOut = juce::String::fromUTF8 ("귀 측정 파일 경로를 찾을 수 없어요.");
+            return false;
+        }
+        if (! xtc::profiles::activateProfile (sigFolder, earsFile.getFullPathName().toStdString(), profileId, ht, hasRefTpl))
+        {
+            errOut = juce::String::fromUTF8 ("선택한 프로필을 불러오지 못했어요.");
+            return false;
+        }
+    }
+    juce::ignoreUnused (hasRefTpl);
+    bumpEarsStamp();
+    applyProfileHeadTrackState (ht);
+    checkMyEarsFile();
+    return true;
+}
+
+bool ClearXtcProcessor::renameEarProfile (const std::string& profileId, const juce::String& newName, juce::String& errOut)
+{
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    if (! xtc::profiles::renameProfile (sigFolder, profileId, newName.toStdString()))
+    {
+        errOut = juce::String::fromUTF8 ("프로필 이름을 바꾸지 못했어요.");
+        return false;
+    }
+    return true;
+}
+
+bool ClearXtcProcessor::deleteEarProfile (const std::string& profileId, juce::String& errOut)
+{
+    if (isMeasureBypassed())
+    {
+        errOut = juce::String::fromUTF8 ("측정 중에는 프로필을 삭제할 수 없어요.");
+        return false;
+    }
+    std::string fallbackId;
+    bool needSwitch = false;
+    {
+        const juce::ScopedLock sl (profileLock);
+        const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+        const auto earsFile  = getMyEarsFile();
+        const auto st = xtc::profiles::ensureInitialized (sigFolder, earsFile != juce::File() ? earsFile.getFullPathName().toStdString() : std::string());
+        if (st.list.size() <= 1)
+        {
+            errOut = juce::String::fromUTF8 ("마지막 프로필은 삭제할 수 없어요.");
+            return false;
+        }
+        if (st.activeId == profileId)
+        {
+            needSwitch = true;
+            for (const auto& p : st.list)
+                if (p.id != profileId) { fallbackId = p.id; break; }
+        }
+    }
+    if (needSwitch)
+    {
+        if (fallbackId.empty() || ! switchEarProfile (fallbackId, errOut))
+            return false;
+    }
+    const juce::ScopedLock sl (profileLock);
+    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+    if (! xtc::profiles::deleteInactiveProfile (sigFolder, profileId))
+    {
+        errOut = juce::String::fromUTF8 ("프로필을 삭제하지 못했어요.");
+        return false;
+    }
+    return true;
+}
+
 bool ClearXtcProcessor::readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const
 {
     const juce::ScopedLock sl (htCtrlLock);
@@ -1420,8 +1636,18 @@ void ClearXtcProcessor::checkCandidateAbFile()
     }
 }
 
+void ClearXtcProcessor::bumpEarsStamp()
+{
+    const auto sf = getSignalFolder().getChildFile ("LucidField-ears-stamp.txt");
+    const int64_t prev = sf.existsAsFile() ? sf.loadFileAsString().trim().getLargeIntValue() : 0;
+    const int64_t next = std::max<int64_t> (prev + 1, juce::Time::currentTimeMillis());
+    writeSignalFile (sf, juce::String (next));
+    notify();
+}
+
 void ClearXtcProcessor::checkMyEarsFile()
 {
+    const juce::ScopedLock slCheck (myEarsCheckLock);
     const auto f = getMyEarsFile();
     if (f == juce::File() || ! f.existsAsFile())
     {
@@ -1430,7 +1656,9 @@ void ClearXtcProcessor::checkMyEarsFile()
     }
     const auto t = f.getLastModificationTime();
     const auto size = f.getSize();
-    if (t == myEarsTime && size == myEarsSize && ! myEarsReadError.load())
+    const auto sf = getSignalFolder().getChildFile ("LucidField-ears-stamp.txt");
+    const int64_t stampVal = sf.existsAsFile() ? sf.loadFileAsString().trim().getLargeIntValue() : 0;
+    if (t == myEarsTime && size == myEarsSize && stampVal == myEarsStampVal && ! myEarsReadError.load())
         return;
     juce::MemoryBlock mb;
     if (! f.loadFileAsData (mb))
@@ -1440,6 +1668,7 @@ void ClearXtcProcessor::checkMyEarsFile()
     }
     myEarsTime = t;
     myEarsSize = size;
+    myEarsStampVal = stampVal;
     xtc::MeasuredSet fresh;
     if (! xtc::loadMeasuredSet (mb.getData(), mb.getSize(), fresh, true) || fresh.empty())
     {

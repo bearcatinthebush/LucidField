@@ -3595,6 +3595,159 @@ int main()
                        && wavWrap7 && wavWrap8 && wavShortFmt && wavShortExt && wavUnclosedOk,
                        "v1.0.4: 384 kHz wavefront tracker & 32768-tap convolver exactness + adversarial WAV chunk bounds");
             }
+
+            // v1.1.0 regression: Multi-listener ear profiles (auto-migration, atomic swap, shared room/camera, zero-leak no-zero switch, UI fit)
+            {
+                const auto profRoot = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                          .getChildFile ("ClearXTC_profiles_v110_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                profRoot.createDirectory();
+                const auto profSig = profRoot.getChildFile ("sig");
+                const auto profCfg = profRoot.getChildFile ("eqapo");
+                profSig.createDirectory();
+                profCfg.createDirectory();
+                const auto activeEars = profCfg.getChildFile ("ClearXTC-my-ears.xtch");
+                const std::string profSigStr = profSig.getFullPathName().toStdString();
+
+                auto writeSynthXtch = [] (const juce::File& dst, int nPos, float gainScale)
+                {
+                    juce::MemoryBlock mb;
+                    {
+                        juce::MemoryOutputStream o (mb, false);
+                        const int taps = 512;
+                        o.write ("XTCH", 4); o.writeInt (2); o.writeInt (48000); o.writeInt (taps); o.writeInt (nPos);
+                        for (int k = 0; k < nPos; ++k)
+                        {
+                            const juce::String name ("ProfPos-" + juce::String (k + 1));
+                            o.writeInt (name.length()); o.write (name.toRawUTF8(), (size_t) name.length());
+                            o.writeFloat (1.0f); o.writeInt (2);
+                            for (int side = 0; side < 2; ++side)
+                            {
+                                o.writeFloat (side == 0 ? 25.9f : -25.9f);
+                                std::vector<float> ipsi ((size_t) taps, 0.0f), contra ((size_t) taps, 0.0f);
+                                ipsi[120] = gainScale;
+                                contra[134 + k] = 0.25f * gainScale;
+                                const auto& L = side == 0 ? ipsi : contra;
+                                const auto& R = side == 0 ? contra : ipsi;
+                                o.write (L.data(), (size_t) taps * 4); o.write (R.data(), (size_t) taps * 4);
+                            }
+                        }
+                    }
+                    dst.replaceWithData (mb.getData(), mb.getSize());
+                };
+
+                // Seed existing listener A ("기본") + shared room map + global camera preferences
+                writeSynthXtch (activeEars, 3, 1.0f);
+                const auto roomFile = profSig.getChildFile ("LucidField-room.bin");
+                roomFile.replaceWithText ("SHARED_ROOM_MAP_BINARY_KEEP");
+                xtc::ht::PersistedConfig cfgA;
+                cfgA.enabled = true; cfgA.mirrorX = true; cfgA.preferredCamera = "LogiRoomCam";
+                cfgA.hasZero = true; cfgA.zeroCx = 0.42f; cfgA.zeroCy = 0.53f; cfgA.zeroFaceW = 0.062f; cfgA.zeroYawDeg = 1.5f;
+                cfgA.cameraDistCm = xtc::ht::distanceByFaceCm (cfgA.zeroFaceW); cfgA.acousticScaleFactor = 1.12f;
+                xtc::ht::savePersistedConfig (cfgA, profSigStr);
+                std::vector<float> tplA (48 * 36, 0.25f), tplB (48 * 36, 0.75f), tplRead (48 * 36, 0.0f);
+                xtc::ht::RefFaceSize szA; szA.shape = 1.05f;
+                xtc::ht::saveRefTemplateFile (tplA.data(), tplA.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr), szA);
+
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", profSig.getFullPathName().toRawUTF8());
+                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
+                {
+                    Proc pp (createPluginFilter());
+                    auto& cp = dynamic_cast<ClearXtcProcessor&> (*pp);
+
+                    // 1) Auto-migration creates "기본" without modifying active files or room map
+                    const auto st0 = cp.getEarProfiles();
+                    const bool migratedOk = (st0.list.size() == 1 && st0.activeId == "default"
+                                             && cp.getMyEarsPositions() == 3
+                                             && roomFile.loadFileAsString() == "SHARED_ROOM_MAP_BINARY_KEEP");
+
+                    // 2) Duplicate as Profile B ("가족 1") and update B with 5-pose ears + distinct template & zero
+                    juce::String err;
+                    const bool dupOk = cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("가족 1"), err);
+                    const auto st1 = cp.getEarProfiles();
+                    const std::string idB = st1.activeId;
+                    writeSynthXtch (activeEars, 5, 1.15f);
+                    xtc::ht::saveRefTemplateFile (tplB.data(), tplB.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr), szA);
+                    auto cfgB = xtc::ht::loadPersistedConfig (profSigStr);
+                    cfgB.hasZero = true; cfgB.zeroCx = 0.58f; cfgB.zeroCy = 0.47f; cfgB.zeroFaceW = 0.085f; cfgB.zeroYawDeg = -2.0f;
+                    cfgB.acousticScaleFactor = 0.91f;
+                    xtc::ht::savePersistedConfig (cfgB, profSigStr);
+                    cp.syncActiveEarProfile();
+
+                    // 3) Switch B -> A: restores 3 poses, tplA (0.25f), zeroA, preserves global camera/mirror & shared room map
+                    const bool swToA = cp.switchEarProfile ("default", err);
+                    const auto cfgAfterA = xtc::ht::loadPersistedConfig (profSigStr);
+                    const bool tplAOk = xtc::ht::loadRefTemplateFile (tplRead.data(), tplRead.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr))
+                                     && std::abs (tplRead[0] - 0.25f) < 1.0e-5f;
+                    const bool backToAOk = swToA && cp.getMyEarsPositions() == 3 && tplAOk
+                                        && cfgAfterA.hasZero && std::abs (cfgAfterA.zeroCx - 0.42f) < 1.0e-4f
+                                        && std::abs (cfgAfterA.acousticScaleFactor - 1.12f) < 1.0e-3f
+                                        && cfgAfterA.enabled && cfgAfterA.mirrorX && cfgAfterA.preferredCamera == "LogiRoomCam"
+                                        && roomFile.loadFileAsString() == "SHARED_ROOM_MAP_BINARY_KEEP";
+
+                    // 4) Switch A -> B: restores 5 poses, tplB (0.75f), zeroB
+                    const bool swToB = cp.switchEarProfile (idB, err);
+                    const auto cfgAfterB = xtc::ht::loadPersistedConfig (profSigStr);
+                    const bool tplBOk = xtc::ht::loadRefTemplateFile (tplRead.data(), tplRead.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr))
+                                     && std::abs (tplRead[0] - 0.75f) < 1.0e-5f;
+                    const bool backToBOk = swToB && cp.getMyEarsPositions() == 5 && tplBOk
+                                        && cfgAfterB.hasZero && std::abs (cfgAfterB.zeroCx - 0.58f) < 1.0e-4f
+                                        && std::abs (cfgAfterB.acousticScaleFactor - 0.91f) < 1.0e-3f;
+
+                    // 5) Profile C ("게스트") with NO webcam zero -> clears active reftpl.bin & sends zeroFaceW == 0 in SHM
+                    cp.syncActiveEarProfile();
+                    writeSynthXtch (activeEars, 4, 0.9f);
+                    xtc::profiles::clearActivePerListenerTemplates (profSigStr);
+                    cp.clearHeadTrackZeroForProfile();
+                    const bool regC = cp.registerCurrentAsNewProfile (juce::String::fromUTF8 ("게스트"), err);
+                    const std::string idC = cp.getEarProfiles().activeId;
+                    const bool swCToA = cp.switchEarProfile ("default", err);
+                    const bool swAToC = cp.switchEarProfile (idC, err);
+                    xtc::ht::ControlBlock ctrlC {}; xtc::ht::PoseBlock poseC {};
+                    cp.getHeadTrackState (ctrlC, poseC);
+                    const bool noZeroLeakOk = regC && swCToA && swAToC && cp.getMyEarsPositions() == 4
+                                           && ! xtc::ht::loadRefTemplateFile (tplRead.data(), tplRead.size(), xtc::ht::refTemplateFilePathUtf8 (profSigStr))
+                                           && ! xtc::ht::loadPersistedConfig (profSigStr).hasZero
+                                           && ctrlC.zeroFaceW == 0.0f && ctrlC.customZeroToken > 0u;
+
+                    // 6) Rename, delete active (fallback to default), last-profile delete protection, path-traversal guard
+                    const bool renOk = cp.renameEarProfile (idB, juce::String::fromUTF8 ("동생"), err);
+                    const bool delActiveC = cp.deleteEarProfile (idC, err) && cp.getEarProfiles().activeId == "default";
+                    const bool delB = cp.deleteEarProfile (idB, err) && cp.getEarProfiles().list.size() == 1;
+                    const bool lastProtected = ! cp.deleteEarProfile ("default", err) && cp.getEarProfiles().list.size() == 1;
+                    const bool traversalBlocked = ! cp.switchEarProfile ("../escape", err)
+                                               && ! xtc::profiles::deleteInactiveProfile (profSigStr, "..\\evil");
+
+                    // 7) UI header layout check at 820x510 & 980x610 + APVTS strictly 1 parameter
+                    std::unique_ptr<juce::AudioProcessorEditor> edPtr (pp->createEditor());
+                    auto* profEd = dynamic_cast<ClearXtcEditor*> (edPtr.get());
+                    bool uiFitOk = false;
+                    if (profEd != nullptr)
+                    {
+                        profEd->setSize (820, 510);
+                        profEd->refreshUiNow();
+                        const auto b820 = profEd->getProfileButtonBounds();
+                        profEd->setSize (980, 610);
+                        profEd->refreshUiNow();
+                        const auto b980 = profEd->getProfileButtonBounds();
+                        uiFitOk = b820.getX() > 160 && b820.getRight() < 760 && b820.getWidth() >= 44
+                               && b980.getX() > 160 && b980.getRight() < 920 && b980.getWidth() >= 44
+                               && profEd->getDisplayedProfileName() == juce::String::fromUTF8 ("기본")
+                               && pp->getParameters().size() == 1;
+                    }
+                    edPtr.reset();
+
+                    std::printf ("[profiles v1.1.0] migrate=%d dup=%d swA=%d swB=%d noZeroLeak=%d renDel=%d guard=%d uiFit=%d\n",
+                                 migratedOk ? 1 : 0, dupOk ? 1 : 0, backToAOk ? 1 : 0, backToBOk ? 1 : 0,
+                                 noZeroLeakOk ? 1 : 0, (renOk && delActiveC && delB) ? 1 : 0,
+                                 (lastProtected && traversalBlocked) ? 1 : 0, uiFitOk ? 1 : 0);
+                    check (migratedOk && dupOk && backToAOk && backToBOk && noZeroLeakOk
+                           && renOk && delActiveC && delB && lastProtected && traversalBlocked && uiFitOk,
+                           "v1.1.0: Multi-listener profiles auto-migration, atomic swap, shared room/camera, zero-leak, and UI layout");
+                }
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
+                profRoot.deleteRecursively();
+            }
         });
 
     mine (true);

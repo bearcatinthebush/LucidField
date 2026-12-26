@@ -10,6 +10,7 @@
 #include "DynamicConvolver.h"
 #include "ContentPhaseGuard.h"
 #include "ListeningHabits.h"
+#include "EarProfiles.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -103,6 +104,17 @@ public:
     void setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm = 0.0f) noexcept;
     float getLiveTrackYCm() const noexcept { return liveTrackYCm.load (std::memory_order_relaxed); }
 
+    // Multi-listener ear profiles (each listener keeps their own .xtch + face templates + seat zero; room map stays shared)
+    xtc::profiles::ProfileStoreState getEarProfiles() const;
+    juce::String getActiveEarProfileName() const;
+    bool switchEarProfile (const std::string& profileId, juce::String& errOut);
+    bool duplicateCurrentEarProfile (const juce::String& name, juce::String& errOut);
+    bool renameEarProfile (const std::string& profileId, const juce::String& newName, juce::String& errOut);
+    bool deleteEarProfile (const std::string& profileId, juce::String& errOut);
+    void syncActiveEarProfile();
+    void clearHeadTrackZeroForProfile();
+    bool registerCurrentAsNewProfile (const juce::String& name, juce::String& errOut);
+
     // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
     static juce::File getCandidateAbFile();
     static bool setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs = 8000);
@@ -163,8 +175,11 @@ private:
 
     std::atomic<int> myEarsCount { 0 }, mySittings { 0 }, activeFilterTaps { 0 }, activePoseBins { 1 };
     std::atomic<bool> myEarsReadError { false };
+    juce::CriticalSection myEarsCheckLock;
     juce::Time myEarsTime;
     juce::int64 myEarsSize = -1;
+    int64_t myEarsStampVal = 0;
+    void bumpEarsStamp();
 
     std::atomic<bool> measureBypass { false };
     juce::int64 measureUntil = 0;
@@ -195,6 +210,8 @@ private:
     // Cross-session 120 Hz optical head-tracking shared memory + hold/glide audio state:
     //   headTrackAudioShm: read-only lock-free mapping dedicated exclusively to audio/designer read (never closed at runtime)
     //   headTrackCtrlShm:  writable GUI/control mapping protected by htCtrlLock
+    mutable juce::CriticalSection profileLock;
+    void applyProfileHeadTrackState (const xtc::profiles::ProfileHeadTrack& ht);
     mutable juce::CriticalSection htCtrlLock;
     xtc::ht::HeadTrackSharedMap headTrackAudioShm;
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;

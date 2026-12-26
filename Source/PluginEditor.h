@@ -188,6 +188,8 @@ public:
     void setDarkTheme (bool dark, bool persist = true);
     ResponseView& getResponseView() noexcept { return view; }
     SidePanel& getSidePanel() noexcept { return side; }
+    juce::Rectangle<int> getProfileButtonBounds() const noexcept { return profileButton.getBounds(); }
+    juce::String getDisplayedProfileName() const { return profileButton.getButtonText(); }
     void refreshUiNow() { timerCallback(); }
     void showNotice (const juce::String& text, bool warn);      // for a picture of it
 
@@ -207,6 +209,11 @@ private:
     void stopHelper();
     void tell (const juce::String& text, bool warn = false);    // the line in the header; empty: nothing to say
     void updateNotice();
+    void syncProfileUi();
+    void openProfileMenu();
+    void beginProfilePrompt (int mode, const juce::String& initial = {});
+    void commitProfilePrompt();
+    void cancelProfilePrompt();
 
     ui::StudioLook look;
     juce::TooltipWindow tooltips { this, 600 };
@@ -214,6 +221,14 @@ private:
     ResponseView view;
     SidePanel side;
     std::unique_ptr<NumberField> output;
+
+    ui::ProfileButton profileButton;                            // listener profile switcher in header
+    juce::TextEditor  profileEdit;
+    juce::TextButton  profileConfirmButton, profileCancelButton;
+    int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete
+    int profilePollTick = 0;
+    std::string profilePromptTargetId;
+    juce::String profilePromptLabel, lastProfileLabel;
 
     juce::TextButton auditionButton, measureButton;             // [입체 체감음], [귀 측정] or [닫기]
     ui::ThemeButton  themeButton;

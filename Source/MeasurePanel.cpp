@@ -257,37 +257,52 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     usbButton.setButtonText     (K ("USB 마이크로 시작"));
     openButton.setButtonText    (K ("녹음 파일 열기"));
     stopButton.setButtonText    (K ("멈추기"));
-    useButton.setButtonText     (K ("이 측정값 쓰기"));
-    previewButton.setButtonText (K ("미리 듣기"));
-    againButton.setButtonText   (K ("다시 재기"));
-    zeroButton.setButtonText    (K ("이 자리를 영점으로"));
-    doneButton.setButtonText    (K ("완료"));
-    logButton.setButtonText     (K ("자세한 기록"));
+    useButton.setButtonText         (K ("이 측정값 쓰기"));
+    newProfileButton.setButtonText  (K ("새 프로필로 저장"));
+    profileSaveButton.setButtonText (K ("저장"));
+    profileCancelButton.setButtonText (K ("취소"));
+    previewButton.setButtonText     (K ("미리 듣기"));
+    againButton.setButtonText       (K ("다시 재기"));
+    zeroButton.setButtonText        (K ("이 자리를 영점으로"));
+    doneButton.setButtonText        (K ("완료"));
+    logButton.setButtonText         (K ("자세한 기록"));
 
-    startButton.onClick   = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };     // for a recorder on its own
-    usbButton.onClick     = [this] { start (mode == Mode::check ? Job::checkUsb : Job::live); };
-    openButton.onClick    = [this] { chooseRecording(); };
-    stopButton.onClick    = [this] { cancel = true; };
-    useButton.onClick     = [this] { useMeasurement(); };
-    previewButton.onClick = [this] { setPreviewing (! previewing); };
-    againButton.onClick   = [this] { setMode (mode); };
-    zeroButton.onClick    = [this] { if (onZeroHere) onZeroHere(); };
-    doneButton.onClick    = [this] { if (onDone) onDone(); };
-    logButton.onClick     = [this] { showLog (! log.isVisible()); };
-    camSwitch.onClick     = [this]
+    startButton.onClick         = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };     // for a recorder on its own
+    usbButton.onClick           = [this] { start (mode == Mode::check ? Job::checkUsb : Job::live); };
+    openButton.onClick          = [this] { chooseRecording(); };
+    stopButton.onClick          = [this] { cancel = true; };
+    useButton.onClick           = [this] { useMeasurement(); };
+    newProfileButton.onClick    = [this] { beginNewProfileSave(); };
+    profileSaveButton.onClick   = [this] { saveAsNewProfile(); };
+    profileCancelButton.onClick = [this] { namingProfile = false; updateButtons(); refresh(); };
+    previewButton.onClick       = [this] { setPreviewing (! previewing); };
+    againButton.onClick         = [this] { setMode (mode); };
+    zeroButton.onClick          = [this] { if (onZeroHere) onZeroHere(); };
+    doneButton.onClick          = [this] { if (onDone) onDone(); };
+    logButton.onClick           = [this] { showLog (! log.isVisible()); };
+    camSwitch.onClick           = [this]
     {
         proc.setHeadTrackingEnabled (! camOn);
         watchWebcam();
         refresh();
     };
 
-    for (auto* b : { &useButton, &zeroButton }) ui::style (*b, Kind::filled);
+    for (auto* b : { &useButton, &zeroButton, &profileSaveButton }) ui::style (*b, Kind::filled);
     ui::style (logButton, Kind::text);
     logButton.getProperties().set ("subdued", true);
-    for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &previewButton, &againButton, &zeroButton, &doneButton })
+    for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &newProfileButton, &previewButton, &againButton, &zeroButton, &doneButton, &profileSaveButton, &profileCancelButton })
         addChildComponent (*b);
     addAndMakeVisible (logButton);
     addAndMakeVisible (camSwitch);
+
+    profileNameEdit.setMultiLine (false);
+    profileNameEdit.setReturnKeyStartsNewLine (false);
+    profileNameEdit.setFont (ui::font (13.0f));
+    profileNameEdit.setInputRestrictions (32);
+    profileNameEdit.setTextToShowWhenEmpty (K ("새 프로필 이름"), ui::mute());
+    profileNameEdit.onReturnKey = [this] { saveAsNewProfile(); };
+    profileNameEdit.onEscapeKey = [this] { namingProfile = false; updateButtons(); refresh(); };
+    addChildComponent (profileNameEdit);
 
     log.setMultiLine (true, true);
     log.setReadOnly (true);
@@ -342,6 +357,7 @@ void MeasurePanel::visibilityChanged()
             result.calibration.hasZero = false;
         }
         setPreviewing (false);
+        namingProfile = false;
         cameraView.clear();
     }
     if (onVisibilityChange)
@@ -370,6 +386,7 @@ void MeasurePanel::setMode (Mode m)
     for (int i = 0; i < 3; ++i)
         modeButtons[i].setToggleState (i == (int) m, juce::dontSendNotification);
     outcome = Outcome::none;
+    namingProfile = false;
     result = {};
     resultFile = juce::File();
     shownForPicture.reset();
@@ -381,6 +398,8 @@ void MeasurePanel::setMode (Mode m)
 void MeasurePanel::applyTheme()
 {
     log.applyColourToAllText (ui::ink(), true);
+    profileNameEdit.applyColourToAllText (ui::ink(), true);
+    profileNameEdit.setTextToShowWhenEmpty (K ("새 프로필 이름"), ui::mute());
     repaint();
 }
 
@@ -843,6 +862,11 @@ void MeasurePanel::paint (juce::Graphics& g)
 
     const float bottom = (float) getHeight() - 35.0f;
     ui::sayIn (g, ui::font (12.5f), ui::sub(), statusLine(), x0, bottom, (float) logButton.getX() - x0 - 20.0f);
+    if (profileNameEdit.isVisible())
+    {
+        g.setColour (ui::line());
+        g.fillRect ((float) profileNameEdit.getX(), (float) profileNameEdit.getBottom() - 1.0f, (float) profileNameEdit.getWidth(), 1.0f);
+    }
 
     cameraView.paint (g, pictureArea, nullptr, camFollows ? pose.faceBox : nullptr);
     const float right = pictureArea.getX(), column = (float) (getWidth() - kEdge) - right;
@@ -930,12 +954,35 @@ void MeasurePanel::resized()
 
     const int top = (int) down (100.0f) - 24, row = (int) down (336.0f);
     log.setBounds (kEdge, top, leftEnd - kEdge, row - 18 - top);
-    x = kEdge;
-    for (auto* b : { &useButton, &previewButton, &zeroButton, &doneButton, usbReady() ? &usbButton : &startButton, usbReady() ? &startButton : &usbButton, &stopButton })
-        x = placeButton (*b, x, row);
-    // [녹음 파일 열기] comes first once there is a recording to open
-    if (outcome == Outcome::played) { x = placeButton (openButton, x, row); placeButton (againButton, x, row); }
-    else                            { x = placeButton (againButton, x, row); placeButton (openButton, x, row); }
+    if (namingProfile)
+    {
+        const int saveW = 84, cancelW = 84;
+        const int editW = juce::jmax (140, leftEnd - kEdge - saveW - cancelW - 16);
+        profileNameEdit.setBounds (kEdge, row + 2, editW, 32);
+        profileSaveButton.setBounds (kEdge + editW + 8, row, saveW, 36);
+        profileCancelButton.setBounds (kEdge + editW + 8 + saveW + 8, row, cancelW, 36);
+    }
+    else
+    {
+        x = kEdge;
+        int curRow = row;
+        auto placeWrap = [&] (juce::TextButton& b)
+        {
+            if (! b.isVisible()) return;
+            const int bw = juce::jmax (104, (int) std::ceil (ui::textWidth (ui::font (12.5f, Weight::medium), b.getButtonText())) + 34);
+            if (x > kEdge && x + bw > leftEnd)
+            {
+                x = kEdge;
+                curRow += 44;
+            }
+            x = placeButton (b, x, curRow);
+        };
+        for (auto* b : { &useButton, &newProfileButton, &previewButton, &zeroButton, &doneButton, usbReady() ? &usbButton : &startButton, usbReady() ? &startButton : &usbButton, &stopButton })
+            placeWrap (*b);
+        // [녹음 파일 열기] comes first once there is a recording to open
+        if (outcome == Outcome::played) { placeWrap (openButton); placeWrap (againButton); }
+        else                            { placeWrap (againButton); placeWrap (openButton); }
+    }
 }
 
 int MeasurePanel::placeButton (juce::TextButton& b, int x, int y)
@@ -978,12 +1025,17 @@ void MeasurePanel::updateButtons()
     openButton.setVisible (atStart || (! busy && outcome == Outcome::played));
     ui::style (openButton, outcome == Outcome::played ? Kind::filled : Kind::quiet);
     stopButton.setVisible (busy);
-    useButton.setVisible (usable);
-    previewButton.setVisible (usable && hasEars);
+    if (! usable) namingProfile = false;
+    useButton.setVisible (usable && ! namingProfile);
+    newProfileButton.setVisible (usable && hasEars && ! namingProfile);
+    previewButton.setVisible (usable && hasEars && ! namingProfile);
+    profileNameEdit.setVisible (usable && namingProfile);
+    profileSaveButton.setVisible (usable && namingProfile);
+    profileCancelButton.setVisible (usable && namingProfile);
     zeroButton.setVisible (! busy && outcome == Outcome::inUse && askForZero && onZeroHere != nullptr);
     doneButton.setVisible (! busy && (outcome == Outcome::inUse || outcome == Outcome::checked) && onDone != nullptr);
     ui::style (doneButton, zeroButton.isVisible() ? Kind::quiet : Kind::filled);
-    againButton.setVisible (! busy && ! atStart);
+    againButton.setVisible (! busy && ! atStart && ! namingProfile);
     resized();
 }
 
@@ -1028,6 +1080,7 @@ void MeasurePanel::start (Job job, const juce::File& wav)
     guidedByCam = false; guidedAgain = 0; guidedStopped = false;
     running = job;
     outcome = Outcome::none;
+    namingProfile = false;
     result = {};
     resultFile = juce::File();
     applied = false;
@@ -1126,6 +1179,97 @@ void MeasurePanel::useMeasurement()
                 + (cal.scaleCalibrated ? K (" 거리 배율 ") + juce::String (cal.newScale, 2) : juce::String())
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
+    askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
+    proc.syncActiveEarProfile();
+    if (onProfileChanged) onProfileChanged();
+    updateButtons();
+    refresh();
+}
+
+void MeasurePanel::beginNewProfileSave()
+{
+    if (! hasResultToUse() || worker.joinable()) return;
+    const auto st = proc.getEarProfiles();
+    const std::string suggested = xtc::profiles::makeUniqueName (st, "\xED\x94\x84\xEB\xA1\x9C\xED\x95\x84 " + std::to_string (st.list.size() + 1));
+    namingProfile = true;
+    profileNameEdit.setText (juce::String::fromUTF8 (suggested.c_str()), false);
+    updateButtons();
+    profileNameEdit.grabKeyboardFocus();
+    profileNameEdit.selectAll();
+    repaint();
+}
+
+void MeasurePanel::saveAsNewProfile()
+{
+    if (! hasResultToUse() || worker.joinable()) return;
+    const auto desired = profileNameEdit.getText().trim();
+    if (desired.isEmpty())
+    {
+        profileNameEdit.grabKeyboardFocus();
+        return;
+    }
+    setPreviewing (false);
+    namingProfile = false;
+
+    // 1. Preserve the previously active listener's ears & zero BEFORE installing the new listener's measurement!
+    proc.syncActiveEarProfile();
+
+    const auto target = ClearXtcProcessor::getMyEarsFile();
+    if (target == juce::File() || ! resultFile.existsAsFile()
+        || ! xtc::profiles::copyFileAtomic (std::filesystem::u8path (U (resultFile.getFullPathName())),
+                                            std::filesystem::u8path (U (target.getFullPathName())), true))
+    {
+        result.error = K ("새 프로필의 귀 측정 파일을 저장하지 못했어요. 폴더의 권한을 확인해 주세요.");
+        addLog (K ("저장하지 못한 파일: ") + target.getFullPathName());
+        outcome = Outcome::failed;
+        updateButtons();
+        refresh();
+        return;
+    }
+    applied = true;
+    ClearXtcProcessor::writeSignalFile (ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-ears-stamp.txt"),
+                                        juce::String (juce::Time::currentTimeMillis()));
+
+    const std::string sigFolderUtf8 = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    auto cal = result.calibration;
+    if (cal.applied && cal.hasZero)
+    {
+        const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
+        std::vector<float> tmpTpl (48 * 36);
+        xtc::ht::RefFaceSize sz;
+        bool haveMatchingTpl = pendingTplActive.load()
+                            && xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &sz);
+        if (! haveMatchingTpl && result.tplFile.existsAsFile()
+            && xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (result.tplFile.getFullPathName()), &sz))
+        {
+            haveMatchingTpl = xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, sz);
+        }
+        if (! haveMatchingTpl)
+            cal.hasZero = false;
+    }
+    if (cal.applied && cal.hasZero)
+    {
+        pendingTplActive = false;
+        lastPlayedSessionMs = 0;
+        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
+        result.calibration.hasZero = true;
+    }
+    else
+    {
+        // New listener without a paired webcam zero: clear previous listener's face templates & zero (room map stays shared!)
+        cancelPendingTplIfUnused();
+        xtc::profiles::clearActivePerListenerTemplates (sigFolderUtf8);
+        proc.clearHeadTrackZeroForProfile();
+        result.calibration.hasZero = false;
+    }
+
+    juce::String profErr;
+    proc.registerCurrentAsNewProfile (desired, profErr);
+    if (onProfileChanged) onProfileChanged();
+
+    outcome = Outcome::inUse;
+    usedNote = K ("'") + proc.getActiveEarProfileName() + K ("' 프로필로 저장하고 바로 적용했어요.");
+    addLog (K ("새 프로필 저장: ") + proc.getActiveEarProfileName() + K (" (") + target.getFullPathName() + K (")"));
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
     updateButtons();
     refresh();

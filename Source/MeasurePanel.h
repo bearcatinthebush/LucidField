@@ -34,6 +34,7 @@ public:
     std::function<void()> onVisibilityChange;
     std::function<void()> onZeroHere;                      // the listener still sits where the ears were measured
     std::function<void()> onDone;                          // back to the main screen
+    std::function<void()> onProfileChanged;                // active listener profile was added or updated
 
     void analyzeFile (const juce::File& wav);
     bool pollJob();
@@ -107,6 +108,8 @@ private:
     void chooseRecording();
     void setPreviewing (bool on);
     void useMeasurement();
+    void beginNewProfileSave();
+    void saveAsNewProfile();
     void updateButtons();
     void addLog (const juce::String&);
     void showLog (bool);
@@ -122,7 +125,10 @@ private:
 
     ClearXtcProcessor& proc;
     juce::TextButton modeButtons[3];
-    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, previewButton, againButton, zeroButton, doneButton, logButton;
+    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, againButton, zeroButton, doneButton, logButton;
+    juce::TextEditor profileNameEdit;
+    juce::TextButton profileSaveButton, profileCancelButton;
+    bool namingProfile = false;
     ui::Switch camSwitch { juce::String::fromUTF8 ("웹캠으로 자세 보기") };
     juce::TextEditor log;
     std::unique_ptr<juce::FileChooser> chooser;

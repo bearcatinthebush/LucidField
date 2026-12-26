@@ -1,0 +1,548 @@
+#pragma once
+
+// Multi-listener ear measurement & head-tracking zero profile manager.
+// Stores each listener's own measurement bundle under <signalFolder>/profiles/<id>/:
+//   - ears.xtch             (personal in-ear HRIR/XTC measurement)
+//   - reftpl.bin            (frontal face reference template paired with zeroFaceW/zeroYawDeg)
+//   - seat-reftpl.bin       (measured-seat face reference template)
+//   - seat-zero.txt         (measured-seat zero coordinates)
+//   - headtrack-profile.cfg (per-listener zero & optical scale; excludes global camera/mirror/enabled)
+// Shared room map (LucidField-room.bin) and global hardware preferences (enabled, preferredCamera, mirrorX)
+// remain shared across all profiles so switching listeners never loses room learning or camera settings.
+
+#include "HeadTrackBridge.h"
+#include "MeasureAudio.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#endif
+
+namespace xtc::profiles
+{
+struct ProfileInfo
+{
+    std::string id;
+    std::string name;
+    int64_t     createdMs = 0;
+    int64_t     updatedMs = 0;
+};
+
+struct ProfileHeadTrack
+{
+    bool  hasZero             = false;
+    float zeroCx              = 0.5f;
+    float zeroCy              = 0.5f;
+    float zeroFaceW           = 0.18f;
+    float zeroYawDeg          = 0.0f;
+    float cameraDistCm        = 90.0f;
+    float acousticScaleFactor = 1.0f;
+};
+
+struct ProfileStoreState
+{
+    std::string              activeId;
+    std::vector<ProfileInfo> list;
+
+    const ProfileInfo* find (const std::string& id) const noexcept
+    {
+        for (const auto& p : list)
+            if (p.id == id) return &p;
+        return nullptr;
+    }
+
+    const ProfileInfo* active() const noexcept
+    {
+        return find (activeId);
+    }
+};
+
+inline bool isSafeId (const std::string& id) noexcept
+{
+    if (id.empty() || id.size() > 48) return false;
+    for (unsigned char c : id)
+        if (! (std::isalnum (c) || c == '-' || c == '_'))
+            return false;
+    return true;
+}
+
+inline std::string sanitizeName (const std::string& raw)
+{
+    std::string cleaned;
+    cleaned.reserve (raw.size());
+    bool prevSpace = true;
+    for (size_t i = 0; i < raw.size(); ++i)
+    {
+        const unsigned char c = (unsigned char) raw[i];
+        if (c == '\r' || c == '\n' || c == '\t' || c < 0x20u || c == 0x7Fu)
+        {
+            if (! prevSpace && ! cleaned.empty()) { cleaned.push_back (' '); prevSpace = true; }
+            continue;
+        }
+        if (c == ' ')
+        {
+            if (! prevSpace) { cleaned.push_back (' '); prevSpace = true; }
+            continue;
+        }
+        cleaned.push_back ((char) c);
+        prevSpace = false;
+    }
+    while (! cleaned.empty() && cleaned.back() == ' ')
+        cleaned.pop_back();
+
+    // Limit to 32 UTF-8 code points without slicing a multi-byte sequence
+    size_t cp = 0, byteLen = 0;
+    while (byteLen < cleaned.size() && cp < 32)
+    {
+        const unsigned char b = (unsigned char) cleaned[byteLen];
+        size_t step = 1;
+        if      ((b & 0xE0u) == 0xC0u) step = 2;
+        else if ((b & 0xF0u) == 0xE0u) step = 3;
+        else if ((b & 0xF8u) == 0xF0u) step = 4;
+        if (byteLen + step > cleaned.size()) break;
+        byteLen += step;
+        ++cp;
+    }
+    cleaned.resize (byteLen);
+    while (! cleaned.empty() && cleaned.back() == ' ')
+        cleaned.pop_back();
+    return cleaned;
+}
+
+inline std::string defaultProfileNameUtf8()
+{
+    return "\xEA\xB8\xB0\xEB\xB3\xB8";   // "기본"
+}
+
+inline std::filesystem::path profilesRoot (const std::string& sigFolder)
+{
+    return std::filesystem::u8path (sigFolder) / "profiles";
+}
+
+inline std::filesystem::path indexFilePath (const std::string& sigFolder)
+{
+    return profilesRoot (sigFolder) / "index.txt";
+}
+
+inline std::filesystem::path profileDirPath (const std::string& sigFolder, const std::string& id)
+{
+    return profilesRoot (sigFolder) / id;
+}
+
+inline std::string generateProfileId()
+{
+    static std::atomic<uint32_t> sCounter { 1u };
+    const int64_t ms = xtc::ht::nowEpochMs();
+    const uint32_t seq = sCounter.fetch_add (1u, std::memory_order_relaxed);
+    return "p-" + std::to_string (ms) + "-" + std::to_string (seq);
+}
+
+inline bool fileExistsNonEmpty (const std::filesystem::path& p)
+{
+    std::error_code ec;
+    return std::filesystem::is_regular_file (p, ec) && ! ec && std::filesystem::file_size (p, ec) > 0 && ! ec;
+}
+
+inline bool atomicWriteText (const std::filesystem::path& target, const std::string& text)
+{
+    std::error_code ec;
+    if (target.has_parent_path())
+        std::filesystem::create_directories (target.parent_path(), ec);
+    static std::atomic<uint32_t> sTmpSeq { 1u };
+    const auto tmp = std::filesystem::u8path (target.u8string() + "."
+                                              + std::to_string ((unsigned) xtc::ht::nowEpochMs()) + "."
+                                              + std::to_string (sTmpSeq.fetch_add (1u, std::memory_order_relaxed)) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        o.write (text.data(), (std::streamsize) text.size());
+        o.flush();
+        if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    if (! ec) return true;
+    std::filesystem::remove (tmp, ec);
+    return false;
+   #endif
+}
+
+inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesystem::path& dst, bool enforceAcl = false)
+{
+    std::error_code ec;
+    if (! std::filesystem::is_regular_file (src, ec) || ec)
+        return false;
+    if (dst.has_parent_path())
+        std::filesystem::create_directories (dst.parent_path(), ec);
+
+    static std::atomic<uint32_t> sTmpSeq { 1u };
+    const auto tmp = std::filesystem::u8path (dst.u8string() + "."
+                                              + std::to_string ((unsigned) xtc::ht::nowEpochMs()) + "."
+                                              + std::to_string (sTmpSeq.fetch_add (1u, std::memory_order_relaxed)) + ".tmp");
+    {
+        std::ifstream in (src, std::ios::binary);
+        std::ofstream out (tmp, std::ios::binary | std::ios::trunc);
+        if (! in || ! out) { out.close(); std::filesystem::remove (tmp, ec); return false; }
+        out << in.rdbuf();
+        out.flush();
+        if (! out.good()) { out.close(); std::filesystem::remove (tmp, ec); return false; }
+    }
+    if (enforceAcl)
+    {
+        if (xtc::meas::moveFileOver (tmp.u8string(), dst.u8string()))
+            return true;
+        std::filesystem::remove (tmp, ec);
+        return false;
+    }
+   #ifdef _WIN32
+    if (MoveFileExW (tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+        return true;
+    DeleteFileW (tmp.wstring().c_str());
+    return false;
+   #else
+    std::filesystem::rename (tmp, dst, ec);
+    if (! ec) return true;
+    std::filesystem::remove (tmp, ec);
+    return false;
+   #endif
+}
+
+inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st)
+{
+    std::ostringstream o;
+    o << "version=1\n"
+      << "active=" << st.activeId << "\n";
+    for (const auto& p : st.list)
+    {
+        if (! isSafeId (p.id) || p.name.empty()) continue;
+        o << "profile=" << p.id << "\t" << p.createdMs << "\t" << p.updatedMs << "\t" << p.name << "\n";
+    }
+    return atomicWriteText (indexFilePath (sigFolder), o.str());
+}
+
+inline ProfileStoreState loadIndex (const std::string& sigFolder)
+{
+    ProfileStoreState st;
+    std::ifstream in (indexFilePath (sigFolder), std::ios::binary);
+    if (! in) return st;
+
+    std::string line;
+    int version = 0;
+    while (std::getline (in, line))
+    {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find ('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr (0, eq);
+        const std::string v = line.substr (eq + 1);
+        if (k == "version")
+            version = std::atoi (v.c_str());
+        else if (k == "active")
+        {
+            if (isSafeId (v)) st.activeId = v;
+        }
+        else if (k == "profile")
+        {
+            const auto t1 = v.find ('\t');
+            const auto t2 = t1 != std::string::npos ? v.find ('\t', t1 + 1) : std::string::npos;
+            const auto t3 = t2 != std::string::npos ? v.find ('\t', t2 + 1) : std::string::npos;
+            if (t1 == std::string::npos || t2 == std::string::npos || t3 == std::string::npos) continue;
+            ProfileInfo info;
+            info.id        = v.substr (0, t1);
+            info.createdMs = std::strtoll (v.substr (t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10);
+            info.updatedMs = std::strtoll (v.substr (t2 + 1, t3 - t2 - 1).c_str(), nullptr, 10);
+            info.name      = sanitizeName (v.substr (t3 + 1));
+            if (isSafeId (info.id) && ! info.name.empty() && st.find (info.id) == nullptr)
+                st.list.push_back (std::move (info));
+        }
+    }
+    if (version != 1)
+        return {};
+    if (st.active() == nullptr && ! st.list.empty())
+        st.activeId = st.list.front().id;
+    return st;
+}
+
+inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const ProfileHeadTrack& ht)
+{
+    std::ostringstream o;
+    o << "version=1\n"
+      << "has_zero=" << (ht.hasZero ? 1 : 0) << "\n"
+      << "zero_cx=" << ht.zeroCx << "\n"
+      << "zero_cy=" << ht.zeroCy << "\n"
+      << "zero_face_w=" << ht.zeroFaceW << "\n"
+      << "zero_yaw_deg=" << ht.zeroYawDeg << "\n"
+      << "camera_dist_cm=" << ht.cameraDistCm << "\n"
+      << "acoustic_scale=" << ht.acousticScaleFactor << "\n";
+    return atomicWriteText (pDir / "headtrack-profile.cfg", o.str());
+}
+
+inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHeadTrack& out)
+{
+    out = ProfileHeadTrack {};
+    std::ifstream in (pDir / "headtrack-profile.cfg", std::ios::binary);
+    if (! in) return false;
+    std::string line;
+    while (std::getline (in, line))
+    {
+        if (! line.empty() && line.back() == '\r') line.pop_back();
+        const auto eq = line.find ('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr (0, eq);
+        const std::string v = line.substr (eq + 1);
+        if      (k == "has_zero")       out.hasZero             = (v == "1");
+        else if (k == "zero_cx")        out.zeroCx              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
+        else if (k == "zero_cy")        out.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
+        else if (k == "zero_face_w")    out.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
+        else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
+        else if (k == "camera_dist_cm") out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
+        else if (k == "acoustic_scale") out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+    }
+    return true;
+}
+
+inline std::string makeUniqueName (const ProfileStoreState& st, const std::string& desired, const std::string& ignoreId = {})
+{
+    std::string base = sanitizeName (desired);
+    if (base.empty()) base = defaultProfileNameUtf8();
+    auto taken = [&] (const std::string& cand)
+    {
+        for (const auto& p : st.list)
+            if (p.id != ignoreId && p.name == cand)
+                return true;
+        return false;
+    };
+    if (! taken (base)) return base;
+    for (int n = 2; n < 1000; ++n)
+    {
+        const std::string cand = base + " " + std::to_string (n);
+        if (! taken (cand)) return cand;
+    }
+    return base + " " + std::to_string ((unsigned) (xtc::ht::nowEpochMs() % 100000));
+}
+
+// Captures the live active ear measurement and per-listener head-tracking zero into profiles/<id>/.
+// Never modifies the active files on disk or the shared room map.
+inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8, const std::string& id)
+{
+    if (! isSafeId (id)) return false;
+    const auto earsSrc = std::filesystem::u8path (myEarsPathUtf8);
+    if (! fileExistsNonEmpty (earsSrc)) return false;
+
+    const auto pDir = profileDirPath (sigFolder, id);
+    std::error_code ec;
+    std::filesystem::create_directories (pDir, ec);
+    if (ec) return false;
+
+    if (! copyFileAtomic (earsSrc, pDir / "ears.xtch", false))
+        return false;
+
+    auto syncOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst)
+    {
+        std::error_code e2;
+        if (fileExistsNonEmpty (src))
+            copyFileAtomic (src, dst, false);
+        else
+            std::filesystem::remove (dst, e2);
+    };
+    syncOptional (std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)),  pDir / "reftpl.bin");
+    syncOptional (std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)), pDir / "seat-reftpl.bin");
+    syncOptional (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)),     pDir / "seat-zero.txt");
+
+    const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    ProfileHeadTrack ht;
+    ht.hasZero             = pcfg.hasZero;
+    ht.zeroCx              = pcfg.zeroCx;
+    ht.zeroCy              = pcfg.zeroCy;
+    ht.zeroFaceW           = pcfg.zeroFaceW;
+    ht.zeroYawDeg          = pcfg.zeroYawDeg;
+    ht.cameraDistCm        = pcfg.cameraDistCm;
+    ht.acousticScaleFactor = pcfg.acousticScaleFactor;
+    return saveProfileHeadTrack (pDir, ht);
+}
+
+// Auto-migrates an existing active measurement into an initial "기본" profile on first use (zero loss, read-only snapshot).
+inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const std::string& myEarsPathUtf8)
+{
+    auto st = loadIndex (sigFolder);
+    if (! st.list.empty())
+        return st;
+    if (! fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
+        return st;
+
+    ProfileInfo def;
+    def.id        = "default";
+    def.name      = defaultProfileNameUtf8();
+    def.createdMs = xtc::ht::nowEpochMs();
+    def.updatedMs = def.createdMs;
+    if (snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, def.id))
+    {
+        st.activeId = def.id;
+        st.list.push_back (def);
+        saveIndex (sigFolder, st);
+    }
+    return st;
+}
+
+// Saves any updated active ear file or head-tracking zero adjustments back into the currently active profile.
+inline bool syncActiveProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8)
+{
+    auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
+    if (st.activeId.empty() || st.active() == nullptr) return false;
+    if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId)) return false;
+    const int64_t now = xtc::ht::nowEpochMs();
+    for (auto& p : st.list)
+        if (p.id == st.activeId) { p.updatedMs = now; break; }
+    return saveIndex (sigFolder, st);
+}
+
+// Creates a new profile from the currently active measurement/zero and makes it active.
+// Synchronizes the previously active profile first so zero changes are never lost.
+inline bool createProfileFromActive (const std::string& sigFolder, const std::string& myEarsPathUtf8,
+                                     const std::string& desiredName, std::string& outNewId,
+                                     bool syncPreviousFirst = true)
+{
+    auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
+    if (syncPreviousFirst && ! st.activeId.empty())
+        snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
+
+    ProfileInfo info;
+    info.id        = generateProfileId();
+    info.name      = makeUniqueName (st, desiredName);
+    info.createdMs = xtc::ht::nowEpochMs();
+    info.updatedMs = info.createdMs;
+    if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, info.id))
+        return false;
+
+    st.list.push_back (info);
+    st.activeId = info.id;
+    if (! saveIndex (sigFolder, st))
+        return false;
+    outNewId = info.id;
+    return true;
+}
+
+// Switches the live active ear measurement & per-listener zero files to `targetId`.
+// Snapshots the previously active profile first, verifies target ears exist, and replaces the active .xtch
+// atomically with parent ACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access.
+// Does NOT touch LucidField-room.bin or global camera/mirror/enabled preferences.
+inline bool activateProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8,
+                             const std::string& targetId, ProfileHeadTrack& outHt, bool& outHasRefTpl)
+{
+    outHt = ProfileHeadTrack {};
+    outHasRefTpl = false;
+    if (! isSafeId (targetId)) return false;
+
+    auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
+    if (st.find (targetId) == nullptr) return false;
+
+    const auto targetDir  = profileDirPath (sigFolder, targetId);
+    const auto targetEars = targetDir / "ears.xtch";
+    if (! fileExistsNonEmpty (targetEars))
+        return false;
+
+    if (st.activeId == targetId)
+    {
+        loadProfileHeadTrack (targetDir, outHt);
+        outHasRefTpl = fileExistsNonEmpty (targetDir / "reftpl.bin");
+        return true;
+    }
+
+    // 1. Preserve current active listener's latest zero & measurement before switching away
+    if (! st.activeId.empty() && fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
+        snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
+
+    // 2. Atomically replace live ClearXTC-my-ears.xtch (preserving parent ACL inheritance!)
+    if (! copyFileAtomic (targetEars, std::filesystem::u8path (myEarsPathUtf8), true))
+        return false;
+
+    // 3. Swap per-listener seat zero & face templates (remove stale files from previous listener if target lacks them)
+    auto restoreOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst) -> bool
+    {
+        std::error_code ec;
+        if (fileExistsNonEmpty (src))
+            return copyFileAtomic (src, dst, false);
+        std::filesystem::remove (dst, ec);
+        return false;
+    };
+    std::error_code ec;
+    std::filesystem::remove (std::filesystem::u8path (xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder)), ec);
+    outHasRefTpl = restoreOptional (targetDir / "reftpl.bin", std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)));
+    restoreOptional (targetDir / "seat-reftpl.bin", std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)));
+    restoreOptional (targetDir / "seat-zero.txt",   std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)));
+
+    loadProfileHeadTrack (targetDir, outHt);
+    st.activeId = targetId;
+    return saveIndex (sigFolder, st);
+}
+
+inline bool renameProfile (const std::string& sigFolder, const std::string& id, const std::string& desiredName)
+{
+    if (! isSafeId (id)) return false;
+    auto st = loadIndex (sigFolder);
+    const std::string clean = sanitizeName (desiredName);
+    if (clean.empty()) return false;
+    bool found = false;
+    const std::string unique = makeUniqueName (st, clean, id);
+    for (auto& p : st.list)
+    {
+        if (p.id == id)
+        {
+            p.name = unique;
+            p.updatedMs = xtc::ht::nowEpochMs();
+            found = true;
+            break;
+        }
+    }
+    return found && saveIndex (sigFolder, st);
+}
+
+// Deletes an inactive profile (caller must switch to another profile first if deleting the active one).
+// Always refuses to delete the last remaining profile.
+inline bool deleteInactiveProfile (const std::string& sigFolder, const std::string& id)
+{
+    if (! isSafeId (id)) return false;
+    auto st = loadIndex (sigFolder);
+    if (st.list.size() <= 1 || st.activeId == id) return false;
+    const auto it = std::find_if (st.list.begin(), st.list.end(), [&] (const ProfileInfo& p) { return p.id == id; });
+    if (it == st.list.end()) return false;
+
+    st.list.erase (it);
+    if (! saveIndex (sigFolder, st)) return false;
+    std::error_code ec;
+    std::filesystem::remove_all (profileDirPath (sigFolder, id), ec);
+    return true;
+}
+
+// Removes active per-listener zero templates/seat-zero on disk (used when saving a fresh profile measured without webcam zero).
+inline void clearActivePerListenerTemplates (const std::string& sigFolder)
+{
+    std::error_code ec;
+    std::filesystem::remove (std::filesystem::u8path (xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder)), ec);
+    std::filesystem::remove (std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)), ec);
+    std::filesystem::remove (std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)), ec);
+    std::filesystem::remove (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), ec);
+}
+} // namespace xtc::profiles

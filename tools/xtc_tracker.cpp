@@ -4408,31 +4408,56 @@ int runTrackerDaemon()
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
 
-        // Step 3b: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement & promote matching refTpl!
+        // Step 3b: Apply explicit pre-calibrated sweet-spot zero-point from unified ear measurement or listener profile switch!
         if (ctrl.customZeroToken != lastCustomZeroTok && ctrl.customZeroToken != 0)
         {
             lastCustomZeroTok = ctrl.customZeroToken;
             pending.commit();
-            pcfg.hasZero      = true;
-            pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
-            pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
-            pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
-            pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
-            float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
-            if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &vision.refSize))
+            if (ctrl.zeroFaceW <= 0.0f)
             {
-                std::memcpy (vision.refTpl, promoted, sizeof (promoted));
-                vision.hasRefTpl = true;
-                vision.letGo();             // another picture now: look for it anew
-                if (vision.refSize.shape <= 0.0f)
-                    pcfg.zeroYawDeg = 0.0f;   // the picture is from an older build; otherwise the angle given was read on it
-                std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only
-                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
+                pcfg.hasZero      = false;
+                pcfg.zeroYawDeg   = 0.0f;
+                vision.hasRefTpl  = false;
+                vision.letGo();
+                follower.forget();
+                std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);
+                std::filesystem::remove (std::filesystem::u8path (refTplPath), noPicture);
             }
-            else if (vision.hasRefTpl)
+            else
             {
-                xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
+                pcfg.hasZero      = true;
+                pcfg.zeroCx       = std::clamp (ctrl.zeroCx, 0.05f, 0.95f);
+                pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
+                pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
+                pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
+                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+                float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
+                xtc::ht::RefFaceSize loadedSz;
+                if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
+                {
+                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
+                    vision.refSize   = loadedSz;
+                    vision.hasRefTpl = true;
+                    vision.letGo();             // another picture now: look for it anew
+                    if (vision.refSize.shape <= 0.0f)
+                        pcfg.zeroYawDeg = 0.0f;   // the picture is from an older build; otherwise the angle given was read on it
+                    std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only
+                    xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
+                }
+                else if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &loadedSz))
+                {
+                    const bool changed = ! vision.hasRefTpl || std::memcmp (vision.refTpl, promoted, sizeof (promoted)) != 0;
+                    std::memcpy (vision.refTpl, promoted, sizeof (promoted));
+                    vision.refSize   = loadedSz;
+                    vision.hasRefTpl = true;
+                    if (changed)
+                        vision.letGo();
+                }
+                else
+                {
+                    vision.hasRefTpl = false;
+                    vision.letGo();
+                }
             }
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
