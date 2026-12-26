@@ -1649,9 +1649,11 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         float yc = 0.0f;
         if (cal.hasZero && zones[k].rawFaceW > 0.02f)
         {
-            const float zCurY = std::clamp (z0New * (std::max (0.02f, cal.zeroFaceW) / std::max (0.02f, zones[k].rawFaceW)),
-                                            25.0f, std::max (320.0f, z0New + 140.0f));
-            yc = std::clamp ((cal.zeroCy - zones[k].rawCy) * 1.498f * (9.0f / 16.0f) * zCurY * std::clamp (cal.newScale, 0.35f, 2.8f),
+            // Optical-axis (0.5) pinhole difference using acoustically-clamped zc so horizontal forward motion
+            // has 0.0 cm parallax error and yaw-induced face-width jitter never wobbles Y.
+            const float zCurY = std::clamp (z0New - zc / newZScale, 25.0f, std::max (320.0f, z0New + 140.0f));
+            yc = std::clamp (((0.5f - zones[k].rawCy) * zCurY - (0.5f - cal.zeroCy) * z0New)
+                             * 1.498f * (9.0f / 16.0f) * std::clamp (cal.newScale, 0.35f, 2.8f),
                              -40.0f, 40.0f);
         }
         a.pos[k].camXCm       = std::clamp (xc, -45.0f, 45.0f);

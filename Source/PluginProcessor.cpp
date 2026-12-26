@@ -996,13 +996,16 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs) noexcept
     {
         const float roomYawDeg = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, cameraDistCm);
         heldXCm         = pose.xCm;
+        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawDeg);
         if (ctrl.zeroFaceW > 0.02f && pose.rawFaceW > 0.02f)
         {
-            const float rawY = xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, ctrl.zeroCy, ctrl.zeroFaceW,
-                                                         cameraDistCm, ctrl.acousticScaleFactor);
+            const float zScale      = std::clamp (std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+            const float z0          = xtc::ht::asDistanceCm (cameraDistCm);
+            const float zCurTrusted = std::clamp (z0 - heldZCm / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
+            const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, ctrl.zeroCy, z0,
+                                                                       ctrl.acousticScaleFactor);
             heldYCm += 0.25f * (rawY - heldYCm);
         }
-        heldZCm         = xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawDeg);
         heldYawDeg      = pose.yawDeg;
         lastValidPoseMs = nowMs;
         liveHtLocked.store (true, std::memory_order_relaxed);
@@ -1177,12 +1180,20 @@ void ClearXtcProcessor::stepListeningHabits (int64_t nowMs)
         habitsLoaded = true;
         const auto f = getHabitsFile();
         if (f.existsAsFile())
-            xtc::habits::ListeningHabits::parse (f.loadFileAsString().toStdString(), listeningHabits);
+        {
+            if (! xtc::habits::ListeningHabits::parse (f.loadFileAsString().toStdString(), listeningHabits))
+            {
+                listeningHabits = {};
+                writeSignalFile (f, listeningHabits.serialize());   // reset legacy polluted v1 file to clean v2
+            }
+        }
         lastHabitSaveMs = nowMs;
     }
 
     const int64_t lastAud = lastAudioBlockMs.load (std::memory_order_relaxed);
+    const float sigEnergy = meterMidLin2.load (std::memory_order_relaxed) + meterSideLin2.load (std::memory_order_relaxed);
     const bool audioActive = lastAud > 0 && (nowMs - lastAud) <= 600
+                          && sigEnergy > 1.0e-6f   // >= -60 dBFS RMS: ignore silent Windows idle audio streams
                           && ! measureBypass.load (std::memory_order_relaxed)
                           && ! isCompareOff()
                           && ! hostBypassActive.load (std::memory_order_relaxed);
@@ -1192,11 +1203,11 @@ void ClearXtcProcessor::stepListeningHabits (int64_t nowMs)
         lastHabitSampleMs = nowMs;
         const bool guardSoft = phaseGuardEnabled.load (std::memory_order_relaxed)
                             && meterGuardShare.load (std::memory_order_relaxed) < 0.90f;
-        listeningHabits.recordSecond (liveTrackXCm.load (std::memory_order_relaxed),
-                                      liveTrackYCm.load (std::memory_order_relaxed),
-                                      liveTrackZCm.load (std::memory_order_relaxed),
-                                      guardSoft);
-        habitsDirty = true;
+        if (listeningHabits.recordSecond (liveTrackXCm.load (std::memory_order_relaxed),
+                                          liveTrackYCm.load (std::memory_order_relaxed),
+                                          liveTrackZCm.load (std::memory_order_relaxed),
+                                          guardSoft))
+            habitsDirty = true;
     }
     if (habitsDirty && (nowMs - lastHabitSaveMs) >= 30000)
     {

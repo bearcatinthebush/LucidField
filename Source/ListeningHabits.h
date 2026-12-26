@@ -26,22 +26,27 @@ struct ListeningHabits
     double   sumYCm         = 0.0;
     double   sumZCm         = 0.0;
 
-    void recordSecond (float xCm, float yCm, float zCm, bool guardSoftening) noexcept
+    bool recordSecond (float xCm, float yCm, float zCm, bool guardSoftening) noexcept
     {
         if (! std::isfinite (xCm) || ! std::isfinite (yCm) || ! std::isfinite (zCm))
-            return;
+            return false;
+        // Exclude off-seat / standing / monitor-hug outliers from seated listening statistics
+        if (std::abs (xCm) > 35.0f || std::abs (yCm) > 22.0f || zCm < -35.0f || zCm > 55.0f)
+            return false;
         ++totalSec;
-        if (std::abs (xCm) <= 5.0f && std::abs (yCm) <= 4.0f && std::abs (zCm) <= 8.0f)
-            ++sweetSec;
-        if (yCm <= -3.5f || zCm <= -6.0f)
-            ++reclineSec;
+        // Mutually exclusive posture buckets so sweetPct + reclinePct + deskPct <= 100% always
         if (zCm >= 15.0f)
             ++deskSec;
+        else if (zCm < 6.0f && (yCm <= -3.5f || zCm <= -6.0f))
+            ++reclineSec;
+        else if (std::abs (xCm) <= 5.0f && std::abs (yCm) <= 4.0f && std::abs (zCm) <= 8.0f)
+            ++sweetSec;
         if (guardSoftening)
             ++guardActiveSec;
-        sumXCm += (double) std::clamp (xCm, -60.0f, 60.0f);
-        sumYCm += (double) std::clamp (yCm, -35.0f, 35.0f);
-        sumZCm += (double) std::clamp (zCm, -60.0f, 90.0f);
+        sumXCm += (double) xCm;
+        sumYCm += (double) yCm;
+        sumZCm += (double) zCm;
+        return true;
     }
 
     float meanXCm() const noexcept { return totalSec > 0 ? (float) (sumXCm / (double) totalSec) : 0.0f; }
@@ -54,7 +59,7 @@ struct ListeningHabits
     std::string serialize() const
     {
         std::ostringstream oss;
-        oss << "version=1\n"
+        oss << "version=2\n"
             << "total_sec=" << totalSec << "\n"
             << "sweet_sec=" << sweetSec << "\n"
             << "recline_sec=" << reclineSec << "\n"
@@ -71,6 +76,7 @@ struct ListeningHabits
         ListeningHabits h {};
         std::istringstream iss (text);
         std::string line;
+        int version = 0;
         bool any = false;
         while (std::getline (iss, line))
         {
@@ -80,7 +86,8 @@ struct ListeningHabits
             const std::string v = line.substr (eq + 1);
             try
             {
-                if      (k == "total_sec")        { h.totalSec       = std::stoull (v); any = true; }
+                if      (k == "version")          { version          = std::stoi (v); }
+                else if (k == "total_sec")        { h.totalSec       = std::stoull (v); any = true; }
                 else if (k == "sweet_sec")        { h.sweetSec       = std::stoull (v); }
                 else if (k == "recline_sec")      { h.reclineSec     = std::stoull (v); }
                 else if (k == "desk_sec")         { h.deskSec        = std::stoull (v); }
@@ -91,7 +98,8 @@ struct ListeningHabits
             }
             catch (...) {}
         }
-        if (! any) return false;
+        // Reject legacy v1 files (which could double-count desk+recline or include silent/off-seat samples)
+        if (! any || version < 2) return false;
         out = h;
         return true;
     }

@@ -252,15 +252,26 @@ inline float trustedDepthCm (float zCm, float cameraDistCm, float roomYawDeg = 0
     return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
 }
 
-// Height of the head against the zero, + = higher (cm). Only shown in the panel: no filter depends on it, but the part
-// of the separation that comes from the room wears off with height as it does sideways, so it belongs to "the same seat".
+// Height of the head against the zero, + = higher (cm). Uses the exact optical-axis (0.5) pinhole difference
+// matching outXCm so purely horizontal forward/back movement from an off-axis zero produces 0.0 cm false height.
+inline float computeHeightCmAtDepth (float rawCy, float zCur, float zeroCy, float z0,
+                                     float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
+{
+    const float z0Clamped   = asDistanceCm (z0);
+    const float zCurClamped = std::clamp (zCur, 25.0f, std::max (320.0f, z0Clamped + 140.0f));
+    const float scale       = std::clamp (acousticScale, 0.35f, 2.8f);
+    return std::clamp (((0.5f - rawCy) * zCurClamped - (0.5f - zeroCy) * z0Clamped)
+                       * kDefaultTanHalfHfov2 * frameAspect * scale,
+                       -40.0f, 40.0f);
+}
+
 inline float computeHeightCm (float rawCy, float rawFaceW, float zeroCy, float zeroFaceW, float cameraDistCm,
                               float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
 {
     const float z0   = asDistanceCm (cameraDistCm);
-    const float zCur = std::clamp (z0 * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
-    return std::clamp ((zeroCy - rawCy) * kDefaultTanHalfHfov2 * frameAspect * zCur * std::clamp (acousticScale, 0.35f, 2.8f),
-                       -40.0f, 40.0f);
+    const float zCur = std::clamp (z0 * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)),
+                                   25.0f, std::max (320.0f, z0 + 140.0f));
+    return computeHeightCmAtDepth (rawCy, zCur, zeroCy, z0, acousticScale, frameAspect);
 }
 
 // Which edge of the camera picture touches the face box (x, y, w, h in 0..1): -1 = the upper, +1 = the lower, 0 = neither.
@@ -880,7 +891,11 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
     const auto dir = std::filesystem::u8path (folder);
     std::filesystem::create_directories (dir, ec);
     const auto target = dir / "LucidField-headtrack.cfg";
-    const auto tmp    = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+   #ifdef _WIN32
+    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + "." + std::to_string ((unsigned) GetCurrentThreadId()) + ".tmp");
+   #else
+    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+   #endif
     {
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
         if (! o) return false;
@@ -898,8 +913,12 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
           << "zero_followed=" << cfg.zeroFollowed << "\n";
     }
    #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-        return true;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        Sleep (2);
+    }
     DeleteFileW (tmp.wstring().c_str());
     return false;
    #else
@@ -940,7 +959,11 @@ inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defa
     std::error_code ec;
     const auto target = std::filesystem::u8path (seatZeroFilePathUtf8 (folder));
     std::filesystem::create_directories (target.parent_path(), ec);
+   #ifdef _WIN32
+    const auto tmp = std::filesystem::u8path (seatZeroFilePathUtf8 (folder) + "." + std::to_string ((unsigned) nowEpochMs()) + "." + std::to_string ((unsigned) GetCurrentThreadId()) + ".tmp");
+   #else
     const auto tmp = std::filesystem::u8path (seatZeroFilePathUtf8 (folder) + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+   #endif
     {
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
         if (! o) return false;
@@ -948,7 +971,11 @@ inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defa
           << "\nface_w=" << seat.faceW << "\nyaw=" << seat.yawDeg << "\ncam_dist=" << seat.camDistCm << "\nsaved_ms=" << seat.savedMs << "\n";
     }
    #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        Sleep (2);
+    }
     DeleteFileW (tmp.wstring().c_str());
     return false;
    #else

@@ -902,11 +902,18 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (deskOk, "seat zero: a zero taken at the desk half a metre in front does not replace the seat while the webcam stands");
     check (turnedOk, "seat zero: when the tracker has moved it after a turned webcam, the panel says so and the seat stays known");
     {
-        const auto up = [] (float cm, float dist) { return 0.4f - cm / (xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f * dist); };
-        const float a = xtc::ht::computeHeightCm (up (3.0f, 80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                       // up, same distance
-        const float b = xtc::ht::computeHeightCm (up (-4.0f, 70.0f), 0.14f * 80.0f / 70.0f, 0.4f, 0.14f, 80.0f, 1.0f);      // down, 10 cm closer
-        std::printf ("  height readout: %+.2f (of +3), %+.2f (of -4) cm\n", a, b);
-        check (std::abs (a - 3.0f) < 0.05f && std::abs (b + 4.0f) < 0.05f, "seat zero: height is read in cm, up is +");
+        const auto pinholeCy = [] (float dyCm, float zCur, float zeroCy, float z0)
+        {
+            const float f = xtc::ht::kDefaultTanHalfHfov2 * 9.0f / 16.0f;
+            return 0.5f - ((0.5f - zeroCy) * z0 + dyCm / f) / zCur;
+        };
+        const float a = xtc::ht::computeHeightCm (pinholeCy ( 3.0f,  80.0f, 0.4f,  80.0f), 0.14f, 0.4f, 0.14f, 80.0f, 1.0f);                 // up, same distance
+        const float b = xtc::ht::computeHeightCm (pinholeCy (-4.0f,  70.0f, 0.4f,  80.0f), 0.14f * 80.0f / 70.0f, 0.4f, 0.14f, 80.0f, 1.0f); // down, 10 cm closer
+        // Carbon 17th #2: purely horizontal +45 cm desk lean from off-axis zero (zeroCy=0.6088, z0=179.4) -> 0.00 cm parallax error!
+        const float c = xtc::ht::computeHeightCm (pinholeCy ( 0.0f, 134.4f, 0.6088f, 179.4f), 0.061f * 179.4f / 134.4f, 0.6088f, 0.061f, 179.4f, 0.9486f);
+        std::printf ("  height readout: %+.2f (of +3), %+.2f (of -4), parallax %+.3f (of 0) cm\n", a, b, c);
+        check (std::abs (a - 3.0f) < 0.05f && std::abs (b + 4.0f) < 0.05f && std::abs (c) < 0.02f,
+               "seat zero: height is read in cm with zero horizontal-motion parallax");
         const float whole[4] = { 0.4f, 0.2f, 0.15f, 0.3f }, atTop[4] = { 0.4f, 0.0f, 0.15f, 0.3f }, atBottom[4] = { 0.4f, 0.7f, 0.15f, 0.3f }, noFace[4] = {};
         check (xtc::ht::faceCutAt (whole) == 0 && xtc::ht::faceCutAt (atTop) == -1 && xtc::ht::faceCutAt (atBottom) == 1 && xtc::ht::faceCutAt (noFace) == 0,
                "camera picture: a face cut off at the upper or lower edge is noticed");
@@ -2550,34 +2557,117 @@ int main()
                     shDt147 = std::min (shDt147, std::min (lo, md));
                 }
             }
-            // ListeningHabits privacy-safe numeric serialization & stats check
+            // Carbon 17th #3 counterexamples: pad + periodic 0.4s/2.2s center vocal, 120 BPM mono kick + anti bass,
+            // 2.5 dB imbalanced pad (L = -0.75 R), 1-octave anti-phase (350-750 & 700-1450 Hz),
+            // plus adversarial binaural duet (520L+735R) & trio (520+735+1040) must remain 1.000!
+            float shVocPad = 1.0f, shBpmKick = 1.0f, shIld25 = 1.0f, shOct1 = 1.0f, shOct2 = 1.0f, shAdvDuet = 1.0f, shTrio = 1.0f;
+            {
+                auto runGuardOnly = [] (double sec, auto gen) -> std::pair<float, float>
+                {
+                    xtc::dyn::ContentPhaseGuard g;
+                    g.prepare (48000.0);
+                    float lo = 1.0f, md = 1.0f, minSh = 1.0f;
+                    double sumTail = 0.0; int nTail = 0;
+                    const int total = (int) (48000.0 * sec);
+                    const int tailStart = (int) (48000.0 * std::max (0.0, sec - 3.0));
+                    for (int i = 0; i < total; ++i)
+                    {
+                        float l = 0.0f, r = 0.0f;
+                        gen (i, (double) i / 48000.0, l, r);
+                        g.step (l, r, true, lo, md);
+                        const float sh = std::min (lo, md);
+                        minSh = std::min (minSh, sh);
+                        if (i >= tailStart) { sumTail += sh; ++nTail; }
+                    }
+                    return { minSh, (float) (sumTail / std::max (1, nTail)) };
+                };
+                // Pad + 0.4s/2.2s center vocal (must NOT lock for 3.8s!)
+                shVocPad = runGuardOnly (9.0, [&] (int, double t, float& l, float& r)
+                {
+                    double padV = 0.0;
+                    for (int m = 0; m < 25; ++m)
+                        padV += 0.02 * std::sin (twoPi * (300.0 * std::pow (5.0, (double) m / 24.0)) * t + 1.9 * m);
+                    double vox = 0.0;
+                    if (std::fmod (t, 2.2) < 0.4)
+                        for (int m = 0; m < 12; ++m)
+                            vox += 0.09 * std::sin (twoPi * (450.0 + 55.0 * m) * t + 0.7 * m);
+                    l = (float) (padV + vox); r = (float) (-padV + vox);
+                }).second;
+                // 120 BPM 65 Hz mono kick + 135/175 Hz anti-phase bass
+                shBpmKick = runGuardOnly (8.0, [&] (int, double t, float& l, float& r)
+                {
+                    const double ph = std::fmod (t, 0.5);
+                    const double kick = (ph < 0.08 ? 0.316 * std::exp (-ph / 0.03) : 0.0) * std::sin (twoPi * 65.0 * t);
+                    const double bass = 0.125 * (0.7 * std::sin (twoPi * 135.0 * t) + 0.7 * std::sin (twoPi * 175.0 * t));
+                    l = (float) (bass + kick); r = (float) (-bass + kick);
+                }).second;
+                // 2.5 dB imbalanced pad (L = -0.75 R)
+                shIld25 = runGuardOnly (4.0, [&] (int, double t, float& l, float& r)
+                {
+                    double padV = 0.0;
+                    for (int m = 0; m < 25; ++m)
+                        padV += 0.02 * std::sin (twoPi * (300.0 * std::pow (5.0, (double) m / 24.0)) * t + 1.9 * m);
+                    l = (float) padV; r = (float) (-0.75 * padV);
+                }).second;
+                // 1-octave continuous anti-phase synths: 350-700 Hz and 700-1400 Hz (log-spaced, Schroeder phases)
+                shOct1 = runGuardOnly (4.0, [&] (int, double t, float& l, float& r)
+                {
+                    double v = 0.0;
+                    for (int m = 0; m < 16; ++m) v += 0.03 * std::sin (twoPi * (350.0 * std::pow (2.0, (double) m / 15.0)) * t + 1.3 * m * m);
+                    l = (float) v; r = (float) (-v);
+                }).second;
+                shOct2 = runGuardOnly (4.0, [&] (int, double t, float& l, float& r)
+                {
+                    double v = 0.0;
+                    for (int m = 0; m < 16; ++m) v += 0.03 * std::sin (twoPi * (700.0 * std::pow (2.0, (double) m / 15.0)) * t + 1.7 * m * m);
+                    l = (float) v; r = (float) (-v);
+                }).second;
+                // Adversarial binaural adjacent duet 520L+735R & trio 520L+735R+1040L (must stay 1.000!)
+                shAdvDuet = runGuardOnly (4.0, [&] (int, double t, float& l, float& r)
+                {
+                    l = (float) (0.18 * std::sin (twoPi * 520.0 * t) + 0.18 * ild20 * std::sin (twoPi * 735.0 * (t - 0.00068)));
+                    r = (float) (0.18 * ild20 * std::sin (twoPi * 520.0 * (t - 0.00096)) + 0.18 * std::sin (twoPi * 735.0 * t));
+                }).first;
+                shTrio = runGuardOnly (4.0, [&] (int, double t, float& l, float& r)
+                {
+                    l = (float) (0.15 * std::sin (twoPi * 520.0 * t) + 0.15 * ild20 * std::sin (twoPi * 735.0 * (t - 0.00068)) + 0.15 * std::sin (twoPi * 1040.0 * t));
+                    r = (float) (0.15 * ild20 * std::sin (twoPi * 520.0 * (t - 0.00096)) + 0.15 * std::sin (twoPi * 735.0 * t) + 0.15 * ild20 * std::sin (twoPi * 1040.0 * (t - 0.00048)));
+                }).first;
+            }
+            // ListeningHabits privacy-safe numeric serialization, mutually-exclusive buckets, off-seat rejection & v1 reset check
             bool habitsOk = false;
             {
-                xtc::habits::ListeningHabits h, parsed;
+                xtc::habits::ListeningHabits h, parsed, legacy;
                 for (int i = 0; i < 60; ++i) h.recordSecond (1.0f, 0.0f, 0.0f, false);
                 for (int i = 0; i < 20; ++i) h.recordSecond (0.0f, -7.0f, -10.0f, true);
-                for (int i = 0; i < 20; ++i) h.recordSecond (2.0f, 5.0f, 22.0f, false);
-                habitsOk = xtc::habits::ListeningHabits::parse (h.serialize(), parsed)
+                for (int i = 0; i < 20; ++i) h.recordSecond (2.0f, -5.0f, 22.0f, false);   // desk + low Y must count as desk ONLY
+                const bool outlierRejected = ! h.recordSecond (45.0f, 10.0f, 65.0f, false); // off-seat outlier must be rejected
+                const bool v1Rejected = ! xtc::habits::ListeningHabits::parse ("version=1\ntotal_sec=174\nrecline_sec=98\ndesk_sec=126\n", legacy);
+                habitsOk = outlierRejected && v1Rejected
+                        && xtc::habits::ListeningHabits::parse (h.serialize(), parsed)
                         && parsed.totalSec == 100 && parsed.sweetPct() == 60
                         && parsed.reclinePct() == 20 && parsed.deskPct() == 20
+                        && (parsed.sweetPct() + parsed.reclinePct() + parsed.deskPct() <= 100)
                         && parsed.guardActiveSec == 20
-                        && std::abs (parsed.meanYCm() - (-0.4f)) < 0.05f;
+                        && std::abs (parsed.meanYCm() - (-2.4f)) < 0.05f;
             }
             std::printf ("[phase guard] defaultOff=%d | natural diffs (mono=%.1e pan=%.1e pan95=%.1e bin=%.1e flute720=%.1e ab330=%.1e cl435=%.1e duet=%.1e diff=%.1e beat=%.1e burst5ms=%.1e) | "
-                         "dt147=%.3f kick+pad=%.2f | anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e | habits=%s\n",
+                         "dt147=%.3f advDuet=%.3f trio=%.3f | kick+pad=%.2f voc+pad=%.2f bpmKick=%.2f ild25=%.2f oct=(%.2f,%.2f) | anti 0dB=%.2f(-%.1fdB) -30dB=%.2f(-%.1fdB) | bass+voc=-%.1fdB monoErr=%.1e | habits=%s\n",
                          defaultOff ? 1 : 0, dMono, dPan, dPan95, dBin, dFlute, dAb, dCl, dDuet, dDiff, dBeat, dBurst,
-                         shDt147, shKickPad, shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr, habitsOk ? "ok" : "FAIL");
+                         shDt147, shAdvDuet, shTrio, shKickPad, shVocPad, shBpmKick, shIld25, shOct1, shOct2,
+                         shAnti, antiBloatCutDb, shNight, nightBloatCutDb, bassBloatCutDb, midErr, habitsOk ? "ok" : "FAIL");
             check (defaultOff && habitsOk
                    && dMono == 0.0 && dPan < 1e-5 && dPan95 < 1e-5 && dBin < 1e-5 && dFlute < 1e-5 && dAb < 1e-5
                    && dCl < 1e-5 && dDuet < 1e-5 && shCl > 0.999f && shDuet > 0.999f && shDt147 > 0.999f
+                   && shAdvDuet > 0.999f && shTrio > 0.999f
                    && dDiff < 1e-5 && dBeat < 1e-5 && dBurst < 1e-5
                    && shMono > 0.999f && shPan > 0.999f && shPan95 > 0.999f && shBin > 0.999f && shFlute > 0.999f && shAb > 0.999f
                    && shDiff > 0.999f && shBeat > 0.999f && shBurst > 0.999f
-                   && shKickPad < 0.35f
+                   && shKickPad < 0.35f && shVocPad < 0.40f && shBpmKick < 0.35f && shIld25 < 0.35f && shOct1 < 0.35f && shOct2 < 0.35f
                    && shAnti < 0.30f && antiBloatCutDb > 2.5
                    && shNight < 0.30f && nightBloatCutDb > 2.5
                    && shMix < 0.30f && bassBloatCutDb > 4.0 && midErr < 1e-6,
-                   "ContentPhaseGuard V4 defaults OFF, passes all natural/binaural/AB/clarinet/duet/3-cent-beat stereo, catches kick+pad & 0/-30 dB anti-phase");
+                   "ContentPhaseGuard V5 defaults OFF, passes all natural/binaural/AB/duet/trio/3-cent-beat stereo, catches voc+pad/bpmKick/2.5dB-ILD/1-oct & 0/-30 dB anti-phase");
         }
     }
 

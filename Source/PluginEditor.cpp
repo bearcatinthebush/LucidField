@@ -614,7 +614,16 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     seat.off = seat.off && trackingOn;
     if (! firstLook && seat.followed > followedBefore)
         webcamTurnedAtMs = ms;
-    const float up = fresh && seat.hasZero ? xtc::ht::computeHeightCm (pose.rawCy, pose.rawFaceW, seat.zeroCy, seat.zeroFaceW, xtc::ht::distanceByFaceCm (seat.zeroFaceW), ctrl.acousticScaleFactor) : 0.0f;
+    float up = 0.0f;
+    if (fresh && seat.hasZero)
+    {
+        const float z0          = xtc::ht::distanceByFaceCm (seat.zeroFaceW);
+        const float roomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, z0);
+        const float trustedZ    = xtc::ht::trustedDepthCm (pose.zCm, z0, roomYawDeg);
+        const float zScale      = std::clamp (std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+        const float zCurTrusted = std::clamp (z0 - trustedZ / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
+        up = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, seat.zeroCy, z0, ctrl.acousticScaleFactor);
+    }
     upCm += 0.45f * (up - upCm);
     if (juce::Time::currentTimeMillis() - guardSwitchedAt > 1200)
         guardOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagPhaseGuardOn) != 0 : proc.isPhaseGuardEnabled();
@@ -624,8 +633,8 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         lastHabitsReadMs = juce::Time::currentTimeMillis();
         const auto hf = ClearXtcProcessor::getHabitsFile();
-        if (hf.existsAsFile())
-            xtc::habits::ListeningHabits::parse (hf.loadFileAsString().toStdString(), habits);
+        if (! hf.existsAsFile() || ! xtc::habits::ListeningHabits::parse (hf.loadFileAsString().toStdString(), habits))
+            habits = {};
     }
     if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
@@ -891,7 +900,7 @@ void SidePanel::paintSignal (juce::Graphics& g)
 void SidePanel::paintPosition (juce::Graphics& g)
 {
     // From above and to scale: the zero in the middle, 10 and 25 cm around it (60 cm while the listener is farther away)
-    const float top = 40.0f, height = (float) bottom - 116.0f - top, width = (float) (right - left);
+    const float top = 40.0f, height = (float) bottom - (habits.totalSec >= 60 ? 134.0f : 116.0f) - top, width = (float) (right - left);
     const float r = juce::jmin (0.28f * width, (height - 10.0f) / 2.42f, 120.0f);
     const juce::Point<float> c ((float) left + 0.5f * width, top + 0.6f * (height - 2.42f * r - 10.0f) + 10.0f + 1.42f * r);
     const float perCm = r / radarCm;
