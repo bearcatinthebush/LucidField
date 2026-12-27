@@ -410,6 +410,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     if (! in) return false;
     std::string line;
     int mCount = 0;
+    bool sawGeomManual = false;
     while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
@@ -426,7 +427,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
         else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
-        else if (k == "speaker_geom_manual")    out.speakerGeometryManual = (v == "1");
+        else if (k == "speaker_geom_manual")    { out.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
         else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
         else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
@@ -438,6 +439,9 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
             ++mCount;
         }
     }
+    if (! sawGeomManual && (std::abs (out.speakerHalfAngleDeg - xtc::ht::kDefaultSpeakerHalfAngleDeg) > 0.15f
+                            || std::abs (out.speakerDistCm - xtc::ht::kDefaultSpeakerDistCm) > 1.0f))
+        out.speakerGeometryManual = true;
     if (! out.roomTurn.valid || mCount != 9 || out.roomTurn.roomW < 80 || out.roomTurn.roomH < 60
         || ! (out.roomTurn.focal > 0.3f && out.roomTurn.focal < 1.5f))
         out.roomTurn = RoomTurnSnapshot {};

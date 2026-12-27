@@ -59,7 +59,7 @@ public:
 
     void update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
                  const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
-                 const xtc::ht::PosePrecisionBlock* htPrec = nullptr);
+                 const xtc::ht::PosePrecisionBlock* htPrec = nullptr, bool editorOwnsCompareOff = true);
     Tab  getTab() const noexcept { return tab; }
     bool showsPicture() const noexcept { return cameraRuns(); }     // of the webcam
     float getDisplayedZCm() const noexcept { return zCm; }
@@ -132,7 +132,7 @@ private:
     bool   zeroIsSeat = false;
     bool   zeroMissing = false;                                     // this profile has no calibrated webcam zero yet
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
-    bool   fromEngine = false, compareIsOff = false, trackingOn = false, headSeen = false, trackerAlive = false;
+    bool   fromEngine = false, compareIsOff = false, compareOwnedByEd = true, trackingOn = false, headSeen = false, trackerAlive = false;
     bool   guardOn = false;
     int64_t guardSwitchedAt = 0;
     float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;

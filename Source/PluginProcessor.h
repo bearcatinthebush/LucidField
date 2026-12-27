@@ -125,7 +125,8 @@ public:
 
     // Glitch-free Candidate Measurement A/B Preview (audiodg crossfades candidate .xtch without touching EQ APO config folder)
     static juce::File getCandidateAbFile();
-    static bool setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs = 8000);
+    static bool setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs = 8000,
+                                       float overrideHalfAngleDeg = 0.0f, float overrideDistCm = 0.0f);
     static void clearCandidateAbPreview();
     bool isCandidateAbActive() const noexcept { return candidateAbActive.load (std::memory_order_relaxed); }
 
@@ -179,7 +180,10 @@ private:
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;
     juce::String activeCandidatePath;
-    std::atomic<bool> candidateAbActive { false };
+    std::atomic<bool>  candidateAbActive { false };
+    std::atomic<bool>  candHasGeom { false };
+    std::atomic<float> candHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
+    std::atomic<float> candDistCm       { xtc::ht::kDefaultSpeakerDistCm };
 
     std::atomic<int> myEarsCount { 0 }, mySittings { 0 }, activeFilterTaps { 0 }, activePoseBins { 1 };
     std::atomic<bool> myEarsReadError { false };

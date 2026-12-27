@@ -98,6 +98,8 @@ private:
         bool autoGeomValid = false;                        // true when speaker geometry was auto-estimated from this measurement
         float autoSpkAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
         float autoSpkDistCm = xtc::ht::kDefaultSpeakerDistCm;
+        bool frontItdAngleValid = false;                   // front-pose Woodworth ITD angle fallback for relocated quickFront2
+        float frontItdAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
     };
 
     void setMode (Mode m);

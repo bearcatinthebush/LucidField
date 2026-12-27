@@ -986,6 +986,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     if (! in)
         return cfg;
     std::string line;
+    bool sawGeomManual = false;
     while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
@@ -1007,8 +1008,11 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
         else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) std::atof (v.c_str()));
-        else if (k == "speaker_geom_manual")    cfg.speakerGeometryManual = (v == "1" || v == "true");
+        else if (k == "speaker_geom_manual")    { cfg.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
     }
+    if (! sawGeomManual && (std::abs (cfg.speakerHalfAngleDeg - kDefaultSpeakerHalfAngleDeg) > 0.15f
+                            || std::abs (cfg.speakerDistCm - kDefaultSpeakerDistCm) > 1.0f))
+        cfg.speakerGeometryManual = true;
     return cfg;
 }
 

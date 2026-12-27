@@ -4087,32 +4087,131 @@ int main()
                             const bool hashParityOk = ! idFromHelper.empty()
                                                    && idFromHelper == juce::String::toHexString ((juce::int64) refH).toStdString();
 
-                            // (Auto) estimateSpeakerGeometry recovers 15 deg narrow dipole & 38 deg wide room automatically
-                            auto testAutoGeom = [] (double trueAngDeg, double trueCamDistCm, double& estAng, double& estDist)
+                            // (Auto + 28-1) estimateSpeakerGeometry: acoustic-depth Shift-L/R (immune to yaw faceW bloat & off-axis zeroCx)
+                            //               + pure acoustic LeanFwd/Desk ITD triangulation (independent of webcam distance!)
+                            auto testAutoGeom = [] (double trueAngDeg, double trueSpkDistCm, double trueCamDistCm,
+                                                    double zeroCx, double yawBloat5, double z5AcCm, double& estAng, double& estDist)
                             {
                                 xtc::meas::Analysis an;
                                 an.protocol = xtc::meas::Protocol::tracking7;
                                 an.commonTime = true;
                                 an.frontIdx0 = 0; an.frontIdx1 = 4;
                                 const double rad = trueAngDeg * xtc::kPi / 180.0;
-                                an.frontMeanItdUs = (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
+                                const double woodUs = (8.9 / 34300.0) * 1.0e6;
+                                an.frontMeanItdUs = woodUs * (rad + std::sin (rad));
                                 an.pos.resize (9);
                                 for (auto& pr : an.pos) pr.ok = true;
                                 an.pos[5].acDiffCm = -2.0 * 12.0 * std::sin (rad);
                                 an.pos[6].acDiffCm = +2.0 * 12.0 * std::sin (rad);
+                                an.pos[5].acSumCm  = 2.0 * z5AcCm * std::cos (rad);
+                                an.pos[6].acSumCm  = 0.0;
+                                // Forward poses (LeanFwd k=3 dz=22cm, Desk k=7 dz=36cm): exact geometric ITD expansion
+                                auto setFwd = [&] (size_t k, double dzCm)
+                                {
+                                    an.pos[k].acSumCm  = 2.0 * dzCm * std::cos (rad);
+                                    an.pos[k].acDiffCm = 0.0;
+                                    const double thFwd = std::atan2 (trueSpkDistCm * std::sin (rad), trueSpkDistCm * std::cos (rad) - dzCm);
+                                    const double itdK  = woodUs * (thFwd + std::sin (thFwd));
+                                    an.pos[k].itdL = itdK; an.pos[k].itdR = itdK;
+                                };
+                                setFwd (3, 22.0);
+                                setFwd (7, 36.0);
                                 std::vector<xtc::meas::OpticalZoneSample> oz (9);
-                                const float fw = (float) (16.4 / (1.498 * trueCamDistCm));
-                                const float dCx = (float) (12.0 / (1.498 * trueCamDistCm));
+                                const double z5True = trueCamDistCm - z5AcCm;
+                                const float fw0 = (float) (16.4 / (1.498 * trueCamDistCm));
                                 for (size_t k : { size_t (0), size_t (4), size_t (5), size_t (6) })
                                 {
-                                    oz[k].camValid = true; oz[k].rawFaceW = fw;
-                                    oz[k].rawCx = (k == 5) ? (0.5f - dCx) : (k == 6) ? (0.5f + dCx) : 0.5f;
+                                    oz[k].camValid = true;
+                                    oz[k].rawFaceW = (k == 5) ? (float) (16.4 / (1.498 * z5True) * yawBloat5) : fw0;
+                                    const double zK = (k == 5) ? z5True : trueCamDistCm;
+                                    const double xK = (k == 5) ? -12.0 : (k == 6) ? +12.0 : 0.0;
+                                    oz[k].rawCx = (float) (0.5 + (xK / 1.498 + (zeroCx - 0.5) * trueCamDistCm) / zK);
                                 }
                                 return xtc::meas::estimateSpeakerGeometry (an, oz, 25.9, 200.0, estAng, estDist);
                             };
-                            double estA15 = 0, estD15 = 0, estA38 = 0, estD38 = 0;
-                            const bool auto15Ok = testAutoGeom (15.0, 185.0, estA15, estD15) && std::abs (estA15 - 15.0) < 0.3 && std::abs (estD15 - 185.0 / std::cos (15.0 * xtc::kPi / 180.0)) < 2.0;
-                            const bool auto38Ok = testAutoGeom (38.0,  78.0, estA38, estD38) && std::abs (estA38 - 38.0) < 0.3 && std::abs (estD38 -  78.0 / std::cos (38.0 * xtc::kPi / 180.0)) < 2.0;
+                            double estA15 = 0, estD15 = 0, estA38 = 0, estD38 = 0, estA30 = 0, estD30 = 0;
+                            const bool auto15Ok = testAutoGeom (15.0, 210.0, 185.0, 0.50, 1.00, 0.0, estA15, estD15)
+                                               && std::abs (estA15 - 15.0) < 0.3 && std::abs (estD15 - 210.0) < 2.0;
+                            const bool auto38Ok = testAutoGeom (38.0,  90.0,  78.0, 0.50, 1.00, 0.0, estA38, estD38)
+                                               && std::abs (estA38 - 38.0) < 0.3 && std::abs (estD38 -  90.0) < 2.0;
+                            // 28-1 real-world torture: 70 cm desk webcam + off-axis zeroCx=0.65 + +20.5% yaw bloat on Shift-L + 200 cm speakers!
+                            const bool auto28_1Ok = testAutoGeom (30.0, 200.0,  70.0, 0.65, 1.205, 6.9, estA30, estD30)
+                                                 && std::abs (estA30 - 30.0) < 0.3 && std::abs (estD30 - 200.0) < 2.0;
+
+                            // (28-2) v1.2.0 manual migration + XTPG v2 baked vs auto separation + setSpeakerGeometryAuto()
+                            bool migManualOk = false, xtpgV2AutoOk = false;
+                            {
+                                const auto migDir = profRoot.getChildFile ("mig28");
+                                migDir.createDirectory();
+                                migDir.getChildFile ("LucidField-headtrack.cfg").replaceWithText (
+                                    "enabled=1\nspeaker_half_angle_deg=30\nspeaker_dist_cm=200\n");
+                                migDir.getChildFile ("headtrack-profile.cfg").replaceWithText (
+                                    "has_zero=0\nspeaker_half_angle_deg=30\nspeaker_dist_cm=200\n");
+                                const auto mCfg = xtc::ht::loadPersistedConfig (migDir.getFullPathName().toStdString());
+                                xtc::profiles::ProfileHeadTrack mProf;
+                                const bool mProfRead = xtc::profiles::loadProfileHeadTrack (std::filesystem::u8path (migDir.getFullPathName().toStdString()), mProf);
+                                migDir.getChildFile ("LucidField-headtrack.cfg").replaceWithText (
+                                    "enabled=1\nspeaker_half_angle_deg=25.9\nspeaker_dist_cm=200\n");
+                                const auto mDef = xtc::ht::loadPersistedConfig (migDir.getFullPathName().toStdString());
+                                migManualOk = mCfg.speakerGeometryManual && std::abs (mCfg.speakerHalfAngleDeg - 30.0f) < 0.05f
+                                           && mProfRead && mProf.speakerGeometryManual && ! mDef.speakerGeometryManual;
+
+                                // XTPG v2: baked manual (42 deg, 120 cm) vs pure auto (29.5 deg, 195 cm)
+                                rf.poseHalfAngleDeg = 42.0; rf.poseDistCm = 120.0; rf.hasPoseGeometry = true;
+                                rf.autoHalfAngleDeg = 29.5; rf.autoDistCm = 195.0; rf.hasAutoGeometry = true;
+                                const auto v2File = profRoot.getChildFile ("xtpg_v2_test.xtch");
+                                xtc::meas::RawFile v2Raw;
+                                juce::MemoryBlock mbV2;
+                                xtc::MeasuredSet v2Set;
+                                const bool v2Wrote = xtc::meas::writeXtch (v2File.getFullPathName().toStdString(), rf)
+                                                  && xtc::meas::readXtch (v2File.getFullPathName().toStdString(), v2Raw)
+                                                  && v2File.loadFileAsData (mbV2)
+                                                  && xtc::loadMeasuredSet (mbV2.getData(), mbV2.getSize(), v2Set, true);
+                                // Load into cp and verify setSpeakerGeometryAuto() picks 29.5 deg / 195 cm (NOT manual baked 42 deg!)
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", v2File.getFullPathName().toRawUTF8());
+                                ClearXtcProcessor cpV2;
+                                cpV2.setSpeakerGeometry (42.0f, 120.0f, true, false);
+                                const bool wasManV2 = cpV2.isSpeakerGeometryManual();
+                                cpV2.setSpeakerGeometryAuto();
+                                xtpgV2AutoOk = v2Wrote && v2Raw.hasAutoGeometry && v2Set.hasAutoGeometry
+                                            && std::abs (v2Set.poseHalfAngleDeg - 42.0) < 0.05
+                                            && std::abs (v2Set.autoHalfAngleDeg - 29.5) < 0.05
+                                            && wasManV2 && ! cpV2.isSpeakerGeometryManual()
+                                            && std::abs (cpV2.getSpeakerHalfAngleDeg() - 29.5f) < 0.05f
+                                            && std::abs (cpV2.getSpeakerDistCm() - 195.0f) < 0.5f;
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
+                            }
+
+                            // (28-3) Candidate A/B preview syncs candidate speaker geometry to live wavefront tracker
+                            bool candGeomOk = false;
+                            float dBase = 0.0f, dCand = 0.0f, dRest = 0.0f;
+                            {
+                                ClearXtcProcessor cpCand;
+                                cpCand.setSpeakerGeometry (30.0f, 200.0f, false, false);
+                                cpCand.prepareToPlay (48000.0, 480);
+                                cpCand.setSimulatedHeadPose (true, 10.0f, 0.0f, 0.0f);
+                                auto pumpDelay = [&] () -> float
+                                {
+                                    juce::AudioBuffer<float> b (2, 480); b.clear();
+                                    juce::MidiBuffer m;
+                                    for (int k = 0; k < 48; ++k) cpCand.processBlock (b, m);
+                                    bool ext = false;
+                                    return cpCand.getLiveTelemetry (ext).trackDelayUs;
+                                };
+                                dBase = pumpDelay();
+                                ClearXtcProcessor::setCandidateAbPreview (xtpgFile, 8000, 15.0f, 180.0f);
+                                for (int w = 0; w < 60 && ! cpCand.isCandidateAbActive(); ++w) juce::Thread::sleep (20);
+                                dCand = pumpDelay();
+                                ClearXtcProcessor::clearCandidateAbPreview();
+                                for (int w = 0; w < 60 && cpCand.isCandidateAbActive(); ++w) juce::Thread::sleep (20);
+                                dRest = pumpDelay();
+                                cpCand.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+                                const float expBase = (float) (xtc::headDelaySeconds (10.0, 0.0, 200.0, 30.0) * 1.0e6);
+                                const float expCand = (float) (xtc::headDelaySeconds (10.0, 0.0, 180.0, 15.0) * 1.0e6);
+                                candGeomOk = std::abs (dBase - expBase) < 4.0f
+                                          && std::abs (dCand - expCand) < 4.0f
+                                          && std::abs (dRest - expBase) < 4.0f;
+                            }
 
                             // setSpeakerGeometryAuto() adopts XTPG geometry and clears manual flag
                             cp.setSpeakerGeometry (33.0f, 150.0f, true);
@@ -4120,11 +4219,13 @@ int main()
                             cp.setSpeakerGeometryAuto();
                             const bool nowAuto = ! cp.isSpeakerGeometryManual();
 
-                            std::printf ("[v1.2.1 27th+auto] xtpgWarp=(%.1f vs %.1f dB, ok=%d) hashParity=%d auto15=(%.1fdeg,%.0fcm,ok=%d) auto38=(%.1fdeg,%.0fcm,ok=%d) autoFlag=%d\n",
+                            std::printf ("[v1.2.1/v1.3.3 27th+28th] xtpgWarp=(%.1f vs %.1f dB, ok=%d) hashParity=%d auto15=(%.1fdeg,%.0fcm,ok=%d) auto38=(%.1fdeg,%.0fcm,ok=%d) auto28_1=(%.1fdeg,%.0fcm,ok=%d) mig=%d v2Auto=%d candGeom=(%.1f->%.1f->%.1f,ok=%d) autoFlag=%d\n",
                                          warpSepDb, unwarpedSepDb, xtpgWarpOk ? 1 : 0, hashParityOk ? 1 : 0,
-                                         estA15, estD15, auto15Ok ? 1 : 0, estA38, estD38, auto38Ok ? 1 : 0, (wasMan && nowAuto) ? 1 : 0);
-                            check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && wasMan && nowAuto,
-                                   "v1.2.1: XTPG Mobius phase warp, earsFileId parity, and zero-input auto speaker geometry estimation pass");
+                                         estA15, estD15, auto15Ok ? 1 : 0, estA38, estD38, auto38Ok ? 1 : 0,
+                                         estA30, estD30, auto28_1Ok ? 1 : 0, migManualOk ? 1 : 0, xtpgV2AutoOk ? 1 : 0,
+                                         dBase, dCand, dRest, candGeomOk ? 1 : 0, (wasMan && nowAuto) ? 1 : 0);
+                            check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && auto28_1Ok && migManualOk && xtpgV2AutoOk && candGeomOk && wasMan && nowAuto,
+                                   "v1.3.3: Carbon 28th fixes (28-1 acoustic triangulation/yaw/off-axis, 28-2 manual migration/XTPG v2, 28-3 candidate geom sync) pass");
                         }
                     }
                 }

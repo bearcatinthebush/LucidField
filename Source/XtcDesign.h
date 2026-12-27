@@ -319,6 +319,21 @@ struct CachedPoseSpectrum
 // Only the pooled fit (Params::finePerEar) uses them; they are never heads of their own.
 constexpr const char* kEarlierPrefix = "Earlier";
 
+// Woodworth spherical-head ITD inverse (adult mean head radius 8.9 cm -> ~231 us at 25.9 deg).
+inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
+{
+    const double target = std::clamp (itdUsVal, 50.0, 620.0);
+    double lo = 6.0, hi = 65.0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const double mid = 0.5 * (lo + hi);
+        const double rad = mid * kPi / 180.0;
+        const double est = (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
+        (est < target ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
 struct MeasuredSet
 {
     std::vector<FrontResponses> front;       // own-ear v2 files: 6 ms front positions of every sitting in the file
@@ -329,6 +344,10 @@ struct MeasuredSet
     double poseHalfAngleDeg = 25.9;              // XTPG trailer (or first subject |az| fallback): angle baked into XTPM
     double poseDistCm       = 200.0;             // XTPG trailer (or 200 cm legacy fallback): speaker distance baked into XTPM
     bool   hasPoseGeometry  = false;             // true when explicit XTPG trailer was present in the file
+    double autoHalfAngleDeg = 25.9;              // XTPG v2 trailer: pure auto-estimated speaker half-angle (distinct from manual baked)
+    double autoDistCm       = 200.0;             // XTPG v2 trailer: pure auto-estimated speaker distance
+    bool   hasAutoGeometry  = false;             // true when XTPG v2 carried a valid auto-estimated speaker geometry
+    double frontItdUs       = 0.0;               // mean low-frequency front ITD (200-800 Hz, us) for legacy .xtch auto fallback
     int sittings = 0;                        // how many sittings they come from (0: none usable)
     double gridFs = 48000.0;
     int gridN = 4096;
@@ -613,6 +632,32 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         subj.dummyHead = name.find (" D") != std::string::npos && name.size() >= 2 && name[name.size() - 2] == 'D';
         out.subjects.push_back (std::move (subj));
     }
+    {
+        double fItdSum = 0.0; int fItdCnt = 0;
+        double anyItdSum = 0.0; int anyItdCnt = 0;
+        for (const auto& s : out.subjects)
+        {
+            if (s.azDeg.empty()) continue;
+            const double phLo = std::arg (out.G (s, 200.0, s.azDeg[0]));
+            double acc = 0.0, prev = phLo;
+            for (double f = 210.0; f <= 800.0; f += 10.0)
+            {
+                const double cur = std::arg (out.G (s, f, s.azDeg[0]));
+                double d = cur - prev; while (d > kPi) d -= 2 * kPi; while (d < -kPi) d += 2 * kPi;
+                acc += d; prev = cur;
+            }
+            const double itdUs = -acc / (2.0 * kPi * 600.0) * 1.0e6;
+            if (itdUs > 60.0 && itdUs < 650.0)
+            {
+                if (s.name.rfind ("MyEars-", 0) == 0 && (s.position == 1 || s.position == 5))
+                { fItdSum += itdUs; ++fItdCnt; }
+                if (s.name.rfind (kEarlierPrefix, 0) != 0)
+                { anyItdSum += itdUs; ++anyItdCnt; }
+            }
+        }
+        out.frontItdUs = fItdCnt > 0 ? (fItdSum / (double) fItdCnt)
+                       : anyItdCnt > 0 ? (anyItdSum / (double) anyItdCnt) : 0.0;
+    }
     out.perEar = ! out.subjects.empty();
     for (const auto& s : out.subjects) out.perEar = out.perEar && ! s.xLogMag.empty();
 
@@ -688,18 +733,32 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
             }
         }
     }
-    // Optional backward-compatible 16-byte "XTPG" trailer: speaker geometry (halfAngleDeg, distCm) baked into XTPM
+    // Optional backward-compatible "XTPG" trailer:
+    //   v1 (16 bytes): speaker geometry (bakedAng, bakedDist) baked into XTPM
+    //   v2 (28 bytes): v1 + pure auto-estimated speaker geometry (autoAng, autoDist, hasAuto)
     if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTPG", 4) == 0)
     {
         p += 4;
         uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
         if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
-            && gver == 1 && std::isfinite (gAng) && std::isfinite (gDist)
+            && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
             && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
         {
             out.poseHalfAngleDeg = (double) gAng;
             out.poseDistCm       = (double) gDist;
             out.hasPoseGeometry  = true;
+            if (gver >= 2 && end - p >= 12)
+            {
+                float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
+                if (rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4)
+                    && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
+                    && aAng >= 8.0f && aAng <= 55.0f && aDist >= 45.0f && aDist <= 500.0f)
+                {
+                    out.autoHalfAngleDeg = (double) aAng;
+                    out.autoDistCm       = (double) aDist;
+                    out.hasAutoGeometry  = true;
+                }
+            }
         }
     }
     return true;

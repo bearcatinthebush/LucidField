@@ -1527,25 +1527,18 @@ inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double spe
     }
 }
 
-// Woodworth spherical-head ITD inverse (adult mean head radius 8.9 cm -> ~231 us at 25.9 deg).
+// Woodworth spherical-head ITD inverse (delegates to xtc::woodworthAngleDegFromItdUs).
 inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
 {
-    const double target = std::clamp (itdUsVal, 50.0, 620.0);
-    double lo = 6.0, hi = 65.0;
-    for (int i = 0; i < 24; ++i)
-    {
-        const double mid = 0.5 * (lo + hi);
-        const double rad = mid * kPi / 180.0;
-        const double est = (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
-        (est < target ? lo : hi) = mid;
-    }
-    return 0.5 * (lo + hi);
+    return xtc::woodworthAngleDegFromItdUs (itdUsVal);
 }
 
 // Auto-estimates speaker half-angle and distance from a 9-pose ear measurement without requiring manual tape-measure input:
-//   1) With webcam Shift-L/R: sin(theta) = |d_ac(ShiftR) - d_ac(ShiftL)| / (2 * |x_opt(ShiftR) - x_opt(ShiftL)|),
-//      cross-checked against front-pose Woodworth ITD, and distCm ~ z0 / cos(theta).
-//   2) Without webcam: uses front-pose Woodworth ITD only when clearly outside the normal ~26 deg range (>6 deg delta).
+//   1) Half-angle: stabilizes Shift-L/R depth with speed-of-sound acSumCm (immune to yaw rawFaceW bloat!) and subtracts
+//      off-axis (zeroCx - 0.5) * z0New pinhole origin, then inverse-variance blends (0.65 shift + 0.35 Woodworth ITD prior)
+//      to prevent circular scale cancellation while tracking narrow dipole & wide setups.
+//   2) Distance: pure acoustic triangulation from forward poses (LeanFwd k=3, Desk k=7) via ITD expansion ratio —
+//      completely independent of webcam distance z0New, head radius, mic gain, and first-order head yaw!
 inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<OpticalZoneSample>& zones,
                                      double curAngle, double curDistCm, double& outAngleDeg, double& outDistCm)
 {
@@ -1555,50 +1548,97 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         return false;
 
     const double thetaItd = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
+    bool gotAngle = false;
 
-    // Branch 1: optical Shift-L (5) & Shift-R (6) + Front zero available -> direct geometric sin(theta) solve
+    // 1) Half-angle from acoustic-depth-stabilized optical Shift-L/R + Woodworth ITD prior
     if (zones.size() == a.pos.size() && zones[5].camValid && zones[6].camValid
         && a.pos[5].ok && a.pos[6].ok && zones[5].rawFaceW > 0.02f && zones[6].rawFaceW > 0.02f)
     {
-        double sumFw = 0.0; int nF = 0;
-        for (size_t idx : { size_t (0), size_t (4) })
+        double sumFw = 0.0, sumCx = 0.0; int nF = 0;
+        for (size_t idx : { a.frontIdx0, a.frontIdx1 })
             if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok && zones[idx].rawFaceW > 0.02f)
-            { sumFw += zones[idx].rawFaceW; ++nF; }
+            { sumFw += zones[idx].rawFaceW; sumCx += zones[idx].rawCx; ++nF; }
         if (nF > 0)
         {
             const double zeroFw = sumFw / (double) nF;
+            const double zeroCx = sumCx / (double) nF;
             const double z0New  = std::clamp (16.4 / (1.498 * zeroFw), 30.0, 450.0);
-            const double z5     = std::clamp (16.4 / (1.498 * (double) zones[5].rawFaceW), std::max (30.0, z0New - 35.0), z0New + 35.0);
-            const double z6     = std::clamp (16.4 / (1.498 * (double) zones[6].rawFaceW), std::max (30.0, z0New - 35.0), z0New + 35.0);
-            const double x5Opt  = 1.498 * ((double) zones[5].rawCx - 0.5) * z5;
-            const double x6Opt  = 1.498 * ((double) zones[6].rawCx - 0.5) * z6;
-            const double optSpanCm    = std::abs (x6Opt - x5Opt);
             const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
-            if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
+            double cosIter = std::cos (std::clamp (thetaItd, 10.0, 50.0) * kPi / 180.0);
+            double thetaShift = thetaItd;
+            bool shiftValid = false;
+            for (int iter = 0; iter < 2; ++iter)
             {
-                const double sinEst = acDiffSpanCm / (2.0 * optSpanCm);
-                if (sinEst >= std::sin (10.0 * kPi / 180.0) && sinEst <= std::sin (50.0 * kPi / 180.0))
+                const double zAc5  = std::clamp (a.pos[5].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
+                const double zAc6  = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
+                const double z5    = std::clamp (z0New - zAc5, 30.0, 450.0);
+                const double z6    = std::clamp (z0New - zAc6, 30.0, 450.0);
+                const double x5Opt = 1.498 * (((double) zones[5].rawCx - 0.5) * z5 - (zeroCx - 0.5) * z0New);
+                const double x6Opt = 1.498 * (((double) zones[6].rawCx - 0.5) * z6 - (zeroCx - 0.5) * z0New);
+                const double optSpanCm = std::abs (x6Opt - x5Opt);
+                shiftValid = false;
+                if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
                 {
-                    const double thetaShift = std::asin (sinEst) * (180.0 / kPi);
-                    if ((thetaShift >= 0.58 * thetaItd && thetaShift <= 1.58 * thetaItd) || std::abs (thetaShift - thetaItd) <= 14.0)
+                    const double sinEst = acDiffSpanCm / (2.0 * optSpanCm);
+                    if (sinEst >= std::sin (10.0 * kPi / 180.0) && sinEst <= std::sin (50.0 * kPi / 180.0))
                     {
-                        const double cosEst = std::max (0.5, std::cos (thetaShift * kPi / 180.0));
-                        outAngleDeg = std::clamp (thetaShift, 10.0, 50.0);
-                        outDistCm   = std::clamp (z0New / cosEst, 65.0, 350.0);
-                        return true;
+                        thetaShift = std::asin (sinEst) * (180.0 / kPi);
+                        cosIter    = std::cos (thetaShift * kPi / 180.0);
+                        shiftValid = true;
                     }
                 }
             }
+            if (shiftValid && ((thetaShift >= 0.58 * thetaItd && thetaShift <= 1.58 * thetaItd) || std::abs (thetaShift - thetaItd) <= 14.0))
+            {
+                outAngleDeg = std::clamp (0.65 * thetaShift + 0.35 * thetaItd, 10.0, 50.0);
+                gotAngle    = true;
+            }
         }
     }
-
-    // Branch 2: without webcam (or without wide shift), adjust only when front ITD clearly indicates a narrow/wide setup
-    if (zones.empty() && thetaItd >= 10.0 && thetaItd <= 50.0 && std::abs (thetaItd - outAngleDeg) > 6.0)
+    if (! gotAngle && zones.empty() && thetaItd >= 10.0 && thetaItd <= 50.0 && std::abs (thetaItd - outAngleDeg) > 6.0)
     {
         outAngleDeg = std::clamp (thetaItd, 10.0, 50.0);
-        return true;
+        gotAngle    = true;
     }
-    return false;
+
+    // 2) Purely acoustic speaker distance triangulation from forward poses (LeanFwd k=3, Desk k=7)
+    const double angRad = outAngleDeg * kPi / 180.0;
+    const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
+    double wDistSum = 0.0, wSum = 0.0;
+    for (size_t k : { size_t (3), (size_t) Sequence::kDeskPose })
+    {
+        if (k >= a.pos.size() || ! a.pos[k].ok) continue;
+        const double dzCm = a.pos[k].acSumCm  / (2.0 * std::max (0.5, cosA));
+        const double dxCm = a.pos[k].acDiffCm / (2.0 * std::max (0.15, sinA));
+        const double meanItdK = 0.5 * (a.pos[k].itdL + a.pos[k].itdR);
+        if (dzCm < 14.0 || dzCm > 65.0 || std::abs (dxCm) > 10.0 || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
+            continue;
+        if (meanItdK <= a.frontMeanItdUs * 1.03 || meanItdK > a.frontMeanItdUs * 1.85)
+            continue;
+        const double targetF = f0 * (meanItdK / a.frontMeanItdUs);
+        double lo = outAngleDeg, hi = 75.0;
+        for (int i = 0; i < 24; ++i)
+        {
+            const double m = 0.5 * (lo + hi), mr = m * kPi / 180.0;
+            (mr + std::sin (mr) < targetF ? lo : hi) = m;
+        }
+        const double tanFwd = std::tan (0.5 * (lo + hi) * kPi / 180.0);
+        const double denom  = tanFwd * cosA - sinA;
+        if (denom > 1.0e-3)
+        {
+            const double dEst = (tanFwd * dzCm) / denom;
+            if (dEst >= 50.0 && dEst <= 400.0)
+            {
+                wDistSum += dzCm * dEst;
+                wSum     += dzCm;
+            }
+        }
+    }
+    const bool gotDist = (wSum > 0.0);
+    if (gotDist)
+        outDistCm = std::clamp (wDistSum / wSum, 55.0, 360.0);
+
+    return gotAngle || gotDist;
 }
 
 // Cross-calibrates simultaneous webcam pose logs against acoustic speed-of-sound arrival times:
@@ -2288,7 +2328,8 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     return out;
 }
 
-inline bool writeXtch (const std::string& path, const Analysis& a, double angle, double speakerDistCm = 200.0)
+inline bool writeXtch (const std::string& path, const Analysis& a, double angle, double speakerDistCm = 200.0,
+                       bool hasAutoGeom = false, double autoAngle = 25.9, double autoDistCm = 200.0)
 {
     std::ofstream o (pathOf (path), std::ios::binary);
     if (! o) return false;
@@ -2329,14 +2370,20 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         }
         const auto offPoses = buildOffCenterPoseSpectra (a, angle, speakerDistCm);
         appendLongAndCache (o, (uint32_t) a.longTaps, front6, longFront, a.fs, &offPoses);
-        // Backward-compatible 16-byte "XTPG" trailer recording speaker geometry baked into XTPM
-        const uint32_t pgVer = 1u;
-        const float pgAng  = (float) std::clamp (std::abs (angle), 8.0, 55.0);
-        const float pgDist = (float) std::clamp (speakerDistCm, 45.0, 500.0);
+        // Backward-compatible 28-byte "XTPG" v2 trailer recording BOTH baked XTPM geometry and pure auto-estimated geometry
+        const uint32_t pgVer = 2u;
+        const float pgAng   = (float) std::clamp (std::abs (angle), 8.0, 55.0);
+        const float pgDist  = (float) std::clamp (speakerDistCm, 45.0, 500.0);
+        const float aAng    = (float) std::clamp (std::abs (autoAngle), 8.0, 55.0);
+        const float aDist   = (float) std::clamp (autoDistCm, 45.0, 500.0);
+        const uint32_t aFlg = hasAutoGeom ? 1u : 0u;
         o.write ("XTPG", 4);
         u32 (pgVer);
         f32 (pgAng);
         f32 (pgDist);
+        f32 (aAng);
+        f32 (aDist);
+        u32 (aFlg);
     }
     return (bool) o;
 }
@@ -2350,6 +2397,8 @@ struct RawFile
     uint32_t version = 0, fs = 0, taps = 0, longTaps = 0;
     double poseHalfAngleDeg = 25.9, poseDistCm = 200.0;
     bool   hasPoseGeometry  = false;
+    double autoHalfAngleDeg = 25.9, autoDistCm = 200.0;
+    bool   hasAutoGeometry  = false;
     std::vector<RawSubject> subjects;
     std::vector<FrontResponses> longFront;
     double cachedBinHz = 0.0;
@@ -2473,12 +2522,24 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         {
                             uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
                             if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
-                                && gver == 1 && std::isfinite (gAng) && std::isfinite (gDist)
+                                && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
                                 && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
                             {
                                 out.poseHalfAngleDeg = (double) gAng;
                                 out.poseDistCm       = (double) gDist;
                                 out.hasPoseGeometry  = true;
+                                if (gver >= 2)
+                                {
+                                    float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
+                                    if (rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4)
+                                        && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
+                                        && aAng >= 8.0f && aAng <= 55.0f && aDist >= 45.0f && aDist <= 500.0f)
+                                    {
+                                        out.autoHalfAngleDeg = (double) aAng;
+                                        out.autoDistCm       = (double) aDist;
+                                        out.hasAutoGeometry  = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2511,15 +2572,21 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
     if (f.version == 2 && f.longTaps > 0 && ! front6.empty() && f.longFront.size() == front6.size())
     {
         appendLongAndCache (o, f.longTaps, front6, f.longFront, (double) f.fs, &f.cachedPoses);
-        if (f.hasPoseGeometry || ! f.cachedPoses.empty())
+        if (f.hasPoseGeometry || f.hasAutoGeometry || ! f.cachedPoses.empty())
         {
-            const uint32_t pgVer = 1u;
-            const float pgAng  = (float) std::clamp (std::abs (f.poseHalfAngleDeg), 8.0, 55.0);
-            const float pgDist = (float) std::clamp (f.poseDistCm, 45.0, 500.0);
+            const uint32_t pgVer = 2u;
+            const float pgAng   = (float) std::clamp (std::abs (f.poseHalfAngleDeg), 8.0, 55.0);
+            const float pgDist  = (float) std::clamp (f.poseDistCm, 45.0, 500.0);
+            const float aAng    = (float) std::clamp (std::abs (f.autoHalfAngleDeg), 8.0, 55.0);
+            const float aDist   = (float) std::clamp (f.autoDistCm, 45.0, 500.0);
+            const uint32_t aFlg = f.hasAutoGeometry ? 1u : 0u;
             o.write ("XTPG", 4);
             u32 (pgVer);
             f32 (pgAng);
             f32 (pgDist);
+            f32 (aAng);
+            f32 (aDist);
+            u32 (aFlg);
         }
     }
     o.close();
@@ -2710,6 +2777,9 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         a.poseHalfAngleDeg = b.poseHalfAngleDeg;
         a.poseDistCm       = b.poseDistCm;
         a.hasPoseGeometry  = b.hasPoseGeometry || ! a.cachedPoses.empty();
+        a.autoHalfAngleDeg = b.autoHalfAngleDeg;
+        a.autoDistCm       = b.autoDistCm;
+        a.hasAutoGeometry  = b.hasAutoGeometry;
         for (auto& q : b.subjects)                       // the side tone of those filters is set by the responses there
             if (q.name.rfind ("MyEars-", 0) == 0 && ! isFrontSubject (q, b.version))
             {

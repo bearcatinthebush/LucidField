@@ -158,8 +158,9 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
 {
     xtc::Params p;
     p.sampleRate     = sampleRate;
-    p.halfAngleDeg   = (double) getSpeakerHalfAngleDeg();
-    p.distanceM      = (double) getSpeakerDistCm() * 0.01;
+    const bool useCandGeom = (setOverride == &candidateEars) && candHasGeom.load (std::memory_order_relaxed);
+    p.halfAngleDeg   = (double) (useCandGeom ? candHalfAngleDeg.load (std::memory_order_relaxed) : getSpeakerHalfAngleDeg());
+    p.distanceM      = (double) (useCandGeom ? candDistCm.load (std::memory_order_relaxed) : getSpeakerDistCm()) * 0.01;
     p.measured       = setOverride != nullptr ? setOverride : &myEars;
     p.headModel      = xtc::kMeasuredOriginalIndex;
     p.fitIterations  = xtc::kOwnEarsFitIterations;
@@ -386,7 +387,8 @@ juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().
 juce::File ClearXtcProcessor::getHeadTrackMapFile()  { return getSignalFolder().getChildFile (kHeadTrackMapFileName); }
 juce::File ClearXtcProcessor::getHabitsFile()        { return getSignalFolder().getChildFile (kHabitsFileName); }
 
-bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs)
+bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs,
+                                               float overrideHalfAngleDeg, float overrideDistCm)
 {
     if (candidateXtch == juce::File() || ! candidateXtch.existsAsFile())
         return false;
@@ -398,7 +400,10 @@ bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, 
     if (! copy.existsAsFile() && ! (copy.getParentDirectory().createDirectory() && candidateXtch.copyFileTo (copy)))
         return false;
     const int64_t until = juce::Time::currentTimeMillis() + juce::jmax<int64_t> (1500, durationMs);
-    return writeSignalFile (getCandidateAbFile(), juce::String (until) + "\n" + copy.getFullPathName());
+    juce::String body = juce::String (until) + "\n" + copy.getFullPathName();
+    if (overrideHalfAngleDeg >= 8.0f && overrideHalfAngleDeg <= 55.0f && overrideDistCm >= 45.0f && overrideDistCm <= 500.0f)
+        body += "\n" + juce::String (overrideHalfAngleDeg, 2) + " " + juce::String (overrideDistCm, 1);
+    return writeSignalFile (getCandidateAbFile(), body);
 }
 
 void ClearXtcProcessor::clearCandidateAbPreview()
@@ -1094,10 +1099,25 @@ void ClearXtcProcessor::setSpeakerGeometryAuto()
     float autoDist = xtc::ht::kDefaultSpeakerDistCm;
     {
         const juce::ScopedLock dl (designLock);
-        if (! myEars.empty() && myEars.hasPoseGeometry)
+        if (! myEars.empty())
         {
-            autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.poseHalfAngleDeg);
-            autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.poseDistCm);
+            if (myEars.hasAutoGeometry)
+            {
+                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.autoHalfAngleDeg);
+                autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
+            }
+            else if (myEars.frontItdUs >= 90.0)
+            {
+                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs));
+                autoDist = myEars.hasPoseGeometry
+                         ? xtc::ht::clampSpeakerDistCm ((float) myEars.poseDistCm)
+                         : xtc::ht::kDefaultSpeakerDistCm;
+            }
+            else if (myEars.hasPoseGeometry)
+            {
+                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.poseHalfAngleDeg);
+                autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.poseDistCm);
+            }
         }
     }
     setSpeakerGeometry (autoAng, autoDist, false, true);
@@ -1275,8 +1295,11 @@ void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool 
 
     // 2) SpeakerWavefrontTracker has its own click-free 64-sample linear phase interpolator:
     //    feed continuous 0.025 cm (0.6 us) updates without 0.15 cm staircase quantization
-    const float spkAngle = cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
-    const float spkDist  = cfgSpeakerDistCm.load (std::memory_order_relaxed);
+    const bool useCandGeom = candidateAbActive.load (std::memory_order_relaxed) && candHasGeom.load (std::memory_order_relaxed);
+    const float spkAngle = useCandGeom ? candHalfAngleDeg.load (std::memory_order_relaxed)
+                                       : cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
+    const float spkDist  = useCandGeom ? candDistCm.load (std::memory_order_relaxed)
+                                       : cfgSpeakerDistCm.load (std::memory_order_relaxed);
     const bool spkChanged = std::abs (spkAngle - sentSpkHalfAngle) > 0.05f || std::abs (spkDist - sentSpkDistCm) > 0.5f;
     const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign || returningToZero || spkChanged
                          || std::abs (xCm - sentWaveXCm) > 0.025f || std::abs (zCm - sentWaveZCm) > 0.08f;
@@ -1715,6 +1738,8 @@ void ClearXtcProcessor::checkCandidateAbFile()
     const auto f = getCandidateAbFile();
     int64_t until = 0;
     juce::String candPath;
+    bool hasOvGeom = false;
+    float ovAng = xtc::ht::kDefaultSpeakerHalfAngleDeg, ovDist = xtc::ht::kDefaultSpeakerDistCm;
     if (f != juce::File() && f.existsAsFile())
     {
         juce::StringArray lines = juce::StringArray::fromLines (f.loadFileAsString());
@@ -1725,11 +1750,29 @@ void ClearXtcProcessor::checkCandidateAbFile()
                 until = t.getLargeIntValue();
             candPath = lines[1].trim();
         }
+        if (lines.size() >= 3)
+        {
+            juce::StringArray toks;
+            toks.addTokens (lines[2].trim(), " \t,", "");
+            if (toks.size() >= 2)
+            {
+                const float a = toks[0].getFloatValue(), d = toks[1].getFloatValue();
+                if (a >= 8.0f && a <= 55.0f && d >= 45.0f && d <= 500.0f)
+                {
+                    hasOvGeom = true;
+                    ovAng  = xtc::ht::clampSpeakerHalfAngle (a);
+                    ovDist = xtc::ht::clampSpeakerDistCm (d);
+                }
+            }
+        }
     }
     const bool wantCand = (until > juce::Time::currentTimeMillis() && candPath.isNotEmpty() && juce::File (candPath).existsAsFile());
     if (wantCand)
     {
-        if (! candidateAbActive.load() || candPath != activeCandidatePath)
+        const bool geomChanged = (hasOvGeom != candHasGeom.load (std::memory_order_relaxed))
+                              || (hasOvGeom && (std::abs (ovAng - candHalfAngleDeg.load (std::memory_order_relaxed)) > 0.05f
+                                                || std::abs (ovDist - candDistCm.load (std::memory_order_relaxed)) > 0.5f));
+        if (! candidateAbActive.load() || candPath != activeCandidatePath || geomChanged)
         {
             juce::MemoryBlock mb;
             xtc::MeasuredSet loaded;
@@ -1739,6 +1782,9 @@ void ClearXtcProcessor::checkCandidateAbFile()
                     const juce::ScopedLock sl (designLock);
                     candidateEars       = std::move (loaded);
                     activeCandidatePath = candPath;
+                    candHalfAngleDeg.store (ovAng, std::memory_order_relaxed);
+                    candDistCm.store       (ovDist, std::memory_order_relaxed);
+                    candHasGeom.store      (hasOvGeom, std::memory_order_relaxed);
                     candidateAbActive.store (true, std::memory_order_release);
                 }
                 dirty = true;
@@ -1750,6 +1796,7 @@ void ClearXtcProcessor::checkCandidateAbFile()
         {
             const juce::ScopedLock sl (designLock);
             candidateAbActive.store (false, std::memory_order_release);
+            candHasGeom.store (false, std::memory_order_relaxed);
             candidateEars = xtc::MeasuredSet();
             activeCandidatePath.clear();
         }

@@ -546,12 +546,13 @@ void SidePanel::syncCameraList()
 
 void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
                         const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
-                        const xtc::ht::PosePrecisionBlock* htPrec)
+                        const xtc::ht::PosePrecisionBlock* htPrec, bool editorOwnsCompareOff)
 {
     using namespace xtc::bridge;
     tel = t;
     fromEngine = externalEngine;
     compareIsOff = localCompareOff;
+    compareOwnedByEd = editorOwnsCompareOff;
     ctrl = htCtrl;
     pose = htPose;
     syncCameraList();
@@ -734,7 +735,8 @@ juce::String SidePanel::monitorNote() const
         case Engine::idle:       return K ("소리가 멈췄거나 Equalizer APO에서 꺼져 있어요");
         case Engine::noEars:     return K ("귀를 재기 전이라 소리를 그대로 내보내요");
         case Engine::measuring:  return K ("측정이 끝나면 저절로 다시 켜져요");
-        case Engine::compareOff: return K ("창을 닫으면 XTC가 다시 켜져요");
+        case Engine::compareOff: return compareOwnedByEd ? K ("창을 닫으면 XTC가 다시 켜져요")
+                                                         : K ("아래 스위치나 트레이에서 다시 켤 수 있어요");
         case Engine::working:    return midDb > -52.0f && midDb - sideDb > 18.0f && midDb - cancelDb > 18.0f ? K ("거의 모노인 소리라 켜고 꺼도 차이가 작아요") : juce::String();
         default:                 return {};
     }
@@ -1754,7 +1756,7 @@ void ClearXtcEditor::timerCallback()
             updateSwitches();
         }
     }
-    side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr);
+    side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr, compareOwnedByEditor);
 
     bool trouble = false;
     const auto state = side.trackingState (trouble);

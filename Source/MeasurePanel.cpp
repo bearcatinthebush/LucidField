@@ -475,7 +475,10 @@ void MeasurePanel::setPreviewing (bool on)
     on = on && hasResultToUse() && ! worker.joinable();
     if (on)
     {
-        ClearXtcProcessor::setCandidateAbPreview (resultFile, 7500);
+        const bool passAuto = ! proc.isSpeakerGeometryManual() && result.autoGeomValid;
+        ClearXtcProcessor::setCandidateAbPreview (resultFile, 7500,
+                                                  passAuto ? result.autoSpkAngle  : 0.0f,
+                                                  passAuto ? result.autoSpkDistCm : 0.0f);
         previewRenewedMs = juce::Time::currentTimeMillis();
     }
     else if (previewing)
@@ -1180,8 +1183,14 @@ void MeasurePanel::useMeasurement()
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
-    if (! proc.isSpeakerGeometryManual() && result.autoGeomValid)
-        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+    if (! proc.isSpeakerGeometryManual())
+    {
+        if (result.autoGeomValid)
+            proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+        else if (how.otherSetup)
+            proc.setSpeakerGeometry (result.frontItdAngleValid ? result.frontItdAngle : xtc::ht::kDefaultSpeakerHalfAngleDeg,
+                                     xtc::ht::kDefaultSpeakerDistCm, false, false);
+    }
     proc.syncActiveEarProfile();
     if (onProfileChanged) onProfileChanged();
     updateButtons();
@@ -1963,18 +1972,30 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             optZones.push_back (os);
         }
     }
-    if (! manualGeom)
+    if (a.commonTime && a.frontMeanItdUs >= 90.0)
     {
-        double estAng = spkAngle, estDist = spkDistCm;
-        if (estimateSpeakerGeometry (a, optZones, spkAngle, spkDistCm, estAng, estDist))
+        const double itdAng = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
+        if (itdAng >= 10.0 && itdAng <= 50.0)
         {
-            effectiveSpkAngle  = estAng;
-            effectiveSpkDistCm = estDist;
-            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-            out.autoGeomValid  = true;
-            out.autoSpkAngle   = (float) effectiveSpkAngle;
-            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
-            text << S (format ("스피커 배치 자동 추정: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            out.frontItdAngleValid = true;
+            out.frontItdAngle      = (float) itdAng;
+        }
+    }
+    // Always compute pure auto-estimated geometry (even in manual mode) so XTPG v2 keeps baked & auto distinct!
+    {
+        double estAng = xtc::ht::kDefaultSpeakerHalfAngleDeg, estDist = xtc::ht::kDefaultSpeakerDistCm;
+        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist))
+        {
+            out.autoGeomValid = true;
+            out.autoSpkAngle  = (float) estAng;
+            out.autoSpkDistCm = (float) estDist;
+            if (! manualGeom)
+            {
+                effectiveSpkAngle  = estAng;
+                effectiveSpkDistCm = estDist;
+                recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
+                text << S (format ("스피커 배치 자동 추정: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            }
         }
     }
     if (sessionMatches)
@@ -2044,7 +2065,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     out.poses = a.numOk();
 
     const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
-    if (writeXtch (U (file.getFullPathName()), a, effectiveSpkAngle, effectiveSpkDistCm))
+    if (writeXtch (U (file.getFullPathName()), a, effectiveSpkAngle, effectiveSpkDistCm,
+                   out.autoGeomValid, out.autoSpkAngle, out.autoSpkDistCm))
     {
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);
