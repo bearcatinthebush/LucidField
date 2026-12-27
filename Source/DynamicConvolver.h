@@ -19,7 +19,11 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
+#if defined (_M_X64) || defined (__SSE2__)
+ #include <emmintrin.h>
+#endif
 
 namespace xtc::dyn
 {
@@ -523,6 +527,50 @@ public:
         prevHeadRevR = curHeadRevR;
     }
 
+    // Clears signal history rings after sustained digital/side silence without resetting tracked pose targetWeights!
+    void clearSignalHistory() noexcept
+    {
+        std::memset (xHist0, 0, sizeof (xHist0));
+        pos0 = 0;
+        std::memset (prevBlk1, 0, sizeof (prevBlk1));
+        std::memset (curBlk1, 0, sizeof (curBlk1));
+        std::memset (outStage1L, 0, sizeof (outStage1L));
+        std::memset (outStage1R, 0, sizeof (outStage1R));
+        for (auto& r : x1Ring) r.fill (cf (0.0f, 0.0f));
+        pos1 = 0; w1 = 0;
+
+        std::memset (s2->prevBlk2, 0, sizeof (s2->prevBlk2));
+        std::memset (s2->curBlk2, 0, sizeof (s2->curBlk2));
+        std::memset (s2->outStage2L, 0, sizeof (s2->outStage2L));
+        std::memset (s2->outStage2R, 0, sizeof (s2->outStage2R));
+        for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
+        pos2 = 0; w2 = 0;
+
+        curWeights = targetWeights;
+        headCrossfading = false;
+        cachedH1Gen = 0;
+        s2->cachedH2Gen = 0;
+        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+        prevHeadRevL = curHeadRevL;
+        prevHeadRevR = curHeadRevR;
+    }
+
+    // Safe only when audio rings are empty (waking from silence): snaps pose weights directly to latest head pose.
+    void snapWeightsToTarget() noexcept
+    {
+        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        if (b.numPoses <= 0)
+            return;
+        curWeights = targetWeights;
+        headCrossfading = false;
+        cachedH1Gen = 0;
+        s2->cachedH2Gen = 0;
+        refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+        prevHeadRevL = curHeadRevL;
+        prevHeadRevR = curHeadRevR;
+    }
+
     // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
     // mixLike: a convolver holding filters for the same poses; its corner limits are taken over, so both always mix alike
     void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr)
@@ -906,6 +954,55 @@ private:
 
     inline void evalDirectHead (const float* xp, int subPos, float& dirL, float& dirR) const noexcept
     {
+        static_assert (kB0 % 8 == 0, "kB0 must be a multiple of 8 for SSE2 direct head");
+       #if defined (_M_X64) || defined (__SSE2__)
+        if (! headCrossfading)
+        {
+            const float* hL = curHeadRevL.data();
+            const float* hR = curHeadRevR.data();
+            __m128 aL0 = _mm_setzero_ps(), aL1 = _mm_setzero_ps();
+            __m128 aR0 = _mm_setzero_ps(), aR1 = _mm_setzero_ps();
+            for (int k = 0; k < kB0; k += 8)
+            {
+                const __m128 x0 = _mm_loadu_ps (xp + k);
+                const __m128 x1 = _mm_loadu_ps (xp + k + 4);
+                aL0 = _mm_add_ps (aL0, _mm_mul_ps (x0, _mm_loadu_ps (hL + k)));
+                aL1 = _mm_add_ps (aL1, _mm_mul_ps (x1, _mm_loadu_ps (hL + k + 4)));
+                aR0 = _mm_add_ps (aR0, _mm_mul_ps (x0, _mm_loadu_ps (hR + k)));
+                aR1 = _mm_add_ps (aR1, _mm_mul_ps (x1, _mm_loadu_ps (hR + k + 4)));
+            }
+            alignas (16) float vL[4], vR[4];
+            _mm_store_ps (vL, _mm_add_ps (aL0, aL1));
+            _mm_store_ps (vR, _mm_add_ps (aR0, aR1));
+            dirL = (vL[0] + vL[1]) + (vL[2] + vL[3]);
+            dirR = (vR[0] + vR[1]) + (vR[2] + vR[3]);
+        }
+        else
+        {
+            const float mix = ((float) subPos + 0.5f) * (1.0f / (float) kB1);
+            const float om  = 1.0f - mix;
+            const float* pHL = prevHeadRevL.data(), * pHR = prevHeadRevR.data();
+            const float* nHL = curHeadRevL.data(),  * nHR = curHeadRevR.data();
+            __m128 pL0 = _mm_setzero_ps(), pR0 = _mm_setzero_ps(), nL0 = _mm_setzero_ps(), nR0 = _mm_setzero_ps();
+            for (int k = 0; k < kB0; k += 4)
+            {
+                const __m128 x0 = _mm_loadu_ps (xp + k);
+                pL0 = _mm_add_ps (pL0, _mm_mul_ps (x0, _mm_loadu_ps (pHL + k)));
+                pR0 = _mm_add_ps (pR0, _mm_mul_ps (x0, _mm_loadu_ps (pHR + k)));
+                nL0 = _mm_add_ps (nL0, _mm_mul_ps (x0, _mm_loadu_ps (nHL + k)));
+                nR0 = _mm_add_ps (nR0, _mm_mul_ps (x0, _mm_loadu_ps (nHR + k)));
+            }
+            alignas (16) float vpL[4], vpR[4], vnL[4], vnR[4];
+            _mm_store_ps (vpL, pL0); _mm_store_ps (vpR, pR0);
+            _mm_store_ps (vnL, nL0); _mm_store_ps (vnR, nR0);
+            const float pLs = (vpL[0] + vpL[1]) + (vpL[2] + vpL[3]);
+            const float pRs = (vpR[0] + vpR[1]) + (vpR[2] + vpR[3]);
+            const float nLs = (vnL[0] + vnL[1]) + (vnL[2] + vnL[3]);
+            const float nRs = (vnR[0] + vnR[1]) + (vnR[2] + vnR[3]);
+            dirL = om * pLs + mix * nLs;
+            dirR = om * pRs + mix * nRs;
+        }
+       #else
         if (! headCrossfading)
         {
             float dL = 0.0f, dR = 0.0f;
@@ -932,6 +1029,7 @@ private:
             dirL = om * pL + mix * nL;
             dirR = om * pR + mix * nR;
         }
+       #endif
     }
 
     static float weightL1Diff (const WeightArr& a, const WeightArr& b, int M) noexcept
@@ -1296,7 +1394,16 @@ public:
         lowOnly = alignLowOnly;
         baseDelaySamples = std::clamp (baseLookaheadSamples, 0, lowOnly ? 4096 : 64);
         if (lowOnly)
-            buildLowAlign();
+        {
+            sharedLowTable = getOrBuildLowAlignTable (sr, baseDelaySamples);
+            lowTaps        = sharedLowTable->lowTaps;
+            lowStepSmp     = sharedLowTable->lowStepSmp;
+            lowL.assign ((size_t) (2 * lowTaps), 0.0f);
+            lowR.assign ((size_t) (2 * lowTaps), 0.0f);
+            gBlend.assign ((size_t) lowTaps, 0.0f);
+            cachedAbsDiff  = -1.0f;
+            lowPos         = 0;
+        }
         // 4.5 ms smooth per-sample delay glide + Doppler-free slew cap (<= 48 cm/s)
         alpha = 1.0f - std::exp (-1.0f / (0.0045f * (float) sr));
         maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
@@ -1316,8 +1423,31 @@ public:
         writePos   = 0;
         curDiffSmp = 0.0f;
         tgtDiffSmp = 0.0f;
+        cachedAbsDiff = -1.0f;
         curGainL = 1.0f; curGainR = 1.0f;
         tgtGainL = 1.0f; tgtGainR = 1.0f;
+    }
+
+    // Clears audio delay rings after sustained digital silence while keeping tracked target delay/gain ready!
+    void clearSignalHistory() noexcept
+    {
+        std::fill (ringL.begin(), ringL.end(), 0.0f);
+        std::fill (ringR.begin(), ringR.end(), 0.0f);
+        std::fill (lowL.begin(), lowL.end(), 0.0f);
+        std::fill (lowR.begin(), lowR.end(), 0.0f);
+        lowPos     = 0;
+        writePos   = 0;
+        curDiffSmp = tgtDiffSmp;
+        curGainL   = tgtGainL;
+        curGainR   = tgtGainR;
+    }
+
+    // Safe only when audio rings are empty (waking from deep silence): snaps delay/gain to latest tracked pose.
+    void snapToTarget() noexcept
+    {
+        curDiffSmp = tgtDiffSmp;
+        curGainL   = tgtGainL;
+        curGainR   = tgtGainR;
     }
 
     // Updates target wavefront delay & 1/r level balance from tracked head center (xCm: +right, zCm: +forward)
@@ -1460,31 +1590,52 @@ public:
     }
 
 private:
-    // lowTable[i]: what turns "delay by base" into "delay by base, and the lows by i steps more" (time reversed)
-    void buildLowAlign()
+    struct CachedLowAlignTable
     {
+        double sr = 0.0;
+        int    baseDelay = 0;
+        int    lowTaps = 0;
+        double lowStepSmp = 1.0;
+        std::vector<float> table;
+    };
+
+    // Process-wide immutable low-align FIR table cache: avoids rebuilding 22 ms DFT tables on every prepareToPlay / Editor.exe Init
+    static std::shared_ptr<const CachedLowAlignTable> getOrBuildLowAlignTable (double sr, int baseDelaySamples)
+    {
+        static std::mutex sMtx;
+        static std::vector<std::shared_ptr<const CachedLowAlignTable>> sCache;
+        {
+            std::lock_guard<std::mutex> lk (sMtx);
+            for (const auto& c : sCache)
+                if (std::abs (c->sr - sr) < 0.5 && c->baseDelay == baseDelaySamples)
+                    return c;
+        }
+        auto built = std::make_shared<CachedLowAlignTable>();
+        built->sr = sr;
+        built->baseDelay = baseDelaySamples;
         constexpr double pi = 3.14159265358979323846;
         const int scale = lowAlignLookahead (sr) / 128, nfft = 8192 * scale, base = baseDelaySamples;
-        lowTaps = 2 * base;
-        lowStepSmp = kLowAlignMaxUs * 1.0e-6 * sr / (double) kLowAlignSteps;
-        std::vector<double> g ((size_t) (kLowAlignSteps + 1) * (size_t) lowTaps, 0.0);
+        built->lowTaps = 2 * base;
+        built->lowStepSmp = kLowAlignMaxUs * 1.0e-6 * sr / (double) kLowAlignSteps;
+        std::vector<double> g ((size_t) (kLowAlignSteps + 1) * (size_t) built->lowTaps, 0.0);
         const int top = (int) ((kLowAlignHz + 6.0 * kLowAlignSigmaHz) / sr * nfft);
         for (int k = 1; k <= top; ++k)
         {
             const double f = (double) k * sr / (double) nfft, w = 2.0 * pi * (double) k / (double) nfft;
             const double share = lowAlignShare (f);
             const double turnRe = std::cos (w), turnIm = std::sin (w);
+            const double sRe = std::cos (-w * base), sIm = std::sin (-w * base);
             for (int i = 1; i <= kLowAlignSteps; ++i)
             {
-                const double ph = -w * lowStepSmp * (double) i * share;
+                const double ph = -w * built->lowStepSmp * (double) i * share;
                 double re = (std::cos (ph) - 1.0) * 2.0 / nfft, im = std::sin (ph) * 2.0 / nfft;
-                const double sRe = std::cos (-w * base), sIm = std::sin (-w * base), r0 = re * sRe - im * sIm;
+                const double r0 = re * sRe - im * sIm;
                 im = re * sIm + im * sRe;
                 re = r0;
-                double* row = g.data() + (size_t) i * (size_t) lowTaps;
-                for (int m = 0; m < lowTaps; ++m)
+                double* row = g.data() + (size_t) i * (size_t) built->lowTaps;
+                for (int m = 0; m < built->lowTaps; ++m)
                 {
-                    row[lowTaps - 1 - m] += re;
+                    row[built->lowTaps - 1 - m] += re;
                     const double r1 = re * turnRe - im * turnIm;
                     im = re * turnIm + im * turnRe;
                     re = r1;
@@ -1492,58 +1643,109 @@ private:
             }
         }
         const int fade = 32 * scale;
-        lowTable.assign (g.size(), 0.0f);
+        built->table.assign (g.size(), 0.0f);
         for (int i = 1; i <= kLowAlignSteps; ++i)
-            for (int m = 0; m < lowTaps; ++m)
+            for (int m = 0; m < built->lowTaps; ++m)
             {
-                const int edge = std::min (m, lowTaps - 1 - m);
+                const int edge = std::min (m, built->lowTaps - 1 - m);
                 const double win = edge < fade ? 0.5 - 0.5 * std::cos (pi * ((double) edge + 0.5) / (double) fade) : 1.0;
-                const size_t at = (size_t) i * (size_t) lowTaps + (size_t) m;
-                lowTable[at] = (float) (g[at] * win);
+                const size_t at = (size_t) i * (size_t) built->lowTaps + (size_t) m;
+                built->table[at] = (float) (g[at] * win);
             }
-        lowL.assign ((size_t) (2 * lowTaps), 0.0f);
-        lowR.assign ((size_t) (2 * lowTaps), 0.0f);
-        lowPos = 0;
+        std::lock_guard<std::mutex> lk (sMtx);
+        for (const auto& c : sCache)
+            if (std::abs (c->sr - sr) < 0.5 && c->baseDelay == baseDelaySamples)
+                return c;
+        if (sCache.size() < 8)
+            sCache.push_back (built);
+        return built;
     }
 
     void processLowOnly (float* L, float* R, int n) noexcept
     {
+        if (! sharedLowTable || lowTaps <= 0)
+            return;
+        const int taps    = lowTaps;
+        const int readOff = taps - 1 - baseDelaySamples;
+
+        // Fast integer-delay path when head is centered (0 FIR FLOPs)
+        if (tgtDiffSmp == 0.0f && std::abs (curDiffSmp) <= 1.0e-6f)
+        {
+            curDiffSmp = 0.0f;
+            for (int i = 0; i < n; ++i)
+            {
+                lowPos = lowPos + 1 >= taps ? 0 : lowPos + 1;
+                lowL[(size_t) lowPos] = lowL[(size_t) (lowPos + taps)] = L[i];
+                lowR[(size_t) lowPos] = lowR[(size_t) (lowPos + taps)] = R[i];
+                L[i] = lowL[(size_t) (lowPos + 1 + readOff)];
+                R[i] = lowR[(size_t) (lowPos + 1 + readOff)];
+            }
+            return;
+        }
+
         const float toSteps = (float) (1.0 / lowStepSmp);
+        const float* tbl    = sharedLowTable->table.data();
+        float* gB           = gBlend.data();
+
         for (int i = 0; i < n; ++i)
         {
-            lowPos = lowPos + 1 >= lowTaps ? 0 : lowPos + 1;   // every sample is kept twice, so the last lowTaps are always in one piece
-            lowL[(size_t) lowPos] = lowL[(size_t) (lowPos + lowTaps)] = L[i];
-            lowR[(size_t) lowPos] = lowR[(size_t) (lowPos + lowTaps)] = R[i];
+            lowPos = lowPos + 1 >= taps ? 0 : lowPos + 1;   // every sample is kept twice, so the last lowTaps are always in one piece
+            lowL[(size_t) lowPos] = lowL[(size_t) (lowPos + taps)] = L[i];
+            lowR[(size_t) lowPos] = lowR[(size_t) (lowPos + taps)] = R[i];
 
-            if (tgtDiffSmp == 0.0f && std::abs (curDiffSmp) <= 1.0e-6f)
-                curDiffSmp = 0.0f;
+            if (std::abs (tgtDiffSmp - curDiffSmp) <= 1.0e-6f)
+                curDiffSmp = tgtDiffSmp;
             else
                 curDiffSmp += std::clamp (alpha * (tgtDiffSmp - curDiffSmp), -maxDeltaPerSample, maxDeltaPerSample);
 
             const float* oldL = lowL.data() + lowPos + 1;      // oldest of the last lowTaps samples
             const float* oldR = lowR.data() + lowPos + 1;
-            L[i] = oldL[lowTaps - 1 - baseDelaySamples];
-            R[i] = oldR[lowTaps - 1 - baseDelaySamples];
+            L[i] = oldL[readOff];
+            R[i] = oldR[readOff];
             if (curDiffSmp == 0.0f)
                 continue;
 
-            const bool right = curDiffSmp > 0.0f;              // the right loudspeaker is the near one
-            const float* x = right ? oldR : oldL;
-            const float at = std::min (std::abs (curDiffSmp) * toSteps, (float) kLowAlignSteps);
-            const int   lo = std::min ((int) at, kLowAlignSteps - 1);
-            const float fr = at - (float) lo;
-            const float* g0 = lowTable.data() + (size_t) lo * (size_t) lowTaps;
-            const float* g1 = g0 + lowTaps;
-            float a[8] = {}, b[8] = {};
-            for (int m = 0; m + 8 <= lowTaps; m += 8)
-                for (int q = 0; q < 8; ++q)
+            const float absDiff = std::abs (curDiffSmp);
+            if (absDiff != cachedAbsDiff)
+            {
+                cachedAbsDiff  = absDiff;
+                const float at = std::min (absDiff * toSteps, (float) kLowAlignSteps);
+                const int   lo = std::min ((int) at, kLowAlignSteps - 1);
+                const float fr = at - (float) lo;
+                const float* g0 = tbl + (size_t) lo * (size_t) taps;
+                const float* g1 = g0 + taps;
+                int m = 0;
+               #if defined (_M_X64) || defined (__SSE2__)
+                const __m128 vFr = _mm_set1_ps (fr);
+                for (; m + 4 <= taps; m += 4)
                 {
-                    a[q] += g0[m + q] * x[m + q];
-                    b[q] += g1[m + q] * x[m + q];
+                    const __m128 a = _mm_loadu_ps (g0 + m);
+                    const __m128 b = _mm_loadu_ps (g1 + m);
+                    _mm_storeu_ps (gB + m, _mm_add_ps (a, _mm_mul_ps (vFr, _mm_sub_ps (b, a))));
                 }
-            float s0 = 0.0f, s1 = 0.0f;
-            for (int q = 0; q < 8; ++q) { s0 += a[q]; s1 += b[q]; }
-            (right ? R[i] : L[i]) += s0 + fr * (s1 - s0);
+               #endif
+                for (; m < taps; ++m)
+                    gB[m] = g0[m] + fr * (g1[m] - g0[m]);
+            }
+
+            const bool right = curDiffSmp > 0.0f;              // the right loudspeaker is the near one
+            const float* x   = right ? oldR : oldL;
+            float s = 0.0f;
+            int m = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+            for (; m + 8 <= taps; m += 8)
+            {
+                acc0 = _mm_add_ps (acc0, _mm_mul_ps (_mm_loadu_ps (gB + m),     _mm_loadu_ps (x + m)));
+                acc1 = _mm_add_ps (acc1, _mm_mul_ps (_mm_loadu_ps (gB + m + 4), _mm_loadu_ps (x + m + 4)));
+            }
+            alignas (16) float lane[4];
+            _mm_store_ps (lane, _mm_add_ps (acc0, acc1));
+            s = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+           #endif
+            for (; m < taps; ++m)
+                s += gB[m] * x[m];
+            (right ? R[i] : L[i]) += s;
         }
     }
 
@@ -1551,7 +1753,9 @@ private:
     bool   lowOnly = false;
     int    lowTaps = 0, lowPos = 0;
     double lowStepSmp = 1.0;
-    std::vector<float> lowTable, lowL, lowR;
+    std::shared_ptr<const CachedLowAlignTable> sharedLowTable;
+    std::vector<float> lowL, lowR, gBlend;
+    float  cachedAbsDiff = -1.0f;
     int    baseDelaySamples  = kSincHalfTaps;
     float  alpha = 0.001f;
     float  maxDeltaPerSample = 0.0014f;

@@ -34,6 +34,23 @@ public:
         for (auto* s : { &shareL, &shareR })
             s->prepare (la, kBassReleaseMs * 1e-3 * sampleRate, (int) std::lround (kBassHoldMs * 1e-3 * sampleRate));
         dPos = 0;
+        lowestShare = 1.0f;
+    }
+
+    void reset() noexcept
+    {
+        for (auto* d : { &delayL, &delayR, &bassL, &bassR })
+            std::fill (d->begin(), d->end(), 0.0f);
+        whole.reset();
+        shareL.reset();
+        shareR.reset();
+        dPos = 0;
+        lowestShare = 1.0f;
+    }
+
+    bool isUnityIdle() const noexcept
+    {
+        return whole.isUnityIdle() && shareL.isUnityIdle() && shareR.isUnityIdle();
     }
 
     int getLatency() const { return la; }
@@ -64,19 +81,26 @@ private:
         {
             la = lookahead; hold = holdSamples;
             release = 1.0 - std::exp (-1.0 / releaseSamples);
+            reset();
+        }
+
+        void reset() noexcept
+        {
             targets.assign ((size_t) la + 1, 1.0f);
             avg.assign ((size_t) la, 1.0f);
             sum = (double) la; held = 1.0;
             tPos = aPos = active = wait = 0;
         }
 
-        float push (float t)
+        bool isUnityIdle() const noexcept { return active == 0 && wait == 0 && held >= 1.0; }
+
+        float push (float t) noexcept
         {
             // count of targets below 1 in the window: when zero (normal playback) the window
             // minimum is exactly 1 and the O(lookahead) scan is skipped
             active += (t < 1.0f ? 1 : 0) - (targets[(size_t) tPos] < 1.0f ? 1 : 0);
             targets[(size_t) tPos] = t;
-            tPos = (tPos + 1) % (la + 1);
+            if (++tPos > la) tPos = 0;
 
             float h = 1.0f;
             if (active > 0)
@@ -87,12 +111,12 @@ private:
             else                    held = std::min ((double) h, held + (1.0 - held) * release);
             sum += held - avg[(size_t) aPos];
             avg[(size_t) aPos] = (float) held;
-            aPos = (aPos + 1) % la;
+            if (++aPos >= la) aPos = 0;
             return (float) std::clamp (sum / la, 0.0, 1.0);
         }
 
         // keep the running sum numerically exact
-        void endBlock() { double s = 0; for (float a : avg) s += a; sum = s; }
+        void endBlock() noexcept { double s = 0; for (float a : avg) s += a; sum = s; }
 
         int la = 1, hold = 0, tPos = 0, aPos = 0, active = 0, wait = 0;
         double release = 0.001, sum = 1.0, held = 1.0;
@@ -111,8 +135,50 @@ private:
     }
 
     template <bool bassFirst>
-    float run (float* L, float* R, const float* addedL, const float* addedR, int n)
+    float run (float* L, float* R, const float* addedL, const float* addedR, int n) noexcept
     {
+        bool idle = whole.isUnityIdle();
+        if constexpr (bassFirst)
+            idle = idle && shareL.isUnityIdle() && shareR.isUnityIdle();
+        if (idle && n > 0)
+        {
+            float blkPeak = 0.0f;
+            for (int i = 0; i < n; ++i)
+                blkPeak = std::max (blkPeak, std::max (std::abs (L[i]), std::abs (R[i])));
+            if (blkPeak <= ceiling)
+            {
+                float* dL = delayL.data();
+                float* dR = delayR.data();
+                int p = dPos;
+                if constexpr (bassFirst)
+                {
+                    float* bL = bassL.data();
+                    float* bR = bassR.data();
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float yl = dL[p], yr = dR[p];
+                        dL[p] = L[i];      dR[p] = R[i];
+                        bL[p] = addedL[i]; bR[p] = addedR[i];
+                        L[i]  = yl;        R[i]  = yr;
+                        if (++p >= la) p = 0;
+                    }
+                    lowestShare = 1.0f;
+                }
+                else
+                {
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const float yl = dL[p], yr = dR[p];
+                        dL[p] = L[i]; dR[p] = R[i];
+                        L[i]  = yl;   R[i]  = yr;
+                        if (++p >= la) p = 0;
+                    }
+                }
+                dPos = p;
+                return 1.0f;
+            }
+        }
+
         float minGain = 1.0f, minShare = 1.0f;
         const float reach = ceiling * kWholeFirst;
         for (int i = 0; i < n; ++i)
@@ -148,7 +214,7 @@ private:
                     minShare = std::min (minShare, std::min (sL, sR));
                 }
             }
-            dPos = (dPos + 1) % la;
+            if (++dPos >= la) dPos = 0;
 
             L[i] = yl * g; R[i] = yr * g;
             minGain = std::min (minGain, g);

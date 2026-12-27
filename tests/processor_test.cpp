@@ -4330,14 +4330,90 @@ int main()
                                        && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty() && histIsoOk,
                                        "v1.5.0/v1.5.1 LF05 all-pass/deep-bass flags, 456<->648 smp callAsync latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
 
-                                // [v1.5.2 30th] Equalizer APO GUI warm open (<150 ms, no tick-0 reload) + lazy toggle/aim/geom load
+                                // [v1.5.2/v1.5.3 30th+31st] Equalizer APO warm open (<150ms, GFC3 fast Init, 65536-smp AnalysisThread <25ms) + sleep wake parity
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                 {
-                                    // Seed GFC2 + LFC1 caches cleanly for xtpgFile (just as audiodg.exe does on load)
+                                    // Seed GFC3 + LFC1 caches cleanly for xtpgFile (just as audiodg.exe does on load)
                                     ClearXtcProcessor cpSeed;
                                     cpSeed.prepareToPlay (48000.0, 480);
                                     settle (cpSeed, 480);
                                 }
+                                // [v1.5.3 31st] Verify Editor.exe AnalysisThread (65536-smp block): fast prepareToPlay Init + <25 ms processBlock + 0.00e+00 IR & sleep-wake parity
+                                double guiInitMs31 = 0.0, guiProcMs31 = 0.0;
+                                float maxGuiIrDiff31 = 0.0f, maxSilWakeDiff31 = 0.0f, maxMonoWakeDiff31 = 0.0f;
+                                {
+                                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                                    const double tInit0 = juce::Time::getMillisecondCounterHiRes();
+                                    ClearXtcProcessor cpGui31;
+                                    cpGui31.prepareToPlay (48000.0, 65536);
+                                    guiInitMs31 = juce::Time::getMillisecondCounterHiRes() - tInit0;
+                                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+
+                                    juce::MidiBuffer midi31;
+                                    juce::AudioBuffer<float> irGui (2, 65536), irRef (2, 65536);
+                                    irGui.clear(); irRef.clear();
+                                    irGui.setSample (0, 0, 0.5f);
+                                    irRef.setSample (0, 0, 0.5f);
+
+                                    const double tProc0 = juce::Time::getMillisecondCounterHiRes();
+                                    cpGui31.processBlock (irGui, midi31);
+                                    guiProcMs31 = juce::Time::getMillisecondCounterHiRes() - tProc0;
+
+                                    ClearXtcProcessor cpRef31;
+                                    cpRef31.prepareToPlay (48000.0, 480);
+                                    cpRef31.processBlock (irRef, midi31);
+
+                                    for (int c = 0; c < 2; ++c)
+                                        for (int i = 0; i < 8192; ++i)
+                                            maxGuiIrDiff31 = std::max (maxGuiIrDiff31, std::abs (irGui.getSample (c, i) - irRef.getSample (c, i)));
+
+                                    // 1) Drain cpRef31 into deep digital silence sleep (>30 blocks of 480 zeros), then verify bit-exact wake!
+                                    juce::AudioBuffer<float> zeroBlk (2, 480);
+                                    for (int b = 0; b < 30; ++b)
+                                    {
+                                        zeroBlk.clear();
+                                        cpRef31.processBlock (zeroBlk, midi31);
+                                    }
+                                    juce::AudioBuffer<float> irSilWake (2, 8192);
+                                    irSilWake.clear();
+                                    irSilWake.setSample (0, 0, 0.5f);
+                                    cpRef31.processBlock (irSilWake, midi31);
+                                    for (int c = 0; c < 2; ++c)
+                                        for (int i = 0; i < 8192; ++i)
+                                            maxSilWakeDiff31 = std::max (maxSilWakeDiff31, std::abs (irSilWake.getSample (c, i) - irRef.getSample (c, i)));
+
+                                    // 2) Drain cpRef31 side convolver via pure mono (L==R, zero side), then wake on a stereo impulse!
+                                    juce::AudioBuffer<float> monoBlk (2, 480);
+                                    for (int b = 0; b < 25; ++b)
+                                    {
+                                        for (int i = 0; i < 480; ++i)
+                                        {
+                                            const float v = 0.1f * std::sin (0.05f * (float) (b * 480 + i));
+                                            monoBlk.setSample (0, i, v);
+                                            monoBlk.setSample (1, i, v);
+                                        }
+                                        cpRef31.processBlock (monoBlk, midi31);
+                                    }
+                                    for (int b = 0; b < 3; ++b)
+                                    {
+                                        zeroBlk.clear();
+                                        cpRef31.processBlock (zeroBlk, midi31);   // drain centreDelay + limiter before comparing pure impulse
+                                    }
+                                    juce::AudioBuffer<float> irMonoWake (2, 8192);
+                                    irMonoWake.clear();
+                                    irMonoWake.setSample (0, 0, 0.5f);
+                                    cpRef31.processBlock (irMonoWake, midi31);
+                                    for (int c = 0; c < 2; ++c)
+                                        for (int i = 0; i < 8192; ++i)
+                                            maxMonoWakeDiff31 = std::max (maxMonoWakeDiff31, std::abs (irMonoWake.getSample (c, i) - irRef.getSample (c, i)));
+                                }
+                                const bool fix31Ok = (guiInitMs31 < 120.0 && guiProcMs31 < 25.0
+                                                   && maxGuiIrDiff31 < 1.0e-6f && maxSilWakeDiff31 == 0.0f && maxMonoWakeDiff31 == 0.0f);
+                                std::printf ("[v1.5.3 31st CPU] init=%.2fms proc64k=%.2fms(%.2f%%) irDiff=%.2e silWake=%.2e monoWake=%.2e ok=%d\n",
+                                             guiInitMs31, guiProcMs31, guiProcMs31 / (65536.0 / 48.0) * 100.0,
+                                             maxGuiIrDiff31, maxSilWakeDiff31, maxMonoWakeDiff31, fix31Ok ? 1 : 0);
+                                check (fix31Ok, "v1.5.3 31st Editor.exe 64k AnalysisThread <25ms (<1.8% EQ APO CPU), Front IR parity, and 0.00e+00 silence/mono sleep wake");
+
                                 SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
                                 const double tWarm0 = juce::Time::getMillisecondCounterHiRes();
                                 ClearXtcProcessor cpWarm;

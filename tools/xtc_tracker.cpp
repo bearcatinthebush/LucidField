@@ -1405,7 +1405,8 @@ struct OpticalPoseVision
         own.head.setCameraPicture (img, kWorkW, kWorkH, pointShape, nearness);
         if (own.locked)
         {
-            own.fit    = own.head.refine (own.fit, 6);
+            const int ownSteps = (! onOwn && ! look && fitLocked && zeroFits() > 0.86f && own.laid >= 8) ? 1 : 6;
+            own.fit    = own.head.refine (own.fit, ownSteps);
             own.locked = own.fit.like > 0.55f && ! (look && ! nearBox (own.fit));
             if (own.locked && look && ++ownTry % (own.fit.like < 0.80f ? 1 : 4) == 0)
             {
@@ -1750,7 +1751,18 @@ struct OpticalPoseVision
         }
     }
 
-    // 120 Hz frame-to-frame sub-pixel multi-patch ZNCC tracker (< 0.15 ms!)
+    static float sampleBilinearInterior (const uint8_t* img, int w, float x, float y) noexcept
+    {
+        const int x0 = (int) x, y0 = (int) y;
+        const float fx = x - (float) x0, fy = y - (float) y0;
+        const uint8_t* r0 = img + y0 * w + x0;
+        const uint8_t* r1 = r0 + w;
+        const float a = (1.0f - fx) * (float) r0[0] + fx * (float) r0[1];
+        const float b = (1.0f - fx) * (float) r1[0] + fx * (float) r1[1];
+        return (1.0f - fy) * a + fy * b;
+    }
+
+    // 120 Hz frame-to-frame sub-pixel multi-patch ZNCC tracker (< 0.03 ms steady!)
     bool stepInterFrame (const std::vector<uint8_t>& curLuma) noexcept
     {
         if (! trackingLocked || prevLuma.size() != curLuma.size())
@@ -1780,53 +1792,111 @@ struct OpticalPoseVision
                 || ay < patchR + 8.0f || ay > (float) kWorkH - patchR - 8.0f)
                 continue;
 
+            const bool safeInterior = (ax >= 16.0f && ax <= (float) kWorkW - 17.0f
+                                    && ay >= 16.0f && ay <= (float) kWorkH - 17.0f);
             // Extract 9x9 reference patch from prev frame
             float refP[81];
-            double mR = 0.0;
+            float mR = 0.0f;
             int idx = 0;
             for (int py = -4; py <= 4; ++py)
+            {
+                const float y = ay + (float) py * 1.25f;
                 for (int px = -4; px <= 4; ++px, ++idx)
                 {
-                    const float v = sampleBilinear (prev, kWorkW, kWorkH, ax + (float) px * 1.25f, ay + (float) py * 1.25f);
+                    const float x = ax + (float) px * 1.25f;
+                    const float v = safeInterior ? sampleBilinearInterior (prev, kWorkW, x, y)
+                                                 : sampleBilinear (prev, kWorkW, kWorkH, x, y);
                     refP[idx] = v;
                     mR += v;
                 }
-            mR /= 81.0;
-            double eR = 0.0;
-            for (int k = 0; k < 81; ++k) { refP[k] -= (float) mR; eR += (double) refP[k] * refP[k]; }
-            if (eR < 40.0) continue;
+            }
+            mR *= (1.0f / 81.0f);
+            float eR = 0.0f;
+            for (int k = 0; k < 81; ++k) { refP[k] -= mR; eR += refP[k] * refP[k]; }
+            if (eR < 40.0f) continue;
 
             auto evalOffset = [&] (float ox, float oy) -> float
             {
                 float curP[81];
-                double mC = 0.0;
+                float mC = 0.0f;
                 int k = 0;
-                for (int py = -4; py <= 4; ++py)
-                    for (int px = -4; px <= 4; ++px, ++k)
-                    {
-                        const float v = sampleBilinear (cur, kWorkW, kWorkH, ax + ox + (float) px * 1.25f, ay + oy + (float) py * 1.25f);
-                        curP[k] = v;
-                        mC += v;
-                    }
-                mC /= 81.0;
-                double dot = 0.0, eC = 0.0;
-                for (int q = 0; q < 81; ++q)
+                if (safeInterior)
                 {
-                    const float dv = curP[q] - (float) mC;
-                    dot += (double) refP[q] * dv;
-                    eC  += (double) dv * dv;
+                    for (int py = -4; py <= 4; ++py)
+                    {
+                        const float y = ay + oy + (float) py * 1.25f;
+                        for (int px = -4; px <= 4; ++px, ++k)
+                        {
+                            const float v = sampleBilinearInterior (cur, kWorkW, ax + ox + (float) px * 1.25f, y);
+                            curP[k] = v;
+                            mC += v;
+                        }
+                    }
                 }
-                return eC > 20.0 ? (float) (dot / std::sqrt (eR * eC)) : -1.0f;
+                else
+                {
+                    for (int py = -4; py <= 4; ++py)
+                    {
+                        const float y = ay + oy + (float) py * 1.25f;
+                        for (int px = -4; px <= 4; ++px, ++k)
+                        {
+                            const float v = sampleBilinear (cur, kWorkW, kWorkH, ax + ox + (float) px * 1.25f, y);
+                            curP[k] = v;
+                            mC += v;
+                        }
+                    }
+                }
+                mC *= (1.0f / 81.0f);
+                float dot = 0.0f, eC = 0.0f;
+                int q = 0;
+               #if defined (_M_X64) || defined (__SSE2__)
+                __m128 vDot = _mm_setzero_ps(), vSum2 = _mm_setzero_ps();
+                const __m128 vMean = _mm_set1_ps (mC);
+                for (; q + 4 <= 81; q += 4)
+                {
+                    const __m128 r = _mm_loadu_ps (refP + q);
+                    const __m128 c = _mm_sub_ps (_mm_loadu_ps (curP + q), vMean);
+                    vDot  = _mm_add_ps (vDot,  _mm_mul_ps (r, c));
+                    vSum2 = _mm_add_ps (vSum2, _mm_mul_ps (c, c));
+                }
+                alignas (16) float dL[4], eL[4];
+                _mm_store_ps (dL, vDot);
+                _mm_store_ps (eL, vSum2);
+                dot = (dL[0] + dL[1]) + (dL[2] + dL[3]);
+                eC  = (eL[0] + eL[1]) + (eL[2] + eL[3]);
+               #endif
+                for (; q < 81; ++q)
+                {
+                    const float dv = curP[q] - mC;
+                    dot += refP[q] * dv;
+                    eC  += dv * dv;
+                }
+                return eC > 20.0f ? dot / std::sqrt (eR * eC) : -1.0f;
             };
 
-            // Coarse 2-px search over [-8..+8] px, then 1-px, then parabolic sub-pixel peak!
-            float bx = 0.0f, by = 0.0f, bSc = -2.0f;
-            for (int sy = -8; sy <= 8; sy += 2)
-                for (int sx = -8; sx <= 8; sx += 2)
-                {
-                    const float sc = evalOffset ((float) sx, (float) sy);
-                    if (sc > bSc) { bSc = sc; bx = (float) sx; by = (float) sy; }
-                }
+            // 5-point center-diamond early-out when stationary/micro-moving (<1.5 px/frame), full [-8..+8] fallback on fast turns
+            const float sc00 = evalOffset (0.0f, 0.0f);
+            const float scL  = evalOffset (-2.0f, 0.0f);
+            const float scR  = evalOffset (+2.0f, 0.0f);
+            const float scU  = evalOffset (0.0f, -2.0f);
+            const float scD  = evalOffset (0.0f, +2.0f);
+            float bx = 0.0f, by = 0.0f, bSc = sc00;
+            const float maxNb = std::max ({ scL, scR, scU, scD });
+            if (! (sc00 > 0.94f && sc00 >= maxNb + 0.003f))
+            {
+                if (scL > bSc) { bSc = scL; bx = -2.0f; by =  0.0f; }
+                if (scR > bSc) { bSc = scR; bx = +2.0f; by =  0.0f; }
+                if (scU > bSc) { bSc = scU; bx =  0.0f; by = -2.0f; }
+                if (scD > bSc) { bSc = scD; bx =  0.0f; by = +2.0f; }
+                for (int sy = -8; sy <= 8; sy += 2)
+                    for (int sx = -8; sx <= 8; sx += 2)
+                    {
+                        if ((sy == 0 && (sx == 0 || sx == -2 || sx == 2)) || (sx == 0 && (sy == -2 || sy == 2)))
+                            continue;
+                        const float sc = evalOffset ((float) sx, (float) sy);
+                        if (sc > bSc) { bSc = sc; bx = (float) sx; by = (float) sy; }
+                    }
+            }
             float fxBest = bx, fyBest = by;
             for (int sy = -1; sy <= 1; ++sy)
                 for (int sx = -1; sx <= 1; ++sx)
@@ -1928,16 +1998,19 @@ struct OpticalPoseVision
         // They are wrong as soon as hair, an ear or something behind the head stands out more.
         float silCx = cxPx + medDx, silW = bwPx;
         bool silOk = false;
-        refineSilhouetteCenter (cur, cxPx + 0.5f * medDx, silCx, silW, silOk);
-        // One edge jumping to something in the background moves the centre by half its jump (4 px = 12 deg of false yaw) and
-        // always shows as a sudden change of width, which a real head cannot do. Skip those frames, relearn slowly.
-        if (silOk)
+        if (! onFace() || eager)
         {
-            const bool widthOk = silWidthAvg <= 0.0f || std::abs (silW - silWidthAvg) < 0.07f * bwPx;
-            silWidthAvg = silWidthAvg <= 0.0f ? silW : silWidthAvg + (widthOk ? 0.10f : 0.002f) * (silW - silWidthAvg);
-            silOk = widthOk;
+            refineSilhouetteCenter (cur, cxPx + 0.5f * medDx, silCx, silW, silOk);
+            // One edge jumping to something in the background moves the centre by half its jump (4 px = 12 deg of false yaw) and
+            // always shows as a sudden change of width, which a real head cannot do. Skip those frames, relearn slowly.
+            if (silOk)
+            {
+                const bool widthOk = silWidthAvg <= 0.0f || std::abs (silW - silWidthAvg) < 0.07f * bwPx;
+                silWidthAvg = silWidthAvg <= 0.0f ? silW : silWidthAvg + (widthOk ? 0.10f : 0.002f) * (silW - silWidthAvg);
+                silOk = widthOk;
+            }
+            silLocked = silOk;
         }
-        silLocked = silOk;
         if (silOk && ! onFace() && ! holding())
         {
             cxPx = std::clamp (silCx, bwPx * 0.35f, (float) kWorkW - bwPx * 0.35f);
@@ -2343,7 +2416,16 @@ struct FaceFollower
             {
                 pollAsyncAnchor();
                 pollAsyncOthers (pic, nowUs);
-                if (! tracked || vision.framesSinceDetect >= (fps > 85.0f ? 7 : 4))
+                // Relax WinRT FaceDetector from ~16 Hz to ~4 Hz ONLY once 3D HeadFit, mirror front, and zero are rock-solid locked;
+                // drop back to 4/7 frames (~16 Hz) immediately on any fast turn, likeness dip, AE transient, or ZeroTaker!
+                const bool steady3dLock = tracked && ! lumaUnstable && ! vision.eager
+                                       && vision.onFace() && vision.laid().like >= 0.84f
+                                       && vision.missedDetects == 0 && vision.sinceFound > 45
+                                       && vision.zeroFront.sure()
+                                       && (! vision.onOwn || (vision.own.laid >= 8 && vision.own.sure));
+                const int anchorEvery = steady3dLock ? (fps > 85.0f ? 28 : 16)
+                                                     : (fps > 85.0f ? 7  : 4);
+                if (! tracked || vision.framesSinceDetect >= anchorEvery)
                     submitAsyncAnchor();
                 if (vision.trackingLocked && nowUs - othersUs > 3000000)
                     submitAsyncOthers (pic, nowUs);
@@ -2394,6 +2476,37 @@ private:
         else                   dark.remapOnly (work, fine);
     }
 
+    static void resizeGrayBilinear (const uint8_t* src, int srcW, int srcH,
+                                    std::vector<uint8_t>& dst, int dstW, int dstH)
+    {
+        dst.resize ((size_t) (dstW * dstH));
+        const float sx = (float) srcW / (float) dstW, sy = (float) srcH / (float) dstH;
+        std::vector<int> x0s ((size_t) dstW), wx ((size_t) dstW);
+        for (int x = 0; x < dstW; ++x)
+        {
+            const float fx = std::clamp (((float) x + 0.5f) * sx - 0.5f, 0.0f, (float) (srcW - 1));
+            const int   i0 = std::min ((int) fx, srcW - 2);
+            x0s[(size_t) x] = i0;
+            wx[(size_t) x]  = std::clamp ((int) ((fx - (float) i0) * 256.0f + 0.5f), 0, 256);
+        }
+        for (int y = 0; y < dstH; ++y)
+        {
+            const float fy = std::clamp (((float) y + 0.5f) * sy - 0.5f, 0.0f, (float) (srcH - 1));
+            const int   y0 = std::min ((int) fy, srcH - 2);
+            const int   wy = std::clamp ((int) ((fy - (float) y0) * 256.0f + 0.5f), 0, 256);
+            const uint8_t* r0 = src + y0 * srcW;
+            const uint8_t* r1 = r0 + srcW;
+            uint8_t* dstRow   = dst.data() + (size_t) y * (size_t) dstW;
+            for (int x = 0; x < dstW; ++x)
+            {
+                const int i0 = x0s[(size_t) x], fx8 = wx[(size_t) x];
+                const int a  = ((256 - fx8) * (int) r0[i0] + fx8 * (int) r0[i0 + 1]);
+                const int b  = ((256 - fx8) * (int) r1[i0] + fx8 * (int) r1[i0 + 1]);
+                dstRow[x]    = (uint8_t) (((256 - wy) * a + wy * b + 32768) >> 16);
+            }
+        }
+    }
+
     std::vector<FaceBox> facesInWindow()
     {
         if (dark.on) dark.lookPicture (prepared);
@@ -2407,10 +2520,7 @@ private:
             return findFaces (prepared, kWorkW, kWorkH);
         const int w = (int) std::lround (k * (float) kWorkW), h = (int) std::lround (k * (float) kWorkH);
         const float sx = (float) kWorkW / (float) w, sy = (float) kWorkH / (float) h;
-        resized.resize ((size_t) (w * h));
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
-                resized[(size_t) (y * w + x)] = (uint8_t) (0.5f + OpticalPoseVision::sampleBilinear (prepared.data(), kWorkW, kWorkH, ((float) x + 0.5f) * sx - 0.5f, ((float) y + 0.5f) * sy - 0.5f));
+        resizeGrayBilinear (prepared.data(), kWorkW, kWorkH, resized, w, h);
         auto found = findFaces (resized, w, h);
         if (found.empty())
             return findFaces (prepared, kWorkW, kWorkH);
@@ -2606,11 +2716,7 @@ private:
         {
             const int w = (int) std::lround (k * (float) kWorkW), h = (int) std::lround (k * (float) kWorkH);
             const float sx = (float) kWorkW / (float) w, sy = (float) kWorkH / (float) h;
-            job.gray.resize ((size_t) (w * h));
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x)
-                    job.gray[(size_t) (y * w + x)] = (uint8_t) (0.5f + OpticalPoseVision::sampleBilinear (
-                        prepared.data(), kWorkW, kWorkH, ((float) x + 0.5f) * sx - 0.5f, ((float) y + 0.5f) * sy - 0.5f));
+            resizeGrayBilinear (prepared.data(), kWorkW, kWorkH, job.gray, w, h);
             job.fallbackGray = prepared;
             job.w = w; job.h = h; job.scaleX = sx; job.scaleY = sy;
         }
@@ -5965,13 +6071,33 @@ int runTrackerDaemon (bool noTrayArg = false)
         {
             static int64_t lastSeatLoadMs = 0;
             static xtc::ht::SeatZero cachedSeat {};
-            static std::string cachedEarsId;
+            static std::string cachedEarsPath, cachedEarsId;
+            static uintmax_t   cachedEarsSize = 0;
+            static std::filesystem::file_time_type cachedEarsMtime {};
             if (nowMs - lastSeatLoadMs >= 1000)
             {
                 lastSeatLoadMs = nowMs;
                 cachedSeat     = xtc::ht::loadSeatZero (sigFolder);
                 const auto ep  = xtc::ht::findActiveEarsFileUtf8 (sigFolder);
-                cachedEarsId   = ep.empty() ? std::string() : xtc::ht::computeEarsFileIdUtf8 (ep);
+                if (ep.empty())
+                {
+                    cachedEarsPath.clear();
+                    cachedEarsId.clear();
+                }
+                else
+                {
+                    std::error_code ec;
+                    const auto p  = std::filesystem::u8path (ep);
+                    const auto sz = std::filesystem::file_size (p, ec);
+                    const auto mt = ec ? std::filesystem::file_time_type {} : std::filesystem::last_write_time (p, ec);
+                    if (ec || ep != cachedEarsPath || sz != cachedEarsSize || mt != cachedEarsMtime)
+                    {
+                        cachedEarsPath  = ep;
+                        cachedEarsSize  = ec ? 0 : sz;
+                        cachedEarsMtime = mt;
+                        cachedEarsId    = xtc::ht::computeEarsFileIdUtf8 (ep);
+                    }
+                }
             }
             const bool stands = (outPose.zeroCalibrated == xtc::ht::kZeroInRoom);
             TrayActions::computeCoachOffset (outPose, prec, pcfg, ctrl, cachedSeat, cachedEarsId, stands, coachX, coachZ);

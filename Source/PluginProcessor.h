@@ -178,7 +178,8 @@ private:
     uint64_t computeGuiCurvesStaticKey (double targetRate) const;
     bool tryLoadGuiCurvesCache();
     void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
-                             const Curves& c, const std::vector<PoseAnchorPoint>& anchors) const;
+                             const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
+                             const std::vector<float>& centerHd, const std::vector<float>& centerHdR) const;
     static juce::File getFitCacheFile();
     static juce::File getGuiCurvesCacheFile();
 
@@ -186,6 +187,7 @@ private:
     xtc::Params readParams (double sampleRate, const xtc::MeasuredSet* setOverride = nullptr) const;
     void redesign (bool loadNow = false);
     void prepareAudioChainLocked (double sampleRate, int samplesPerBlock);
+    void prepareGuiFastChainLocked (double sampleRate, int samplesPerBlock);
     void updateAudioHeadPose (int64_t nowMs, int blockSamples = 0) noexcept;
 
     float processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit);
@@ -236,6 +238,7 @@ private:
     juce::String lastEngineStatus;
     const bool engineStatusWriter;
     const bool eqApoGuiHost;
+    const bool eqApoEditPipeHost;
     std::atomic<int> activeEditors { 0 };
 
     // Real-time smoothed metering & execution timing state (updated lock-free on audio thread)
@@ -316,6 +319,10 @@ private:
     int maxBlock = 512;
     bool prepared = false;
     bool audioChainPrepared = false;
+    double cachedGuiCenterRate = 0.0;
+    std::vector<float> cachedGuiCenterHd, cachedGuiCenterHdR;
+    int  fullSilentSamples = 0, sideSilentSamples = 0;
+    bool engineSleeping = false, convolverSleeping = false;
     std::atomic<double> tailSeconds { 0.1 };
 
     mutable juce::SpinLock curveLock;

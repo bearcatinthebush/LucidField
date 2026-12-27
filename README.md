@@ -19,6 +19,11 @@
 
 ---
 
+## 2026-12-28 주요 업데이트 (`v1.5.3` · Equalizer APO CPU `30.9% → 0.35%` 복구 및 전면 CPU 최적화)
+- **Equalizer APO `Editor.exe` 분석 패널 CPU 급증(`21~31% → ~0.35%`) 해결:** UI 전용 프로세스(`EqualizerAPOHost.exe --edit-pipe`)와 분석 패널 호스트(`Editor.exe`)를 분리하고, `LucidField-curves-v1.bin` (`GFC3`)에 정면 4096탭 FIR을 함께 캐시해 `Editor.exe`의 `prepareToPlay()`(`Init` 타이머, `~6 ms`)에서 즉시 적재하도록 변경했습니다. `processBlock()` 내부 지연 초기화를 제거해 Equalizer APO CPU 표시치가 `~0.35%`로 복구되며 `"패널 열기"` 즉시 오픈도 그대로 유지됩니다.
+- **오디오 엔진(`audiodg.exe`) SSE2 벡터화 & 무음·모노 비트 일치 슬립 게이트:** `DynamicSideConvolver` 직접 탭(`evalDirectHead`)과 `SpeakerWavefrontTracker` 저역 파면 정렬(`processLowOnly`)에 SSE2 벡터화·정적 테이블 캐시·사전 보간을 적용하고, `LookaheadLimiter`의 정수 나눗셈(`%`) 제거 및 유니티 유휴 고속 경로로 활성 DSP CPU를 **3배 이상** 줄였습니다. 잔향 소진 후 무음·순수 모노(`L = R`) 구간에서 컨볼버·파면 추적기를 자동 슬립시키고 첫 비영 샘플에서 `0.00e+00` 비트 일치로 즉시 복귀해 유휴 CPU를 대폭 절감했습니다.
+- **헤드트래커(`LucidFieldTracker.exe`) 상시 CPU 3배+ 절감:** 착석 미세 움직임 구간에서 `9×9` 전수 탐색 대신 5점 센터-다이아몬드 조기 종료 + SSE2 ZNCC를 적용(급회전 시 자동 전수 폴백)하고, 3D `HeadFit` 안정 잠금 시 미사용 실루엣·예비 뷰 반복·비동기 WinRT `FaceDetector` 주기를 적응형으로 완화했으며, 1초마다 반복되던 `1.46 MB` `.xtch` 파일 전체 재해싱을 `(경로, 크기, 수정시각)` 캐시로 제거했습니다.
+
 ## 2026-12-27 주요 업데이트 (`v1.5.2` · Equalizer APO 패널 즉시 오픈 & 리로드 가속)
 - **Equalizer APO `"패널 열기"` 논블로킹 즉시 오픈 (`5.3~10.6초 → ~31 ms`, 설계 블로킹 `0 ms`):** `audiodg.exe`·패널이 `redesign()` 완료 시 신호 폴더(`LucidField-curves-v1.bin`, `GFC2` ~7 KB)에 240점 응답 곡선·3D 레이더 앵커 좌표·측정 시각(`measEpochMs`)·파일 지문(`seatEarsId`)을 기록합니다. 다음 패널 오픈 시 상태 키와 연령 램프가 일치하면 `xtc::design()`과 1.46 MB `.xtch` 재로드를 건너뛰어 첫 프레임부터 그래프·레이더를 즉시 표시하며, 콜드 캐시 미스 시에도 UI 스레드 블로킹 `0 ms`로 창을 띄우고 `curvesOnly` 경량 경로(`~120 ms`, 곡선 오차 `0.000002 dB`)로 백그라운드에서 계산합니다.
 - **신호 폴더 6슬롯 영구 `FitCache` (`LucidField-fitcache-v1.bin`, `LFC1`) & `audiodg.exe` 리로드 `6.1배` 가속:** Equalizer APO `config` 폴더를 건드리지 않는 신호 폴더에 128비트 키 기반 6슬롯 `fitLong` 스펙트럼 캐시를 저장해 구형 `LF03` 업그레이드·다중일 `room-history.bin` 불변 코어·`13.5 ms` 모드(`delay48k = 576`) 전환을 `0.4 ms` 만에 복원합니다. 사문화된 초기 `firFrom` 중복 투영을 제거하고 `sideTone` 선행 프로브 패스를 최적화해 `audiodg.exe` 전체 8자세 리로드를 `5.3초 → 0.87초`(`maxFirErr 7.45e-09`)로 단축했습니다.
