@@ -4503,6 +4503,73 @@ int main()
                                                  latTp, tpDb, tpOk ? 1 : 0);
                                     check (tpOk, "v1.6.0 LF06 end-to-end 4x true-peak limiter holds Fs/4 intersample peaks <= -0.20 dBTP at exact 456-smp latency");
                                 }
+
+                                // [v1.7.0] Live Soundstage 3-band HUD telemetry (mono vs hard-right vs anti-phase) + Room X-Ray & Stage UI tabs
+                                {
+                                    auto pHud = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                                    {
+                                        setParam (a, "output", 0.0f);
+                                        dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (false, false);
+                                    });
+                                    settle (*pHud, 480);
+                                    auto& cpHud = dynamic_cast<ClearXtcProcessor&> (*pHud);
+                                    auto runTone = [&] (float gL, float gR, double hz, float phaseR = 0.0f)
+                                    {
+                                        juce::AudioBuffer<float> buf (2, 12000);
+                                        for (int i = 0; i < 12000; ++i)
+                                        {
+                                            const double ph = 2.0 * xtc::kPi * hz * (double) i / 48000.0;
+                                            buf.setSample (0, i, gL * (float) std::sin (ph));
+                                            buf.setSample (1, i, gR * (float) std::sin (ph + phaseR));
+                                        }
+                                        run (*pHud, buf, 480);
+                                        bool ext = false;
+                                        return cpHud.getLiveTelemetry (ext);
+                                    };
+                                    const auto telMono = runTone (0.4f, 0.4f, 800.0);
+                                    const auto telR    = runTone (0.0f, 0.5f, 800.0);
+                                    const auto telAnti = runTone (0.4f, 0.4f, 800.0, (float) xtc::kPi);
+                                    const bool hudTelOk = (telMono.bandDb[1] > -20.0f && std::abs (telMono.bandPan[1]) < 0.08f
+                                                        && telMono.bandCorr[1] > 0.90f && telMono.bandWidth[1] < 0.12f
+                                                        && telMono.stageArc[4] > 0.30f
+                                                        && telR.bandPan[1] > 0.85f && telR.stageArc[8] > telR.stageArc[0] + 0.25f
+                                                        && telAnti.bandCorr[1] < -0.80f && telAnti.bandWidth[1] > 0.80f);
+
+                                    // Lazy Room X-Ray report + UI rendering of Tab 2 (Room X-Ray) & SidePanel::Tab::stage at 820x510 & 980x610
+                                    const auto rep = cpHud.getRoomXRayReport();
+                                    std::unique_ptr<juce::AudioProcessorEditor> edHud (cpHud.createEditor());
+                                    auto* ceHud = dynamic_cast<ClearXtcEditor*> (edHud.get());
+                                    bool uiHudOk = (ceHud != nullptr && rep.valid);
+                                    if (ceHud != nullptr)
+                                    {
+                                        ceHud->refreshUiNow();
+                                        ceHud->getResponseView().setTab (2);
+                                        ceHud->getResponseView().setRoomSimMask (7);
+                                        ceHud->getSidePanel().setTab (SidePanel::Tab::stage);
+                                        for (const auto& sz : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+                                        {
+                                            ceHud->setSize (sz.x, sz.y);
+                                            for (bool dark : { false, true })
+                                            {
+                                                ceHud->setDarkTheme (dark, false);
+                                                juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
+                                                juce::Graphics g (img);
+                                                ceHud->paintEntireComponent (g, true);
+                                            }
+                                        }
+                                        ceHud->setDarkTheme (false, false);
+                                        uiHudOk = uiHudOk && ceHud->getResponseView().getTab() == 2
+                                               && ceHud->getResponseView().getRoomReport().valid
+                                               && ceHud->getSidePanel().getTab() == SidePanel::Tab::stage;
+                                    }
+                                    std::printf ("[v1.7.0 XRay+HUD] mono=(pan=%+.2f,corr=%+.2f,w=%.2f,c=%.2f) hardR=(pan=%+.2f,r8=%.2f vs r0=%.2f) anti=(corr=%+.2f,w=%.2f) xray=(valid=%d,refl=%zu,score=%d) ui=%d ok=%d\n",
+                                                 telMono.bandPan[1], telMono.bandCorr[1], telMono.bandWidth[1], telMono.stageArc[4],
+                                                 telR.bandPan[1], telR.stageArc[8], telR.stageArc[0],
+                                                 telAnti.bandCorr[1], telAnti.bandWidth[1],
+                                                 rep.valid ? 1 : 0, rep.reflections.size(), rep.roomScore,
+                                                 uiHudOk ? 1 : 0, (hudTelOk && uiHudOk) ? 1 : 0);
+                                    check (hudTelOk && uiHudOk, "v1.7.0 live 3-band soundstage HUD telemetry & Room Acoustic X-Ray UI tabs");
+                                }
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
                             }
                         }

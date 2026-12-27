@@ -21,10 +21,14 @@ public:
     void setCurves (ClearXtcProcessor::Curves c);
     void setHasFile (bool b);
     int  getTab() const { return tab; }
-    void setTab (int t);                       // 0 = 분리도, 1 = 필터
+    void setTab (int t);                       // 0 = 분리도, 1 = 필터, 2 = 방 진단
     void setDetail (bool on);                  // also the worst pose and how loud a side sound arrives
     int  columnWidth() const { return column; }   // from one number to the next; the switches below stand in the same columns
+    int  getRoomSimMask() const noexcept { return roomSimMask; }
+    void setRoomSimMask (int mask);
+    const xtc::xray::Report& getRoomReport() const noexcept { return roomReport; }
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
+    std::function<xtc::xray::Report()> onNeedRoomXRay;   // lazily computes Room Acoustic X-Ray on tab 2
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -36,6 +40,9 @@ private:
     struct Line { juce::String name; const std::vector<float>* v; juce::Colour colour; float width; bool dashed; };
     std::vector<Line> linesShown() const;
     juce::Rectangle<float> plotArea() const;
+    juce::Rectangle<float> etcArea() const;
+    void refreshRoomXRay (bool force = false);
+    void paintRoomXRay (juce::Graphics&);
     void fitRange();                           // tall enough for the curves shown
     float xOf (float hz) const;
     float yOf (float db) const;
@@ -43,23 +50,27 @@ private:
     ClearXtcProcessor::Curves curves;
     std::vector<float> limitHigh, limitLow;    // what the filter may do at most, over curves.f
     float band[3] = {}, topDb = 6.0f, bottomDb = -30.0f;
-    int  tab = 0, column = 132, pointed = -1;  // pointed: the frequency under the mouse, an index into curves.f
+    int  tab = 0, column = 132, pointed = -1;  // pointed: frequency index (tab 0/1) or ETC bin (tab 2)
     bool hasFile = false, detail = false;
-    juce::TextButton separationTab, filterTab, detailButton, measureButton;
+    xtc::xray::Report roomReport;
+    int  roomSimMask = 0;                      // bit 0=side absorb, 1=ceiling/desk, 2=seat center
+    juce::TextButton separationTab, filterTab, roomTab, detailButton, measureButton;
+    juce::TextButton simButtons[3];
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
 
-// Right column, one of three: where the head is (what the window opens with), the signal monitor, the webcam's picture and settings
+// Right column, one of four: where the head is (opens here), live soundstage HUD, signal monitor, webcam picture and settings
 class SidePanel : public juce::Component, public juce::TooltipClient
 {
 public:
-    enum class Tab { position, signal, camera };
+    enum class Tab { position, stage, signal, camera };
     explicit SidePanel (ClearXtcProcessor& processor);
 
     void update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
                  const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
                  const xtc::ht::PosePrecisionBlock* htPrec = nullptr, bool editorOwnsCompareOff = true);
+    void setSeparationCurves (const ClearXtcProcessor::Curves& c);
     Tab  getTab() const noexcept { return tab; }
     bool showsPicture() const noexcept { return cameraRuns(); }     // of the webcam
     float getDisplayedZCm() const noexcept { return zCm; }
@@ -105,13 +116,15 @@ private:
     void startAim();
     bool cameraRuns() const noexcept;
     void paintSignal (juce::Graphics&);
+    void paintStage (juce::Graphics&);
     void paintPosition (juce::Graphics&);
     void paintCamera (juce::Graphics&);
     void paintMessage (juce::Graphics&, const Message&, float baseline);
+    void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
 
     ClearXtcProcessor& proc;
     Tab tab = Tab::position;
-    juce::TextButton tabs[3];
+    juce::TextButton tabs[4];
     juce::TextButton checkButton, zeroButton, aimButton;
     juce::ComboBox   cameraCombo;
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
@@ -136,6 +149,14 @@ private:
     bool   guardOn = false;
     int64_t guardSwitchedAt = 0;
     float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;
+    float  hudBandDb[3]    = { -96.0f, -96.0f, -96.0f };
+    float  hudBandPan[3]   = { 0.0f, 0.0f, 0.0f };
+    float  hudBandWidth[3] = { 0.0f, 0.0f, 0.0f };
+    float  hudBandCorr[3]  = { 1.0f, 1.0f, 1.0f };
+    float  hudStageArc[9]  = {};
+    float  curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // median XTC-ON separation (positive dB) for 60-250 / 250-1.6k / 1.6-5.2k
+    float  curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // median XTC-OFF natural separation (positive dB)
+    bool   hasCurveSep     = false;
     xtc::habits::ListeningHabits habits {};
     int64_t lastHabitsReadMs = 0;
     float  xCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f, upCm = 0.0f;

@@ -11,6 +11,7 @@
 #include "ContentPhaseGuard.h"
 #include "ListeningHabits.h"
 #include "EarProfiles.h"
+#include "RoomXRay.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -76,6 +77,8 @@ public:
 
     struct PoseAnchorPoint { uint32_t kind = 0; float xCm = 0.0f; float zCm = 0.0f; bool synthetic = false; };
     std::vector<PoseAnchorPoint> getActivePoseAnchors() const;
+    // Room Acoustic X-Ray & Counterfactual Simulator (lazily computed and cached from myEars.longFront + room-history.bin)
+    xtc::xray::Report getRoomXRayReport();
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -243,6 +246,162 @@ private:
 
     // Real-time smoothed metering & execution timing state (updated lock-free on audio thread)
     std::atomic<float> meterMidLin2 { 0.0f }, meterSideLin2 { 0.0f }, meterDeltaLin2 { 0.0f }, meterOutPeak { 0.0f };
+    // Zero-allocation 3-band live spatial & 9-sector soundstage HUD meter (runs only while audio is active)
+    struct LiveStageMeter
+    {
+        void prepare (double sr) noexcept
+        {
+            const double fs = std::max (8000.0, sr);
+            aLo = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 250.0 / fs));
+            aHi = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 1600.0 / fs));
+            reset();
+        }
+        void reset() noexcept
+        {
+            lp1L = lp1R = lp2L = lp2R = 0.0f;
+            beginBlock();
+            for (int b = 0; b < 3; ++b)
+            {
+                bandDb[b].store (-96.0f, std::memory_order_relaxed);
+                bandPan[b].store (0.0f, std::memory_order_relaxed);
+                bandWidth[b].store (0.0f, std::memory_order_relaxed);
+                bandCorr[b].store (1.0f, std::memory_order_relaxed);
+            }
+            for (int s = 0; s < 9; ++s)
+                stageArc[s].store (0.0f, std::memory_order_relaxed);
+        }
+        void beginBlock() noexcept
+        {
+            for (int b = 0; b < 3; ++b) { eL[b] = eR[b] = eLR[b] = 0.0; }
+            for (int s = 0; s < 9; ++s) arcAcc[s] = 0.0f;
+            uL2 = uR2 = uLR = 0.0f;
+            uCnt = nMicro = 0;
+        }
+        void flushMicro() noexcept
+        {
+            if (uCnt <= 0) return;
+            const float tot = uL2 + uR2;
+            if (tot > 1.0e-10f)
+            {
+                const float amp = std::sqrt (tot / (2.0f * (float) uCnt));
+                const float pan = std::clamp ((uR2 - uL2) / tot, -1.0f, 1.0f);
+                const float r   = std::clamp (uLR / std::sqrt (uL2 * uR2 + 1.0e-24f), -1.0f, 1.0f);
+                const float coh = std::max (0.0f, r);
+                const float wid = 1.0f - coh;
+                auto deposit = [this] (float pos, float val) noexcept
+                {
+                    pos = std::clamp (pos, 0.0f, 8.0f);
+                    const int i0 = (int) pos;
+                    const int i1 = std::min (8, i0 + 1);
+                    const float f = pos - (float) i0;
+                    arcAcc[i0] += val * (1.0f - f);
+                    arcAcc[i1] += val * f;
+                };
+                deposit ((pan + 1.0f) * 4.0f, coh * amp);
+                if (wid > 1.0e-3f)
+                {
+                    const float spread = std::clamp (1.2f + 2.6f * wid, 0.5f, 3.8f);
+                    const float center = 4.0f + pan * 1.4f;
+                    deposit (center - spread, 0.55f * wid * amp);
+                    deposit (center + spread, 0.55f * wid * amp);
+                }
+            }
+            uL2 = uR2 = uLR = 0.0f;
+            uCnt = 0;
+            ++nMicro;
+        }
+        void accumulate (const float* L, const float* R, int m) noexcept
+        {
+            for (int i = 0; i < m; ++i)
+            {
+                const float xl = L[i], xr = R[i];
+                lp1L += aLo * (xl - lp1L); lp1R += aLo * (xr - lp1R);
+                lp2L += aHi * (xl - lp2L); lp2R += aHi * (xr - lp2R);
+                const float b0L = lp1L,        b0R = lp1R;
+                const float b1L = lp2L - lp1L, b1R = lp2R - lp1R;
+                const float b2L = xl - lp2L,   b2R = xr - lp2R;
+                eL[0] += (double) b0L * b0L; eR[0] += (double) b0R * b0R; eLR[0] += (double) b0L * b0R;
+                eL[1] += (double) b1L * b1L; eR[1] += (double) b1R * b1R; eLR[1] += (double) b1L * b1R;
+                eL[2] += (double) b2L * b2L; eR[2] += (double) b2R * b2R; eLR[2] += (double) b2L * b2R;
+                const float ml = b1L + b2L, mr = b1R + b2R;
+                uL2 += ml * ml; uR2 += mr * mr; uLR += ml * mr;
+                if (++uCnt >= 16) flushMicro();
+            }
+        }
+        void commit (int totalN, float sr, bool sleeping) noexcept
+        {
+            if (totalN <= 0) return;
+            const float rel = 1.0f - std::exp (-(float) totalN / (0.14f * std::max (8000.0f, sr)));
+            if (sleeping)
+            {
+                lp1L = lp1R = lp2L = lp2R = 0.0f;
+                for (int b = 0; b < 3; ++b)
+                {
+                    const float pDb = bandDb[b].load (std::memory_order_relaxed);
+                    bandDb[b].store (pDb + rel * (-96.0f - pDb), std::memory_order_relaxed);
+                    bandPan[b].store (bandPan[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                    bandWidth[b].store (bandWidth[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                }
+                for (int s = 0; s < 9; ++s)
+                    stageArc[s].store (stageArc[s].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                return;
+            }
+            flushMicro();
+            const double invN = 1.0 / (double) totalN;
+            const float dirA = 1.0f - std::exp (-(float) totalN / (0.055f * std::max (8000.0f, sr)));
+            auto sm = [rel] (std::atomic<float>& st, float cur, bool fastRise = true) noexcept
+            {
+                const float prev = st.load (std::memory_order_relaxed);
+                const float a = (fastRise && cur > prev) ? 0.48f : rel;
+                st.store (prev + a * (cur - prev), std::memory_order_relaxed);
+            };
+            auto smDir = [dirA] (std::atomic<float>& st, float cur) noexcept
+            {
+                const float prev = st.load (std::memory_order_relaxed);
+                st.store (prev + dirA * (cur - prev), std::memory_order_relaxed);
+            };
+            for (int b = 0; b < 3; ++b)
+            {
+                const double avgE = 0.5 * (eL[b] + eR[b]) * invN;
+                const float dbVal = avgE <= 1.0e-10 ? -96.0f : std::max (-96.0f, (float) (10.0 * std::log10 (avgE)));
+                sm (bandDb[b], dbVal, true);
+                if (avgE > 1.0e-8)
+                {
+                    const double tot = eL[b] + eR[b] + 1.0e-24;
+                    const float pan  = (float) std::clamp ((eR[b] - eL[b]) / tot, -1.0, 1.0);
+                    const float corr = (float) std::clamp (eLR[b] / std::sqrt (eL[b] * eR[b] + 1.0e-30), -1.0, 1.0);
+                    const double midE  = std::max (0.0, 0.25 * (eL[b] + eR[b] + 2.0 * eLR[b]));
+                    const double sideE = std::max (0.0, 0.25 * (eL[b] + eR[b] - 2.0 * eLR[b]));
+                    const float wid  = (float) std::clamp (std::sqrt (sideE / (midE + sideE + 1.0e-24)), 0.0, 1.0);
+                    smDir (bandPan[b], pan);
+                    smDir (bandWidth[b], wid);
+                    smDir (bandCorr[b], corr);
+                }
+            }
+            const float invM = nMicro > 0 ? (1.0f / (float) nMicro) : 0.0f;
+            for (int s = 0; s < 9; ++s)
+            {
+                const float avgA = arcAcc[s] * invM;
+                const float norm = avgA <= 1.0e-5f ? 0.0f : std::clamp ((20.0f * std::log10 (avgA) + 48.0f) / 42.0f, 0.0f, 1.0f);
+                sm (stageArc[s], norm, true);
+            }
+        }
+        float aLo = 0.032f, aHi = 0.19f;
+        float lp1L = 0.0f, lp1R = 0.0f, lp2L = 0.0f, lp2R = 0.0f;
+        double eL[3] = {}, eR[3] = {}, eLR[3] = {};
+        float arcAcc[9] = {};
+        float uL2 = 0.0f, uR2 = 0.0f, uLR = 0.0f;
+        int   uCnt = 0, nMicro = 0;
+        std::atomic<float> bandDb[3]    { -96.0f, -96.0f, -96.0f };
+        std::atomic<float> bandPan[3]   { 0.0f, 0.0f, 0.0f };
+        std::atomic<float> bandWidth[3] { 0.0f, 0.0f, 0.0f };
+        std::atomic<float> bandCorr[3]  { 1.0f, 1.0f, 1.0f };
+        std::atomic<float> stageArc[9]  { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    } liveStageMeter;
+
+    mutable juce::CriticalSection xrayLock;
+    uint64_t cachedXRayKey = 0;
+    xtc::xray::Report cachedXRayReport;
     std::atomic<int64_t> lastAudioBlockMs { 0 };
     std::atomic<uint32_t> maxBlockProcUs { 0 }, blockOverruns { 0 };
     std::atomic<bool> hostBypassActive { false };

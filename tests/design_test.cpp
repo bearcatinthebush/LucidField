@@ -1,5 +1,6 @@
 // ClearXTC design tests — evaluates the ACTUAL FIRs (after truncation/windowing).
 #include "XtcDesign.h"
+#include "RoomXRay.h"
 #include "Limiter.h"
 #include "Measure.h"
 #include "ClosedLoop.h"
@@ -2703,6 +2704,60 @@ int main (int argc, char** argv)
                          maxMagErr5k, maxPh5kCoh, meanPh5kCoh, meanPh5kIncoh, ap5kOk ? 1 : 0,
                          v1CompatOk ? 1 : 0, ms29.historyPoses.size(), poseBassDiff, poseMidDiff, v2PoolOk ? 1 : 0);
             check (ap5kOk && v2PoolOk, "v1.6.0 LF06 hybrid 6ms 1.6-5.2kHz all-pass & XTRH v2 multi-day all-pose invariant bank");
+
+            // ---- [v1.7.0] Room Acoustic X-Ray & 8-State Counterfactual Simulator ----
+            {
+                // Construct a controlled room IR with:
+                //   - Known left-side near reflection at 1.8 ms (-7 dB on LL only -> asymmetric)
+                //   - Known symmetric floor/ceiling reflection at 3.5 ms (-9 dB on both LL & RR)
+                //   - Known +100 us right-speaker arrival lag (~4 cm seat offset)
+                auto msRoom = ms7;
+                if (! msRoom.longFront.empty())
+                {
+                    const int d18 = (int) std::lround (1.8e-3 * fs);
+                    const int d35 = (int) std::lround (3.5e-3 * fs);
+                    for (auto& fr : msRoom.longFront)
+                    {
+                        auto orig = fr.h;
+                        for (size_t i = 0; i < fr.h[0].size(); ++i)
+                        {
+                            if ((int) i >= d18)
+                            {
+                                fr.h[0][i] += 0.44f * orig[0][i - (size_t) d18];
+                                fr.h[1][i] += 0.30f * orig[1][i - (size_t) d18];
+                            }
+                            if ((int) i >= d35)
+                            {
+                                fr.h[0][i] += 0.35f * orig[0][i - (size_t) d35];
+                                fr.h[3][i] += 0.35f * orig[3][i - (size_t) d35];
+                            }
+                        }
+                        meas::delayIR (fr.h[2], 100.0e-6 * fs);
+                        meas::delayIR (fr.h[3], 100.0e-6 * fs);
+                    }
+                    msRoom.historyLongFront = ms7.longFront;
+                }
+                const auto xr = xray::analyze (msRoom, 25.9f, 200.0f);
+                bool foundNearLeft = false, foundSym35 = false;
+                for (const auto& rf : xr.reflections)
+                {
+                    if (std::abs (rf.delayMs - 1.8f) < 0.35f && rf.side < 0) foundNearLeft = true;
+                    if (std::abs (rf.delayMs - 3.5f) < 0.35f && rf.side == 0) foundSym35 = true;
+                }
+                bool allFinite = std::isfinite (xr.drrLeftDb) && std::isfinite (xr.drrRightDb) && std::isfinite (xr.lrArrivalLagUs);
+                for (int m = 0; m < 8; ++m)
+                    allFinite = allFinite && std::isfinite (xr.simCoreGainDb[(size_t) m]) && std::isfinite (xr.simHiGainDb[(size_t) m]);
+                const bool xrOk = xr.valid && allFinite && foundNearLeft && foundSym35
+                               && xr.drrAsymDb > 0.3f && xr.hasSeatOffset && xr.lrArrivalLagUs > 50.0f
+                               && xr.historySittings >= 1 && xr.historySimPct > 30.0f && xr.historySimPct <= 100.0f
+                               && xr.roomScore >= 10 && xr.roomScore <= 100;
+                std::printf ("  [v1.7.0 XRay] valid=%d drr=(L=%.1f,R=%.1f,asym=%+.1f) lag=%+.0fus(off=%+.1fcm) refl=%zu(L1.8=%d,S3.5=%d) modes=%zu hist=%.0f%% sim7=(%+.2f/%+.2fdB) score=%d ok=%d\n",
+                             xr.valid ? 1 : 0, xr.drrLeftDb, xr.drrRightDb, xr.drrAsymDb,
+                             xr.lrArrivalLagUs, xr.lrSeatOffsetCm, xr.reflections.size(),
+                             foundNearLeft ? 1 : 0, foundSym35 ? 1 : 0, xr.modes.size(),
+                             xr.historySimPct, xr.simCoreGainDb[7], xr.simHiGainDb[7], xr.roomScore, xrOk ? 1 : 0);
+                check (xrOk, "v1.7.0 Room Acoustic X-Ray reflection/DRR/seat/drift extraction & 8-state simulator");
+            }
         }
 
         std::filesystem::remove_all (dir);

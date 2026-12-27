@@ -469,6 +469,48 @@ juce::File ClearXtcProcessor::getAllPassHighFile()   { return getSignalFolder().
 juce::File ClearXtcProcessor::getDeepBassFile()      { return getSignalFolder().getChildFile (kDeepBassFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 
+xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+
+    const float spkAng  = getSpeakerHalfAngleDeg();
+    const float spkDist = getSpeakerDistCm();
+    uint64_t key = 1469598103934665603ull;
+    auto mix = [&] (uint64_t v) noexcept { key = (key ^ v) * 1099511628211ull; };
+    {
+        const juce::ScopedLock slChk (myEarsCheckLock);
+        mix ((uint64_t) myEarsTime.toMilliseconds());
+        mix ((uint64_t) myEarsSize);
+        mix ((uint64_t) myEarsHistTime.toMilliseconds());
+        mix ((uint64_t) myEarsHistSize);
+    }
+    mix ((uint64_t) std::llround ((double) spkAng * 20.0));
+    mix ((uint64_t) std::llround ((double) spkDist * 2.0));
+    mix ((uint64_t) myEarsCount.load (std::memory_order_relaxed));
+    mix ((uint64_t) roomHistoryCount.load (std::memory_order_relaxed));
+    if (key == 0) key = 1;
+
+    {
+        const juce::ScopedLock slX (xrayLock);
+        if (cachedXRayKey == key && cachedXRayReport.valid)
+            return cachedXRayReport;
+    }
+
+    xtc::MeasuredSet earsCopy;
+    {
+        const juce::ScopedLock slDes (designLock);
+        earsCopy = myEars;
+    }
+    auto rep = xtc::xray::analyze (earsCopy, spkAng, spkDist);
+    {
+        const juce::ScopedLock slX (xrayLock);
+        cachedXRayKey    = key;
+        cachedXRayReport = rep;
+    }
+    return rep;
+}
+
 std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePoseAnchors() const
 {
     const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -1811,6 +1853,15 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
     t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
     t.phaseGuardShare= meterGuardShare.load (std::memory_order_relaxed);
+    for (int b = 0; b < xtc::bridge::EngineTelemetry::kHudBands; ++b)
+    {
+        t.bandDb[b]    = liveStageMeter.bandDb[b].load (std::memory_order_relaxed);
+        t.bandPan[b]   = liveStageMeter.bandPan[b].load (std::memory_order_relaxed);
+        t.bandWidth[b] = liveStageMeter.bandWidth[b].load (std::memory_order_relaxed);
+        t.bandCorr[b]  = liveStageMeter.bandCorr[b].load (std::memory_order_relaxed);
+    }
+    for (int s = 0; s < xtc::bridge::EngineTelemetry::kStageSectors; ++s)
+        t.stageArc[s] = liveStageMeter.stageArc[s].load (std::memory_order_relaxed);
     engineTelemetryOut.publish (t);
 }
 
@@ -1834,6 +1885,12 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
                     ext.outPeakDb     = -96.0f;
                     ext.limiterGrDb   = 0.0f;
                     ext.phaseGuardShare = 1.0f;
+                    for (int b = 0; b < xtc::bridge::EngineTelemetry::kHudBands; ++b)
+                    {
+                        ext.bandDb[b] = -96.0f; ext.bandPan[b] = 0.0f; ext.bandWidth[b] = 0.0f; ext.bandCorr[b] = 1.0f;
+                    }
+                    for (int s = 0; s < xtc::bridge::EngineTelemetry::kStageSectors; ++s)
+                        ext.stageArc[s] = 0.0f;
                 }
                 fromExternalEngine = true;
                 return ext;
@@ -1902,6 +1959,15 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     t.maxBlockUs     = maxBlockProcUs.load (std::memory_order_relaxed);
     t.overrunCount   = blockOverruns.load (std::memory_order_relaxed);
     t.phaseGuardShare= activeAudio ? meterGuardShare.load (std::memory_order_relaxed) : 1.0f;
+    for (int b = 0; b < xtc::bridge::EngineTelemetry::kHudBands; ++b)
+    {
+        t.bandDb[b]    = activeAudio ? liveStageMeter.bandDb[b].load (std::memory_order_relaxed) : -96.0f;
+        t.bandPan[b]   = activeAudio ? liveStageMeter.bandPan[b].load (std::memory_order_relaxed) : 0.0f;
+        t.bandWidth[b] = activeAudio ? liveStageMeter.bandWidth[b].load (std::memory_order_relaxed) : 0.0f;
+        t.bandCorr[b]  = activeAudio ? liveStageMeter.bandCorr[b].load (std::memory_order_relaxed) : 1.0f;
+    }
+    for (int s = 0; s < xtc::bridge::EngineTelemetry::kStageSectors; ++s)
+        t.stageArc[s] = activeAudio ? liveStageMeter.stageArc[s].load (std::memory_order_relaxed) : 0.0f;
     return t;
 }
 
@@ -2448,6 +2514,7 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     guardLo.assign ((size_t) maxBlock, 1.0f);
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
+    liveStageMeter.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
     audioChainPrepared = true;
     redesign (true);
@@ -2524,6 +2591,7 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     guardLo.assign ((size_t) maxBlock, 1.0f);
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
+    liveStageMeter.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
 
     auto early = [this] (std::vector<float> h)
@@ -2722,6 +2790,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     else if (wetMix == 1.0f && target == 1.0f)
     {
         dryGain.setCurrentAndTargetValue (dryGain.getTargetValue());
+        liveStageMeter.beginBlock();
         for (int pos = 0; pos < n; pos += maxBlock)
         {
             const int m = juce::jmin (maxBlock, n - pos);
@@ -2730,6 +2799,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             float* dL  = dryBuf.getWritePointer (0);
             float* dR  = dryBuf.getWritePointer (1);
             processDry (ioL, ioR, dL, dR, m, true);
+            liveStageMeter.accumulate (dL, dR, m);
             double chainDelta2 = 0.0;
             blkMinGain = juce::jmin (blkMinGain, processChain (ioL, ioR, m, chainDelta2));
             sumDelta2 += chainDelta2;
@@ -2767,6 +2837,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     else
     {
         const float step = 1.0f / (0.02f * (float) currentSampleRate.load());
+        liveStageMeter.beginBlock();
         for (int pos = 0; pos < n; pos += maxBlock)
         {
             const int m = juce::jmin (maxBlock, n - pos);
@@ -2776,6 +2847,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             const float gWet = processChain (scratch.getWritePointer (0), scratch.getWritePointer (1), m, chainDelta2);
             float* io[] = { buffer.getWritePointer (0, pos), buffer.getWritePointer (1, pos) };
             const float gDry = processDry (io[0], io[1], dryBuf.getWritePointer (0), dryBuf.getWritePointer (1), m, ! measuring);
+            liveStageMeter.accumulate (dryBuf.getReadPointer (0), dryBuf.getReadPointer (1), m);
             blkMinGain = juce::jmin (blkMinGain, wetMix >= 0.5f ? gWet : gDry);
             const float* wet[] = { scratch.getReadPointer (0), scratch.getReadPointer (1) };
             const float* dry[] = { dryBuf.getReadPointer (0), dryBuf.getReadPointer (1) };
@@ -2808,6 +2880,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         smooth (meterMidLin2,   (float) (sumMid2 / (double) n));
         smooth (meterSideLin2,  (float) (sumSide2 / (double) n));
         smooth (meterDeltaLin2, (float) (sumDelta2 / (double) n));
+        liveStageMeter.commit (n, sr, engineSleeping && blockIsZero && wetMix == 1.0f && target == 1.0f);
         const float prevPk = meterOutPeak.load (std::memory_order_relaxed);
         meterOutPeak.store (blkPeak > prevPk ? blkPeak : prevPk * (1.0f - 0.5f * alpha), std::memory_order_relaxed);
 

@@ -23,7 +23,7 @@
 namespace xtc::bridge
 {
 constexpr uint32_t kMagic   = 0x43585434u;   // "CXT4"
-constexpr uint32_t kVersion = 3u;
+constexpr uint32_t kVersion = 4u;
 
 enum EngineFlags : uint32_t
 {
@@ -73,9 +73,17 @@ struct EngineTelemetry
     uint32_t maxBlockUs     = 0;        // worst-case processBlock execution time in microseconds
     uint32_t overrunCount   = 0;        // count of processBlock calls exceeding block duration budget
     float    phaseGuardShare= 1.0f;     // 1.0 = full XTC, < 1.0 = anti-phase guard softening excess delta
+    // Real-time 3-band spatial & soundstage HUD telemetry (60-250 Hz, 250-1600 Hz, 1.6-8 kHz)
+    static constexpr int kHudBands     = 3;
+    static constexpr int kStageSectors = 9;
+    float    bandDb[kHudBands]       = { -96.0f, -96.0f, -96.0f };  // band RMS level (dBFS)
+    float    bandPan[kHudBands]      = { 0.0f, 0.0f, 0.0f };        // -1 (hard L) .. 0 (center) .. +1 (hard R)
+    float    bandWidth[kHudBands]    = { 0.0f, 0.0f, 0.0f };        // 0 (mono) .. 1 (full stereo width)
+    float    bandCorr[kHudBands]     = { 1.0f, 1.0f, 1.0f };        // -1 (anti-phase) .. +1 (in-phase mono)
+    float    stageArc[kStageSectors] = {};                          // 0..1 angular energy distribution (L -> C -> R)
 };
 
-static_assert (sizeof (EngineTelemetry) <= 256, "EngineTelemetry fits in one 256-byte cache sector");
+static_assert (sizeof (EngineTelemetry) <= 448, "EngineTelemetry fits comfortably inside the 512-byte shared memory page");
 
 class SharedTelemetryMap
 {
