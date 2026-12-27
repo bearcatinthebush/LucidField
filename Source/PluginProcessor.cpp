@@ -296,10 +296,13 @@ void ClearXtcProcessor::redesign (bool loadNow)
 
     if ((! eqApoGuiHost || audioChainPrepared) && hasAudioRate && std::abs (designRate - liveRate) < 1.0)
     {
-        // The low-only alignment (SpeakerWavefrontTracker) looks ahead by borrowedLookahead samples. The side filters start
-        // that much earlier and the centre waits that much less, so the latency stays. Their first 128 taps hold -71 dB of
-        // the energy; without them the separation changes by less than 0.03 dB (computed on the user's ears).
-        auto early = [this] (std::vector<float> h)
+        // v1.9.0 Split-Band Disjoint Pre-Delay Recovery:
+        //   When r.hdBass is populated (fine own-ear mode with borrowedLookahead > 0):
+        //     - h_lo = r.hdBass (<350-600 Hz) keeps FULL 8/12 ms pre-delay (zero early() cut!) -> bassConvolver -> causal bassTracker (base 16)
+        //     - h_hi = r.hd - r.hdBass (>350-600 Hz + delta[D]) is strictly 0 on [0..cut-1], so shiftCut loses 0.00e+00 -> wavefrontTracker (base 144)
+        //   Otherwise (bypass / fallback), keep the legacy early() + addedBassFilter path.
+        const bool useSplit = (borrowedLookahead > 0 && ! r.hdBass.empty() && r.hdBass.size() == r.hd.size());
+        auto earlyLegacy = [this] (std::vector<float> h)
         {
             const size_t cut = (size_t) borrowedLookahead, fade = cut / 8;
             if (cut == 0 || h.size() <= cut + fade)
@@ -310,40 +313,77 @@ void ClearXtcProcessor::redesign (bool loadNow)
             h.resize (h.size() + cut, 0.0f);
             return h;
         };
-        std::vector<xtc::dyn::PoseFilterTapSet> bank;
-        bank.reserve (1 + r.poseBank.size());
+        auto shiftHi = [this] (const std::vector<float>& hTot, const std::vector<float>& hLo)
         {
-            xtc::dyn::PoseFilterTapSet center;
-            center.kind = xtc::dyn::kPoseCenter;
-            center.hd   = early (r.hd);
-            center.hdR  = early (r.hdR.empty() ? r.hd : r.hdR);
+            std::vector<float> hHi = hTot;
+            for (size_t i = 0; i < hLo.size() && i < hHi.size(); ++i) hHi[i] -= hLo[i];
+            const size_t cut = (size_t) borrowedLookahead;
+            if (cut > 0 && hHi.size() > cut)
+            {
+                hHi.erase (hHi.begin(), hHi.begin() + (std::ptrdiff_t) cut);
+                hHi.resize (hHi.size() + cut, 0.0f);
+            }
+            return hHi;
+        };
+        std::vector<xtc::dyn::PoseFilterTapSet> bank, bassBank;
+        bank.reserve (1 + r.poseBank.size());
+        bassBank.reserve (1 + r.poseBank.size());
+        {
+            const auto& rHdR     = r.hdR.empty()     ? r.hd     : r.hdR;
+            const auto& rHdBassR = r.hdBassR.empty() ? r.hdBass : r.hdBassR;
+            xtc::dyn::PoseFilterTapSet center, bCenter;
+            center.kind = bCenter.kind = xtc::dyn::kPoseCenter;
+            if (useSplit)
+            {
+                center.hd   = shiftHi (r.hd,  r.hdBass);
+                center.hdR  = shiftHi (rHdR,  rHdBassR);
+                bCenter.hd  = r.hdBass;
+                bCenter.hdR = rHdBassR;
+            }
+            else
+            {
+                center.hd   = earlyLegacy (r.hd);
+                center.hdR  = earlyLegacy (rHdR);
+                bCenter.hd  = xtc::addedBassFilter (center.hd,  r.latency - borrowedLookahead, designRate);
+                bCenter.hdR = xtc::addedBassFilter (center.hdR, r.latency - borrowedLookahead, designRate);
+            }
             bank.push_back (std::move (center));
+            bassBank.push_back (std::move (bCenter));
         }
         for (const auto& pf : r.poseBank)
         {
             if ((int) bank.size() >= xtc::dyn::kMaxPoseBins) break;
             if (pf.hd.empty()) continue;
-            xtc::dyn::PoseFilterTapSet item;
-            item.kind   = pf.kind;
-            item.xCm    = pf.xCm;
-            item.yCm    = pf.yCm;
-            item.zCm    = pf.zCm;
-            item.yawDeg = pf.yawDeg;
-            item.truePose = pf.truePose;
-            item.hd     = early (pf.hd);
-            item.hdR    = early (pf.hdR.empty() ? pf.hd : pf.hdR);
+            const auto& pHdR     = pf.hdR.empty()     ? pf.hd     : pf.hdR;
+            const auto& pHdBassR = pf.hdBassR.empty() ? pf.hdBass : pf.hdBassR;
+            xtc::dyn::PoseFilterTapSet item, bItem;
+            item.kind = bItem.kind = pf.kind;
+            item.xCm  = bItem.xCm  = pf.xCm;
+            item.yCm  = bItem.yCm  = pf.yCm;
+            item.zCm  = bItem.zCm  = pf.zCm;
+            item.yawDeg = bItem.yawDeg = pf.yawDeg;
+            item.truePose = bItem.truePose = pf.truePose;
+            if (useSplit && pf.hdBass.size() == pf.hd.size())
+            {
+                item.hd   = shiftHi (pf.hd, pf.hdBass);
+                item.hdR  = shiftHi (pHdR,  pHdBassR);
+                bItem.hd  = pf.hdBass;
+                bItem.hdR = pHdBassR;
+            }
+            else
+            {
+                item.hd   = earlyLegacy (pf.hd);
+                item.hdR  = earlyLegacy (pHdR);
+                bItem.hd  = xtc::addedBassFilter (item.hd,  r.latency - borrowedLookahead, designRate);
+                bItem.hdR = xtc::addedBassFilter (item.hdR, r.latency - borrowedLookahead, designRate);
+            }
             bank.push_back (std::move (item));
+            bassBank.push_back (std::move (bItem));
         }
-        const int centreTap = r.latency - borrowedLookahead;
-        std::vector<xtc::dyn::PoseFilterTapSet> bassBank = bank;
-        for (auto& item : bassBank)
-        {
-            item.hd  = xtc::addedBassFilter (item.hd, centreTap, designRate);
-            item.hdR = xtc::addedBassFilter (item.hdR, centreTap, designRate);
-        }
-        // Commit side bank, bass bank, and delay target back-to-back with zero heavy FFT work in between
+        // Commit side bank, bass bank, split flag, and delay target back-to-back with zero heavy FFT work in between
         dynamicConvolver.loadPoseBank (bank);
         bassConvolver.loadPoseBank (bassBank, &dynamicConvolver);
+        splitBassPreDelay.store (useSplit, std::memory_order_release);
         pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
     }
 
@@ -378,9 +418,11 @@ void ClearXtcProcessor::redesign (bool loadNow)
     }
     if (active && ! useCand)
     {
-        cachedGuiCenterRate = designRate;
-        cachedGuiCenterHd   = r.hd;
-        cachedGuiCenterHdR  = r.hdR;
+        cachedGuiCenterRate    = designRate;
+        cachedGuiCenterHd      = r.hd;
+        cachedGuiCenterHdR     = r.hdR;
+        cachedGuiCenterHdBass  = r.hdBass;
+        cachedGuiCenterHdBassR = r.hdBassR;
     }
     const int64_t measMsForCache = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
     const int savedMixQForCache  = roomHistoryCount.load (std::memory_order_relaxed) > 0
@@ -388,7 +430,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
                                  : 0;
     const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
     if (cacheStaticKey != 0 && ! (eqApoGuiHost && useExtForCurves))
-        saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors, r.hd, r.hdR);
+        saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors, r.hd, r.hdR, r.hdBass, r.hdBassR);
 
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -554,7 +596,7 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     uint64_t h = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
     mix (xtc::kFineCacheTag);
-    mix (0x4C463830ull);   // "LF80" (v1.8.0: 32-pose adaptive sparse 4D Kriging + XTCR coherent closed-loop ILC + 45s 3D scan)
+    mix (0x4C463930ull);   // "LF90" (v1.9.0: 8192-tap 1 kHz bass room-mode tail + 1.33 ms pre-delay window + scan angle self-heal)
     mix ((uint64_t) f.getLastModificationTime().toMilliseconds());
     mix ((uint64_t) f.getSize());
     mix ((uint64_t) stampVal);
@@ -570,7 +612,8 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
 
 void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
                                             const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
-                                            const std::vector<float>& centerHd, const std::vector<float>& centerHdR) const
+                                            const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
+                                            const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR) const
 {
     if (staticKey == 0 || c.f.empty() || c.sep.size() != c.f.size() || centerHd.empty()) return;
     std::string cachedId;
@@ -580,8 +623,8 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     }
     juce::MemoryBlock mb;
     juce::MemoryOutputStream o (mb, false);
-    o.writeInt ((int) 0x33434647u);   // "GFC3" (curves + up to 32 anchors + XTCR info + Front FIR hd/hdR)
-    o.writeInt (4);
+    o.writeInt ((int) 0x33434647u);   // "GFC3" v5 (curves + up to 32 anchors + XTCR info + Front FIR hd/hdR + hdBass/hdBassR)
+    o.writeInt (5);
     o.writeInt64 ((int64_t) staticKey);
     o.writeInt64 (measEpochMs);
     o.writeInt (savedMixQ);
@@ -619,7 +662,7 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
         o.writeFloat (anchors[i].zCm);
         o.writeByte (anchors[i].synthetic ? 1 : 0);
     }
-    for (const auto* fir : { &centerHd, &centerHdR })
+    for (const auto* fir : { &centerHd, &centerHdR, &centerHdBass, &centerHdBassR })
     {
         const uint32_t fn = (uint32_t) fir->size();
         o.writeInt ((int) fn);
@@ -648,7 +691,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     juce::MemoryBlock mb;
     if (! getGuiCurvesCacheFile().loadFileAsData (mb) || mb.getSize() < 80) return false;
     juce::MemoryInputStream in (mb, false);
-    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 4) return false;
+    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 5) return false;
     if ((uint64_t) in.readInt64() != wantKey) return false;
     const int64_t measEpochMs = in.readInt64();
     const int     savedMixQ   = in.readInt();
@@ -712,6 +755,16 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     std::vector<float> hdR ((size_t) nHdR);
     if (nHdR > 0 && in.read (hdR.data(), (size_t) nHdR * sizeof (float)) != (int) ((size_t) nHdR * sizeof (float)))
         return false;
+    const int nHdB = in.readInt();
+    if (nHdB < 0 || (nHdB != 0 && nHdB != nHd)) return false;
+    std::vector<float> hdBass ((size_t) nHdB);
+    if (nHdB > 0 && in.read (hdBass.data(), (size_t) nHdB * sizeof (float)) != (int) ((size_t) nHdB * sizeof (float)))
+        return false;
+    const int nHdBR = in.readInt();
+    if (nHdBR < 0 || (nHdBR != 0 && nHdBR != nHd)) return false;
+    std::vector<float> hdBassR ((size_t) nHdBR);
+    if (nHdBR > 0 && in.read (hdBassR.data(), (size_t) nHdBR * sizeof (float)) != (int) ((size_t) nHdBR * sizeof (float)))
+        return false;
 
     // Record exact file timestamps so run() tick 0 does NOT immediately re-read .xtch unless files actually change
     const auto f    = getMyEarsFile();
@@ -728,9 +781,11 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     }
     {
         const juce::ScopedLock slDes (designLock);
-        cachedGuiCenterRate = c.sampleRate;
-        cachedGuiCenterHd   = std::move (hd);
-        cachedGuiCenterHdR  = std::move (hdR);
+        cachedGuiCenterRate    = c.sampleRate;
+        cachedGuiCenterHd      = std::move (hd);
+        cachedGuiCenterHdR     = std::move (hdR);
+        cachedGuiCenterHdBass  = std::move (hdBass);
+        cachedGuiCenterHdBassR = std::move (hdBassR);
     }
     myEarsMeasuredEpochMs.store (measEpochMs, std::memory_order_relaxed);
     displaySampleRate.store (c.sampleRate, std::memory_order_relaxed);
@@ -1484,7 +1539,14 @@ void ClearXtcProcessor::setSpeakerGeometryAuto()
         {
             if (myEars.hasAutoGeometry)
             {
-                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.autoHalfAngleDeg);
+                double ang = myEars.autoHalfAngleDeg;
+                if (myEars.frontItdUs >= 90.0)
+                {
+                    const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
+                    if (std::abs (ang - angItd) > 10.0)
+                        ang = angItd;
+                }
+                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
                 autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
             }
             else if (myEars.frontItdUs >= 90.0)
@@ -2391,7 +2453,14 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
             const bool stuckLegacyManual = cfgSpeakerGeomManual.load (std::memory_order_relaxed);
             if (myEars.hasAutoGeometry)
             {
-                syncAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.autoHalfAngleDeg);
+                double ang = myEars.autoHalfAngleDeg;
+                if (myEars.frontItdUs >= 90.0)
+                {
+                    const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
+                    if (std::abs (ang - angItd) > 10.0)
+                        ang = angItd;
+                }
+                syncAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
                 syncDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
                 needAutoGeomSync = stuckLegacyManual
                                 || std::abs (syncAng  - cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed)) > 0.05f
@@ -2602,8 +2671,8 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     dynamicConvolver.prepare (sampleRate);
     bassConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
-    for (auto* t : { &wavefrontTracker, &bassTracker })
-        t->prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
+    wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
+    bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
@@ -2679,8 +2748,8 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     dynamicConvolver.prepare (sampleRate);
     bassConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
-    for (auto* t : { &wavefrontTracker, &bassTracker })
-        t->prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
+    wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
+    bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
@@ -2701,16 +2770,41 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
         h.resize (h.size() + cut, 0.0f);
         return h;
     };
-    std::vector<xtc::dyn::PoseFilterTapSet> bank (1);
-    bank[0].kind = xtc::dyn::kPoseCenter;
-    bank[0].hd   = early (cachedGuiCenterHd);
-    bank[0].hdR  = early (cachedGuiCenterHdR.empty() ? cachedGuiCenterHd : cachedGuiCenterHdR);
-    auto bassBank = bank;
-    bassBank[0].hd  = xtc::addedBassFilter (bassBank[0].hd,  xtcDelay - borrowedLookahead, sampleRate);
-    bassBank[0].hdR = xtc::addedBassFilter (bassBank[0].hdR, xtcDelay - borrowedLookahead, sampleRate);
+    const bool useSplit = (borrowedLookahead > 0 && ! cachedGuiCenterHdBass.empty() && cachedGuiCenterHdBass.size() == cachedGuiCenterHd.size());
+    std::vector<xtc::dyn::PoseFilterTapSet> bank (1), bassBank (1);
+    bank[0].kind = bassBank[0].kind = xtc::dyn::kPoseCenter;
+    const auto& cHdR     = cachedGuiCenterHdR.empty()     ? cachedGuiCenterHd     : cachedGuiCenterHdR;
+    const auto& cHdBassR = cachedGuiCenterHdBassR.empty() ? cachedGuiCenterHdBass : cachedGuiCenterHdBassR;
+    if (useSplit)
+    {
+        auto shiftHi = [this] (const std::vector<float>& hTot, const std::vector<float>& hLo)
+        {
+            std::vector<float> hHi = hTot;
+            for (size_t i = 0; i < hLo.size() && i < hHi.size(); ++i) hHi[i] -= hLo[i];
+            const size_t cut = (size_t) borrowedLookahead;
+            if (cut > 0 && hHi.size() > cut)
+            {
+                hHi.erase (hHi.begin(), hHi.begin() + (std::ptrdiff_t) cut);
+                hHi.resize (hHi.size() + cut, 0.0f);
+            }
+            return hHi;
+        };
+        bank[0].hd      = shiftHi (cachedGuiCenterHd, cachedGuiCenterHdBass);
+        bank[0].hdR     = shiftHi (cHdR,              cHdBassR);
+        bassBank[0].hd  = cachedGuiCenterHdBass;
+        bassBank[0].hdR = cHdBassR;
+    }
+    else
+    {
+        bank[0].hd      = early (cachedGuiCenterHd);
+        bank[0].hdR     = early (cHdR);
+        bassBank[0].hd  = xtc::addedBassFilter (bank[0].hd,  xtcDelay - borrowedLookahead, sampleRate);
+        bassBank[0].hdR = xtc::addedBassFilter (bank[0].hdR, xtcDelay - borrowedLookahead, sampleRate);
+    }
 
     dynamicConvolver.loadPoseBank (bank);
     bassConvolver.loadPoseBank (bassBank, &dynamicConvolver);
+    splitBassPreDelay.store (useSplit, std::memory_order_release);
     dynamicConvolver.reset();
     bassConvolver.reset();
     activeFilterTaps.store ((int) cachedGuiCenterHd.size(), std::memory_order_relaxed);
@@ -3069,6 +3163,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
                 sideSilentSamples = 0;
             }
         }
+        const bool useSplit = splitBassPreDelay.load (std::memory_order_acquire);
         for (int i = 0; i < m; ++i)
         {
             const float g    = outGain.getNextValue();
@@ -3078,19 +3173,27 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             const float aMd  = guardMd[(size_t) i];
             const float dLoL = addL[i];
             const float dLoR = -addR[i];
-            const float dMdL = (sbL[i] - dRef) - dLoL;
-            const float dMdR = (dRef - sbR[i]) - dLoR;
-            const float dl   = aLo * dLoL + aMd * dMdL;
-            const float dr   = aLo * dLoR + aMd * dMdR;
-            outDeltaSum2 += 0.5 * ((double) (dl * g) * (double) (dl * g) + (double) (dr * g) * (double) (dr * g));
-            L[pos + i] = (s + dRef + dl) * g;
-            R[pos + i] = (s - dRef + dr) * g;
+            const float dMdL = useSplit ? (sbL[i] - dRef) : ((sbL[i] - dRef) - dLoL);
+            const float dMdR = useSplit ? (dRef - sbR[i]) : ((dRef - sbR[i]) - dLoR);
+            const float dlTot = aLo * dLoL + aMd * dMdL;
+            const float drTot = aLo * dLoR + aMd * dMdR;
+            outDeltaSum2 += 0.5 * ((double) (dlTot * g) * (double) (dlTot * g) + (double) (drTot * g) * (double) (drTot * g));
+            L[pos + i] = (s + dRef + (useSplit ? (aMd * dMdL) : dlTot)) * g;
+            R[pos + i] = (s - dRef + (useSplit ? (aMd * dMdR) : drTot)) * g;
             addL[i]    = aLo * dLoL * g;
             addR[i]    = aLo * dLoR * g;
             minGuard   = std::min (minGuard, std::min (aLo, aMd));
         }
         wavefrontTracker.processInPlace (L + pos, R + pos, m);
         bassTracker.processInPlace (addL, addR, m);
+        if (useSplit)
+        {
+            for (int i = 0; i < m; ++i)
+            {
+                L[pos + i] += addL[i];
+                R[pos + i] += addR[i];
+            }
+        }
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
         minGain  = std::min (minGain, limiter.process (L + pos, R + pos, addL, addR, m));
         minShare = std::min (minShare, limiter.getLowestBassShare());

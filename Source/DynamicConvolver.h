@@ -1453,10 +1453,11 @@ public:
         return 128 * scale;
     }
 
-    void prepare (double sampleRate, int baseLookaheadSamples = kSincHalfTaps, bool alignLowOnly = false)
+    void prepare (double sampleRate, int baseLookaheadSamples = kSincHalfTaps, bool alignLowOnly = false, bool delayOnlyLowCap = false)
     {
         sr = std::max (8000.0, sampleRate);
         lowOnly = alignLowOnly;
+        delayOnlyCap = delayOnlyLowCap && ! alignLowOnly;
         baseDelaySamples = std::clamp (baseLookaheadSamples, 0, lowOnly ? 4096 : 64);
         if (lowOnly)
         {
@@ -1536,7 +1537,7 @@ public:
         // Positive diffSec => Left speaker is farther (listener moved RIGHT) => delay closer Right speaker!
         const double diffSec = headDelaySeconds (x, z, speakerDistCm, halfAngleDeg);
         tgtDiffSmp = std::clamp ((float) (diffSec * sr), -maxDelaySamples, maxDelaySamples);
-        if (lowOnly)
+        if (lowOnly || delayOnlyCap)
         {
             const float most = (float) (kLowAlignMaxUs * 1.0e-6 * sr);
             tgtDiffSmp = std::clamp (tgtDiffSmp, -most, most);
@@ -1816,6 +1817,7 @@ private:
 
     double sr = 48000.0;
     bool   lowOnly = false;
+    bool   delayOnlyCap = false;
     int    lowTaps = 0, lowPos = 0;
     double lowStepSmp = 1.0;
     std::shared_ptr<const CachedLowAlignTable> sharedLowTable;

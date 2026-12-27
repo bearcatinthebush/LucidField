@@ -1879,7 +1879,7 @@ int main()
                         std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); shown \"%s\", \"%s\"\n",
                                      sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8(), tapSpec.toRawUTF8());
                         check (sittingsBefore == 1 && cp.getMyEarsSittings() == 3 && cp.getMyEarsPositions() == 5
-                               && engineSpec == juce::String::fromUTF8 ("3회, 5자세") && tapSpec == juce::String::fromUTF8 ("4096탭, 85 ms"),
+                               && engineSpec == juce::String::fromUTF8 ("3회, 5자세") && tapSpec == juce::String::fromUTF8 ("8192탭, 171 ms"),
                                "panel: the three sittings of an old file are shown");
                     }
                 }
@@ -4726,6 +4726,26 @@ int main()
                                             std::printf ("[v1.8.0] bins=%d hadCl=%d lat=%d monoDiff=%.2e clearedCl=%d ui5tab=%d ok=%d\n",
                                                          bins18, hadCl ? 1 : 0, lat18, monoDiff18, clearedCl ? 1 : 0, ui18Ok ? 1 : 0, v18Ok ? 1 : 0);
                                             check (v18Ok, "v1.8.0: 18-pose dense scan + XTCR pure LTI centre, clearClosedLoopRefinement & 5-tab 820x510 UI");
+
+                                            // [v1.9.0] Verify 8192-tap extended bass tail activeTaps & corrupted autoHalfAngleDeg self-heal
+                                            {
+                                                const int taps19 = cp18.getActiveTaps();
+                                                xtc::meas::RawFile rfBad = rf18;
+                                                rfBad.hasAutoGeometry  = true;
+                                                rfBad.autoHalfAngleDeg = 17.1;   // corrupted narrow-scan angle (>10 deg off frontItdUs)
+                                                rfBad.autoDistCm       = 200.0;
+                                                const auto fBad = profRoot.getChildFile ("v19_bad_ang.xtch");
+                                                const bool wBad = xtc::meas::writeXtch (fBad.getFullPathName().toStdString(), rfBad);
+                                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", fBad.getFullPathName().toRawUTF8());
+                                                ClearXtcProcessor cpHeal;
+                                                cpHeal.setSpeakerGeometryAuto();
+                                                const float healedAng = cpHeal.getSpeakerHalfAngleDeg();
+                                                const bool v19ProcOk = wBad && taps19 == xtc::kFineExtendedBassTaps48k
+                                                                    && healedAng > 20.0f && healedAng < 40.0f;
+                                                std::printf ("[v1.9.0 proc] activeTaps=%d lat=%d healedAng=%.1f (was 17.1) ok=%d\n",
+                                                             taps19, lat18, healedAng, v19ProcOk ? 1 : 0);
+                                                check (v19ProcOk, "v1.9.0: 8192-tap live engine activeTaps & Woodworth self-heal of corrupted 17.1 deg auto-angle");
+                                            }
                                             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                         }
                                     }

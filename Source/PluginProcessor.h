@@ -192,7 +192,8 @@ private:
     bool tryLoadGuiCurvesCache();
     void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
                              const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
-                             const std::vector<float>& centerHd, const std::vector<float>& centerHdR) const;
+                             const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
+                             const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR) const;
     static juce::File getFitCacheFile();
     static juce::File getGuiCurvesCacheFile();
 
@@ -484,6 +485,7 @@ private:
     juce::AudioBuffer<float> bassBuf;
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
+    std::atomic<bool> splitBassPreDelay { false };   // v1.9.0: true when bassConvolver runs full-pre-delay hLo -> causal bassTracker
     std::atomic<int> pendingXtcDelaySamples { 0 };
     int appliedXtcDelaySamples = 0;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 13 };
@@ -501,7 +503,7 @@ private:
     bool prepared = false;
     bool audioChainPrepared = false;
     double cachedGuiCenterRate = 0.0;
-    std::vector<float> cachedGuiCenterHd, cachedGuiCenterHdR;
+    std::vector<float> cachedGuiCenterHd, cachedGuiCenterHdR, cachedGuiCenterHdBass, cachedGuiCenterHdBassR;
     int  fullSilentSamples = 0, sideSilentSamples = 0;
     bool engineSleeping = false, convolverSleeping = false;
     std::atomic<double> tailSeconds { 0.1 };

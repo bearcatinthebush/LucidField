@@ -2352,7 +2352,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             f6.push_back ({ { pr.lFromR, pr.rFromR, pr.lFromL, pr.rFromL } });
             lf.push_back ({ { pr.longIR[2], pr.longIR[3], pr.longIR[0], pr.longIR[1] } });
         }
-        auto fit = precomputeDefaultFine (f6, lf, a.fs);
+        auto fit = precomputeDefaultFine (f6, lf, a.fs, false);
         if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
         {
             CachedPoseSpectrum cp;
@@ -2519,7 +2519,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                 double binHz = 0.0;
                 if (rd (magic, 4) && std::memcmp (magic, "XTCF", 4) == 0
                     && rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-                    && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLegacy) && binHz > 0.0 && nBins > 0 && nBins <= 65536)
+                    && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy) && binHz > 0.0 && nBins > 0 && nBins <= 65536)
                 {
                     std::vector<float> buf ((size_t) nBins * 4);
                     if (rd (buf.data(), buf.size() * 4))
@@ -2537,7 +2537,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         bool hasNextMagic = rd (magic, 4);
                         if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLegacy)
+                            && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
                             && nPoses > 0 && nPoses <= 32)
                         {
                             bool posesOk = true;
@@ -4015,8 +4015,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             mxZ   = std::clamp ((float) (sumZ / seenN),   -60.0f, 90.0f);
             mxYaw = std::clamp ((float) (sumYaw / seenN), -45.0f, 45.0f);
             st.xCm = mxX; st.yCm = mxY; st.zCm = mxZ; st.yawDeg = mxYaw;
-            // Doppler / L-R displacement gate: L and R sweeps must capture a quasi-static 4D coordinate
-            if (spanX > 3.2f || spanY > 3.0f || spanZ > 4.2f || spanYaw > 6.5f)
+            // Doppler / L-R displacement gate (v1.9.0 field-tuned on live 45s human scans: 13->17 & 7->10 valid frames)
+            if (spanX > 4.5f || spanY > 3.8f || spanZ > 5.5f || spanYaw > 9.0f)
             {
                 st.motionRejected = true;
                 ++rep.framesMotionRejected;
@@ -4098,10 +4098,20 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         cands.push_back (std::move (cand));
     }
 
-    // 4) Optional automatic speaker half-angle refinement from webcam lateral scan span + Woodworth front ITD
+    // 4) Automatic speaker half-angle refinement from webcam lateral scan span + Woodworth front ITD prior (v1.9.0 hardened):
+    //    Requires >= 7 valid frames, >= 14 cm lateral span, sum(x^2) >= 180, and <= 12 deg agreement with Woodworth ITD;
+    //    otherwise falls back cleanly to the Woodworth front ITD angle so narrow scans never mis-estimate shallow angles.
     double useAngle = safeAngle;
     double useDist  = safeDistCm;
-    if (! traj.empty() && cands.size() >= 4)
+    const double angItd = woodworthAngleDegFromItdUs (frontMeanItd);
+    if (frontMeanItd >= 100.0 && frontMeanItd <= 460.0)
+    {
+        useAngle             = std::clamp (angItd, 10.0, 52.0);
+        rep.hasAutoGeometry  = true;
+        rep.autoHalfAngleDeg = useAngle;
+        rep.autoDistCm       = useDist;
+    }
+    if (! traj.empty() && cands.size() >= 7)
     {
         double sumX2 = 0.0, sumXY = 0.0, minX = 1e9, maxX = -1e9;
         for (const auto& c : cands)
@@ -4112,16 +4122,17 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             sumX2 += (double) c.xCm * (double) c.xCm;
             sumXY += (double) c.xCm * yCm;
         }
-        if ((maxX - minX) >= 8.0 && sumX2 > 20.0)
+        if ((maxX - minX) >= 14.0 && sumX2 >= 180.0)
         {
             const double sinEst = std::clamp (sumXY / (2.0 * sumX2), std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
             const double angLat = std::asin (sinEst) * (180.0 / kPi);
-            const double angItd = woodworthAngleDegFromItdUs (frontMeanItd);
-            // Blend direct lateral acoustic slope (75%) with Woodworth ITD prior (25%) for high robustness
-            useAngle = std::clamp (0.75 * angLat + 0.25 * angItd, 10.0, 52.0);
-            rep.hasAutoGeometry  = true;
-            rep.autoHalfAngleDeg = useAngle;
-            rep.autoDistCm       = useDist;
+            if (std::abs (angLat - angItd) <= 12.0)
+            {
+                useAngle             = std::clamp (0.75 * angLat + 0.25 * angItd, 10.0, 52.0);
+                rep.hasAutoGeometry  = true;
+                rep.autoHalfAngleDeg = useAngle;
+                rep.autoDistCm       = useDist;
+            }
         }
     }
 
@@ -4219,7 +4230,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                          rightIsNear ? &da.lf.h[2] : &da.lf.h[0], rightIsNear ? &da.lf.h[3] : &da.lf.h[1] })
             delayLowIR (*h, std::abs (lag), fs);
         std::vector<FrontResponses> f6v { da.f6 }, lfv { da.lf };
-        auto fit = precomputeDefaultFine (f6v, lfv, fs);
+        auto fit = precomputeDefaultFine (f6v, lfv, fs, false);
         if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
         {
             CachedPoseSpectrum cp;

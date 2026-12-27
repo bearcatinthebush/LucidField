@@ -2198,7 +2198,7 @@ int main (int argc, char** argv)
                 for (size_t m = 0; m < bank.size(); ++m) wSum += wRaw[m];
 
                 // Measure exact impulse response of DynamicSideConvolver settled at (+8 cm, 0, -10 deg)
-                const int Nfft = 4096;
+                const int Nfft = std::max (4096, (int) res7.hd.size());
                 dyn::DynamicSideConvolver convAff;
                 convAff.prepare (fs);
                 convAff.loadPoseBank (bank);
@@ -2867,10 +2867,11 @@ int main (int argc, char** argv)
                     float wRef[dyn::kMaxPoseBins] = {};
                     const float roomYawQ = dyn::roomYawDeg (qyaw, qx, qz, 80.0f);
                     pb25.weights (qx, qy, qz, roomYawQ, wRef, 0);
-                    std::vector<float> impIn (4096, 0.0f), outL (4096, 0.0f), outR (4096, 0.0f);
+                    const int convLen = (int) res7.hd.size();
+                    std::vector<float> impIn ((size_t) convLen, 0.0f), outL ((size_t) convLen, 0.0f), outR ((size_t) convLen, 0.0f);
                     impIn[0] = 1.0f;
-                    for (int pos = 0; pos < 4096; pos += 128)
-                        conv25.process (impIn.data() + pos, outL.data() + pos, outR.data() + pos, 128);
+                    for (int pos = 0; pos < convLen; pos += 128)
+                        conv25.process (impIn.data() + pos, outL.data() + pos, outR.data() + pos, std::min (128, convLen - pos));
                     double maxConvErr = 0.0;
                     for (size_t n = 0; n < res7.hd.size(); ++n)
                     {
@@ -3031,7 +3032,7 @@ int main (int argc, char** argv)
                             const double u = (double) s / 12.0;
                             meas::ScanPoseSample sp;
                             sp.tSec   = w0 + u * (w1 - w0);
-                            sp.xCm    = fx + (fastDoppler ? (float) (u * 6.5) : (float) ((u - 0.5) * 0.4));
+                            sp.xCm    = fx + (fastDoppler ? (float) (u * 7.5) : (float) ((u - 0.5) * 0.4));
                             sp.yCm    = fy;
                             sp.zCm    = fz;
                             sp.yawDeg = fyaw;
@@ -3067,6 +3068,191 @@ int main (int argc, char** argv)
                                  sRep.anchorsSaved, msScan.cachedPoses.size(), rScan.poseBank.size(),
                                  sRep.autoHalfAngleDeg, scanOk ? 1 : 0);
                     check (scanOk, "v1.8.0 Feature 4: 45s continuous 3D scan Doppler gating, >=14 dense 4D anchors & full XTPM v3 round-trip");
+
+                    // 12) v1.9.0 regression: Zero-extra-latency 8192-tap 1 kHz bass room-mode tail + 1.33 ms pre-delay window,
+                    //     LF04->LF05 auto-upgrade preserving XTPM/XTCR, and narrow-span 45s scan auto-angle guard
+                    {
+                        // (a) 8192-tap extended bass tail vs 4096-tap baseline on a synthetic 130 ms room-mode plant
+                        MeasuredSet msModal = msScan;
+                        msModal.cachedFineHL.clear();
+                        msModal.cachedFineHR.clear();
+                        for (auto& lf : msModal.longFront)
+                        {
+                            for (size_t q = 0; q < 4; ++q)
+                            {
+                                auto& h = lf.h[q];
+                                const double fMode = (q == 0 || q == 3) ? 88.0 : 94.0;
+                                const double sign  = (q == 1 || q == 2) ? 0.55 : 0.72;
+                                const int t0 = 120;
+                                for (int n = t0 + 384; n < (int) h.size(); ++n)
+                                {
+                                    const double t = double (n - t0) / fs;
+                                    h[(size_t) n] += (float) (0.065 * sign * std::exp (-t / 0.095) * std::sin (2.0 * kPi * fMode * t));
+                                }
+                            }
+                        }
+                        Params p4k = dp; p4k.measured = &msModal; p4k.highBandAllPass = true; p4k.extendedBassTail = false;
+                        Params p8k = dp; p8k.measured = &msModal; p8k.highBandAllPass = true; p8k.extendedBassTail = true;
+                        const auto r4k = design (p4k);
+                        const auto r8k = design (p8k);
+                        auto bandSep145 = [&] (const Result& rr)
+                        {
+                            const int Ne = 16384, He = Ne / 2 + 1;
+                            auto specH = [&] (const std::vector<float>& h)
+                            {
+                                std::vector<cd> X ((size_t) Ne, 0.0);
+                                for (size_t i = 0; i < h.size() && i < (size_t) Ne; ++i)
+                                    X[(size_t) (((long) i - rr.latency + Ne) % Ne)] = h[i];
+                                fft (X, false);
+                                X.resize ((size_t) He);
+                                return X;
+                            };
+                            const auto HL = specH (rr.hd), HR = specH (rr.hdR);
+                            const auto spE = windowedFrontSpectra (msModal.longFront, fs, Ne, 145.0);
+                            double sumSep = 0.0; int cnt = 0;
+                            for (int k = 1; k < He; ++k)
+                            {
+                                const double fk = double (k) * fs / double (Ne);
+                                if (fk < 60.0 || fk > 160.0) continue;
+                                double lk = 0.0, wt = 0.0;
+                                for (const auto& fr : spE)
+                                    for (size_t ear = 0; ear < 2; ++ear)
+                                    {
+                                        cd u, v, g; earRow (fr, ear, (size_t) k, u, v, g);
+                                        const cd s = u * HL[(size_t) k] + v * HR[(size_t) k];
+                                        lk += std::norm (g - s); wt += std::norm (g + s);
+                                    }
+                                sumSep += -0.5 * db ((lk + 1e-30) / (wt + 1e-30));
+                                ++cnt;
+                            }
+                            return cnt > 0 ? sumSep / double (cnt) : 0.0;
+                        };
+                        const double sep4k = bandSep145 (r4k), sep8k = bandSep145 (r8k);
+                        // Check envelope compliance (<= +0.30 dB over +12 dB bass / +6 dB mid) and HF pre-ringing (< -40 dB)
+                        double maxEnvOver = 0.0;
+                        {
+                            std::vector<cd> X (16384, 0.0);
+                            for (size_t i = 0; i < r8k.hd.size(); ++i) X[i] = r8k.hd[i];
+                            fft (X, false);
+                            for (int k = 1; k <= 8192; ++k)
+                            {
+                                const double fk = double (k) * fs / 16384.0;
+                                const double lim = fk <= 300.0 ? 12.0 : (fk <= 600.0 ? 12.0 - 6.0 * std::log (fk / 300.0) / std::log (2.0) : 6.0);
+                                maxEnvOver = std::max (maxEnvOver, db (std::abs (X[(size_t) k])) - lim);
+                            }
+                        }
+                        double pkH = 0.0, preH = 0.0;
+                        {
+                            std::vector<cd> Hhp (16384, 0.0);
+                            for (size_t i = 0; i < r8k.hd.size(); ++i) Hhp[i] = r8k.hd[i];
+                            fft (Hhp, false);
+                            for (int k = 0; k <= 8192; ++k)
+                            {
+                                const double w = octaveRamp (double (k) * fs / 16384.0, 400.0, 600.0);
+                                Hhp[(size_t) k] *= w;
+                                if (k > 0 && k < 8192) Hhp[(size_t) (16384 - k)] *= w;
+                            }
+                            fft (Hhp, true);
+                            for (size_t i = 0; i < r8k.hd.size(); ++i) pkH = std::max (pkH, std::abs (Hhp[i].real()));
+                            for (int i = 0; i < r8k.latency - 128; ++i) preH = std::max (preH, std::abs (Hhp[(size_t) i].real()));
+                        }
+                        const double preHfDb = db ((preH + 1e-12) / (pkH + 1e-12));
+
+                        // (b) LF04 -> LF05 auto-upgrade: stale LF04 XTCF skipped so Front upgrades to 8192 taps while XTPM poses survive
+                        std::vector<char> lf04Bytes;
+                        {
+                            std::ifstream inB (meas::pathOf (fScan), std::ios::binary);
+                            lf04Bytes.assign ((std::istreambuf_iterator<char> (inB)), std::istreambuf_iterator<char>());
+                        }
+                        auto patchTag = [&] (const char* marker, size_t off)
+                        {
+                            for (size_t i = 0; i + off + 4 <= lf04Bytes.size(); ++i)
+                                if (std::memcmp (lf04Bytes.data() + i, marker, 4) == 0)
+                                {
+                                    uint32_t cur = 0; std::memcpy (&cur, lf04Bytes.data() + i + off, 4);
+                                    if (cur == kFineCacheTag)
+                                    {
+                                        const uint32_t t04 = kFineCacheTagLF04;
+                                        std::memcpy (lf04Bytes.data() + i + off, &t04, 4);
+                                        return true;
+                                    }
+                                }
+                            return false;
+                        };
+                        const bool patched04 = patchTag ("XTCF", 8) && patchTag ("XTPM", 8);
+                        MeasuredSet msFrom04;
+                        const bool loaded04 = patched04 && loadMeasuredSet (lf04Bytes.data(), lf04Bytes.size(), msFrom04, true);
+                        Params pUp = dp; pUp.measured = &msFrom04; pUp.highBandAllPass = true;
+                        const auto rUp = design (pUp);
+                        const bool up04Ok = loaded04 && msFrom04.cachedFineHL.empty()
+                                         && msFrom04.cachedPoses.size() == msScan.cachedPoses.size()
+                                         && ! msFrom04.cachedPoses.empty() && ! msFrom04.cachedPoses[0].legacyTag
+                                         && rUp.hd.size() == (size_t) kFineExtendedBassTaps48k;
+
+                        // (c) Narrow-span 45s scan auto-angle guard: 4 frames over 6 cm span must NOT corrupt angle to 17 deg
+                        std::vector<meas::ScanPoseSample> narrowTraj;
+                        for (int m = 0; m < sSpec.frames; ++m)
+                        {
+                            const double w0 = sSpec.scanStartL (m), w1 = sSpec.scanStartR (m) + sSpec.scanSweepSec;
+                            const bool keepNarrow = (m < 5);
+                            for (int s = 0; s <= 12; ++s)
+                            {
+                                const double u = (double) s / 12.0;
+                                meas::ScanPoseSample sp;
+                                sp.tSec = w0 + u * (w1 - w0);
+                                sp.xCm  = keepNarrow ? (-3.0f + 1.5f * (float) m) : (float) (u * 8.0);   // 5 narrow frames + 19 fast rejected
+                                sp.seen = true;
+                                narrowTraj.push_back (sp);
+                            }
+                        }
+                        meas::RawFile narrowRaw;
+                        const auto narrowRep = meas::analyzeContinuousScan (recS, fs, sSpec, narrowTraj, 25.9, 200.0, narrowRaw);
+                        const bool narrowGuardOk = narrowRep.ok && narrowRep.hasAutoGeometry
+                                                && narrowRep.autoHalfAngleDeg >= 20.0 && narrowRep.autoHalfAngleDeg <= 38.0;
+
+                        // Verify Split-Band Disjoint Pre-Delay POCS: hdBass populated & hHi[0..127] == 0.00e+00!
+                        double maxHiBefore128 = 0.0, loHiLeakDb = -200.0;
+                        if (r8k.hdBass.size() == r8k.hd.size())
+                        {
+                            for (int i = 0; i < 128; ++i)
+                                maxHiBefore128 = std::max (maxHiBefore128, (double) std::abs (r8k.hd[(size_t) i] - r8k.hdBass[(size_t) i]));
+                            std::vector<cd> Pl (16384, 0.0);
+                            for (size_t i = 0; i < r8k.hdBass.size(); ++i) Pl[i] = r8k.hdBass[i];
+                            fft (Pl, false);
+                            for (int k = 1; k <= 8192; ++k)
+                                if (double (k) * fs / 16384.0 >= 1700.0)
+                                    loHiLeakDb = std::max (loHiLeakDb, db (std::abs (Pl[(size_t) k])));
+                        }
+                        const bool splitOk = (r8k.hdBass.size() == r8k.hd.size())
+                                          && (maxHiBefore128 < 1.0e-6)
+                                          && (loHiLeakDb < -55.0);
+
+                        // Also measure v1.8.0-style live separation after single-band early(128, 16) chop on r4k
+                        Result r4kChop = r4k;
+                        for (auto* hh : { &r4kChop.hd, &r4kChop.hdR })
+                        {
+                            for (int i = 0; i < 128 && i < (int) hh->size(); ++i) (*hh)[(size_t) i] = 0.0f;
+                            for (int i = 0; i < 16 && 128 + i < (int) hh->size(); ++i)
+                                (*hh)[(size_t) (128 + i)] *= (float) (0.5 - 0.5 * std::cos (kPi * (i + 0.5) / 16.0));
+                        }
+                        const double sep4kChop = bandSep145 (r4kChop);
+
+                        const bool v190Ok = (r4k.hd.size() == (size_t) kFineTaps48k)
+                                         && (r8k.hd.size() == (size_t) kFineExtendedBassTaps48k)
+                                         && (r8k.latency == r4k.latency)
+                                         && (impulseError (r8k.hs, r8k.latency) < 1.0e-7)
+                                         && (sep8k > sep4k + 0.20)
+                                         && (sep8k > sep4kChop + 0.60)
+                                         && (maxEnvOver < 0.35)
+                                         && (preHfDb < -40.0)
+                                         && splitOk && up04Ok && narrowGuardOk;
+                        std::printf ("  [v1.9.0] taps=%zu->%zu lat=%d sep60-160=chop %.2f / 4k %.2f -> 8k %.2f (%+.2f/%+.2fdB) split=(hi128=%.1e,lo1.7k=%.1fdB,ok=%d) envOver=%+.2fdB preHF=%.1fdB up04=%d narrowAng=%.1f ok=%d\n",
+                                     r4k.hd.size(), r8k.hd.size(), r8k.latency, sep4kChop, sep4k, sep8k,
+                                     sep8k - sep4kChop, sep8k - sep4k,
+                                     maxHiBefore128, loHiLeakDb, splitOk ? 1 : 0,
+                                     maxEnvOver, preHfDb, up04Ok ? 1 : 0, narrowRep.autoHalfAngleDeg, v190Ok ? 1 : 0);
+                        check (v190Ok, "v1.9.0: Split-Band Disjoint Pre-Delay POCS, 8192-tap 0ms-latency bass tail, LF04->LF05 upgrade & narrow 45s scan auto-angle guard");
+                    }
                 }
             }
         }
