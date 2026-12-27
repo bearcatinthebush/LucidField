@@ -1205,8 +1205,11 @@ void MeasurePanel::useMeasurement()
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
     if (result.autoGeomValid)
         proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+    else if (result.frontItdAngleValid)
+        proc.setSpeakerGeometry (result.frontItdAngle,
+                                 how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
     else if (how.otherSetup || proc.isSpeakerGeometryManual())
-        proc.setSpeakerGeometry (result.frontItdAngleValid ? result.frontItdAngle : xtc::ht::kDefaultSpeakerHalfAngleDeg,
+        proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg,
                                  how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
     proc.syncActiveEarProfile();
     if (onProfileChanged) onProfileChanged();

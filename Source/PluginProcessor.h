@@ -341,6 +341,8 @@ private:
                     bandDb[b].store (pDb + rel * (-96.0f - pDb), std::memory_order_relaxed);
                     bandPan[b].store (bandPan[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
                     bandWidth[b].store (bandWidth[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                    const float pCr = bandCorr[b].load (std::memory_order_relaxed);
+                    bandCorr[b].store (pCr + rel * (1.0f - pCr), std::memory_order_relaxed);
                 }
                 for (int s = 0; s < 9; ++s)
                     stageArc[s].store (stageArc[s].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
@@ -376,6 +378,13 @@ private:
                     smDir (bandPan[b], pan);
                     smDir (bandWidth[b], wid);
                     smDir (bandCorr[b], corr);
+                }
+                else
+                {
+                    bandPan[b].store (bandPan[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                    bandWidth[b].store (bandWidth[b].load (std::memory_order_relaxed) * (1.0f - rel), std::memory_order_relaxed);
+                    const float pCr = bandCorr[b].load (std::memory_order_relaxed);
+                    bandCorr[b].store (pCr + rel * (1.0f - pCr), std::memory_order_relaxed);
                 }
             }
             const float invM = nMicro > 0 ? (1.0f / (float) nMicro) : 0.0f;
@@ -436,6 +445,7 @@ private:
     std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
     std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
     std::atomic<bool>  cfgSpeakerGeomManual   { false };
+    std::atomic<bool>  speakerGeomSetInSession { false };
     std::atomic<bool> simPoseEnabled { false };
     std::atomic<float> simXCm { 0.0f }, simYCm { 0.0f }, simZCm { 0.0f }, simYawDeg { 0.0f };
 

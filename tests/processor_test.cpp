@@ -4569,6 +4569,79 @@ int main()
                                                  rep.valid ? 1 : 0, rep.reflections.size(), rep.roomScore,
                                                  uiHudOk ? 1 : 0, (hudTelOk && uiHudOk) ? 1 : 0);
                                     check (hudTelOk && uiHudOk, "v1.7.0 live 3-band soundstage HUD telemetry & Room Acoustic X-Ray UI tabs");
+
+                                    // [v1.7.1 Carbon 32-4] LiveStageMeter relaxes stale anti-phase correlation & width cleanly during silence/sleep
+                                    juce::AudioBuffer<float> silHud (2, 480);
+                                    silHud.clear();
+                                    for (int b = 0; b < 45; ++b) run (*pHud, silHud, 480);
+                                    bool extAfterSil = false;
+                                    const auto telAfterSil = cpHud.getLiveTelemetry (extAfterSil);
+                                    const bool hudRelaxOk = (telAfterSil.bandCorr[1] > 0.85f && telAfterSil.bandWidth[1] < 0.15f);
+
+                                    // [v1.7.1 Carbon 32-4] phaseGuardEnabled=true sleeps cleanly after silence & wakes with <1e-6f IR parity
+                                    float pgWakeDiff = 0.0f;
+                                    {
+                                        auto pPgA = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                                        {
+                                            setParam (a, "output", 0.0f);
+                                            dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (true, false);
+                                        });
+                                        auto pPgRef = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                                        {
+                                            setParam (a, "output", 0.0f);
+                                            dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (true, false);
+                                        });
+                                        settle (*pPgA, 480);
+                                        settle (*pPgRef, 480);
+                                        // Feed 1 block of tone, then 6.5 s of digital silence so phaseGuard settles into sleep
+                                        juce::AudioBuffer<float> pulse (2, 480), zeros (2, 480);
+                                        for (int i = 0; i < 480; ++i)
+                                        {
+                                            const float v = 0.25f * (float) std::sin (2.0 * xtc::kPi * 700.0 * (double) i / 48000.0);
+                                            pulse.setSample (0, i, v);
+                                            pulse.setSample (1, i, -v);
+                                        }
+                                        run (*pPgA, pulse, 480);
+                                        for (int b = 0; b < 650; ++b)
+                                        {
+                                            zeros.clear();
+                                            run (*pPgA, zeros, 480);
+                                        }
+                                        juce::AudioBuffer<float> impA (2, 8192), impR (2, 8192);
+                                        impA.clear(); impR.clear();
+                                        impA.setSample (0, 0, 0.4f);
+                                        impR.setSample (0, 0, 0.4f);
+                                        const auto outA = run (*pPgA, impA, 480);
+                                        const auto outR = run (*pPgRef, impR, 480);
+                                        for (int c = 0; c < 2; ++c)
+                                            for (int i = 0; i < 8192; ++i)
+                                                pgWakeDiff = std::max (pgWakeDiff, std::abs (outA.getSample (c, i) - outR.getSample (c, i)));
+                                    }
+
+                                    // [v1.7.1 Carbon 32-1] Legacy stuck speaker_geom_manual=1 in .cfg auto-recovers on load
+                                    bool legacyRecovOk = false;
+                                    {
+                                        const auto legDir = profRoot.getChildFile ("leg32");
+                                        legDir.createDirectory();
+                                        legDir.getChildFile ("LucidField-headtrack.cfg").replaceWithText (
+                                            "enabled=1\nspeaker_half_angle_deg=39.0\nspeaker_dist_cm=140\nspeaker_geom_manual=1\n");
+                                        const auto v2Ears = profRoot.getChildFile ("xtpg_v2_test.xtch");
+                                        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", legDir.getFullPathName().toRawUTF8());
+                                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", v2Ears.getFullPathName().toRawUTF8());
+                                        ClearXtcProcessor cpLeg;
+                                        const auto diskBack = xtc::ht::loadPersistedConfig (legDir.getFullPathName().toStdString());
+                                        legacyRecovOk = ! cpLeg.isSpeakerGeometryManual()
+                                                     && ! diskBack.speakerGeometryManual
+                                                     && std::abs (cpLeg.getSpeakerHalfAngleDeg() - 29.5f) < 0.1f
+                                                     && std::abs (cpLeg.getSpeakerDistCm() - 195.0f) < 1.0f;
+                                        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", profSig.getFullPathName().toRawUTF8());
+                                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
+                                    }
+                                    std::printf ("[v1.7.1 32nd] hudRelax=(corr=%+.2f,w=%.2f,ok=%d) pgWakeDiff=%.2e legacyRecov=%d\n",
+                                                 telAfterSil.bandCorr[1], telAfterSil.bandWidth[1], hudRelaxOk ? 1 : 0,
+                                                 pgWakeDiff, legacyRecovOk ? 1 : 0);
+                                    check (hudRelaxOk && pgWakeDiff < 1.0e-6f && legacyRecovOk,
+                                           "v1.7.1 Carbon 32-1/32-4: LiveStageMeter silence relax, phaseGuard settled-idle sleep wake & legacy manual geom recovery");
                                 }
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
                             }

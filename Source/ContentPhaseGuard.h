@@ -103,6 +103,18 @@ public:
         alphaMd = 1.0f;
     }
 
+    bool isSettledIdle() const noexcept
+    {
+        return alphaLo >= 0.9999f && alphaMd >= 0.9999f
+            && evLo < 1.0e-4f && evMd < 1.0e-4f
+            && posEvLo < 1.0e-4f && posEvMd < 1.0e-4f
+            && posHoldLo <= 0.0f && posHoldMd <= 0.0f
+            && maskHoldLo <= 0.0f && maskHoldMd <= 0.0f
+            && pSideXtc < 1.0e-12f && pLLo < 1.0e-12f && pRLo < 1.0e-12f
+            && (p1L + p1R + pML + pMR + p2L + p2R) < 1.0e-12f
+            && f25Lo < 1.0e-12f && f25Md < 1.0e-12f;
+    }
+
     // Analyzes one input stereo sample and returns smooth XTC-delta shares in [0.15..1.0] / [0.25..1.0].
     // When enabled == false, glides smoothly back to 1.0 (click-free live A/B toggle) and skips work once settled.
     void step (float rawL, float rawR, bool enabled, float& outLo, float& outMd) noexcept

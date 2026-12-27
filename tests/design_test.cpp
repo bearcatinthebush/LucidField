@@ -2709,13 +2709,13 @@ int main (int argc, char** argv)
             {
                 // Construct a controlled room IR with:
                 //   - Known left-side near reflection at 1.8 ms (-7 dB on LL only -> asymmetric)
-                //   - Known symmetric floor/ceiling reflection at 3.5 ms (-9 dB on both LL & RR)
+                //   - Known symmetric floor/ceiling reflection at 2.9 ms (-9 dB on both LL & RR, non-harmonic with 1.8 ms)
                 //   - Known +100 us right-speaker arrival lag (~4 cm seat offset)
                 auto msRoom = ms7;
                 if (! msRoom.longFront.empty())
                 {
                     const int d18 = (int) std::lround (1.8e-3 * fs);
-                    const int d35 = (int) std::lround (3.5e-3 * fs);
+                    const int d29 = (int) std::lround (2.9e-3 * fs);
                     for (auto& fr : msRoom.longFront)
                     {
                         auto orig = fr.h;
@@ -2726,10 +2726,13 @@ int main (int argc, char** argv)
                                 fr.h[0][i] += 0.44f * orig[0][i - (size_t) d18];
                                 fr.h[1][i] += 0.30f * orig[1][i - (size_t) d18];
                             }
-                            if ((int) i >= d35)
+                            if ((int) i >= d29)
                             {
-                                fr.h[0][i] += 0.35f * orig[0][i - (size_t) d35];
-                                fr.h[3][i] += 0.35f * orig[3][i - (size_t) d35];
+                                // Physical floor/ceiling reflection arrives at both ears from each speaker
+                                fr.h[0][i] += 0.35f * orig[0][i - (size_t) d29];
+                                fr.h[1][i] += 0.32f * orig[0][i - (size_t) d29];
+                                fr.h[2][i] += 0.32f * orig[3][i - (size_t) d29];
+                                fr.h[3][i] += 0.35f * orig[3][i - (size_t) d29];
                             }
                         }
                         meas::delayIR (fr.h[2], 100.0e-6 * fs);
@@ -2738,25 +2741,73 @@ int main (int argc, char** argv)
                     msRoom.historyLongFront = ms7.longFront;
                 }
                 const auto xr = xray::analyze (msRoom, 25.9f, 200.0f);
-                bool foundNearLeft = false, foundSym35 = false;
+                bool foundNearLeft = false, foundSym29 = false;
                 for (const auto& rf : xr.reflections)
                 {
                     if (std::abs (rf.delayMs - 1.8f) < 0.35f && rf.side < 0) foundNearLeft = true;
-                    if (std::abs (rf.delayMs - 3.5f) < 0.35f && rf.side == 0) foundSym35 = true;
+                    if (std::abs (rf.delayMs - 2.9f) < 0.35f && rf.side == 0) foundSym29 = true;
                 }
                 bool allFinite = std::isfinite (xr.drrLeftDb) && std::isfinite (xr.drrRightDb) && std::isfinite (xr.lrArrivalLagUs);
                 for (int m = 0; m < 8; ++m)
                     allFinite = allFinite && std::isfinite (xr.simCoreGainDb[(size_t) m]) && std::isfinite (xr.simHiGainDb[(size_t) m]);
-                const bool xrOk = xr.valid && allFinite && foundNearLeft && foundSym35
+                const bool xrOk = xr.valid && allFinite && foundNearLeft && foundSym29
                                && xr.drrAsymDb > 0.3f && xr.hasSeatOffset && xr.lrArrivalLagUs > 50.0f
                                && xr.historySittings >= 1 && xr.historySimPct > 30.0f && xr.historySimPct <= 100.0f
                                && xr.roomScore >= 10 && xr.roomScore <= 100;
-                std::printf ("  [v1.7.0 XRay] valid=%d drr=(L=%.1f,R=%.1f,asym=%+.1f) lag=%+.0fus(off=%+.1fcm) refl=%zu(L1.8=%d,S3.5=%d) modes=%zu hist=%.0f%% sim7=(%+.2f/%+.2fdB) score=%d ok=%d\n",
+                std::printf ("  [v1.7.0 XRay] valid=%d drr=(L=%.1f,R=%.1f,asym=%+.1f) lag=%+.0fus(off=%+.1fcm) refl=%zu(L1.8=%d,S2.9=%d) modes=%zu hist=%.0f%% sim7=(%+.2f/%+.2fdB) score=%d ok=%d\n",
                              xr.valid ? 1 : 0, xr.drrLeftDb, xr.drrRightDb, xr.drrAsymDb,
                              xr.lrArrivalLagUs, xr.lrSeatOffsetCm, xr.reflections.size(),
-                             foundNearLeft ? 1 : 0, foundSym35 ? 1 : 0, xr.modes.size(),
+                             foundNearLeft ? 1 : 0, foundSym29 ? 1 : 0, xr.modes.size(),
                              xr.historySimPct, xr.simCoreGainDb[7], xr.simHiGainDb[7], xr.roomScore, xrOk ? 1 : 0);
-                check (xrOk, "v1.7.0 Room Acoustic X-Ray reflection/DRR/seat/drift extraction & 8-state simulator");
+                check (xrOk && xr.simCoreGainDb[1] > 0.05f && xr.simCoreGainDb[2] > 0.05f && xr.simCoreGainDb[7] > 0.10f,
+                       "v1.7.1 Carbon 32-3: RoomXRay extraction, contra direct-peak protection & positive physical absorption gains");
+
+                // [v1.7.1 32nd] (a) ISO 3382 leading-edge direct peak avoids +0.25 ms jump to 2nd ear-canal resonance lobe
+                std::vector<float> twoLobe (512, 0.0f);
+                twoLobe[113] = -0.924f;
+                twoLobe[125] = -1.023f;
+                const int leadPk = xray::detail::findDirectPeak (twoLobe, fs);
+
+                // (b) 0.90 ms desk reflection attenuation with per-channel pk protects +0.50 ms ITD contralateral direct peak (0.000 dB loss)
+                std::vector<float> contraIr (4096, 0.0f);
+                const int pkContra = 120 + (int) std::lround (0.50e-3 * fs);
+                contraIr[(size_t) pkContra] = 0.80f;
+                contraIr[(size_t) (pkContra + (int) std::lround (0.90e-3 * fs))] = 0.40f;
+                xray::detail::attenuateReflectionWindow (contraIr, pkContra, fs, 0.90, std::pow (10.0, -10.0 / 20.0));
+                const float contraPeakPreserved = std::abs (contraIr[(size_t) pkContra] - 0.80f);
+
+                // (c) LFC1 v2 FitCache stores baseL/baseR + multi-day roomInvariantMix=0.70 cold vs warm FIR exact parity (<= 2 slots)
+                const auto fc32 = dir / "fitcache32.bin";
+                std::error_code ec32;
+                std::filesystem::remove (fc32, ec32);
+                auto ms32 = ms29;
+                ms32.cachedFineHL.clear(); ms32.cachedFineHR.clear();
+                Params p32;
+                p32.sampleRate = fs; p32.headModel = kMeasuredOriginalIndex; p32.measured = &ms32;
+                p32.maxBoostDb = 6.0; p32.minGainDb = kFineFloorDb; p32.bassEnvelopeDb = 12.0;
+                p32.finePerEar = true; p32.perEar = true; p32.sideNaturalHz = kSideNaturalHz;
+                p32.highBandAllPass = true; p32.roomInvariantMix = 0.70;
+                p32.fitCachePathUtf8 = fc32.u8string();
+                const auto r32Cold = design (p32);
+                const auto r32Warm = design (p32);
+                double max32Diff = 0.0;
+                for (size_t i = 0; i < r32Cold.hd.size() && i < r32Warm.hd.size(); ++i)
+                    max32Diff = std::max ({ max32Diff,
+                                            (double) std::abs (r32Cold.hd[i] - r32Warm.hd[i]),
+                                            (double) std::abs (r32Cold.hdR[i] - r32Warm.hdR[i]) });
+                uint32_t fcVer = 0, fcSlots = 0;
+                {
+                    std::ifstream fin (fc32, std::ios::binary);
+                    uint32_t mag = 0;
+                    fin.read ((char*) &mag, 4); fin.read ((char*) &fcVer, 4); fin.read ((char*) &fcSlots, 4);
+                }
+                std::filesystem::remove (fc32, ec32);
+                const bool fix32Ok = (leadPk == 113 && contraPeakPreserved < 0.02f
+                                   && fcVer == 2u && fcSlots == 2u && max32Diff < 1.0e-4);
+                std::printf ("  [v1.7.1 32nd] leadPk=%d(113) contraErr=%.4f lfc=(v%u,slots=%u,diff=%.2e) sim=(1:%+.2f,2:%+.2f,7:%+.2fdB) ok=%d\n",
+                             leadPk, contraPeakPreserved, fcVer, fcSlots, max32Diff,
+                             xr.simCoreGainDb[1], xr.simCoreGainDb[2], xr.simCoreGainDb[7], fix32Ok ? 1 : 0);
+                check (fix32Ok, "v1.7.1 Carbon 32-2/32-3: leading-edge peak, contra peak preservation & LFC1 v2 multi-day cold/warm parity");
             }
         }
 

@@ -145,7 +145,7 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkCandidateAbFile();
     if (eqApoGuiHost)
     {
-        if (! tryLoadGuiCurvesCache())
+        if (cfgSpeakerGeomManual.load (std::memory_order_relaxed) || ! tryLoadGuiCurvesCache())
         {
             // Cold cache miss: peek 20-byte XTCH header (<0.1 ms) so frame 0 shows "필터를 계산하고 있어요"
             // instead of flashing "먼저 귀를 재 주세요", and let the background designer thread load & solve.
@@ -535,7 +535,7 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     uint64_t h = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
     mix (xtc::kFineCacheTag);
-    mix (0x4C463036ull);   // "LF06" (6 ms hybrid 1.25-5.2 kHz all-pass + XTRH v2 all-pose bank)
+    mix (0x4C463632ull);   // "LF62" (LF06 6 ms hybrid 1.25-5.2 kHz all-pass + Carbon 32-2 multi-day direct-phase sync)
     mix ((uint64_t) f.getLastModificationTime().toMilliseconds());
     mix ((uint64_t) f.getSize());
     mix ((uint64_t) stampVal);
@@ -1350,6 +1350,7 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     cfgZeroFaceW.store (pcfg.zeroFaceW, std::memory_order_relaxed);
     cfgScale.store     (pcfg.acousticScaleFactor, std::memory_order_relaxed);
     cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+    speakerGeomSetInSession.store (false, std::memory_order_relaxed);
     cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
     const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
     const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
@@ -1418,6 +1419,7 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
 {
     halfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
     distCm       = xtc::ht::clampSpeakerDistCm (distCm);
+    speakerGeomSetInSession.store (true, std::memory_order_relaxed);
     {
         const juce::ScopedLock sl (htCtrlLock);
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
@@ -2321,11 +2323,50 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
     const float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
     roomHistoryCount.store (histCount, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
+    float syncAng = 0.0f, syncDist = 0.0f;
+    bool  needAutoGeomSync = false;
     {
         const juce::ScopedLock sl (designLock);
         myEars = std::move (fresh);
         myEarsCount = (int) myEars.subjects.size();
         mySittings = myEars.sittings;
+
+        if (! speakerGeomSetInSession.load (std::memory_order_relaxed) && ! myEars.empty())
+        {
+            const bool stuckLegacyManual = cfgSpeakerGeomManual.load (std::memory_order_relaxed);
+            if (myEars.hasAutoGeometry)
+            {
+                syncAng  = xtc::ht::clampSpeakerHalfAngle ((float) myEars.autoHalfAngleDeg);
+                syncDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
+                needAutoGeomSync = stuckLegacyManual
+                                || std::abs (syncAng  - cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed)) > 0.05f
+                                || std::abs (syncDist - cfgSpeakerDistCm.load (std::memory_order_relaxed)) > 0.5f;
+            }
+            else if (stuckLegacyManual)
+            {
+                // Pre-v1.3 file without 9-pose auto geometry: clear the stuck legacy manual flag
+                // while preserving the profile's existing angle/distance until the next measurement.
+                syncAng  = cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
+                syncDist = cfgSpeakerDistCm.load       (std::memory_order_relaxed);
+                needAutoGeomSync = true;
+            }
+        }
+    }
+    if (needAutoGeomSync)
+    {
+        cfgSpeakerHalfAngleDeg.store (syncAng,  std::memory_order_relaxed);
+        cfgSpeakerDistCm.store       (syncDist, std::memory_order_relaxed);
+        cfgSpeakerGeomManual.store   (false,    std::memory_order_relaxed);
+        if (! engineStatusWriter)
+        {
+            const juce::ScopedLock slHt (htCtrlLock);
+            const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+            auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+            pcfg.speakerHalfAngleDeg   = syncAng;
+            pcfg.speakerDistCm         = syncDist;
+            pcfg.speakerGeometryManual = false;
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        }
     }
     myEarsFullLoaded.store (true, std::memory_order_release);
     dirty = true;
@@ -2813,7 +2854,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             }
         }
         if (blockIsZero && blkPeak <= 1.0e-15f
-            && ! phaseGuardEnabled.load (std::memory_order_relaxed)
+            && (! phaseGuardEnabled.load (std::memory_order_relaxed) || phaseGuard.isSettledIdle())
             && limiter.isUnityIdle() && dryLimiter.isUnityIdle())
         {
             fullSilentSamples += n;
@@ -2829,6 +2870,8 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                 liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
                 limiter.reset();
                 dryLimiter.reset();
+                phaseGuard.reset();
+                meterGuardShare.store (1.0f, std::memory_order_relaxed);
                 convolverSleeping = true;
                 engineSleeping    = true;
             }

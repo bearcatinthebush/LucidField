@@ -2253,39 +2253,55 @@ inline FitCacheKey makeFitCacheKey (const std::vector<FrontResponses>& longFront
 
 inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& want, PooledFit& out)
 {
+    out.baseL.clear();
+    out.baseR.clear();
     if (cachePathUtf8.empty()) return false;
     std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
     if (! in) return false;
     uint32_t magic = 0, ver = 0, nSlots = 0;
     if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &ver, 4) || ! in.read ((char*) &nSlots, 4))
         return false;
-    if (magic != 0x3143464Cu || ver != 1u || nSlots == 0 || nSlots > 8)
+    if (magic != 0x3143464Cu || (ver != 1u && ver != 2u) || nSlots == 0 || nSlots > 8)
         return false;
     for (uint32_t s = 0; s < nSlots; ++s)
     {
         FitCacheKey k;
         double binHz = 0.0;
-        uint32_t nBins = 0;
+        uint32_t nBins = 0, hasBase = 0;
         if (! in.read ((char*) &k.lo, 8) || ! in.read ((char*) &k.hi, 8)
             || ! in.read ((char*) &binHz, 8) || ! in.read ((char*) &nBins, 4)
             || binHz <= 0.0 || nBins == 0 || nBins > 65536)
             return false;
+        if (ver >= 2u && (! in.read ((char*) &hasBase, 4) || hasBase > 1u))
+            return false;
+        const size_t floatsPerBin = hasBase ? 8u : 4u;
         if (k == want)
         {
-            std::vector<float> buf ((size_t) nBins * 4);
+            std::vector<float> buf ((size_t) nBins * floatsPerBin);
             if (! in.read ((char*) buf.data(), (std::streamsize) (buf.size() * 4)))
                 return false;
             out.binHz = binHz;
             out.hL.resize (nBins);
             out.hR.resize (nBins);
+            if (hasBase)
+            {
+                out.baseL.resize (nBins);
+                out.baseR.resize (nBins);
+            }
             for (uint32_t i = 0; i < nBins; ++i)
             {
-                out.hL[i] = cd (buf[(size_t) i * 4 + 0], buf[(size_t) i * 4 + 1]);
-                out.hR[i] = cd (buf[(size_t) i * 4 + 2], buf[(size_t) i * 4 + 3]);
+                const size_t o = (size_t) i * floatsPerBin;
+                out.hL[i] = cd (buf[o + 0], buf[o + 1]);
+                out.hR[i] = cd (buf[o + 2], buf[o + 3]);
+                if (hasBase)
+                {
+                    out.baseL[i] = cd (buf[o + 4], buf[o + 5]);
+                    out.baseR[i] = cd (buf[o + 6], buf[o + 7]);
+                }
             }
             return true;
         }
-        in.seekg ((std::streamoff) ((size_t) nBins * 16), std::ios::cur);
+        in.seekg ((std::streamoff) ((size_t) nBins * floatsPerBin * 4u), std::ios::cur);
     }
     return false;
 }
@@ -2295,24 +2311,25 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
 {
     if (cachePathUtf8.empty() || fit.hL.empty() || fit.hL.size() != fit.hR.size() || fit.binHz <= 0.0)
         return;
-    struct Entry { FitCacheKey k; double binHz = 0.0; std::vector<float> data; };
+    struct Entry { FitCacheKey k; double binHz = 0.0; uint32_t nBins = 0, hasBase = 0; std::vector<float> data; };
     constexpr size_t kMaxSlots = 6;
     std::vector<Entry> slots;
     {
         std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
         uint32_t magic = 0, ver = 0, nSlots = 0;
         if (in && in.read ((char*) &magic, 4) && in.read ((char*) &ver, 4) && in.read ((char*) &nSlots, 4)
-            && magic == 0x3143464Cu && ver == 1u && nSlots <= 8)
+            && magic == 0x3143464Cu && (ver == 1u || ver == 2u) && nSlots <= 8)
         {
             for (uint32_t s = 0; s < nSlots; ++s)
             {
                 Entry e;
-                uint32_t nBins = 0;
                 if (! in.read ((char*) &e.k.lo, 8) || ! in.read ((char*) &e.k.hi, 8)
-                    || ! in.read ((char*) &e.binHz, 8) || ! in.read ((char*) &nBins, 4)
-                    || e.binHz <= 0.0 || nBins == 0 || nBins > 65536)
+                    || ! in.read ((char*) &e.binHz, 8) || ! in.read ((char*) &e.nBins, 4)
+                    || e.binHz <= 0.0 || e.nBins == 0 || e.nBins > 65536)
                     break;
-                e.data.resize ((size_t) nBins * 4);
+                if (ver >= 2u && (! in.read ((char*) &e.hasBase, 4) || e.hasBase > 1u))
+                    break;
+                e.data.resize ((size_t) e.nBins * (e.hasBase ? 8u : 4u));
                 if (! in.read ((char*) e.data.data(), (std::streamsize) (e.data.size() * 4)))
                     break;
                 if (! (e.k == key))
@@ -2321,15 +2338,26 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
         }
     }
     Entry cur;
-    cur.k = key;
-    cur.binHz = fit.binHz;
-    cur.data.resize (fit.hL.size() * 4);
+    cur.k       = key;
+    cur.binHz   = fit.binHz;
+    cur.nBins   = (uint32_t) fit.hL.size();
+    cur.hasBase = (fit.baseL.size() == fit.hL.size() && fit.baseR.size() == fit.hR.size()) ? 1u : 0u;
+    const size_t fpb = cur.hasBase ? 8u : 4u;
+    cur.data.resize ((size_t) cur.nBins * fpb);
     for (size_t i = 0; i < fit.hL.size(); ++i)
     {
-        cur.data[i * 4 + 0] = (float) fit.hL[i].real();
-        cur.data[i * 4 + 1] = (float) fit.hL[i].imag();
-        cur.data[i * 4 + 2] = (float) fit.hR[i].real();
-        cur.data[i * 4 + 3] = (float) fit.hR[i].imag();
+        const size_t o = i * fpb;
+        cur.data[o + 0] = (float) fit.hL[i].real();
+        cur.data[o + 1] = (float) fit.hL[i].imag();
+        cur.data[o + 2] = (float) fit.hR[i].real();
+        cur.data[o + 3] = (float) fit.hR[i].imag();
+        if (cur.hasBase)
+        {
+            cur.data[o + 4] = (float) fit.baseL[i].real();
+            cur.data[o + 5] = (float) fit.baseL[i].imag();
+            cur.data[o + 6] = (float) fit.baseR[i].real();
+            cur.data[o + 7] = (float) fit.baseR[i].imag();
+        }
     }
     slots.push_back (std::move (cur));
     while (slots.size() > kMaxSlots)
@@ -2346,17 +2374,17 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
     {
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
         if (! o) return;
-        const uint32_t magic = 0x3143464Cu, ver = 1u, nSlots = (uint32_t) slots.size();
+        const uint32_t magic = 0x3143464Cu, ver = 2u, nSlots = (uint32_t) slots.size();
         o.write ((const char*) &magic, 4);
         o.write ((const char*) &ver, 4);
         o.write ((const char*) &nSlots, 4);
         for (const auto& e : slots)
         {
-            const uint32_t nBins = (uint32_t) (e.data.size() / 4);
             o.write ((const char*) &e.k.lo, 8);
             o.write ((const char*) &e.k.hi, 8);
             o.write ((const char*) &e.binHz, 8);
-            o.write ((const char*) &nBins, 4);
+            o.write ((const char*) &e.nBins, 4);
+            o.write ((const char*) &e.hasBase, 4);
             o.write ((const char*) e.data.data(), (std::streamsize) (e.data.size() * 4));
         }
         if (! o)
@@ -2482,6 +2510,8 @@ inline Result design (const Params& p)
     };
     PooledFit fit;
     double measuredBinHz = 0.0;   // of fit.spectra (fit.binHz can become finer below)
+    std::vector<cd> invBaseL, invBaseR;
+    double invBaseBinHz = 0.0, invMixApplied = 0.0;
     if (pooledMode)
     {
         perEar = true;
@@ -2498,7 +2528,8 @@ inline Result design (const Params& p)
             const auto key = makeFitCacheKey (p.measured->longFront, p.measured->front, p.measured->gridFs,
                                               p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
                                               p.fadeStartHz, p.fadeEndHz, fine);
-            if (loadFitCache (p.fitCachePathUtf8, key, fit))
+            const bool needDirectBase = fine && p.sideNaturalHz > 0.0 && p.highBandAllPass && p.measured->longFront.size() >= 2;
+            if (loadFitCache (p.fitCachePathUtf8, key, fit) && (! needDirectBase || ! fit.baseL.empty()))
             {
                 fit.spectra = frontSpectraForDisplay (p.measured->front, p.measured->longFront, p.measured->gridFs);
             }
@@ -2521,8 +2552,9 @@ inline Result design (const Params& p)
             const auto invKey = makeFitCacheKey (allLf, allF6, p.measured->gridFs,
                                                  p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
                                                  p.fadeStartHz, p.fadeEndHz, true);
+            const bool needDirectBase = p.sideNaturalHz > 0.0 && p.highBandAllPass && p.measured->longFront.size() >= 2;
             PooledFit fitInv;
-            if (! loadFitCache (p.fitCachePathUtf8, invKey, fitInv))
+            if (! loadFitCache (p.fitCachePathUtf8, invKey, fitInv) || (needDirectBase && fitInv.baseL.empty()))
             {
                 fitInv = fitLong (allF6, allLf, p.measured->gridFs,
                                   p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, false, true);
@@ -2537,6 +2569,13 @@ inline Result design (const Params& p)
                 if (wHi <= 0.0) continue;
                 fit.hL[k] = (1.0 - wHi) * fit.hL[k] + wHi * fitInv.hL[k];
                 fit.hR[k] = (1.0 - wHi) * fit.hR[k] + wHi * fitInv.hR[k];
+            }
+            if (! fitInv.baseL.empty() && fitInv.baseL.size() == fitInv.baseR.size())
+            {
+                invBaseL      = std::move (fitInv.baseL);
+                invBaseR      = std::move (fitInv.baseR);
+                invBaseBinHz  = fitInv.binHz;
+                invMixApplied = mix;
             }
         }
         measuredBinHz = fit.binHz;
@@ -2835,6 +2874,18 @@ inline Result design (const Params& p)
                 dirBinHz = bf.binHz;
                 bL = std::move (bf.hL);
                 bR = std::move (bf.hR);
+            }
+        }
+        if (invMixApplied > 0.0 && ! bL.empty() && bL.size() == bR.size()
+            && invBaseL.size() == bL.size() && std::abs (dirBinHz - invBaseBinHz) < 1e-6)
+        {
+            for (size_t k = 0; k < bL.size(); ++k)
+            {
+                const double fk = (double) k * dirBinHz;
+                const double wHi = invMixApplied * octaveRamp (fk, kMultiDaySplitHz[0], kMultiDaySplitHz[1]);
+                if (wHi <= 0.0) continue;
+                bL[k] = (1.0 - wHi) * bL[k] + wHi * invBaseL[k];
+                bR[k] = (1.0 - wHi) * bR[k] + wHi * invBaseR[k];
             }
         }
         if (! bL.empty() && bL.size() == bR.size() && dirBinHz > 0.0)
