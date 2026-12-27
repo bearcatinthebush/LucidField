@@ -4642,6 +4642,93 @@ int main()
                                                  pgWakeDiff, legacyRecovOk ? 1 : 0);
                                     check (hudRelaxOk && pgWakeDiff < 1.0e-6f && legacyRecovOk,
                                            "v1.7.1 Carbon 32-1/32-4: LiveStageMeter silence relax, phaseGuard settled-idle sleep wake & legacy manual geom recovery");
+
+                                    // [v1.8.0] 20-pose dense scan XTPM + XTCR closed-loop residual processor & 5-tab MeasurePanel UI verification
+                                    {
+                                        xtc::meas::RawFile rf18;
+                                        bool rf18Ok = xtc::meas::readXtch (xtpgFile.getFullPathName().toStdString(), rf18);
+                                        if (rf18Ok && ! rf18.cachedPoses.empty())
+                                        {
+                                            const auto tplPose = rf18.cachedPoses[0];
+                                            rf18.cachedPoses.clear();
+                                            for (int i = 0; i < 18; ++i)
+                                            {
+                                                auto cpScan = tplPose;
+                                                cpScan.kind     = xtc::dyn::kPoseScanBase + (uint32_t) i;
+                                                cpScan.xCm      = -15.0f + 30.0f * (float) (i % 6) / 5.0f;
+                                                cpScan.zCm      = -10.0f + 30.0f * (float) (i / 6) / 2.0f;
+                                                cpScan.yCm      = (float) ((i % 3) - 1) * 3.0f;
+                                                cpScan.yawDeg   = -12.0f + 24.0f * (float) ((i * 5) % 6) / 5.0f;
+                                                cpScan.truePose = true;
+                                                rf18.cachedPoses.push_back (std::move (cpScan));
+                                            }
+                                            rf18.closedLoop.valid      = true;
+                                            rf18.closedLoop.binHz      = 48000.0 / 4096.0;
+                                            rf18.closedLoop.measLowDb  = -12.5f; rf18.closedLoop.measMidDb = -13.0f; rf18.closedLoop.measHighDb = -8.5f;
+                                            rf18.closedLoop.postLowDb  = -14.2f; rf18.closedLoop.postMidDb = -14.9f; rf18.closedLoop.postHighDb = -9.1f;
+                                            rf18.closedLoop.deltaL.assign (2049, xtc::cd (1.06, 0.04));
+                                            rf18.closedLoop.deltaR.assign (2049, xtc::cd (0.95, -0.03));
+                                            const auto f18 = profRoot.getChildFile ("v18_dense_xtcr.xtch");
+                                            rf18Ok = xtc::meas::writeXtch (f18.getFullPathName().toStdString(), rf18);
+                                            SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", f18.getFullPathName().toRawUTF8());
+
+                                            auto p18 = make (48000.0, 480, [] (juce::AudioProcessor& a) { setParam (a, "output", 0.0f); });
+                                            auto& cp18 = dynamic_cast<ClearXtcProcessor&> (*p18);
+                                            settle (*p18, 480);
+                                            const int bins18 = cp18.getActivePoseBins();
+                                            const bool hadCl = cp18.hasClosedLoopRefinement();
+                                            const int lat18  = cp18.getLatencySamples();
+
+                                            // Verify pure LTI mono centre (L == R) with 18 dense scan poses + XTCR active
+                                            const auto mono18 = run (*p18, noise (9600, true, 0.2f), 480);
+                                            float monoDiff18 = 0.0f;
+                                            for (int i = 0; i < mono18.getNumSamples(); ++i)
+                                                monoDiff18 = std::max (monoDiff18, std::abs (mono18.getSample (0, i) - mono18.getSample (1, i)));
+
+                                            // Verify clearClosedLoopRefinement() strips XTCR cleanly
+                                            const bool clearedCl = cp18.clearClosedLoopRefinement() && ! cp18.hasClosedLoopRefinement();
+
+                                            // Verify MeasurePanel 5-tab layout at 820x510 and 980x610 in Light & Dark themes
+                                            bool ui18Ok = true;
+                                            if (std::unique_ptr<juce::AudioProcessorEditor> ed18 (p18->createEditor());
+                                                auto* ce18 = dynamic_cast<ClearXtcEditor*> (ed18.get()))
+                                            {
+                                                MeasurePanel* mp18 = nullptr;
+                                                for (auto* c : ce18->getChildren())
+                                                    if (auto* m = dynamic_cast<MeasurePanel*> (c)) mp18 = m;
+                                                ui18Ok = (mp18 != nullptr);
+                                                if (mp18 != nullptr)
+                                                {
+                                                    mp18->setVisible (true);
+                                                    for (const auto sz : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+                                                    {
+                                                        ce18->setSize (sz.x, sz.y);
+                                                        const int colW = juce::jlimit (300, 360, juce::roundToInt (0.306f * (float) sz.x));
+                                                        const int lEnd = sz.x - 32 - colW - 48;
+                                                        for (const char* tabTxt : { "9자세", "연속 스캔", "빠른 정면", "2차 보정", "효과 확인" })
+                                                        {
+                                                            auto* tb = findButton (*mp18, juce::String::fromUTF8 (tabTxt));
+                                                            if (tb == nullptr || tb->getRight() > lEnd)
+                                                                ui18Ok = false;
+                                                        }
+                                                        for (bool dark : { false, true })
+                                                        {
+                                                            ce18->setDarkTheme (dark, false);
+                                                            juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
+                                                            juce::Graphics g (img);
+                                                            ce18->paintEntireComponent (g, true);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            const bool v18Ok = rf18Ok && bins18 >= 15 && hadCl && lat18 == 456
+                                                            && monoDiff18 < 1.0e-5f && clearedCl && ui18Ok;
+                                            std::printf ("[v1.8.0] bins=%d hadCl=%d lat=%d monoDiff=%.2e clearedCl=%d ui5tab=%d ok=%d\n",
+                                                         bins18, hadCl ? 1 : 0, lat18, monoDiff18, clearedCl ? 1 : 0, ui18Ok ? 1 : 0, v18Ok ? 1 : 0);
+                                            check (v18Ok, "v1.8.0: 18-pose dense scan + XTCR pure LTI centre, clearClosedLoopRefinement & 5-tab 820x510 UI");
+                                            SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
+                                        }
+                                    }
                                 }
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
                             }

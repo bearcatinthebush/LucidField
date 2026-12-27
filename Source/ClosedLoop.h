@@ -44,6 +44,10 @@ struct ClosedLoopReport
     double measLowDb = 0.0, measMidDb = 0.0, measHighDb = 0.0;
     // Post-refinement C1 separation evaluated on the recovered operating-point plant:
     double postLowDb = 0.0, postMidDb = 0.0, postHighDb = 0.0;
+    // v1.8.0 Coherent ILC cross-pair validation metrics:
+    bool   applied       = false;
+    double unseenGainDb  = 0.0;
+    double meanCoherence = 0.0;
     std::string error;
     std::string summaryText;
 };
@@ -78,7 +82,8 @@ inline std::string serializeRawNoCache (const meas::RawFile& f)
 }
 
 inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outRes,
-                               MeasuredSet* outSet = nullptr, bool useStoredCache = false)
+                               MeasuredSet* outSet = nullptr, bool useStoredCache = false,
+                               bool applyClosedLoop = true)
 {
     const auto blob = serializeRawNoCache (raw);
     if (blob.empty())
@@ -101,6 +106,8 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
         ms.poseHalfAngleDeg = raw.poseHalfAngleDeg;
         ms.poseDistCm       = raw.poseDistCm;
     }
+    if (applyClosedLoop && raw.closedLoop.valid)
+        ms.closedLoopResidual = raw.closedLoop;
 
     Params p;
     p.sampleRate      = fs;
@@ -116,6 +123,7 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     p.sideToneMatch   = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
     p.sideNaturalHz   = kSideNaturalHz;
     p.highBandAllPass = true;
+    p.applyClosedLoopResidual = applyClosedLoop;
     outRes = design (p);
     if (outSet != nullptr)
         *outSet = std::move (ms);
@@ -1127,6 +1135,486 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         rep.weak = true;
         txt += meas::format ("판정: 확인 필요. 250–1000 Hz에서 %.1f dB, 직접음은 %.1f dB로 많이 새요. 자리와 영점을 확인해 주세요.\n", core100, core6);
     }
+    rep.summaryText = std::move (txt);
+    return rep;
+}
+
+//------------------------------------------------------------------------------
+// v1.8.0 Zero-C0^-1 Coherent 2nd-Stage Closed-Loop Multiplicative ILC ("XTCR" Trailer).
+//
+// Unlike the legacy 2026-12-24 T*C0^-1 overwrite (which inverted notches and overwrote longFront from one sitting),
+// this solver works DIRECTLY on the closed-loop 2x2 eardrum transfer T0 = H_plant * C0:
+//   - Solves a well-conditioned 2x2 residual update DeltaC(f) without dividing by C0.
+//   - Gates every frequency bin by cross-pair coherence coh^2 between pair 0 and pair 1 (rejecting head sway / noise).
+//   - Smooths over 1/3 octave, bounds magnitude to +-2.5 dB below 1.25 kHz and strictly |Delta| = 1.000 (pure all-pass
+//     phase) in 1.45-4.5 kHz, fading cleanly to 1.000 above 4.8 kHz and below 70 Hz.
+//   - Verifies genuine unseen gain via cross-pair LODO (train pair 0 -> test pair 1, train pair 1 -> test pair 0).
+//   - Attaches a reversible "XTCR" trailer to `refinedOut` WITHOUT touching front / longFront / XTPM / room-history.
+inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> rec, double fs,
+                                              const ClosedLoopSpec& s, const meas::RawFile& baseRaw,
+                                              meas::RawFile& refinedOut, const std::atomic<bool>* cancel = nullptr)
+{
+    ClosedLoopReport rep;
+    rep.fs = fs;
+    refinedOut = baseRaw;
+    if (rec.size() < 2)
+    {
+        rep.error = "폐루프 녹음이 스테레오(2채널)가 아니에요.";
+        return rep;
+    }
+    Result c0;
+    if (! designFromRawFile (baseRaw, fs, c0, nullptr, true, true))
+    {
+        rep.error = "기존 내 귀 측정 파일을 불러오지 못했어요.";
+        return rep;
+    }
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
+
+    const auto sweep = meas::makeSweep (fs, 1.0);
+    const size_t sweepN = sweep.size();
+    size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
+    const auto S = meas::spectrum (sweep, N);
+    std::vector<double> env (rec[0].size(), 0.0);
+    const size_t hop = N - sweepN;
+    for (size_t from = 0; from < rec[0].size(); from += hop)
+    {
+        if (cancelled()) return rep;
+        const auto h0 = meas::deconvolve (rec[0], from, N, S, fs);
+        const auto h1 = meas::deconvolve (rec[1], from, N, S, fs);
+        for (size_t i = 0; i < hop && from + i < env.size(); ++i) env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
+    }
+    const double mx = *std::max_element (env.begin(), env.end());
+    if (! (mx > 1e-9))
+    {
+        rep.error = "녹음에 소리가 거의 없어요.";
+        return rep;
+    }
+    std::vector<size_t> peaks;
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        if (env[i] < 0.28 * mx) continue;
+        if (! peaks.empty() && i - peaks.back() < (size_t) (1.0 * fs))
+        {
+            if (env[i] > env[peaks.back()]) peaks.back() = i;
+            continue;
+        }
+        peaks.push_back (i);
+    }
+    std::vector<double> sched;
+    for (int k = 0; k < s.pairs; ++k) { sched.push_back (s.startL (k)); sched.push_back (s.startR (k)); }
+    size_t first = SIZE_MAX;
+    for (size_t i = 0; i < peaks.size() && first == SIZE_MAX; ++i)
+    {
+        int hits = 0;
+        for (double t : sched)
+        {
+            const double want = (double) peaks[i] + (t - sched[0]) * fs;
+            for (size_t p : peaks) if (std::abs ((double) p - want) < 0.055 * fs) { ++hits; break; }
+        }
+        if (hits == (int) sched.size()) first = peaks[i];
+    }
+    if (first == SIZE_MAX)
+    {
+        rep.error = "녹음에서 2차 보정 신호 4개를 찾지 못했어요. 처음부터 끝까지 녹음했는지 확인해 주세요.";
+        return rep;
+    }
+
+    int scale = 1;
+    while (fs > 48000.0 * scale * 1.5) scale *= 2;
+    const int D0 = c0.latency;
+    const int pre = (int) std::lround (meas::kPreMs * 1e-3 * fs);
+    const size_t lead = (size_t) (0.35 * fs);
+    if (first < lead + (size_t) (D0 + pre + 32))
+    {
+        rep.error = "녹음이 첫 신호와 너무 가깝게 시작했어요. 조금 더 일찍 녹음을 켜 주세요.";
+        return rep;
+    }
+
+    size_t Ns = 1; while (Ns < sweepN + (size_t) (1.6 * fs)) Ns <<= 1;
+    const auto Ss = meas::spectrum (sweep, Ns);
+    struct RawSweep { std::vector<double> ear[2]; size_t peak[2]; double level = 0.0; size_t seg = 0; };
+    auto measureOne = [&] (double schedT) -> RawSweep
+    {
+        const double want = (double) first + (schedT - sched[0]) * fs;
+        size_t at = (size_t) std::max (0.0, want);
+        for (size_t p : peaks) if (std::abs ((double) p - want) < 0.055 * fs) { at = p; break; }
+        RawSweep r;
+        r.seg = at - lead;
+        for (int c = 0; c < 2; ++c)
+        {
+            for (size_t i = at > lead ? at - lead : 0; i < at + sweepN + (size_t) fs && i < rec[(size_t) c].size(); ++i)
+                r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
+            r.ear[c] = meas::deconvolve (rec[(size_t) c], at - lead, sweepN + (size_t) fs, Ss, fs);
+            size_t pk = lead; double m = 0.0;
+            for (size_t i = lead - (size_t) (0.015 * fs); i < lead + (size_t) (0.015 * fs); ++i)
+                if (std::abs (r.ear[c][i]) > m) { m = std::abs (r.ear[c][i]); pk = i; }
+            r.peak[c] = pk;
+        }
+        return r;
+    };
+
+    // Mic L/R swap detection
+    {
+        const auto r0 = measureOne (s.startL (0));
+        double e0 = 0.0, e1 = 0.0;
+        for (int i = -pre; i < (int) (0.02 * fs); ++i)
+        {
+            e0 += r0.ear[0][(size_t) ((int) r0.peak[0] + i)] * r0.ear[0][(size_t) ((int) r0.peak[0] + i)];
+            e1 += r0.ear[1][(size_t) ((int) r0.peak[0] + i)] * r0.ear[1][(size_t) ((int) r0.peak[0] + i)];
+        }
+        if (e1 > 2.0 * e0) { std::swap (rec[0], rec[1]); rep.swapped = true; }
+    }
+
+    const int nInv = 16384 * scale;
+    const int captureLen = std::min (nInv, (int) c0.hd.size() + 8192 * scale);
+    struct PairCap
+    {
+        std::array<std::vector<float>, 4> y;
+        std::vector<float> anchorL, anchorR;
+        double winL = 0.0, winR = 0.0;
+    };
+    std::vector<PairCap> caps ((size_t) s.pairs);
+    for (int k = 0; k < s.pairs; ++k)
+    {
+        if (cancelled()) return rep;
+        const auto rl = measureOne (s.startL (k));
+        const auto rr = measureOne (s.startR (k));
+        const long startL = (long) rl.peak[0] - D0 - pre;
+        const long startR = (long) rr.peak[1] - D0 - pre;
+        const double gl = 1.0 / std::max (1e-12, std::abs (rl.ear[0][rl.peak[0]]));
+        auto grab = [&] (const std::vector<double>& h, long st)
+        {
+            std::vector<float> o ((size_t) captureLen, 0.0f);
+            const int fo = (int) std::lround (0.002 * fs);
+            for (int i = 0; i < captureLen; ++i)
+            {
+                const long j = st + i;
+                if (j < 0 || j >= (long) h.size()) continue;
+                double w = 1.0;
+                if (i < pre / 2) w = 0.5 - 0.5 * std::cos (kPi * i / std::max (1, pre / 2));
+                if (i >= captureLen - fo) w = 0.5 + 0.5 * std::cos (kPi * (i - (captureLen - fo)) / std::max (1, fo));
+                o[(size_t) i] = (float) (h[(size_t) j] * w * gl);
+            }
+            return o;
+        };
+        caps[(size_t) k].y = { grab (rl.ear[0], startL), grab (rl.ear[1], startL),
+                               grab (rr.ear[0], startR), grab (rr.ear[1], startR) };
+        caps[(size_t) k].anchorL = meas::windowIR (rl.ear[0], (long) rl.peak[0] - pre, gl, fs, 6.0, 512 * scale);
+        caps[(size_t) k].anchorR = meas::windowIR (rr.ear[1], (long) rr.peak[1] - pre, gl, fs, 6.0, 512 * scale);
+        caps[(size_t) k].winL = (double) ((long) rl.seg + startL);
+        caps[(size_t) k].winR = (double) ((long) rr.seg + startR);
+
+        double sigE = 0.0, noiE = 0.0;
+        const size_t nWin = (size_t) (0.008 * fs);
+        for (size_t i = 0; i < nWin; ++i) sigE += rl.ear[0][rl.peak[0] - (size_t) pre + i] * rl.ear[0][rl.peak[0] - (size_t) pre + i];
+        for (size_t i = 0; i < nWin; ++i) noiE += rl.ear[0][rl.peak[0] - (size_t) (0.22 * fs) + i] * rl.ear[0][rl.peak[0] - (size_t) (0.22 * fs) + i];
+        const double snr = 10.0 * std::log10 ((sigE + 1e-30) / (noiE + 1e-30));
+        rep.snrDb = k == 0 ? snr : std::min (rep.snrDb, snr);
+        rep.peakDb = std::max (rep.peakDb, 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12));
+    }
+
+    if (s.pairs >= 2)
+    {
+        const double maxLag = 0.002 * fs;
+        const double dL = caps[1].winL - caps[0].winL + meas::lagSamples (caps[0].anchorL, caps[1].anchorL, maxLag);
+        const double dR = caps[1].winR - caps[0].winR + meas::lagSamples (caps[0].anchorR, caps[1].anchorR, maxLag);
+        const double ratio = 0.5 * (dL + dR) / ((s.startL (1) - s.startL (0)) * fs);
+        if (std::abs (ratio - 1.0) < 1e-3)
+        {
+            rep.clockPpm = (ratio - 1.0) * 1e6;
+            for (int k = 0; k < s.pairs; ++k)
+            {
+                const double d = caps[(size_t) k].winR - caps[(size_t) k].winL - (s.startR (k) - s.startL (k)) * fs * ratio;
+                meas::delayIR (caps[(size_t) k].y[2], d);
+                meas::delayIR (caps[(size_t) k].y[3], d);
+            }
+            rep.commonTime = true;
+        }
+    }
+    if (! rep.commonTime)
+    {
+        rep.error = "녹음기 시계 동기를 맞추지 못했어요. 정면을 본 채 움직이지 말고 다시 시도해 주세요.";
+        return rep;
+    }
+
+    // 1) Build 0-100 ms closed-loop eardrum transfer spectra Tspec[k] and measure baseline separation
+    const int H = nInv / 2 + 1;
+    const double binHz = fs / double (nInv);
+    std::vector<std::array<std::vector<cd>, 4>> Tspec ((size_t) s.pairs);
+    std::vector<double> measLow, measMid, measHigh;
+    const std::vector<cd> ones ((size_t) H, cd (1.0));
+    for (int k = 0; k < s.pairs; ++k)
+    {
+        for (size_t q = 0; q < 4; ++q)
+        {
+            Tspec[(size_t) k][q].assign ((size_t) nInv, 0.0);
+            for (int i = D0; i < captureLen && (i - D0) < nInv; ++i)
+            {
+                const double tMs = double (i - D0) / fs * 1e3 - meas::kPreMs;
+                const double u = std::clamp ((kLongGraphMs - tMs) / 1.5, 0.0, 1.0);
+                Tspec[(size_t) k][q][(size_t) (i - D0)] = (double) caps[(size_t) k].y[q][(size_t) i] * (u * u * (3.0 - 2.0 * u));
+            }
+            fft (Tspec[(size_t) k][q], false);
+            Tspec[(size_t) k][q].resize ((size_t) H);
+        }
+        double bL = 0, bM = 0, bH = 0;
+        evaluateBandSeparations (Tspec[(size_t) k], ones, ones, binHz, bL, bM, bH);
+        measLow.push_back (bL); measMid.push_back (bM); measHigh.push_back (bH);
+    }
+    rep.measLowDb  = 0.5 * (measLow[0]  + measLow.back());
+    rep.measMidDb  = 0.5 * (measMid[0]  + measMid.back());
+    rep.measHighDb = 0.5 * (measHigh[0] + measHigh.back());
+
+    // 2) Per-pair regularized residual crosstalk ratios rhoL = T_LR / T_LL, rhoR = T_RL / T_RR
+    std::vector<std::vector<cd>> rhoL ((size_t) s.pairs, std::vector<cd> ((size_t) H, 0.0));
+    std::vector<std::vector<cd>> rhoR ((size_t) s.pairs, std::vector<cd> ((size_t) H, 0.0));
+    for (int k = 0; k < s.pairs; ++k)
+    {
+        double eL0 = 0.0, eR0 = 0.0; int cntE = 0;
+        for (int b = 1; b < H; ++b)
+        {
+            const double f = double (b) * binHz;
+            if (f >= 125.0 && f <= 4000.0)
+            {
+                eL0 += std::norm (Tspec[(size_t) k][0][(size_t) b]);
+                eR0 += std::norm (Tspec[(size_t) k][3][(size_t) b]);
+                ++cntE;
+            }
+        }
+        const double epsL = 1.0e-3 * (eL0 / std::max (1, cntE)) + 1.0e-18;
+        const double epsR = 1.0e-3 * (eR0 / std::max (1, cntE)) + 1.0e-18;
+        auto clampMag = [] (cd z, double lim) { const double m = std::abs (z); return m > lim ? z * (lim / m) : z; };
+        for (int b = 0; b < H; ++b)
+        {
+            const cd tLL = Tspec[(size_t) k][0][(size_t) b];
+            const cd tRL = Tspec[(size_t) k][1][(size_t) b];
+            const cd tLR = Tspec[(size_t) k][2][(size_t) b];
+            const cd tRR = Tspec[(size_t) k][3][(size_t) b];
+            rhoL[(size_t) k][(size_t) b] = clampMag (tLR * std::conj (tLL) / (std::norm (tLL) + epsL), 0.90);
+            rhoR[(size_t) k][(size_t) b] = clampMag (tRL * std::conj (tRR) / (std::norm (tRR) + epsR), 0.90);
+        }
+    }
+
+    // 3) Cross-pair 1/3-octave coherence gate coh^2 between pair 0 and pair 1
+    std::vector<double> coh2L ((size_t) H, 0.0), coh2R ((size_t) H, 0.0);
+    {
+        const double r6 = std::pow (2.0, 1.0 / 6.0);
+        std::vector<double> cCrossL ((size_t) H + 1, 0.0), cA0L ((size_t) H + 1, 0.0), cA1L ((size_t) H + 1, 0.0);
+        std::vector<double> cCrossR ((size_t) H + 1, 0.0), cA0R ((size_t) H + 1, 0.0), cA1R ((size_t) H + 1, 0.0);
+        const size_t p1 = (size_t) std::max (0, s.pairs - 1);
+        for (int b = 0; b < H; ++b)
+        {
+            cCrossL[(size_t) b + 1] = cCrossL[(size_t) b] + std::real (rhoL[0][(size_t) b] * std::conj (rhoL[p1][(size_t) b]));
+            cA0L[(size_t) b + 1]    = cA0L[(size_t) b]    + std::norm (rhoL[0][(size_t) b]);
+            cA1L[(size_t) b + 1]    = cA1L[(size_t) b]    + std::norm (rhoL[p1][(size_t) b]);
+            cCrossR[(size_t) b + 1] = cCrossR[(size_t) b] + std::real (rhoR[0][(size_t) b] * std::conj (rhoR[p1][(size_t) b]));
+            cA0R[(size_t) b + 1]    = cA0R[(size_t) b]    + std::norm (rhoR[0][(size_t) b]);
+            cA1R[(size_t) b + 1]    = cA1R[(size_t) b]    + std::norm (rhoR[p1][(size_t) b]);
+        }
+        double cohSum = 0.0; int cohCnt = 0;
+        for (int b = 1; b < H; ++b)
+        {
+            const int lo = std::max (1, (int) std::floor (double (b) / r6));
+            const int hi = std::min (H - 1, (int) std::ceil (double (b) * r6));
+            const double numL = cCrossL[(size_t) hi + 1] - cCrossL[(size_t) lo];
+            const double denL = std::sqrt ((cA0L[(size_t) hi + 1] - cA0L[(size_t) lo]) * (cA1L[(size_t) hi + 1] - cA1L[(size_t) lo])) + 1.0e-24;
+            const double numR = cCrossR[(size_t) hi + 1] - cCrossR[(size_t) lo];
+            const double denR = std::sqrt ((cA0R[(size_t) hi + 1] - cA0R[(size_t) lo]) * (cA1R[(size_t) hi + 1] - cA1R[(size_t) lo])) + 1.0e-24;
+            const double cl = std::clamp (numL / denL, 0.0, 1.0);
+            const double cr = std::clamp (numR / denR, 0.0, 1.0);
+            coh2L[(size_t) b] = cl * cl;
+            coh2R[(size_t) b] = cr * cr;
+            const double f = double (b) * binHz;
+            if (f >= 125.0 && f <= 1600.0) { cohSum += 0.5 * (coh2L[(size_t) b] + coh2R[(size_t) b]); ++cohCnt; }
+        }
+        rep.meanCoherence = cohCnt > 0 ? (cohSum / double (cohCnt)) : 0.0;
+    }
+
+    // 4) Zero-C0^-1 1/3-octave smoothed, coherence-gated, damped multiplicative ILC solver
+    auto solveDelta = [&] (const std::vector<size_t>& usePairs, std::vector<cd>& outL, std::vector<cd>& outR)
+    {
+        outL.assign ((size_t) H, cd (1.0, 0.0));
+        outR.assign ((size_t) H, cd (1.0, 0.0));
+        std::vector<cd> sumL ((size_t) H + 1, 0.0), sumR ((size_t) H + 1, 0.0);
+        const double invP = 1.0 / double (std::max<size_t> (1, usePairs.size()));
+        for (int b = 0; b < H; ++b)
+        {
+            cd ml (0.0), mr (0.0);
+            for (size_t idx : usePairs) { ml += rhoL[idx][(size_t) b]; mr += rhoR[idx][(size_t) b]; }
+            sumL[(size_t) b + 1] = sumL[(size_t) b] + ml * invP;
+            sumR[(size_t) b + 1] = sumR[(size_t) b] + mr * invP;
+        }
+        const double r6 = std::pow (2.0, 1.0 / 6.0);
+        constexpr double kLambdaIlc = 0.08;
+        constexpr double kBetaIlc   = 0.65;
+        constexpr double kMaxMagDb  = 2.5;
+        constexpr double kMaxAngRad = 0.60;   // ~34 deg
+        for (int b = 1; b < H; ++b)
+        {
+            const double f = double (b) * binHz;
+            if (f <= 70.0 || f >= 4800.0) continue;
+            const int lo = std::max (1, (int) std::floor (double (b) / r6));
+            const int hi = std::min (H - 1, (int) std::ceil (double (b) * r6));
+            const double n = double (hi - lo + 1);
+            const cd rL = (sumL[(size_t) hi + 1] - sumL[(size_t) lo]) / n;
+            const cd rR = (sumR[(size_t) hi + 1] - sumR[(size_t) lo]) / n;
+            const double a = 1.0 + kLambdaIlc;
+            const cd det = a * a - rL * rR;
+            if (std::abs (det) < 1.0e-9) continue;
+            const cd dLraw = (a * (2.0 * rL) + rL * (2.0 * rR)) / det;
+            const cd dRraw = (rR * (2.0 * rL) + a * (2.0 * rR)) / det;
+            const cd candL = cd (1.0, 0.0) + (kBetaIlc * coh2L[(size_t) b]) * dLraw;
+            const cd candR = cd (1.0, 0.0) + (kBetaIlc * coh2R[(size_t) b]) * dRraw;
+            const double wSub = octaveRamp (f, 70.0, 115.0);
+            const double wMag = wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0));
+            const double wPh  = wSub * (1.0 - octaveRamp (f, 3400.0, 4800.0));
+            auto boundDelta = [&] (cd z)
+            {
+                const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -kMaxMagDb, kMaxMagDb) * wMag;
+                const double ang = std::clamp (std::arg (z), -kMaxAngRad, kMaxAngRad) * wPh;
+                return std::polar (std::pow (10.0, mDb / 20.0), ang);
+            };
+            outL[(size_t) b] = boundDelta (candL);
+            outR[(size_t) b] = boundDelta (candR);
+        }
+    };
+
+    // 5) Cross-pair LODO unseen verification: train on pair 0 -> test on pair 1, train on pair 1 -> test on pair 0
+    std::vector<cd> dL0, dR0, dL1, dR1, dLPool, dRPool;
+    solveDelta ({ 0 }, dL0, dR0);
+    solveDelta ({ (size_t) std::max (0, s.pairs - 1) }, dL1, dR1);
+    double u0Lo = 0, u0Mi = 0, u0Hi = 0, u1Lo = 0, u1Mi = 0, u1Hi = 0;
+    evaluateBandSeparations (Tspec[(size_t) std::max (0, s.pairs - 1)], dL0, dR0, binHz, u0Lo, u0Mi, u0Hi);
+    evaluateBandSeparations (Tspec[0],                                  dL1, dR1, binHz, u1Lo, u1Mi, u1Hi);
+    const double dLowUnseen = 0.5 * ((measLow.back() - u0Lo) + (measLow[0] - u1Lo));
+    const double dMidUnseen = 0.5 * ((measMid.back() - u0Mi) + (measMid[0] - u1Mi));
+    rep.unseenGainDb = 0.45 * dLowUnseen + 0.55 * dMidUnseen;
+
+    std::vector<size_t> allIdx;
+    for (int k = 0; k < s.pairs; ++k) allIdx.push_back ((size_t) k);
+    solveDelta (allIdx, dLPool, dRPool);
+
+    double pLo = 0.0, pMi = 0.0, pHi = 0.0;
+    for (int k = 0; k < s.pairs; ++k)
+    {
+        double l1 = 0, m1 = 0, h1 = 0;
+        evaluateBandSeparations (Tspec[(size_t) k], dLPool, dRPool, binHz, l1, m1, h1);
+        pLo += l1; pMi += m1; pHi += h1;
+    }
+    const double invCnt = 1.0 / double (std::max (1, s.pairs));
+    rep.postLowDb  = pLo * invCnt;
+    rep.postMidDb  = pMi * invCnt;
+    rep.postHighDb = pHi * invCnt;
+    const double pooledGainDb = 0.45 * (rep.measLowDb - rep.postLowDb) + 0.55 * (rep.measMidDb - rep.postMidDb);
+
+    // 6) Accept and attach reversible "XTCR" trailer ONLY when cross-pair unseen verification proves real gain
+    const bool acceptIlc = (rep.unseenGainDb >= 0.20 && dLowUnseen >= -0.35 && dMidUnseen >= -0.35 && pooledGainDb >= 0.20);
+    if (acceptIlc)
+    {
+        // Compact 4096*scale grid (2049*scale bins = ~32 KB in .xtch), composed onto any prior XTCR cleanly
+        const int compactN = 4096 * scale;
+        const int compactH = compactN / 2 + 1;
+        const double compactBinHz = fs / double (compactN);
+        ClosedLoopResidual cr;
+        cr.valid      = true;
+        cr.binHz      = compactBinHz;
+        cr.measLowDb  = (float) rep.measLowDb;
+        cr.measMidDb  = (float) rep.measMidDb;
+        cr.measHighDb = (float) rep.measHighDb;
+        cr.postLowDb  = (float) rep.postLowDb;
+        cr.postMidDb  = (float) rep.postMidDb;
+        cr.postHighDb = (float) rep.postHighDb;
+        cr.deltaL.resize ((size_t) compactH, cd (1.0, 0.0));
+        cr.deltaR.resize ((size_t) compactH, cd (1.0, 0.0));
+
+        const bool hasOld = baseRaw.closedLoop.valid && ! baseRaw.closedLoop.deltaL.empty()
+                         && baseRaw.closedLoop.deltaL.size() == baseRaw.closedLoop.deltaR.size()
+                         && baseRaw.closedLoop.binHz > 0.0;
+        for (int b = 0; b < compactH; ++b)
+        {
+            const double f = double (b) * compactBinHz;
+            const double idxF = std::clamp (f / binHz, 0.0, double (H - 1));
+            const size_t i0 = (size_t) idxF;
+            const double fr = idxF - double (i0);
+            auto interpNew = [&] (const std::vector<cd>& v)
+            {
+                return i0 + 1 < v.size() ? (1.0 - fr) * v[i0] + fr * v[i0 + 1] : v.back();
+            };
+            cd nL = interpNew (dLPool);
+            cd nR = interpNew (dRPool);
+            if (hasOld)
+            {
+                const double obF = std::clamp (f / baseRaw.closedLoop.binHz, 0.0, double (baseRaw.closedLoop.deltaL.size() - 1));
+                const size_t o0 = (size_t) obF;
+                const double ofr = obF - double (o0);
+                auto interpOld = [&] (const std::vector<cd>& v)
+                {
+                    return o0 + 1 < v.size() ? (1.0 - ofr) * v[o0] + ofr * v[o0 + 1] : v.back();
+                };
+                const cd oL = interpOld (baseRaw.closedLoop.deltaL);
+                const cd oR = interpOld (baseRaw.closedLoop.deltaR);
+                const cd dm = 0.5 * (nL - nR);
+                const cd ds = 0.5 * (nL + nR);
+                nL =  dm + ds * oL;
+                nR = -dm + ds * oR;
+                const double wSub = octaveRamp (f, 70.0, 115.0);
+                const double wMag = wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0));
+                const double wPh  = wSub * (1.0 - octaveRamp (f, 3400.0, 4800.0));
+                auto reClamp = [&] (cd z)
+                {
+                    const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -2.5, 2.5) * wMag;
+                    const double ang = std::clamp (std::arg (z), -0.60, 0.60) * wPh;
+                    return std::polar (std::pow (10.0, mDb / 20.0), ang);
+                };
+                nL = reClamp (nL);
+                nR = reClamp (nR);
+            }
+            cr.deltaL[(size_t) b] = nL;
+            cr.deltaR[(size_t) b] = nR;
+        }
+        refinedOut = baseRaw;
+        refinedOut.closedLoop = std::move (cr);
+
+        Result c1Check;
+        if (! designFromRawFile (refinedOut, fs, c1Check, nullptr, true, true))
+        {
+            refinedOut = baseRaw;
+            rep.error = "2차 보정 필터 검증에 실패했어요.";
+            return rep;
+        }
+        rep.applied = true;
+    }
+    else
+    {
+        refinedOut = baseRaw;
+        rep.postLowDb  = rep.measLowDb;
+        rep.postMidDb  = rep.measMidDb;
+        rep.postHighDb = rep.measHighDb;
+        rep.applied = false;
+    }
+
+    rep.ok = true;
+    std::string txt = meas::format ("2차 폐루프 정밀 보정 (%.0f Hz, 시계 %+.0f ppm, 신호 대 잡음 %.0f dB, 일관도 %.0f%%)\n",
+                                    fs, rep.clockPpm, rep.snrDb, rep.meanCoherence * 100.0);
+    if (rep.swapped)
+        txt += "왼쪽과 오른쪽 마이크 채널이 바뀌어 있어서 바로잡았어요.\n";
+    txt += meas::format ("  보정 전 (실측)   저역(125-400) %+.1f dB · 중역(400-1.6k) %+.1f dB · 중고역(1.6-3.5k) %+.1f dB\n",
+                         rep.measLowDb, rep.measMidDb, rep.measHighDb);
+    if (rep.applied)
+    {
+        txt += meas::format ("  보정 후 (예상)   저역(125-400) %+.1f dB · 중역(400-1.6k) %+.1f dB · 중고역(1.6-3.5k) %+.1f dB\n",
+                             rep.postLowDb, rep.postMidDb, rep.postHighDb);
+        txt += meas::format ("  교차 검증 이득   %+.2f dB (원본 측정과 다중 자세는 그대로 유지되며 언제든 원복 가능해요)\n",
+                             rep.unseenGainDb);
+        txt += "판정: 보정 적용 권장 · 아래에서 미리 들어보거나 바로 적용할 수 있어요.\n";
+    }
+    else
+    {
+        txt += meas::format ("  교차 검증 이득   %+.2f dB (추가 보정 기준 +0.20 dB 미만)\n", rep.unseenGainDb);
+        txt += "판정: 이미 1차 필터가 최적화되어 있어요. 억지로 보정하지 않고 지금 필터를 그대로 두는 게 좋아요.\n";
+    }
+    if (rep.peakDb > -1.0)
+        txt += meas::format ("참고: 녹음 크기가 높아요(%.1f dBFS). 다음에는 음량을 살짝 낮춰 주세요.\n", rep.peakDb);
     rep.summaryText = std::move (txt);
     return rep;
 }

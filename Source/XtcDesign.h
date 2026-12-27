@@ -339,6 +339,15 @@ inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
     return 0.5 * (lo + hi);
 }
 
+struct ClosedLoopResidual
+{
+    bool   valid      = false;
+    double binHz      = 0.0;
+    float  measLowDb  = 0.0f, measMidDb = 0.0f, measHighDb = 0.0f;
+    float  postLowDb  = 0.0f, postMidDb = 0.0f, postHighDb = 0.0f;
+    std::vector<cd> deltaL, deltaR;
+};
+
 struct MeasuredSet
 {
     std::vector<FrontResponses> front;       // own-ear v2 files: 6 ms front positions of every sitting in the file
@@ -346,6 +355,7 @@ struct MeasuredSet
     double cachedFineBinHz = 0.0;            // XTCF trailer: precomputed default choice-3 fit at gridFs
     std::vector<cd> cachedFineHL, cachedFineHR;
     std::vector<CachedPoseSpectrum> cachedPoses; // XTPM trailer: precomputed off-center pose spectra for head tracking
+    ClosedLoopResidual closedLoopResidual;       // XTCR trailer (v1.8.0): reversible coherent 2nd-stage multiplicative residual
     double poseHalfAngleDeg = 25.9;              // XTPG trailer (or first subject |az| fallback): angle baked into XTPM
     double poseDistCm       = 200.0;             // XTPG trailer (or 200 cm legacy fallback): speaker distance baked into XTPM
     bool   hasPoseGeometry  = false;             // true when explicit XTPG trailer was present in the file
@@ -727,7 +737,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         uint32_t pver = 0, ptag = 0, nPoses = 0;
         if (rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
             && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLegacy)
-            && nPoses > 0 && nPoses <= 8)
+            && nPoses > 0 && nPoses <= 32)
         {
             for (uint32_t m = 0; m < nPoses; ++m)
             {
@@ -779,6 +789,42 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     out.autoDistCm       = (double) aDist;
                     out.hasAutoGeometry  = true;
                 }
+            }
+        }
+    }
+    // Optional backward-compatible "XTCR" trailer (v1.8.0):
+    // Coherent 2nd-stage closed-loop multiplicative residual DeltaC(f) (pure LTI centre 0.000 dB, reversible).
+    if (geometricSides && version == 2 && end - p >= 40 && std::memcmp (p, "XTCR", 4) == 0)
+    {
+        p += 4;
+        uint32_t rver = 0, rBins = 0;
+        double rBinHz = 0.0;
+        float mLo = 0.0f, mMi = 0.0f, mHi = 0.0f, pLo = 0.0f, pMi = 0.0f, pHi = 0.0f;
+        if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
+            && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
+            && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
+            && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 65536u
+            && (size_t) (end - p) >= (size_t) rBins * 16)
+        {
+            ClosedLoopResidual cr;
+            cr.binHz      = rBinHz;
+            cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
+            cr.postLowDb  = pLo; cr.postMidDb = pMi; cr.postHighDb = pHi;
+            cr.deltaL.resize (rBins);
+            cr.deltaR.resize (rBins);
+            bool finiteOk = true;
+            for (auto* dst : { &cr.deltaL, &cr.deltaR })
+                for (uint32_t k = 0; k < rBins; ++k)
+                {
+                    float re = 1.0f, im = 0.0f;
+                    rd (&re, 4); rd (&im, 4);
+                    if (! std::isfinite (re) || ! std::isfinite (im)) finiteOk = false;
+                    (*dst)[k] = cd (re, im);
+                }
+            if (finiteOk)
+            {
+                cr.valid = true;
+                out.closedLoopResidual = std::move (cr);
             }
         }
     }
@@ -864,6 +910,9 @@ struct Params
     // LF05 Analytic Z-Depth Pole-Frequency Warping: synthesizes physically warped Z-axis anchors (LeanFwd/Desk/Recline)
     // for uncovered Z regions (e.g. 15-sec Quick Front or missing/duplicate Recline) using Woodworth angle expansion.
     bool   synthAnalyticZ = true;
+    // v1.8.0 Coherent 2nd-stage closed-loop multiplicative residual ("XTCR" trailer):
+    // applies exact 2x2 cascade C1 = C0 * DeltaC (0.000 dB pure LTI centre, 0 ms latency) when present in MeasuredSet.
+    bool   applyClosedLoopResidual = true;
     // Equalizer APO GUI-only mode (eqApoGuiHost): computes exact Front curves and 3D radar pose anchor coordinates
     // while skipping off-center pose 65536-pt resampling and 36-pass FIR synthesis (0.000000 dB curve difference).
     bool   curvesOnly = false;
@@ -3056,6 +3105,50 @@ inline Result design (const Params& p)
                         off[k] += std::norm (u + v);
                     }
         }, apCone, &frontSideToneGain);
+    // v1.8.0 Closed-Loop 2nd-Stage Coherent ILC Multiplicative Residual ("XTCR"):
+    // Exact 2x2 cascade C1 = C0 * DeltaC in Mid-Side coordinates:
+    //   H1L =  0.5 * (dL - dR) + 0.5 * (dL + dR) * H0L
+    //   H1R = -0.5 * (dL - dR) + 0.5 * (dL + dR) * H0R
+    // Preserves Mono Centre (L = R) at exact 0.000 dB pure delay, 0 ms added latency, and enforces the loudspeaker
+    // envelope below 1.25 kHz and strict |H| = 1.000 all-pass transparency above 1.56 kHz via firFrom(..., apCone).
+    if (fine && perEar && p.applyClosedLoopResidual && p.measured != nullptr
+        && p.measured->closedLoopResidual.valid
+        && ! p.measured->closedLoopResidual.deltaL.empty()
+        && p.measured->closedLoopResidual.deltaL.size() == p.measured->closedLoopResidual.deltaR.size()
+        && p.measured->closedLoopResidual.binHz > 0.0)
+    {
+        const auto& cr = p.measured->closedLoopResidual;
+        auto realizedOf = [&] (const std::vector<float>& h)
+        {
+            std::vector<cd> X ((size_t) N, 0.0);
+            for (int i = 0; i < L && i < (int) h.size(); ++i) X[(size_t) ((i - D + N) % N)] = h[(size_t) i];
+            fft (X, false);
+            X.resize ((size_t) Hn);
+            return X;
+        };
+        const auto curL = realizedOf (res.hd);
+        const auto curR = realizedOf (res.hdR.empty() ? res.hd : res.hdR);
+        for (int k = 0; k < Hn; ++k)
+        {
+            const double fk = double (k) * fs / double (N);
+            const double b  = fk / cr.binHz;
+            const size_t b0 = (size_t) std::max (0.0, b);
+            const double fb = std::max (0.0, b - double (b0));
+            auto interpC = [&] (const std::vector<cd>& v)
+            {
+                if (b0 + 1 < v.size()) return (1.0 - fb) * v[b0] + fb * v[b0 + 1];
+                return cd (1.0, 0.0);
+            };
+            const cd dL = interpC (cr.deltaL);
+            const cd dR = interpC (cr.deltaR);
+            const cd dm = 0.5 * (dL - dR);
+            const cd ds = 0.5 * (dL + dR);
+            Hraw[(size_t) k]  =  dm + ds * curL[(size_t) k];
+            HrawR[(size_t) k] = -dm + ds * curR[(size_t) k];
+        }
+        res.hd  = firFrom (Hraw, apCone);
+        res.hdR = firFrom (HrawR, apCone);
+    }
     // Realized Center FIR spectra (after crossToNatural + firFrom + matchSideTone) so all off-center poses
     // lock seamlessly onto Center's exact 4096-tap all-pass phase above 1.0-1.56 kHz with zero comb notches.
     std::vector<cd> HfrontRealL, HfrontRealR;
@@ -3174,17 +3267,18 @@ inline Result design (const Params& p)
 
             for (const auto& cp : p.measured->cachedPoses)
             {
-                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 7)
+                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0 || res.poseBank.size() >= 31)
                     continue;
-                // Skip duplicate truePose anchors sitting inside the Front sweet-spot bubble (matches PoseBlend::kMaxAnchorLikeness)
-                // so the slot stays free for an Analytic Z anchor (e.g. genuine Recline -12 cm) when needed.
+                // Skip duplicate truePose anchors sitting inside the Front sweet-spot bubble (matches PoseBlend::kMaxAnchorLikeness
+                // for 9-pose or kScanMaxAnchorLikeness for 45s dense scan poses) so Kriging stays well-conditioned.
                 if (cp.truePose)
                 {
                     double maxL = poseLike4D (cp.xCm, cp.yCm, cp.zCm, cp.yawDeg, 0.0, 0.0, 0.0, 0.0);
                     for (const auto& prev : res.poseBank)
                         if (prev.truePose)
                             maxL = std::max (maxL, poseLike4D (cp.xCm, cp.yCm, cp.zCm, cp.yawDeg, prev.xCm, prev.yCm, prev.zCm, prev.yawDeg));
-                    if (maxL >= 0.948)
+                    const double dupLim = (cp.kind >= 16u) ? 0.968 : 0.948;
+                    if (maxL >= dupLim)
                     {
                         if (cp.kind == 8u) reclineSkippedDup = true;
                         continue;
@@ -3390,7 +3484,7 @@ inline Result design (const Params& p)
         // pole frequency by Woodworth ratio R(dz) = (theta(dz)+sin theta(dz))/(theta0+sin theta0).
         // Synthesizes missing Z anchors for 15-sec Quick Front (LeanFwd/Desk/Recline) or replaces a skipped duplicate Recline in 9-pose files.
         if (fine && perEar && naturalTop && p.synthAnalyticZ && ! p.measured->longFront.empty()
-            && ! HfrontBaseL.empty() && HfrontBaseL.size() == HfrontBaseR.size() && res.poseBank.size() < 7)
+            && ! HfrontBaseL.empty() && HfrontBaseL.size() == HfrontBaseR.size() && res.poseBank.size() < 31)
         {
             const bool hadCachedPoses = ! p.measured->cachedPoses.empty();
             bool hasLeanFwd = false, hasDesk = false, hasRecline = false;
@@ -3479,7 +3573,7 @@ inline Result design (const Params& p)
                 };
                 for (const auto& t : targets)
                 {
-                    if (! t.needed || res.poseBank.size() >= 7) continue;
+                    if (! t.needed || res.poseBank.size() >= 31) continue;
                     Result::OffCenterPoseFir pf;
                     pf.kind      = t.kind;
                     pf.zCm       = t.zCm;

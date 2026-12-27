@@ -12,8 +12,10 @@
 
 // The ear measurement, in place of the main screen while it is open. One instruction at a time at the left, the webcam at the right.
 //   9자세       front, head turned left and right, leaning forward, front, moved left and right, at the desk, reclined
-//   빠른 정면    the front twice
-//   효과 확인    sweeps through the filter as it runs: how much really still reaches the far ear. Changes nothing
+//   연속 스캔   45-second continuous free-move 3D acoustic scan (2 stationary front anchors + up to 24 dense 4D anchors)
+//   빠른 정면   the front twice
+//   2차 보정    one-click closed-loop coherent multiplicative ILC residual refinement (reversible "XTCR" trailer)
+//   효과 확인   sweeps through the filter as it runs: how much really still reaches the far ear. Changes nothing
 // With the webcam each pose is waited for, and the sweep starts by itself once the head has been still for 0.8 s; without it a voice
 // and a fixed schedule lead through the poses. When the sweeps were played and what the webcam saw meanwhile is written down
 // (xtc::ht::MeasurePoseSession), so that a recording made with a separate recorder finds them when it is opened.
@@ -77,8 +79,8 @@ public:
     void showScene (const Scene& s);                       // for a picture of it; stays until the next click
 
 private:
-    enum class Mode { poses8, front2, check };
-    enum class Job { play, analyze, live, checkPlay, checkUsb };     // play: for a recorder on its own; live: one connected by USB
+    enum class Mode { poses8, scan45, front2, refine, check };
+    enum class Job { play, analyze, live, scanPlay, scanUsb, refinePlay, refineUsb, checkPlay, checkUsb };
     enum class Outcome { none, played, measured, checked, stopped, failed, inUse };
 
     // What the worker hands over at its end
@@ -89,6 +91,11 @@ private:
         xtc::meas::UnifiedOpticalCalibration calibration;
         int  poses = 0;
         bool good = true, checked = false, xtcWasOn = true;
+        bool isRefinement = false, isContinuousScan = false, refineApplied = false;
+        double refineGainDb = 0.0;
+        float refineLowBefore = 0.0f, refineLowAfter = 0.0f;
+        int   scanAnchors = 0, scanAccepted = 0, scanTotal = 0;
+        std::vector<std::pair<float, float>> scanPoints;   // captured (xCm, zCm) anchors for 2D coverage radar
         float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
         xtc::meas::BeforeAfter depth;                      // the filter in use and the new one, at the ears just measured
         bool old = false;                                  // a recording from another time: the webcam keeps its zero
@@ -104,6 +111,7 @@ private:
 
     void setMode (Mode m);
     xtc::meas::Sequence sequenceFor (Mode m, bool usb) const;
+    double modeLengthSec (Mode m, bool usb) const;
     bool usbReady() const { return usbRecorder.load(); }
     void lookForRecorder();
     void start (Job, const juce::File& wav = {});
@@ -113,6 +121,7 @@ private:
     void chooseRecording();
     void setPreviewing (bool on);
     void useMeasurement();
+    void clearRefinement();
     void beginNewProfileSave();
     void saveAsNewProfile();
     void updateButtons();
@@ -127,10 +136,11 @@ private:
     int   placeButton (juce::TextButton&, int x, int y);
     void  paintGauge (juce::Graphics&, const Scene&, float y);
     void  paintPoses (juce::Graphics&, const Scene&, float y);
+    void  paintScanRadar (juce::Graphics&, float y, float h);
 
     ClearXtcProcessor& proc;
-    juce::TextButton modeButtons[3];
-    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, againButton, zeroButton, doneButton, logButton;
+    juce::TextButton modeButtons[5];
+    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, clearRefineButton, againButton, zeroButton, doneButton, logButton;
     juce::TextEditor profileNameEdit;
     juce::TextButton profileSaveButton, profileCancelButton;
     bool namingProfile = false;
@@ -170,6 +180,13 @@ private:
     std::atomic<float>  guidedHeld { 0.0f }, guidedX { 0.0f }, guidedY { 0.0f }, guidedZ { 0.0f }, guidedYaw { 0.0f };
     std::atomic<bool>   guided { false };                  // pose by pose, each when it is ready: guidedStage tells how far it is
     std::atomic<bool>   guidedByCam { false }, guidedOnTarget { false }, guidedSeen { false }, guidedStopped { false }, camMissing { false };
+
+    // Live 45s continuous scan telemetry & 2D radar dot cache
+    mutable std::mutex scanLock;
+    std::vector<std::pair<float, float>> liveScanDots;
+    std::atomic<int>   scanFrameNow { -2 };
+    std::atomic<float> scanLiveX { 0.0f }, scanLiveZ { 0.0f };
+    std::atomic<bool>  scanLiveSeen { false };
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };

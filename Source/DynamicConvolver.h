@@ -27,7 +27,8 @@
 
 namespace xtc::dyn
 {
-constexpr int kMaxPoseBins = 8;   // the front and up to seven measured off-seat poses (incl. Desk & Recline)
+constexpr int kMaxPoseBins    = 32;  // front + up to 31 measured off-seat / continuous-scan 4D anchors
+constexpr int kMaxActiveBlend = 8;   // sparse top-K active Kriging cap (32 anchors at 8-pose CPU cost)
 
 enum PoseKind : uint32_t
 {
@@ -39,12 +40,14 @@ enum PoseKind : uint32_t
     kPoseShiftRight    = 5,
     kPoseCenterTracked = 6,  // 120 Hz head-tracking locked center (6.0-9.0 kHz pinna band, 0.000 dB centre pure delay)
     kPoseDesk          = 7,  // sitting at the desk, 15 to 35 cm in front of the seat (measured since 2026-12-24)
-    kPoseRecline       = 8   // leaning back comfortably into the chair backrest (y < 0, z < 0; measured since 2026-12-26)
+    kPoseRecline       = 8,  // leaning back comfortably into the chair backrest (y < 0, z < 0; measured since 2026-12-26)
+    kPoseScanBase      = 16  // 16..46: dense 4D anchors captured by Continuous Free-Move 3D Scan (v1.8.0)
 };
 
 inline bool isOffSeatPose (uint32_t kind) noexcept
 {
-    return (kind >= kPoseYawLeft && kind <= kPoseShiftRight) || kind == kPoseDesk || kind == kPoseRecline;
+    return (kind >= kPoseYawLeft && kind <= kPoseShiftRight)
+        || kind == kPoseDesk || kind == kPoseRecline || kind >= kPoseScanBase;
 }
 
 struct PoseFilterTapSet
@@ -297,25 +300,35 @@ struct PoseBlend
 {
     static constexpr double kReach[4] = { 9.0, 11.0, 18.0, 20.0 };   // x cm, y cm, z cm, yaw deg: how far a filter stays like itself
     static constexpr double kDoubt    = 0.01;                        // of the likeness; keeps two almost equal poses apart. Not for the front: there only its own filter plays
-    static constexpr double kMaxAnchorLikeness = 0.948;              // rejects timed-out duplicate anchors sitting inside the Front sweet-spot bubble
+    static constexpr double kMaxAnchorLikeness     = 0.948;          // rejects timed-out duplicate anchors sitting inside the Front sweet-spot bubble
+    static constexpr double kScanMaxAnchorLikeness = 0.968;          // finer ~2.2 cm / 3 deg acceptance for Continuous Free-Move 3D Scan anchors
 
     int    points = 0;                                               // 0: not all poses are known, use computePoseWeights
+    double reachScale = 1.0;                                         // 1.0 for <=8 sparse poses (bit-identical); adapts to 0.55..1.0 for dense 9..32 scans
     int    index[kMaxPoseBins] = {};
     double at[kMaxPoseBins][4] = {}, lowest[4] = {}, highest[4] = {};
     double solved[kMaxPoseBins + 1][kMaxPoseBins + 1] = {};
 
-    static double likeness (const double* a, const double* b) noexcept
+    static double normDist (const double* a, const double* b) noexcept
     {
         double d2 = 0.0;
         for (int c = 0; c < 4; ++c)
             d2 += (a[c] - b[c]) * (a[c] - b[c]) / (kReach[c] * kReach[c]);
-        const double r = std::sqrt (3.0 * d2);
+        return std::sqrt (d2);
+    }
+
+    static double likeness (const double* a, const double* b, double rScale = 1.0) noexcept
+    {
+        const double inv = 1.0 / std::max (0.25, rScale);
+        const double d = normDist (a, b) * inv;
+        const double r = std::sqrt (3.0) * d;
         return (1.0 + r) * std::exp (-r);
     }
 
     void prepare (const PoseFilterTapSet* poses, int numPoses) noexcept
     {
         points = 0;
+        reachScale = 1.0;
         int n = 0;
         bool rejectedDup = false;
         for (int m = 0; m < std::min (numPoses, kMaxPoseBins); ++m)
@@ -330,10 +343,11 @@ struct PoseBlend
             };
             if (m > 0)
             {
+                const double dupLim = poses[m].kind >= kPoseScanBase ? kScanMaxAnchorLikeness : kMaxAnchorLikeness;
                 double maxLike = 0.0;
                 for (int j = 0; j < n; ++j)
-                    maxLike = std::max (maxLike, likeness (cand, at[j]));
-                if (maxLike >= kMaxAnchorLikeness)
+                    maxLike = std::max (maxLike, likeness (cand, at[j], 1.0));
+                if (maxLike >= dupLim)
                 {
                     rejectedDup = true;
                     continue;
@@ -350,12 +364,29 @@ struct PoseBlend
         }
         if (n < 1 || (n < 2 && ! rejectedDup)) return;
 
+        // Adaptive local-density length scale for dense Continuous 3D Scan (> 8 anchors);
+        // <= 8 sparse poses stay at exact 1.000 (100% bit-identical to legacy 9-pose Kriging).
+        if (n > 8)
+        {
+            double nn[kMaxPoseBins];
+            for (int i = 0; i < n; ++i)
+            {
+                double best = 1e9;
+                for (int j = 0; j < n; ++j)
+                    if (i != j) best = std::min (best, normDist (at[i], at[j]));
+                nn[i] = best;
+            }
+            std::sort (nn, nn + n);
+            const double medNN = nn[n / 2];
+            reachScale = std::clamp (medNN / 0.85, 0.55, 1.00);
+        }
+
         const int N = n + 1;                                   // the last row makes the weights sum to 1
         double a[kMaxPoseBins + 1][2 * (kMaxPoseBins + 1)] = {};
         for (int i = 0; i < N; ++i)
         {
             for (int j = 0; j < N; ++j)
-                a[i][j] = i < n && j < n ? likeness (at[i], at[j]) + (i == j && i > 0 ? kDoubt : 0.0) : (i == j ? 0.0 : 1.0);
+                a[i][j] = i < n && j < n ? likeness (at[i], at[j], reachScale) + (i == j && i > 0 ? kDoubt : 0.0) : (i == j ? 0.0 : 1.0);
             a[i][N + i] = 1.0;
         }
         for (int c = 0; c < N; ++c)
@@ -377,8 +408,9 @@ struct PoseBlend
         points = n;
     }
 
-    // 4D ordinary kriging weights for (xCm, yCm, zCm, yawInRoomDeg); for legacy files with yCm == 0 on all poses,
-    // head[1] clamps to [0, 0] and gives bit-identical 3D weights.
+    // 4D ordinary kriging weights for (xCm, yCm, zCm, yawInRoomDeg) with sparse Top-8 active cap:
+    // for legacy files with <=8 poses & yCm == 0, gives bit-identical 3D weights; for 9..32 dense scan
+    // anchors, keeps at most kMaxActiveBlend (8) largest weights for zero extra convolution CPU.
     void weights (float xCm, float yCm, float zCm, float yawInRoomDeg, float* outWeights, int centreIdx) const noexcept
     {
         for (int m = 0; m < kMaxPoseBins; ++m) outWeights[m] = 0.0f;
@@ -391,19 +423,47 @@ struct PoseBlend
         double head[4] = { xCm, yCm, zCm, yawInRoomDeg };
         for (int c = 0; c < 4; ++c) head[c] = std::clamp (head[c], lowest[c], highest[c]);   // outside: as at the edge
         double like[kMaxPoseBins + 1], w[kMaxPoseBins], sum = 0.0;
-        for (int i = 0; i < points; ++i) like[i] = likeness (head, at[i]);
+        for (int i = 0; i < points; ++i) like[i] = likeness (head, at[i], reachScale);
         like[points] = 1.0;
+        int activeCount = 0;
         for (int i = 0; i < points; ++i)
         {
             double s = 0.0;
             for (int j = 0; j <= points; ++j) s += solved[i][j] * like[j];
-            w[i] = (std::isfinite (s) && s > 1.0e-6) ? s : 0.0;
-            sum += w[i];
+            if (std::isfinite (s) && s > 1.0e-6)
+            {
+                w[i] = s;
+                sum += s;
+                ++activeCount;
+            }
+            else
+            {
+                w[i] = 0.0;
+            }
         }
         if (! std::isfinite (sum) || sum <= 1.0e-9)
         {
             outWeights[safeCentre] = 1.0f;
             return;
+        }
+        // Sparse Top-8 cap when dense scan has > kMaxActiveBlend active anchors (zero extra convolver CPU!)
+        if (activeCount > kMaxActiveBlend)
+        {
+            int ord[kMaxPoseBins];
+            for (int i = 0; i < points; ++i) ord[i] = i;
+            std::partial_sort (ord, ord + kMaxActiveBlend, ord + points,
+                               [&] (int a, int b) { return w[a] > w[b]; });
+            double topSum = 0.0;
+            for (int k = 0; k < kMaxActiveBlend; ++k) topSum += w[ord[k]];
+            if (topSum > 1.0e-9)
+            {
+                for (int k = 0; k < kMaxActiveBlend; ++k)
+                {
+                    const int i = ord[k];
+                    outWeights[index[i] == 0 ? safeCentre : index[i]] = (float) (w[i] / topSum);
+                }
+                return;
+            }
         }
         for (int i = 0; i < points; ++i)
             outWeights[index[i] == 0 ? safeCentre : index[i]] = (float) (w[i] / sum);
@@ -455,10 +515,11 @@ public:
 
         void allocateOnce()
         {
-            h1L.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
-            h1R.assign (kMaxPoseBins * kP1 * kK1, cf (0.0f, 0.0f));
-            h2L.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
-            h2R.assign (kMaxPoseBins * kMaxP2 * kK2, cf (0.0f, 0.0f));
+            // Initial compact sizing for 8 poses @ 48 kHz; loadPoseBank grows lazily on the idle bank (designer thread)
+            h1L.assign (8 * kP1 * kK1, cf (0.0f, 0.0f));
+            h1R.assign (8 * kP1 * kK1, cf (0.0f, 0.0f));
+            h2L.assign (8 * 8 * kK2, cf (0.0f, 0.0f));
+            h2R.assign (8 * 8 * kK2, cf (0.0f, 0.0f));
             for (float& g : cornerGamma) g = 1.0f;
         }
     };
@@ -591,10 +652,14 @@ public:
         const int remAfter512 = std::max (0, maxLen - 512);
         b.numP2 = std::min (kMaxP2, (remAfter512 + kB2 - 1) / kB2);
 
-        std::fill (b.h1L.begin(), b.h1L.end(), cf (0.0f, 0.0f));
-        std::fill (b.h1R.begin(), b.h1R.end(), cf (0.0f, 0.0f));
-        std::fill (b.h2L.begin(), b.h2L.end(), cf (0.0f, 0.0f));
-        std::fill (b.h2R.begin(), b.h2R.end(), cf (0.0f, 0.0f));
+        const size_t need1 = (size_t) std::max (1, M) * (size_t) (kP1 * kK1);
+        const size_t need2 = (size_t) std::max (1, M) * (size_t) (std::max (1, b.numP2) * kK2);
+        if (b.h1L.size() < need1) { b.h1L.resize (need1); b.h1R.resize (need1); }
+        if (b.h2L.size() < need2) { b.h2L.resize (need2); b.h2R.resize (need2); }
+        std::fill (b.h1L.begin(), b.h1L.begin() + (ptrdiff_t) need1, cf (0.0f, 0.0f));
+        std::fill (b.h1R.begin(), b.h1R.begin() + (ptrdiff_t) need1, cf (0.0f, 0.0f));
+        std::fill (b.h2L.begin(), b.h2L.begin() + (ptrdiff_t) need2, cf (0.0f, 0.0f));
+        std::fill (b.h2R.begin(), b.h2R.begin() + (ptrdiff_t) need2, cf (0.0f, 0.0f));
         std::memset (b.headRevL, 0, sizeof (b.headRevL));
         std::memset (b.headRevR, 0, sizeof (b.headRevR));
 

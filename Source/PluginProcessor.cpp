@@ -404,6 +404,25 @@ ClearXtcProcessor::Curves ClearXtcProcessor::getCurves() const
     return curves;
 }
 
+ClearXtcProcessor::ClosedLoopInfo ClearXtcProcessor::getClosedLoopInfo() const
+{
+    const juce::SpinLock::ScopedLockType lock (curveLock);
+    return closedLoopInfo;
+}
+
+bool ClearXtcProcessor::clearClosedLoopRefinement()
+{
+    const auto f = getMyEarsFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        return false;
+    if (! xtc::meas::stripClosedLoopTrailer (f.getFullPathName().toStdString(), xtc::meas::moveFileOver))
+        return false;
+    syncActiveEarProfile();
+    bumpEarsStamp();
+    checkMyEarsFile (true);
+    return true;
+}
+
 juce::File ClearXtcProcessor::getMyEarsFile()
 {
     for (const char* key : { "LUCIDFIELD_MYEARS_FILE", "CLEARXTC_MYEARS_FILE" })
@@ -535,7 +554,7 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     uint64_t h = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
     mix (xtc::kFineCacheTag);
-    mix (0x4C463632ull);   // "LF62" (LF06 6 ms hybrid 1.25-5.2 kHz all-pass + Carbon 32-2 multi-day direct-phase sync)
+    mix (0x4C463830ull);   // "LF80" (v1.8.0: 32-pose adaptive sparse 4D Kriging + XTCR coherent closed-loop ILC + 45s 3D scan)
     mix ((uint64_t) f.getLastModificationTime().toMilliseconds());
     mix ((uint64_t) f.getSize());
     mix ((uint64_t) stampVal);
@@ -561,8 +580,8 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     }
     juce::MemoryBlock mb;
     juce::MemoryOutputStream o (mb, false);
-    o.writeInt ((int) 0x33434647u);   // "GFC3" (curves + anchors + Front FIR hd/hdR for ~5.9 ms Editor.exe AnalysisThread init)
-    o.writeInt (3);
+    o.writeInt ((int) 0x33434647u);   // "GFC3" (curves + up to 32 anchors + XTCR info + Front FIR hd/hdR)
+    o.writeInt (4);
     o.writeInt64 ((int64_t) staticKey);
     o.writeInt64 (measEpochMs);
     o.writeInt (savedMixQ);
@@ -575,6 +594,12 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     o.writeInt (c.numPoseBins);
     o.writeInt (roomHistoryCount.load (std::memory_order_relaxed));
     o.writeFloat (roomInvariantMixVal.load (std::memory_order_relaxed));
+    {
+        const auto cl = getClosedLoopInfo();
+        o.writeByte (cl.active ? 1 : 0);
+        o.writeFloat (cl.measLowDb);  o.writeFloat (cl.measMidDb);  o.writeFloat (cl.measHighDb);
+        o.writeFloat (cl.postLowDb);  o.writeFloat (cl.postMidDb);  o.writeFloat (cl.postHighDb);
+    }
     o.writeString (juce::String (cachedId));
     const uint32_t nPts = (uint32_t) c.f.size();
     o.writeInt ((int) nPts);
@@ -585,7 +610,7 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
         if (vn > 0)
             o.write (v->data(), (size_t) vn * sizeof (float));
     }
-    const uint32_t nAnc = (uint32_t) std::min<size_t> (anchors.size(), 16);
+    const uint32_t nAnc = (uint32_t) std::min<size_t> (anchors.size(), xtc::dyn::kMaxPoseBins);
     o.writeInt ((int) nAnc);
     for (uint32_t i = 0; i < nAnc; ++i)
     {
@@ -623,7 +648,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     juce::MemoryBlock mb;
     if (! getGuiCurvesCacheFile().loadFileAsData (mb) || mb.getSize() < 80) return false;
     juce::MemoryInputStream in (mb, false);
-    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 3) return false;
+    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 4) return false;
     if ((uint64_t) in.readInt64() != wantKey) return false;
     const int64_t measEpochMs = in.readInt64();
     const int     savedMixQ   = in.readInt();
@@ -638,6 +663,10 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     c.numPoseBins = in.readInt();
     const int histCnt  = in.readInt();
     const float invMix = in.readFloat();
+    ClosedLoopInfo cachedCl {};
+    cachedCl.active     = in.readByte() != 0;
+    cachedCl.measLowDb  = in.readFloat(); cachedCl.measMidDb = in.readFloat(); cachedCl.measHighDb = in.readFloat();
+    cachedCl.postLowDb  = in.readFloat(); cachedCl.postMidDb = in.readFloat(); cachedCl.postHighDb = in.readFloat();
     const auto cachedEarsId = in.readString().toStdString();
     const int nPts = in.readInt();
     if (nPts <= 1 || nPts > 1024) return false;
@@ -663,7 +692,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     if ((int) c.f.size() != nPts || (int) c.sep.size() != nPts)
         return false;
     const int nAnc = in.readInt();
-    if (nAnc < 0 || nAnc > 16) return false;
+    if (nAnc < 0 || nAnc > xtc::dyn::kMaxPoseBins) return false;
     std::vector<PoseAnchorPoint> anchors ((size_t) nAnc);
     for (int i = 0; i < nAnc; ++i)
     {
@@ -712,6 +741,11 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     reportedLatencySamples.store (c.latency, std::memory_order_relaxed);
     roomHistoryCount.store (histCnt, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
+    closedLoopActive.store (cachedCl.active, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        closedLoopInfo = cachedCl;
+    }
     if (! cachedEarsId.empty())
     {
         const juce::ScopedLock sl (htCtrlLock);
@@ -2267,6 +2301,11 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
             myEarsHistTime = juce::Time();
             roomHistoryCount.store (0, std::memory_order_relaxed);
             roomInvariantMixVal.store (0.0f, std::memory_order_relaxed);
+            closedLoopActive.store (false, std::memory_order_relaxed);
+            {
+                const juce::SpinLock::ScopedLockType clLock (curveLock);
+                closedLoopInfo = {};
+            }
             dirty = true;
         }
         myEarsFullLoaded.store (true, std::memory_order_release);
@@ -2325,6 +2364,22 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
     float syncAng = 0.0f, syncDist = 0.0f;
     bool  needAutoGeomSync = false;
+    ClosedLoopInfo freshCl {};
+    if (fresh.closedLoopResidual.valid)
+    {
+        freshCl.active     = true;
+        freshCl.measLowDb  = fresh.closedLoopResidual.measLowDb;
+        freshCl.measMidDb  = fresh.closedLoopResidual.measMidDb;
+        freshCl.measHighDb = fresh.closedLoopResidual.measHighDb;
+        freshCl.postLowDb  = fresh.closedLoopResidual.postLowDb;
+        freshCl.postMidDb  = fresh.closedLoopResidual.postMidDb;
+        freshCl.postHighDb = fresh.closedLoopResidual.postHighDb;
+    }
+    closedLoopActive.store (freshCl.active, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType clLock (curveLock);
+        closedLoopInfo = freshCl;
+    }
     {
         const juce::ScopedLock sl (designLock);
         myEars = std::move (fresh);

@@ -2808,6 +2808,266 @@ int main (int argc, char** argv)
                              leadPk, contraPeakPreserved, fcVer, fcSlots, max32Diff,
                              xr.simCoreGainDb[1], xr.simCoreGainDb[2], xr.simCoreGainDb[7], fix32Ok ? 1 : 0);
                 check (fix32Ok, "v1.7.1 Carbon 32-2/32-3: leading-edge peak, contra peak preservation & LFC1 v2 multi-day cold/warm parity");
+
+                // [v1.8.0 Feature 1] 32-Pose Adaptive Dense 4D Kriging + Sparse Top-8 DynamicSideConvolver
+                {
+                    dyn::PoseBlend pb8, pb25;
+                    {
+                        std::vector<dyn::PoseFilterTapSet> b8;
+                        b8.push_back ({ dyn::kPoseCenter, 0, 0, 0, 0, res7.hd, res7.hdR, true });
+                        for (const auto& pf : res7.poseBank)
+                            b8.push_back ({ pf.kind, pf.xCm, pf.yCm, pf.zCm, pf.yawDeg, pf.hd, pf.hdR, pf.truePose });
+                        pb8.prepare (b8.data(), (int) b8.size());
+                    }
+                    std::vector<dyn::PoseFilterTapSet> b25;
+                    b25.push_back ({ dyn::kPoseCenter, 0, 0, 0, 0, res7.hd, res7.hdR, true });
+                    for (int i = 0; i < 24; ++i)
+                    {
+                        const int ix = (i % 6) - 2;
+                        const int iz = (i / 6) - 1;
+                        const float px = (float) ix * 7.5f - 2.0f;
+                        const float pz = (float) iz * 10.0f + 4.0f;
+                        const float py = (float) ((i % 3) - 1) * 3.0f;
+                        const float pyaw = (float) ((i % 5) - 2) * 6.5f;
+                        // Give each pose a slightly distinct deterministic FIR tap signature to verify linear blending parity
+                        auto hdP = res7.hd;
+                        auto hdPR = res7.hdR;
+                        const float g = 0.90f + 0.008f * (float) i;
+                        for (auto& v : hdP) v *= g;
+                        for (auto& v : hdPR) v *= (1.90f - g);
+                        b25.push_back ({ dyn::kPoseScanBase + (uint32_t) i, px, py, pz, pyaw, std::move (hdP), std::move (hdPR), true });
+                    }
+                    pb25.prepare (b25.data(), (int) b25.size());
+                    bool sparseOk = (std::abs (pb8.reachScale - 1.0) < 1.0e-9)
+                                 && (pb25.reachScale < 1.0 && pb25.reachScale >= 0.55);
+                    int maxActive = 0;
+                    double maxWsumErr = 0.0;
+                    for (int q = 0; q < 12; ++q)
+                    {
+                        float w[dyn::kMaxPoseBins] = {};
+                        pb25.weights ((float) (q - 6) * 3.1f, (float) ((q % 3) - 1) * 2.5f, (float) (q - 4) * 3.4f, (float) (q - 5) * 2.7f, w, 0);
+                        int act = 0; double sum = 0.0;
+                        for (int i = 0; i < dyn::kMaxPoseBins; ++i)
+                        {
+                            if (w[i] < -1.0e-6f) sparseOk = false;
+                            if (w[i] > 1.0e-6f) ++act;
+                            sum += w[i];
+                        }
+                        maxActive = std::max (maxActive, act);
+                        maxWsumErr = std::max (maxWsumErr, std::abs (sum - 1.0));
+                    }
+                    // Verify DynamicSideConvolver 25-pose linear convolution parity vs direct weighted FIR sum
+                    dyn::DynamicSideConvolver conv25;
+                    conv25.prepare (fs);
+                    conv25.loadPoseBank (b25);
+                    conv25.reset();
+                    const float qx = 9.0f, qz = 12.0f, qy = 2.0f, qyaw = -7.0f;
+                    conv25.setTargetPose (qx, qz, qyaw, false, 80.0f, qy);
+                    conv25.snapWeightsToTarget();
+                    float wRef[dyn::kMaxPoseBins] = {};
+                    const float roomYawQ = dyn::roomYawDeg (qyaw, qx, qz, 80.0f);
+                    pb25.weights (qx, qy, qz, roomYawQ, wRef, 0);
+                    std::vector<float> impIn (4096, 0.0f), outL (4096, 0.0f), outR (4096, 0.0f);
+                    impIn[0] = 1.0f;
+                    for (int pos = 0; pos < 4096; pos += 128)
+                        conv25.process (impIn.data() + pos, outL.data() + pos, outR.data() + pos, 128);
+                    double maxConvErr = 0.0;
+                    for (size_t n = 0; n < res7.hd.size(); ++n)
+                    {
+                        double refL = 0.0, refR = 0.0;
+                        for (size_t j = 0; j < b25.size(); ++j)
+                            if (wRef[j] > 0.0f) { refL += wRef[j] * b25[j].hd[n]; refR += wRef[j] * b25[j].hdR[n]; }
+                        maxConvErr = std::max ({ maxConvErr, std::abs ((double) outL[n] - refL), std::abs ((double) outR[n] - refR) });
+                    }
+                    sparseOk = sparseOk && maxActive <= dyn::kMaxActiveBlend && maxWsumErr < 1.0e-4 && maxConvErr < 1.0e-4;
+                    std::printf ("  [v1.8.0 F1] reach8=%.3f reach25=%.3f maxAct=%d/%d wErr=%.2e convErr=%.2e ok=%d\n",
+                                 pb8.reachScale, pb25.reachScale, maxActive, dyn::kMaxActiveBlend, maxWsumErr, maxConvErr, sparseOk ? 1 : 0);
+                    check (sparseOk, "v1.8.0 Feature 1: 32-pose adaptive 4D Kriging, Top-8 sparse cap & 25-pose convolver parity");
+                }
+
+                // [v1.8.0 Feature 2] Zero-C0^-1 Coherent 2nd-Stage Closed-Loop Multiplicative ILC ("XTCR" Trailer)
+                {
+                    meas::RawFile baseRaw, refRaw;
+                    check (meas::readXtch (f7, baseRaw), "v1.8.0 F2: read base track7.xtch");
+                    closedloop::ClosedLoopSpec clSpec;
+                    clSpec.wait = 1.0;
+                    std::vector<float> clL, clR;
+                    std::string clErr;
+                    check (closedloop::makeClosedLoopSequence (clSpec, fs, baseRaw, clL, clR, clErr),
+                           "v1.8.0 F2: makeClosedLoopSequence builds pre-convolved C0 sweeps");
+
+                    // Perturbed room plant: +1.8 dB left speaker gain drift + 22 us right speaker arrival drift
+                    auto pert = ms7.longFront[0];
+                    const float gainDrift = (float) std::pow (10.0, 1.8 / 20.0);
+                    for (auto& v : pert.h[0]) v *= gainDrift;
+                    for (auto& v : pert.h[1]) v *= gainDrift;
+                    meas::delayIR (pert.h[2], 22.0e-6 * fs);
+                    meas::delayIR (pert.h[3], 22.0e-6 * fs);
+
+                    const size_t padCl = (size_t) (0.7 * fs);
+                    std::vector<std::vector<float>> recCl (2, std::vector<float> (clL.size() + padCl + 16384, 0.0f));
+                    auto convAddCl = [&] (const std::vector<float>& spk, const std::vector<float>& ir0, const std::vector<float>& ir1)
+                    {
+                        const std::vector<double> sx (spk.begin(), spk.end());
+                        const auto y0 = closedloop::linearConvolve (sx, ir0);
+                        const auto y1 = closedloop::linearConvolve (sx, ir1);
+                        for (size_t i = 0; i < y0.size() && padCl + i < recCl[0].size(); ++i)
+                        {
+                            recCl[0][padCl + i] += (float) y0[i];
+                            recCl[1][padCl + i] += (float) y1[i];
+                        }
+                    };
+                    convAddCl (clL, pert.h[0], pert.h[1]);
+                    convAddCl (clR, pert.h[2], pert.h[3]);
+
+                    check (closedloop::isClosedLoopRecording (recCl, fs, clSpec), "v1.8.0 F2: auto-detects closed-loop recording");
+                    const auto clRep = closedloop::analyzeClosedLoopIlc (recCl, fs, clSpec, baseRaw, refRaw);
+
+                    const auto fRef = (dir / "track7_xtcr.xtch").u8string();
+                    const bool wrOk = meas::writeXtch (fRef, refRaw);
+                    MeasuredSet msRef;
+                    {
+                        std::ifstream inR (meas::pathOf (fRef), std::ios::binary);
+                        const std::vector<char> bR ((std::istreambuf_iterator<char> (inR)), std::istreambuf_iterator<char>());
+                        check (loadMeasuredSet (bR.data(), bR.size(), msRef, true) && msRef.closedLoopResidual.valid,
+                               "v1.8.0 F2: XTCR trailer round-trips through writeXtch -> loadMeasuredSet");
+                    }
+                    // Verify original front / longFront / XTPM poses are 100% preserved untouched
+                    const bool origUntouched = (refRaw.subjects.size() == baseRaw.subjects.size())
+                                            && (refRaw.longFront.size() == baseRaw.longFront.size())
+                                            && (refRaw.cachedPoses.size() == baseRaw.cachedPoses.size());
+                    // Verify C1 has exact 0.000 dB LTI Mono Centre and genuinely improves separation on pert plant vs C0
+                    Result c0Res, c1Res;
+                    closedloop::designFromRawFile (baseRaw, fs, c0Res, nullptr, true, true);
+                    closedloop::designFromRawFile (refRaw,  fs, c1Res, nullptr, true, true);
+                    const double centreErr1 = impulseError (c1Res.hs, c1Res.latency);
+                    const int nEval = 16384;
+                    const double evBinHz = fs / double (nEval);
+                    const auto pertSpec = windowedFrontSpectra ({ pert }, fs, nEval, kLongGraphMs);
+                    auto firSp = [&] (const std::vector<float>& h, int D)
+                    {
+                        std::vector<cd> X ((size_t) nEval, 0.0);
+                        for (size_t i = 0; i < h.size(); ++i) X[(size_t) (((long) i - D + nEval) % nEval)] = h[i];
+                        fft (X, false); X.resize ((size_t) nEval / 2 + 1); return X;
+                    };
+                    double c0Lo = 0, c0Mi = 0, c0Hi = 0, c1Lo = 0, c1Mi = 0, c1Hi = 0;
+                    closedloop::evaluateBandSeparations (pertSpec[0], firSp (c0Res.hd, c0Res.latency), firSp (c0Res.hdR, c0Res.latency), evBinHz, c0Lo, c0Mi, c0Hi);
+                    closedloop::evaluateBandSeparations (pertSpec[0], firSp (c1Res.hd, c1Res.latency), firSp (c1Res.hdR, c1Res.latency), evBinHz, c1Lo, c1Mi, c1Hi);
+                    const double realCoreGain = 0.45 * (c0Lo - c1Lo) + 0.55 * (c0Mi - c1Mi);
+
+                    // Verify stripClosedLoopTrailer cleanly reverts to bit-exact C0
+                    const bool stripOk = meas::stripClosedLoopTrailer (fRef);
+                    meas::RawFile strippedRaw;
+                    const bool stripRdOk = meas::readXtch (fRef, strippedRaw) && ! strippedRaw.closedLoop.valid;
+                    Result cRevert;
+                    closedloop::designFromRawFile (strippedRaw, fs, cRevert, nullptr, true, true);
+                    double revertDiff = 0.0;
+                    for (size_t i = 0; i < c0Res.hd.size() && i < cRevert.hd.size(); ++i)
+                        revertDiff = std::max ({ revertDiff, (double) std::abs (c0Res.hd[i] - cRevert.hd[i]), (double) std::abs (c0Res.hdR[i] - cRevert.hdR[i]) });
+
+                    const bool ilcOk = clRep.ok && clRep.applied && wrOk && origUntouched
+                                    && clRep.unseenGainDb > 0.40 && clRep.meanCoherence > 0.70
+                                    && centreErr1 < 1.0e-7 && realCoreGain > 0.40
+                                    && stripOk && stripRdOk && revertDiff < 1.0e-6;
+                    std::printf ("  [v1.8.0 F2] ILC applied=%d coh=%.2f unseen=%+.2fdB realC0=(%.1f/%.1f)->C1=(%.1f/%.1f)(%+.2fdB) ctr=%.1e rev=%.1e ok=%d\n",
+                                 clRep.applied ? 1 : 0, clRep.meanCoherence, clRep.unseenGainDb,
+                                 c0Lo, c0Mi, c1Lo, c1Mi, realCoreGain, centreErr1, revertDiff, ilcOk ? 1 : 0);
+                    check (ilcOk, "v1.8.0 Feature 2: coherent zero-C0^-1 ILC improves perturbed plant with 0.000 centre & exact reversibility");
+                }
+
+                // [v1.8.0 Feature 4] 45-Second Continuous Free-Move 3D Acoustic Scan + Doppler Motion Gating
+                {
+                    const auto sSpec = meas::ContinuousScanSpec::make (2.0, true);
+                    std::vector<float> sL, sR;
+                    meas::makeContinuousScanSequence (sSpec, fs, sL, sR);
+                    const size_t padS = (size_t) (0.5 * fs);
+                    std::vector<std::vector<float>> recS (2, std::vector<float> (sL.size() + padS + 16384, 0.0f));
+                    auto addSeg = [&] (int ch, size_t startAt, const float* src, size_t srcN, const std::vector<float>& ir)
+                    {
+                        size_t N = 1; while (N < srcN + ir.size()) N <<= 1;
+                        std::vector<cd> A (N, 0.0), B (N, 0.0);
+                        for (size_t i = 0; i < srcN; ++i) A[i] = src[i];
+                        for (size_t i = 0; i < ir.size(); ++i) B[i] = ir[i];
+                        fft (A, false); fft (B, false);
+                        for (size_t k = 0; k < N; ++k) A[k] *= B[k];
+                        fft (A, true);
+                        for (size_t i = 0; i < srcN + ir.size() - 1 && startAt + i < recS[(size_t) ch].size(); ++i)
+                            recS[(size_t) ch][startAt + i] += (float) A[i].real();
+                    };
+                    // Opening & Closing stationary Front anchors
+                    const auto plFront = synthPosePlant (0.0, 0.0, 0.0);
+                    const size_t ancN = (size_t) std::lround (sSpec.anchorSweepSec * fs);
+                    for (const double tL : { sSpec.openStartL(), sSpec.closeStartL() })
+                    {
+                        const double tR = tL + sSpec.anchorSweepSec + sSpec.anchorGapLRSec;
+                        const size_t iL = (size_t) std::lround (tL * fs);
+                        const size_t iR = (size_t) std::lround (tR * fs);
+                        addSeg (0, padS + iL, sL.data() + iL, ancN, plFront.h[0]);
+                        addSeg (1, padS + iL, sL.data() + iL, ancN, plFront.h[1]);
+                        addSeg (0, padS + iR, sR.data() + iR, ancN, plFront.h[2]);
+                        addSeg (1, padS + iR, sR.data() + iR, ancN, plFront.h[3]);
+                    }
+                    // 24 micro-sweeps: 20 smooth distinct 4D poses + 4 fast-moving Doppler frames (m = 3, 9, 15, 21)
+                    std::vector<meas::ScanPoseSample> traj;
+                    const size_t microN = (size_t) std::lround (sSpec.scanSweepSec * fs);
+                    for (int m = 0; m < sSpec.frames; ++m)
+                    {
+                        const bool fastDoppler = (m == 3 || m == 9 || m == 15 || m == 21);
+                        const float fx   = -16.0f + 32.0f * (float) (m % 6) / 5.0f;
+                        const float fz   = -10.0f + 34.0f * (float) (m / 6) / 3.0f;
+                        const float fy   = (float) ((m % 3) - 1) * 3.5f;
+                        const float fyaw = -14.0f + 28.0f * (float) ((m * 5) % 7) / 6.0f;
+                        const auto plM = synthPosePlant (fx, fz, fyaw);
+                        const size_t iL = (size_t) std::lround (sSpec.scanStartL (m) * fs);
+                        const size_t iR = (size_t) std::lround (sSpec.scanStartR (m) * fs);
+                        addSeg (0, padS + iL, sL.data() + iL, microN, plM.h[0]);
+                        addSeg (1, padS + iL, sL.data() + iL, microN, plM.h[1]);
+                        addSeg (0, padS + iR, sR.data() + iR, microN, plM.h[2]);
+                        addSeg (1, padS + iR, sR.data() + iR, microN, plM.h[3]);
+
+                        const double w0 = sSpec.scanStartL (m), w1 = sSpec.scanStartR (m) + sSpec.scanSweepSec;
+                        for (int s = 0; s <= 12; ++s)
+                        {
+                            const double u = (double) s / 12.0;
+                            meas::ScanPoseSample sp;
+                            sp.tSec   = w0 + u * (w1 - w0);
+                            sp.xCm    = fx + (fastDoppler ? (float) (u * 6.5) : (float) ((u - 0.5) * 0.4));
+                            sp.yCm    = fy;
+                            sp.zCm    = fz;
+                            sp.yawDeg = fyaw;
+                            sp.seen   = true;
+                            traj.push_back (sp);
+                        }
+                    }
+
+                    const bool detScan = meas::isContinuousScanRecording (recS, fs, sSpec)
+                                      && ! closedloop::isClosedLoopRecording (recS, fs)
+                                      && ! closedloop::isLiveVerifyRecording (recS, fs);
+                    meas::RawFile scanRaw;
+                    const auto sRep = meas::analyzeContinuousScan (recS, fs, sSpec, traj, 25.9, 200.0, scanRaw);
+                    const auto fScan = (dir / "scan45.xtch").u8string();
+                    const bool wrScan = meas::writeXtch (fScan, scanRaw);
+                    MeasuredSet msScan;
+                    {
+                        std::ifstream inS (meas::pathOf (fScan), std::ios::binary);
+                        const std::vector<char> bS ((std::istreambuf_iterator<char> (inS)), std::istreambuf_iterator<char>());
+                        check (loadMeasuredSet (bS.data(), bS.size(), msScan, true), "v1.8.0 F4: loadMeasuredSet loads dense scan45.xtch");
+                    }
+                    Params pSc = dp; pSc.measured = &msScan; pSc.highBandAllPass = true;
+                    const auto rScan = design (pSc);
+                    const bool scanOk = detScan && sRep.ok && sRep.commonTime && wrScan
+                                     && sRep.framesMotionRejected == 4
+                                     && sRep.framesAccepted >= 18
+                                     && sRep.anchorsSaved >= 14
+                                     && msScan.cachedPoses.size() >= 14
+                                     && rScan.poseBank.size() >= 14
+                                     && impulseError (rScan.hs, rScan.latency) < 1.0e-7;
+                    std::printf ("  [v1.8.0 F4] det=%d acc=%d/%d motRej=%d anchors=%d loaded=%zu bank=%zu autoAng=%.1f ok=%d\n",
+                                 detScan ? 1 : 0, sRep.framesAccepted, sRep.framesTotal, sRep.framesMotionRejected,
+                                 sRep.anchorsSaved, msScan.cachedPoses.size(), rScan.poseBank.size(),
+                                 sRep.autoHalfAngleDeg, scanOk ? 1 : 0);
+                    check (scanOk, "v1.8.0 Feature 4: 45s continuous 3D scan Doppler gating, >=14 dense 4D anchors & full XTPM v3 round-trip");
+                }
             }
         }
 

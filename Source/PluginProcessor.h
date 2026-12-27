@@ -75,6 +75,16 @@ public:
     int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }
     float getRoomInvariantMix() const { return roomInvariantMixVal.load (std::memory_order_relaxed); }
 
+    struct ClosedLoopInfo
+    {
+        bool  active     = false;
+        float measLowDb  = 0.0f, measMidDb = 0.0f, measHighDb = 0.0f;
+        float postLowDb  = 0.0f, postMidDb = 0.0f, postHighDb = 0.0f;
+    };
+    bool hasClosedLoopRefinement() const { return closedLoopActive.load (std::memory_order_relaxed); }
+    ClosedLoopInfo getClosedLoopInfo() const;
+    bool clearClosedLoopRefinement();
+
     struct PoseAnchorPoint { uint32_t kind = 0; float xCm = 0.0f; float zCm = 0.0f; bool synthetic = false; };
     std::vector<PoseAnchorPoint> getActivePoseAnchors() const;
     // Room Acoustic X-Ray & Counterfactual Simulator (lazily computed and cached from myEars.longFront + room-history.bin)
@@ -206,6 +216,8 @@ private:
     std::atomic<bool> deepBassEnabled { false };
     std::atomic<int>  roomHistoryCount { 0 };
     std::atomic<float> roomInvariantMixVal { 0.0f };
+    std::atomic<bool> closedLoopActive { false };
+    ClosedLoopInfo    closedLoopInfo {};
     std::atomic<float> meterGuardShare { 1.0f };
 
     xtc::MeasuredSet myEars;

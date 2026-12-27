@@ -16,6 +16,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,10 +31,11 @@ inline std::filesystem::path pathOf (const std::string& utf8) { return std::file
 // the times RELATIVE to the first sweep, so the wait before the start does not have to be known.
 enum class Protocol : int
 {
-    legacy5     = 0,   // Legacy 5-position cadence (3.0 s sweep / 1.5 s L-R gap / 7.0 s pause = 14.50 s period)
-    tracking7   = 1,   // Head-tracking poses, 11.35 s each (2.4 s sweep / 1.15 s gap / 5.4 s pause): seven until 2026-12-24, eight since
-    quickFront2 = 2,   // Fast 2-front stationary cadence (2.6 s sweep / 1.25 s gap / 4.2 s pause = 10.65 s period)
-    liveVerify  = 3    // Read-only live active-XTC & head-tracking real-ear verification (2.2 s sweep / 8.0 s period)
+    legacy5        = 0,   // Legacy 5-position cadence (3.0 s sweep / 1.5 s L-R gap / 7.0 s pause = 14.50 s period)
+    tracking7      = 1,   // Head-tracking poses, 11.35 s each (2.4 s sweep / 1.15 s gap / 5.4 s pause): seven until 2026-12-24, eight since
+    quickFront2    = 2,   // Fast 2-front stationary cadence (2.6 s sweep / 1.25 s gap / 4.2 s pause = 10.65 s period)
+    liveVerify     = 3,   // Read-only live active-XTC & head-tracking real-ear verification (2.2 s sweep / 8.0 s period)
+    continuousScan = 4    // v1.8.0 45-second continuous free-move 3D acoustic scan (2 stationary front anchors + 24 micro-sweeps)
 };
 
 struct Sequence
@@ -171,6 +173,26 @@ inline std::vector<double> makeSweep (double fs, double amp, double durSec = Seq
         if (i < fin) w = 0.5 - 0.5 * std::cos (kPi * i / fin);
         if (n - 1 - i < fout) w = 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
         x[(size_t) i] = amp * w * std::sin (2 * kPi * Sequence::f1 * L * (std::exp (t / L) - 1.0));
+    }
+    return x;
+}
+
+inline std::vector<double> makeBandSweep (double fs, double amp, double durSec, double f1Hz = 90.0, double f2Hz = 16000.0)
+{
+    const int n = std::max (64, (int) std::lround (durSec * fs));
+    const double lo = std::clamp (f1Hz, 15.0, 0.40 * fs);
+    const double hi = std::clamp (f2Hz, lo * 2.0, 0.48 * fs);
+    const double L = durSec / std::log (hi / lo);
+    std::vector<double> x ((size_t) n);
+    const int fin  = std::min (n / 6, std::max (16, (int) std::lround (0.020 * fs)));
+    const int fout = std::min (n / 8, std::max (8,  (int) std::lround (0.008 * fs)));
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = i / fs;
+        double w = 1.0;
+        if (i < fin) w = 0.5 - 0.5 * std::cos (kPi * i / fin);
+        if (n - 1 - i < fout) w = 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
+        x[(size_t) i] = amp * w * std::sin (2.0 * kPi * lo * L * (std::exp (t / L) - 1.0));
     }
     return x;
 }
@@ -360,6 +382,27 @@ inline std::vector<double> deconvolve (const std::vector<float>& rec, size_t fro
     {
         const double f = (double) std::min (k, N - k) * fs / (double) N;
         const double eps = (f < 15.0 || f > 21000.0 ? 1e-1 : 1e-5) * mx;
+        Y[k] = Y[k] * std::conj (S[k]) / (std::norm (S[k]) + eps);
+    }
+    fft (Y, true);
+    std::vector<double> h (N);
+    for (size_t i = 0; i < N; ++i) h[i] = Y[i].real();
+    return h;
+}
+
+inline std::vector<double> deconvolveBand (const std::vector<float>& rec, size_t from, size_t len,
+                                           const std::vector<cd>& S, double fs, double f1Hz, double f2Hz)
+{
+    const size_t N = S.size();
+    std::vector<cd> Y (N, 0.0);
+    for (size_t i = 0; i < len && from + i < rec.size(); ++i) Y[i] = rec[from + i];
+    fft (Y, false);
+    double mx = 0; for (const auto& v : S) mx = std::max (mx, std::norm (v));
+    const double lo = f1Hz * 0.85, hi = f2Hz * 1.05;
+    for (size_t k = 0; k < N; ++k)
+    {
+        const double f = (double) std::min (k, N - k) * fs / (double) N;
+        const double eps = (f < lo || f > hi ? 1e-1 : 1e-5) * mx;
         Y[k] = Y[k] * std::conj (S[k]) / (std::norm (S[k]) + eps);
     }
     fft (Y, true);
@@ -2173,11 +2216,11 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
     bool truePoses = true;
     bool hasHeight = false;
     for (const auto& cp : poses)
-        if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 8)
+        if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 32)
         {
             ++validCount;
             truePoses = truePoses && cp.truePose;
-            if (std::abs (cp.yCm) > 0.01f || cp.kind == 8u)
+            if (std::abs (cp.yCm) > 0.01f || cp.kind == 8u || cp.kind >= 16u)
                 hasHeight = true;
         }
     if (validCount == 0) return;
@@ -2405,6 +2448,7 @@ struct RawFile
     bool   cachedTagLegacy = false;
     std::vector<cd> cachedHL, cachedHR;
     std::vector<CachedPoseSpectrum> cachedPoses;
+    ClosedLoopResidual closedLoop;
 };
 
 inline bool isFrontSubject (const RawSubject& q, uint32_t version)
@@ -2494,7 +2538,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
                             && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLegacy)
-                            && nPoses > 0 && nPoses <= 8)
+                            && nPoses > 0 && nPoses <= 32)
                         {
                             bool posesOk = true;
                             for (uint32_t m = 0; m < nPoses; ++m)
@@ -2525,9 +2569,10 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         if (hasNextMagic && std::memcmp (magic, "XTPG", 4) == 0)
                         {
                             uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
-                            if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
-                                && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
-                                && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
+                            bool pgOk = rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
+                                     && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
+                                     && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f;
+                            if (pgOk)
                             {
                                 out.poseHalfAngleDeg = (double) gAng;
                                 out.poseDistCm       = (double) gDist;
@@ -2535,13 +2580,50 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                 if (gver >= 2)
                                 {
                                     float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
-                                    if (rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4)
-                                        && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
+                                    pgOk = rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4);
+                                    if (pgOk && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
                                         && aAng >= 8.0f && aAng <= 55.0f && aDist >= 45.0f && aDist <= 500.0f)
                                     {
                                         out.autoHalfAngleDeg = (double) aAng;
                                         out.autoDistCm       = (double) aDist;
                                         out.hasAutoGeometry  = true;
+                                    }
+                                }
+                            }
+                            hasNextMagic = pgOk && rd (magic, 4);
+                        }
+                        if (hasNextMagic && std::memcmp (magic, "XTCR", 4) == 0)
+                        {
+                            uint32_t rver = 0, rBins = 0; double rBinHz = 0.0;
+                            float mLo = 0.0f, mMi = 0.0f, mHi = 0.0f, pLo = 0.0f, pMi = 0.0f, pHi = 0.0f;
+                            if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
+                                && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
+                                && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
+                                && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 65536u)
+                            {
+                                std::vector<float> rbuf ((size_t) rBins * 4);
+                                if (rd (rbuf.data(), rbuf.size() * 4))
+                                {
+                                    ClosedLoopResidual cr;
+                                    cr.binHz      = rBinHz;
+                                    cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
+                                    cr.postLowDb  = pLo; cr.postMidDb = pMi; cr.postHighDb = pHi;
+                                    cr.deltaL.resize (rBins);
+                                    cr.deltaR.resize (rBins);
+                                    bool finOk = true;
+                                    for (uint32_t k = 0; k < rBins; ++k)
+                                    {
+                                        const float rl = rbuf[2 * k], il = rbuf[2 * k + 1];
+                                        const float rr = rbuf[2 * (rBins + k)], ir = rbuf[2 * (rBins + k) + 1];
+                                        if (! std::isfinite (rl) || ! std::isfinite (il) || ! std::isfinite (rr) || ! std::isfinite (ir))
+                                            finOk = false;
+                                        cr.deltaL[k] = { rl, il };
+                                        cr.deltaR[k] = { rr, ir };
+                                    }
+                                    if (finOk)
+                                    {
+                                        cr.valid = true;
+                                        out.closedLoop = std::move (cr);
                                     }
                                 }
                             }
@@ -2592,9 +2674,71 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
             f32 (aDist);
             u32 (aFlg);
         }
+        if (f.closedLoop.valid && ! f.closedLoop.deltaL.empty()
+            && f.closedLoop.deltaL.size() == f.closedLoop.deltaR.size()
+            && f.closedLoop.deltaL.size() <= 65536u && f.closedLoop.binHz > 0.0)
+        {
+            const uint32_t rBins = (uint32_t) f.closedLoop.deltaL.size();
+            const double   rHz   = f.closedLoop.binHz;
+            o.write ("XTCR", 4);
+            u32 (1u);
+            o.write ((const char*) &rHz, 8);
+            u32 (rBins);
+            f32 (f.closedLoop.measLowDb);
+            f32 (f.closedLoop.measMidDb);
+            f32 (f.closedLoop.measHighDb);
+            f32 (f.closedLoop.postLowDb);
+            f32 (f.closedLoop.postMidDb);
+            f32 (f.closedLoop.postHighDb);
+            for (const auto* src : { &f.closedLoop.deltaL, &f.closedLoop.deltaR })
+                for (const auto& c : *src)
+                {
+                    f32 ((float) c.real());
+                    f32 ((float) c.imag());
+                }
+        }
     }
     o.close();
     return (bool) o;
+}
+
+inline bool stripClosedLoopTrailer (const std::string& path,
+                                    bool (*moveFn) (const std::string&, const std::string&) = nullptr)
+{
+    RawFile rf;
+    if (! readXtch (path, rf) || ! rf.closedLoop.valid)
+        return false;
+    rf.closedLoop = {};
+    const std::string tmp = path + ".strip.new";
+    if (! writeXtch (tmp, rf))
+    {
+        std::error_code ec;
+        std::filesystem::remove (pathOf (tmp), ec);
+        return false;
+    }
+    bool ok = false;
+    if (moveFn != nullptr)
+        ok = moveFn (tmp, path);
+    else
+    {
+        std::error_code ec;
+        const auto pTmp = pathOf (tmp), pDst = pathOf (path);
+        std::filesystem::rename (pTmp, pDst, ec);
+        if (ec)
+        {
+            std::error_code ecRm;
+            std::filesystem::remove (pDst, ecRm);
+            ec.clear();
+            std::filesystem::rename (pTmp, pDst, ec);
+        }
+        ok = ! ec;
+    }
+    if (! ok)
+    {
+        std::error_code ec;
+        std::filesystem::remove (pathOf (tmp), ec);
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3116,7 +3260,7 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
         {
             float pAng = 25.9f, pDist = 200.0f;
             uint32_t nPoses = 0;
-            if (! rd (&pAng, 4) || ! rd (&pDist, 4) || ! rd (&nPoses, 4) || nPoses > 8)
+            if (! rd (&pAng, 4) || ! rd (&pDist, 4) || ! rd (&nPoses, 4) || nPoses > 32)
                 return ! out.empty();
             sit.poseHalfAngleDeg = std::isfinite (pAng) ? std::clamp ((double) pAng, 8.0, 55.0) : 25.9;
             sit.poseDistCm       = std::isfinite (pDist) ? std::clamp ((double) pDist, 45.0, 500.0) : 200.0;
@@ -3182,7 +3326,7 @@ inline bool saveRoomHistory (const std::string& path, double fs,
         f32 ((float) std::clamp (sit.poseDistCm, 45.0, 500.0));
         std::vector<const CachedPoseSpectrum*> validPoses;
         for (const auto& cp : sit.poses)
-            if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.hL.size() <= 65536 && cp.binHz > 0.0 && validPoses.size() < 8)
+            if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.hL.size() <= 65536 && cp.binHz > 0.0 && validPoses.size() < 32)
                 validPoses.push_back (&cp);
         u32 ((uint32_t) validPoses.size());
         for (const auto* cp : validPoses)
@@ -3347,5 +3491,814 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         ++addedSittings;
     }
     return addedSittings;
+}
+
+//------------------------------------------------------------------------------
+// v1.8.0 Feature 4: 45-Second Continuous Free-Move 3D Acoustic Scan ("Protocol::continuousScan").
+//
+// Captures 1 stationary opening Front anchor (20 Hz-20 kHz, 150 ms room tail) + 24 rapid interleaved
+// 90 Hz-16 kHz micro-sweeps (~32 s while the listener smoothly explores left/right/forward/back/height)
+// + 1 stationary closing Front anchor (exact clock-drift ppm baseline + 2-sitting Front coherence).
+// Synchronizes against 30 Hz webcam trajectory with Doppler velocity/displacement gating and distills
+// up to 24 well-spaced 4D anchors (kind = 16 + idx, XTPM v3) for 32-pose adaptive sparse 4D Kriging.
+struct ContinuousScanSpec
+{
+    int    frames            = 24;
+    double levelDb           = -15.0;
+    double wait              = 6.0;
+    double leadSec           = 1.40;
+    double anchorSweepSec    = 1.90;   // 20 Hz-20 kHz full-band stationary Front anchor
+    double anchorGapLRSec    = 0.70;   // L->R = +2.60 s (disjoint from all other protocols)
+    double openCuePauseSec   = 1.50;
+    double scanSweepSec      = 0.52;   // 90 Hz-16 kHz micro-sweep (+44 dB gain, 2nd harmonic at -70 ms)
+    double scanGapLRSec      = 0.14;
+    double scanPauseSec      = 0.14;   // framePeriod = 1.32 s -> 24 * 1.32 = 31.68 s scan
+    double returnCuePauseSec = 2.00;
+    double tailSec           = 1.00;
+    double scanF1Hz          = 90.0;
+    double scanF2Hz          = 16000.0;
+
+    static ContinuousScanSpec make (double waitSec = 6.0, bool usb = false)
+    {
+        ContinuousScanSpec s;
+        s.wait = usb ? std::min (waitSec, 3.0) : waitSec;
+        return s;
+    }
+
+    double openStartL()  const { return wait + leadSec; }
+    double openStartR()  const { return openStartL() + anchorSweepSec + anchorGapLRSec; }
+    double moveCueAt()   const { return openStartR() + anchorSweepSec + 0.35; }
+    double scanBegin()   const { return openStartR() + anchorSweepSec + openCuePauseSec; }
+    double framePeriod() const { return 2.0 * scanSweepSec + scanGapLRSec + scanPauseSec; }
+    double scanStartL (int m) const { return scanBegin() + m * framePeriod(); }
+    double scanStartR (int m) const { return scanStartL (m) + scanSweepSec + scanGapLRSec; }
+    double returnCueAt() const { return scanBegin() + frames * framePeriod() + 0.25; }
+    double closeStartL() const { return scanBegin() + frames * framePeriod() + returnCuePauseSec; }
+    double closeStartR() const { return closeStartL() + anchorSweepSec + anchorGapLRSec; }
+    double endCueAt()    const { return closeStartR() + anchorSweepSec + 0.45; }
+    double length()      const { return closeStartR() + anchorSweepSec + tailSec; }
+};
+
+struct ScanPoseSample
+{
+    double tSec   = 0.0;
+    float  xCm    = 0.0f;
+    float  yCm    = 0.0f;
+    float  zCm    = 0.0f;
+    float  yawDeg = 0.0f;
+    bool   seen   = false;
+};
+
+struct ScanFrameStat
+{
+    int    frameIdx       = 0;
+    bool   accepted       = false;
+    bool   motionRejected = false;
+    bool   snrRejected    = false;
+    bool   dupMerged      = false;
+    float  xCm            = 0.0f;
+    float  yCm            = 0.0f;
+    float  zCm            = 0.0f;
+    float  yawDeg         = 0.0f;
+    double snrDb          = 0.0;
+};
+
+struct ContinuousScanReport
+{
+    bool   ok                   = false;
+    bool   swapped              = false;
+    bool   commonTime           = false;
+    double fs                   = 48000.0;
+    double clockPpm             = 0.0;
+    double frontSnrDb           = 0.0;
+    double peakDb               = -120.0;
+    int    framesTotal          = 0;
+    int    framesAccepted       = 0;
+    int    framesMotionRejected = 0;
+    int    framesSnrRejected    = 0;
+    int    anchorsSaved         = 0;
+    bool   hasAutoGeometry      = false;
+    double autoHalfAngleDeg     = 25.9;
+    double autoDistCm           = 200.0;
+    std::vector<ScanFrameStat> frames;
+    std::string error;
+    std::string summaryText;
+};
+
+inline bool saveScanTrajectory (const std::string& path, const std::vector<ScanPoseSample>& traj)
+{
+    std::ofstream o (pathOf (path), std::ios::binary);
+    if (! o) return false;
+    o << "# LucidFieldScanTraj v1\n";
+    for (const auto& s : traj)
+        o << format ("%.4f %.3f %.3f %.3f %.3f %d\n", s.tSec, s.xCm, s.yCm, s.zCm, s.yawDeg, s.seen ? 1 : 0);
+    return (bool) o;
+}
+
+inline bool loadScanTrajectory (const std::string& path, std::vector<ScanPoseSample>& out)
+{
+    out.clear();
+    std::ifstream in (pathOf (path));
+    if (! in) return false;
+    std::string line;
+    while (std::getline (in, line))
+    {
+        if (line.empty() || line[0] == '#') continue;
+        ScanPoseSample s;
+        int seenInt = 0;
+        std::istringstream iss (line);
+        if (iss >> s.tSec >> s.xCm >> s.yCm >> s.zCm >> s.yawDeg >> seenInt)
+        {
+            s.seen = seenInt != 0;
+            out.push_back (s);
+        }
+    }
+    return ! out.empty();
+}
+
+inline void makeContinuousScanSequence (const ContinuousScanSpec& s, double fs,
+                                        std::vector<float>& L, std::vector<float>& R,
+                                        const Prompts* pr = nullptr)
+{
+    const size_t n = (size_t) std::lround (s.length() * fs);
+    L.assign (n, 0.0f); R.assign (n, 0.0f);
+    const double amp = std::pow (10.0, s.levelDb / 20.0);
+    const auto anchorSw = makeSweep (fs, amp, s.anchorSweepSec);
+    const auto scanSw   = makeBandSweep (fs, amp, s.scanSweepSec, s.scanF1Hz, s.scanF2Hz);
+
+    auto put = [&] (std::vector<float>& ch, double t0, const std::vector<double>& x)
+    {
+        const size_t o = (size_t) std::lround (t0 * fs);
+        for (size_t i = 0; i < x.size() && o + i < n; ++i) ch[o + i] += (float) x[i];
+    };
+    auto beep = [&] (double t0, double f, double dur = 0.11)
+    {
+        std::vector<double> b ((size_t) std::lround (dur * fs));
+        for (size_t i = 0; i < b.size(); ++i)
+            b[i] = 0.03 * std::sin (kPi * i / (double) b.size()) * std::sin (2.0 * kPi * f * i / fs);
+        put (L, t0, b); put (R, t0, b);
+    };
+    auto say = [&] (const Prompt* p, double t0, double maxLen)
+    {
+        if (p == nullptr || p->x.empty() || p->fs <= 0.0 || maxLen < 0.5) return false;
+        double pk = 0.0; for (double v : p->x) pk = std::max (pk, std::abs (v));
+        if (pk <= 0.0) return false;
+        size_t b = 0, e = p->x.size();
+        while (b < e && std::abs (p->x[b]) < 0.01 * pk) ++b;
+        while (e > b && std::abs (p->x[e - 1]) < 0.01 * pk) --e;
+        const size_t m = std::min ((size_t) ((double) (e - b) * fs / p->fs), (size_t) (maxLen * fs));
+        const size_t fade = (size_t) (0.04 * fs);
+        std::vector<double> y (m);
+        for (size_t i = 0; i < m; ++i)
+        {
+            const double t = (double) b + (double) i * p->fs / fs;
+            const size_t i0 = (size_t) t; const double fr = t - (double) i0;
+            const double v = i0 + 1 < e ? p->x[i0] * (1.0 - fr) + p->x[i0 + 1] * fr : p->x[std::min (i0, e - 1)];
+            y[i] = v * amp / pk * (m - i < fade ? (double) (m - i) / (double) fade : 1.0);
+        }
+        put (L, t0, y); put (R, t0, y);
+        return true;
+    };
+
+    if (s.wait >= 4.0)
+    {
+        say (pr ? &pr->start : nullptr, 0.25, s.wait - 3.4);
+        for (int i = 3; i >= 1; --i) beep (s.wait - i, 1000.0);
+    }
+    beep (s.wait + 0.5, 880.0);
+    // 1) Opening stationary Front anchor (20 Hz-20 kHz)
+    put (L, s.openStartL(), anchorSw);
+    put (R, s.openStartR(), anchorSw);
+    // Double rising chime -> start smooth free-move 3D exploration
+    beep (s.moveCueAt(), 660.0);
+    beep (s.moveCueAt() + 0.18, 880.0);
+    // 2) 24 continuous interleaved 90 Hz-16 kHz micro-sweeps
+    for (int m = 0; m < s.frames; ++m)
+    {
+        put (L, s.scanStartL (m), scanSw);
+        put (R, s.scanStartR (m), scanSw);
+    }
+    // Descending double chime -> return to Front seat for closing anchor
+    beep (s.returnCueAt(), 880.0);
+    beep (s.returnCueAt() + 0.18, 660.0);
+    // 3) Closing stationary Front anchor (20 Hz-20 kHz)
+    put (L, s.closeStartL(), anchorSw);
+    put (R, s.closeStartR(), anchorSw);
+    beep (s.endCueAt(), 990.0);
+    beep (s.endCueAt() + 0.18, 990.0);
+}
+
+inline bool isContinuousScanRecording (const std::vector<std::vector<float>>& rec, double fs,
+                                       const ContinuousScanSpec& s = {})
+{
+    if (rec.size() < 2 || rec[0].empty() || fs < 8000.0) return false;
+    const double minSpan = (s.closeStartR() + s.anchorSweepSec - s.openStartL()) * fs;
+    if ((double) rec[0].size() < minSpan * 0.92) return false;
+
+    const auto anchorSw = makeSweep (fs, 1.0, s.anchorSweepSec);
+    size_t N = 1; while (N < (size_t) (16.0 * fs) + anchorSw.size()) N <<= 1;
+    const auto S = spectrum (anchorSw, N);
+    std::vector<double> env (rec[0].size(), 0.0);
+    const size_t hop = N - anchorSw.size();
+    for (size_t from = 0; from < rec[0].size(); from += hop)
+    {
+        const auto h0 = deconvolve (rec[0], from, N, S, fs);
+        const auto h1 = deconvolve (rec[1], from, N, S, fs);
+        for (size_t i = 0; i < hop && from + i < env.size(); ++i)
+            env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
+    }
+    const double mx = *std::max_element (env.begin(), env.end());
+    if (! (mx > 1e-9)) return false;
+
+    std::vector<size_t> peaks;
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        if (env[i] < 0.28 * mx) continue;
+        if (! peaks.empty() && i - peaks.back() < (size_t) (0.8 * fs))
+        {
+            if (env[i] > env[peaks.back()]) peaks.back() = i;
+            continue;
+        }
+        peaks.push_back (i);
+    }
+    const double t0 = s.openStartL();
+    const double sched[4] = { 0.0, s.openStartR() - t0, s.closeStartL() - t0, s.closeStartR() - t0 };
+    for (size_t i = 0; i < peaks.size(); ++i)
+    {
+        int hits = 0;
+        for (double dt : sched)
+        {
+            const double want = (double) peaks[i] + dt * fs;
+            for (size_t p : peaks)
+                if (std::abs ((double) p - want) < 0.08 * fs) { ++hits; break; }
+        }
+        if (hits == 4) return true;
+    }
+    return false;
+}
+
+inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float>> rec, double fs,
+                                                   const ContinuousScanSpec& s,
+                                                   const std::vector<ScanPoseSample>& traj,
+                                                   double spkHalfAngleDeg, double spkDistCm,
+                                                   RawFile& outRaw,
+                                                   const std::atomic<bool>* cancel = nullptr)
+{
+    ContinuousScanReport rep;
+    rep.fs = fs;
+    rep.framesTotal = s.frames;
+    outRaw = RawFile();
+    if (rec.size() < 2 || rec[0].empty() || fs < 8000.0)
+    {
+        rep.error = "녹음이 스테레오(2채널)가 아니에요.";
+        return rep;
+    }
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
+
+    // 1) Locate the 4 stationary full-band Front anchor sweeps (opening L/R + closing L/R)
+    const auto anchorSw = makeSweep (fs, 1.0, s.anchorSweepSec);
+    const size_t ancN = anchorSw.size();
+    size_t N = 1; while (N < (size_t) (16.0 * fs) + ancN) N <<= 1;
+    const auto Sanc = spectrum (anchorSw, N);
+    std::vector<double> env (rec[0].size(), 0.0);
+    const size_t hop = N - ancN;
+    for (size_t from = 0; from < rec[0].size(); from += hop)
+    {
+        if (cancelled()) return rep;
+        const auto h0 = deconvolve (rec[0], from, N, Sanc, fs);
+        const auto h1 = deconvolve (rec[1], from, N, Sanc, fs);
+        for (size_t i = 0; i < hop && from + i < env.size(); ++i)
+            env[from + i] = std::abs (h0[i]) + std::abs (h1[i]);
+    }
+    const double mx = *std::max_element (env.begin(), env.end());
+    if (! (mx > 1e-9))
+    {
+        rep.error = "녹음에 소리가 거의 없어요.";
+        return rep;
+    }
+    std::vector<size_t> peaks;
+    for (size_t i = 0; i < env.size(); ++i)
+    {
+        if (env[i] < 0.28 * mx) continue;
+        if (! peaks.empty() && i - peaks.back() < (size_t) (0.8 * fs))
+        {
+            if (env[i] > env[peaks.back()]) peaks.back() = i;
+            continue;
+        }
+        peaks.push_back (i);
+    }
+    const double t0 = s.openStartL();
+    const double ancSched[4] = { 0.0, s.openStartR() - t0, s.closeStartL() - t0, s.closeStartR() - t0 };
+    size_t first = SIZE_MAX;
+    for (size_t i = 0; i < peaks.size() && first == SIZE_MAX; ++i)
+    {
+        int hits = 0;
+        for (double dt : ancSched)
+        {
+            const double want = (double) peaks[i] + dt * fs;
+            for (size_t p : peaks)
+                if (std::abs ((double) p - want) < 0.08 * fs) { ++hits; break; }
+        }
+        if (hits == 4) first = peaks[i];
+    }
+    if (first == SIZE_MAX)
+    {
+        rep.error = "연속 스캔의 시작·마무리 정면 기준음을 찾지 못했어요. 처음부터 끝까지 녹음했는지 확인해 주세요.";
+        return rep;
+    }
+
+    int scale = 1;
+    while (fs > 48000.0 * scale * 1.5) scale *= 2;
+    const int taps = 512 * scale;
+    const int longTaps = 8192 * scale;
+    const int pre = (int) std::lround (kPreMs * 1e-3 * fs);
+    const int win6 = (int) std::lround (6.0e-3 * fs);
+    const size_t leadAnc = (size_t) (0.28 * fs);
+    if (first < leadAnc + (size_t) pre + 16)
+    {
+        rep.error = "녹음이 시작 신호와 너무 가깝게 시작했어요.";
+        return rep;
+    }
+
+    size_t NancSeg = 1; while (NancSeg < ancN + (size_t) (0.9 * fs)) NancSeg <<= 1;
+    const auto SancSeg = spectrum (anchorSw, NancSeg);
+    struct SweepCap { std::vector<double> ear[2]; size_t peak[2]; double level = 0.0; size_t seg = 0; };
+    auto capAnchor = [&] (double dtSec) -> SweepCap
+    {
+        const double want = (double) first + dtSec * fs;
+        size_t at = (size_t) std::max (0.0, want);
+        for (size_t p : peaks) if (std::abs ((double) p - want) < 0.08 * fs) { at = p; break; }
+        SweepCap r;
+        r.seg = at > leadAnc ? at - leadAnc : 0;
+        for (int c = 0; c < 2; ++c)
+        {
+            for (size_t i = r.seg; i < at + ancN + (size_t) (0.5 * fs) && i < rec[(size_t) c].size(); ++i)
+                r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
+            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, ancN + (size_t) (0.6 * fs), SancSeg, fs);
+            size_t pk = leadAnc; double m = 0.0;
+            const size_t sLo = leadAnc > (size_t) (0.015 * fs) ? leadAnc - (size_t) (0.015 * fs) : 0;
+            const size_t sHi = std::min (r.ear[c].size(), leadAnc + (size_t) (0.015 * fs));
+            for (size_t i = sLo; i < sHi; ++i)
+                if (std::abs (r.ear[c][i]) > m) { m = std::abs (r.ear[c][i]); pk = i; }
+            r.peak[c] = pk;
+        }
+        return r;
+    };
+
+    // Check mic L/R swap on opening front L sweep (direct sound arrives earlier & louder at ipsilateral ear)
+    {
+        const auto oL = capAnchor (ancSched[0]);
+        const size_t s0 = oL.peak[0] > (size_t) pre ? oL.peak[0] - (size_t) pre : 0;
+        const size_t s1 = oL.peak[1] > (size_t) pre ? oL.peak[1] - (size_t) pre : 0;
+        const auto h0 = windowIR (oL.ear[0], (long) s0, 1.0, fs, 6.0, taps);
+        const auto h1 = windowIR (oL.ear[1], (long) s0, 1.0, fs, 6.0, taps);
+        const double itd0 = itdUs (h0, h1, fs);
+        const auto h0b = windowIR (oL.ear[1], (long) s1, 1.0, fs, 6.0, taps);
+        const auto h1b = windowIR (oL.ear[0], (long) s1, 1.0, fs, 6.0, taps);
+        const double itd1 = itdUs (h0b, h1b, fs);
+        if (itd0 < -40.0 && itd1 > 40.0)
+        {
+            std::swap (rec[0], rec[1]);
+            rep.swapped = true;
+        }
+    }
+
+    auto engDb = [] (const std::vector<double>& h, size_t a, size_t b)
+    {
+        double e = 0.0;
+        for (size_t i = a; i < b && i < h.size(); ++i) e += h[i] * h[i];
+        return 10.0 * std::log10 (e / (double) std::max<size_t> (1, b - a) + 1e-30);
+    };
+
+    struct FrontCap
+    {
+        FrontResponses f6, lf;
+        double winL = 0.0, winR = 0.0;
+        double itdL = 0.0, itdR = 0.0, snr = 0.0, spkLagUs = 0.0;
+    };
+    FrontCap frontCaps[2];
+    const double fDtL[2] = { ancSched[0], ancSched[2] };
+    const double fDtR[2] = { ancSched[1], ancSched[3] };
+    for (int f = 0; f < 2; ++f)
+    {
+        if (cancelled()) return rep;
+        const auto rl = capAnchor (fDtL[f]);
+        const auto rr = capAnchor (fDtR[f]);
+        const size_t sl = rl.peak[0] >= (size_t) pre ? rl.peak[0] - (size_t) pre : 0;
+        const size_t sr = rr.peak[1] >= (size_t) pre ? rr.peak[1] - (size_t) pre : 0;
+        const double gl = 1.0 / std::max (1e-12, std::abs (rl.ear[0][rl.peak[0]]));
+        frontCaps[f].f6.h = { windowIR (rl.ear[0], (long) sl, gl, fs, 6.0, taps),
+                              windowIR (rl.ear[1], (long) sl, gl, fs, 6.0, taps),
+                              windowIR (rr.ear[0], (long) sr, gl, fs, 6.0, taps),
+                              windowIR (rr.ear[1], (long) sr, gl, fs, 6.0, taps) };
+        frontCaps[f].lf.h = { windowIR (rl.ear[0], (long) sl, gl, fs, kLongWindowMs, longTaps),
+                              windowIR (rl.ear[1], (long) sl, gl, fs, kLongWindowMs, longTaps),
+                              windowIR (rr.ear[0], (long) sr, gl, fs, kLongWindowMs, longTaps),
+                              windowIR (rr.ear[1], (long) sr, gl, fs, kLongWindowMs, longTaps) };
+        frontCaps[f].winL = (double) (rl.seg + sl);
+        frontCaps[f].winR = (double) (rr.seg + sr);
+        frontCaps[f].itdL = itdUs (frontCaps[f].f6.h[0], frontCaps[f].f6.h[1], fs);
+        frontCaps[f].itdR = itdUs (frontCaps[f].f6.h[3], frontCaps[f].f6.h[2], fs);
+        const double sig = engDb (rl.ear[0], sl, sl + (size_t) (pre + win6));
+        const size_t nLo = rl.peak[0] > (size_t) (0.20 * fs) ? rl.peak[0] - (size_t) (0.20 * fs) : 0;
+        const size_t nHi = rl.peak[0] > (size_t) (0.04 * fs) ? rl.peak[0] - (size_t) (0.04 * fs) : 1;
+        frontCaps[f].snr = sig - engDb (rl.ear[0], nLo, nHi);
+        rep.peakDb = std::max (rep.peakDb, 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12));
+    }
+    rep.frontSnrDb = std::min (frontCaps[0].snr, frontCaps[1].snr);
+
+    // 2) Exact clock-drift ratio from Opening Front -> Closing Front (~39.68 s baseline)
+    const double maxLag = 0.002 * fs;
+    const double dFL = frontCaps[1].winL - frontCaps[0].winL + lagSamples (frontCaps[0].f6.h[0], frontCaps[1].f6.h[0], maxLag);
+    const double dFR = frontCaps[1].winR - frontCaps[0].winR + lagSamples (frontCaps[0].f6.h[3], frontCaps[1].f6.h[3], maxLag);
+    const double clkRatio = 0.5 * (dFL + dFR) / ((s.closeStartL() - s.openStartL()) * fs);
+    if (std::abs (clkRatio - 1.0) >= 1.0e-3)
+    {
+        rep.error = "녹음기 시계 동기를 맞추지 못했어요. 시작과 마무리 정면에서 잠깐 멈춘 뒤 다시 시도해 주세요.";
+        return rep;
+    }
+    rep.clockPpm   = (clkRatio - 1.0) * 1.0e6;
+    rep.commonTime = true;
+
+    for (int f = 0; f < 2; ++f)
+    {
+        const double d = frontCaps[f].winR - frontCaps[f].winL - (s.anchorSweepSec + s.anchorGapLRSec) * fs * clkRatio;
+        delayIR (frontCaps[f].f6.h[2], d); delayIR (frontCaps[f].f6.h[3], d);
+        delayIR (frontCaps[f].lf.h[2], d); delayIR (frontCaps[f].lf.h[3], d);
+        frontCaps[f].spkLagUs = lagSamples (frontCaps[f].f6.h[0], frontCaps[f].f6.h[3], maxLag) / fs * 1.0e6;
+    }
+    const double frontLagUs   = 0.5 * (frontCaps[0].spkLagUs + frontCaps[1].spkLagUs);
+    const double frontMeanItd = std::clamp (0.25 * (frontCaps[0].itdL + frontCaps[0].itdR + frontCaps[1].itdL + frontCaps[1].itdR), 100.0, 460.0);
+    const double frontItdDiff = 0.5 * ((frontCaps[0].itdL - frontCaps[0].itdR) + (frontCaps[1].itdL - frontCaps[1].itdR));
+
+    // 3) Process the 24 continuous 90 Hz-16 kHz micro-sweeps with Doppler motion & SNR gating
+    const auto scanSw = makeBandSweep (fs, 1.0, s.scanSweepSec, s.scanF1Hz, s.scanF2Hz);
+    const size_t scanN = scanSw.size();
+    const size_t leadScan = (size_t) std::lround (0.12 * fs);
+    size_t Nscan = 1; while (Nscan < scanN + (size_t) (0.36 * fs)) Nscan <<= 1;
+    const auto Sscan = spectrum (scanSw, Nscan);
+
+    struct ScanCand
+    {
+        int   frameIdx = 0;
+        float xCm = 0.0f, yCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f;
+        double snrDb = 0.0, spkLagUs = 0.0;
+        FrontResponses f6, lf;
+    };
+    std::vector<ScanCand> cands;
+    rep.frames.reserve ((size_t) s.frames);
+
+    const double safeAngle  = std::clamp (std::abs (spkHalfAngleDeg), 8.0, 55.0);
+    const double safeDistCm = std::clamp (spkDistCm, 45.0, 500.0);
+    const double sinHalf    = std::sin (safeAngle * kPi / 180.0);
+    const double usPerDeg   = frontMeanItd / safeAngle;
+
+    auto capMicro = [&] (double dtFromOpenSec, int ipsiCh, size_t& outSeg, size_t& outPk, std::vector<double> outEar[2]) -> bool
+    {
+        const double pred = (double) frontCaps[0].winL + (double) pre + dtFromOpenSec * fs * clkRatio;
+        if (pred < (double) leadScan + 16.0 || pred + (double) scanN + 0.16 * fs >= (double) rec[0].size())
+            return false;
+        const size_t at = (size_t) std::llround (pred);
+        outSeg = at - leadScan;
+        const size_t segLen = scanN + (size_t) (0.28 * fs);
+        for (int c = 0; c < 2; ++c)
+            outEar[c] = deconvolveBand (rec[(size_t) c], outSeg, segLen, Sscan, fs, s.scanF1Hz, s.scanF2Hz);
+        // Search +/- 8 ms around predicted arrival for ipsilateral direct peak
+        const size_t sLo = leadScan > (size_t) (0.008 * fs) ? leadScan - (size_t) (0.008 * fs) : 0;
+        const size_t sHi = std::min (outEar[ipsiCh].size(), leadScan + (size_t) (0.008 * fs));
+        size_t pk = leadScan; double best = 0.0;
+        for (size_t i = sLo; i < sHi; ++i)
+            if (std::abs (outEar[ipsiCh][i]) > best) { best = std::abs (outEar[ipsiCh][i]); pk = i; }
+        outPk = pk;
+        return best > 1.0e-9;
+    };
+
+    for (int m = 0; m < s.frames; ++m)
+    {
+        if (cancelled()) return rep;
+        ScanFrameStat st;
+        st.frameIdx = m;
+
+        const double tL = s.scanStartL (m);
+        const double tR = s.scanStartR (m);
+        bool haveTraj = false;
+        float mxX = 0.0f, mxY = 0.0f, mxZ = 0.0f, mxYaw = 0.0f;
+        if (! traj.empty())
+        {
+            double sumX = 0, sumY = 0, sumZ = 0, sumYaw = 0;
+            float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+            float minZ = 1e9f, maxZ = -1e9f, minYaw = 1e9f, maxYaw = -1e9f;
+            int totalN = 0, seenN = 0;
+            const double w0 = tL - 0.04, w1 = tR + s.scanSweepSec + 0.04;
+            for (const auto& pt : traj)
+            {
+                if (pt.tSec < w0 || pt.tSec > w1) continue;
+                ++totalN;
+                if (! pt.seen) continue;
+                ++seenN;
+                sumX += pt.xCm; sumY += pt.yCm; sumZ += pt.zCm; sumYaw += pt.yawDeg;
+                minX = std::min (minX, pt.xCm); maxX = std::max (maxX, pt.xCm);
+                minY = std::min (minY, pt.yCm); maxY = std::max (maxY, pt.yCm);
+                minZ = std::min (minZ, pt.zCm); maxZ = std::max (maxZ, pt.zCm);
+                minYaw = std::min (minYaw, pt.yawDeg); maxYaw = std::max (maxYaw, pt.yawDeg);
+            }
+            if (totalN == 0 || seenN < 2 || (double) seenN / (double) totalN < 0.75)
+            {
+                st.motionRejected = true;
+                ++rep.framesMotionRejected;
+                rep.frames.push_back (st);
+                continue;
+            }
+            const float spanX = maxX - minX, spanY = maxY - minY, spanZ = maxZ - minZ, spanYaw = maxYaw - minYaw;
+            mxX   = std::clamp ((float) (sumX / seenN),   -60.0f, 60.0f);
+            mxY   = std::clamp ((float) (sumY / seenN),   -35.0f, 35.0f);
+            mxZ   = std::clamp ((float) (sumZ / seenN),   -60.0f, 90.0f);
+            mxYaw = std::clamp ((float) (sumYaw / seenN), -45.0f, 45.0f);
+            st.xCm = mxX; st.yCm = mxY; st.zCm = mxZ; st.yawDeg = mxYaw;
+            // Doppler / L-R displacement gate: L and R sweeps must capture a quasi-static 4D coordinate
+            if (spanX > 3.2f || spanY > 3.0f || spanZ > 4.2f || spanYaw > 6.5f)
+            {
+                st.motionRejected = true;
+                ++rep.framesMotionRejected;
+                rep.frames.push_back (st);
+                continue;
+            }
+            haveTraj = true;
+        }
+
+        size_t segL = 0, pkL = 0, segR = 0, pkR = 0;
+        std::vector<double> earL[2], earR[2];
+        if (! capMicro (tL - t0, 0, segL, pkL, earL) || ! capMicro (tR - t0, 1, segR, pkR, earR))
+        {
+            st.snrRejected = true;
+            ++rep.framesSnrRejected;
+            rep.frames.push_back (st);
+            continue;
+        }
+        const size_t sl = pkL >= (size_t) pre ? pkL - (size_t) pre : 0;
+        const size_t sr = pkR >= (size_t) pre ? pkR - (size_t) pre : 0;
+        // Harmonic-free pre-arrival noise window [-52 ms, -32 ms] (2nd harmonic is at -70 ms, 3rd at -110 ms)
+        const double sigL = engDb (earL[0], sl, sl + (size_t) (pre + win6));
+        const double sigR = engDb (earR[1], sr, sr + (size_t) (pre + win6));
+        const size_t nLoL = pkL > (size_t) (0.052 * fs) ? pkL - (size_t) (0.052 * fs) : 0;
+        const size_t nHiL = pkL > (size_t) (0.032 * fs) ? pkL - (size_t) (0.032 * fs) : 1;
+        const size_t nLoR = pkR > (size_t) (0.052 * fs) ? pkR - (size_t) (0.052 * fs) : 0;
+        const size_t nHiR = pkR > (size_t) (0.032 * fs) ? pkR - (size_t) (0.032 * fs) : 1;
+        const double snrM = std::min (sigL - engDb (earL[0], nLoL, nHiL), sigR - engDb (earR[1], nLoR, nHiR));
+        st.snrDb = snrM;
+        if (snrM < 22.0)
+        {
+            st.snrRejected = true;
+            ++rep.framesSnrRejected;
+            rep.frames.push_back (st);
+            continue;
+        }
+
+        const double gl = 1.0 / std::max (1e-12, std::abs (earL[0][pkL]));
+        ScanCand cand;
+        cand.frameIdx = m;
+        cand.snrDb    = snrM;
+        cand.f6.h = { windowIR (earL[0], (long) sl, gl, fs, 6.0, taps),
+                      windowIR (earL[1], (long) sl, gl, fs, 6.0, taps),
+                      windowIR (earR[0], (long) sr, gl, fs, 6.0, taps),
+                      windowIR (earR[1], (long) sr, gl, fs, 6.0, taps) };
+        cand.lf.h = { windowIR (earL[0], (long) sl, gl, fs, kLongWindowMs, longTaps),
+                      windowIR (earL[1], (long) sl, gl, fs, kLongWindowMs, longTaps),
+                      windowIR (earR[0], (long) sr, gl, fs, kLongWindowMs, longTaps),
+                      windowIR (earR[1], (long) sr, gl, fs, kLongWindowMs, longTaps) };
+        const double winLm = (double) (segL + sl), winRm = (double) (segR + sr);
+        const double d = winRm - winLm - (tR - tL) * fs * clkRatio;
+        if (std::abs (d) > 0.004 * fs)
+        {
+            st.snrRejected = true;
+            ++rep.framesSnrRejected;
+            rep.frames.push_back (st);
+            continue;
+        }
+        delayIR (cand.f6.h[2], d); delayIR (cand.f6.h[3], d);
+        delayIR (cand.lf.h[2], d); delayIR (cand.lf.h[3], d);
+        cand.spkLagUs = lagSamples (cand.f6.h[0], cand.f6.h[3], maxLag) / fs * 1.0e6;
+
+        if (! haveTraj)
+        {
+            // Acoustic fallback when external WAV has no webcam trajectory file
+            const double itdLm = itdUs (cand.f6.h[0], cand.f6.h[1], fs);
+            const double itdRm = itdUs (cand.f6.h[3], cand.f6.h[2], fs);
+            const double dLagUs = cand.spkLagUs - frontLagUs;
+            mxX   = (float) std::clamp (-dLagUs * 1.0e-6 * kSpeedOfSound * 100.0 / std::max (0.15, 2.0 * sinHalf), -40.0, 40.0);
+            mxYaw = (float) std::clamp (((itdLm - itdRm) - frontItdDiff) / std::max (4.0, 2.0 * usPerDeg), -35.0, 35.0);
+            mxZ   = 0.0f;
+            mxY   = 0.0f;
+            st.xCm = mxX; st.yCm = mxY; st.zCm = mxZ; st.yawDeg = mxYaw;
+        }
+        cand.xCm = mxX; cand.yCm = mxY; cand.zCm = mxZ; cand.yawDeg = mxYaw;
+        st.accepted = true;
+        ++rep.framesAccepted;
+        rep.frames.push_back (st);
+        cands.push_back (std::move (cand));
+    }
+
+    // 4) Optional automatic speaker half-angle refinement from webcam lateral scan span + Woodworth front ITD
+    double useAngle = safeAngle;
+    double useDist  = safeDistCm;
+    if (! traj.empty() && cands.size() >= 4)
+    {
+        double sumX2 = 0.0, sumXY = 0.0, minX = 1e9, maxX = -1e9;
+        for (const auto& c : cands)
+        {
+            minX = std::min (minX, (double) c.xCm);
+            maxX = std::max (maxX, (double) c.xCm);
+            const double yCm = -(c.spkLagUs - frontLagUs) * 1.0e-6 * kSpeedOfSound * 100.0;
+            sumX2 += (double) c.xCm * (double) c.xCm;
+            sumXY += (double) c.xCm * yCm;
+        }
+        if ((maxX - minX) >= 8.0 && sumX2 > 20.0)
+        {
+            const double sinEst = std::clamp (sumXY / (2.0 * sumX2), std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
+            const double angLat = std::asin (sinEst) * (180.0 / kPi);
+            const double angItd = woodworthAngleDegFromItdUs (frontMeanItd);
+            // Blend direct lateral acoustic slope (75%) with Woodworth ITD prior (25%) for high robustness
+            useAngle = std::clamp (0.75 * angLat + 0.25 * angItd, 10.0, 52.0);
+            rep.hasAutoGeometry  = true;
+            rep.autoHalfAngleDeg = useAngle;
+            rep.autoDistCm       = useDist;
+        }
+    }
+
+    // 5) 4D greedy farthest-point distillation (up to 24 well-spaced anchors) + near-duplicate SNR averaging
+    auto poseLike4D = [] (double ax, double ay, double az, double ayaw, double bx, double by, double bz, double byaw) noexcept
+    {
+        const double d2 = ((ax - bx) / 9.0) * ((ax - bx) / 9.0) + ((ay - by) / 11.0) * ((ay - by) / 11.0)
+                        + ((az - bz) / 18.0) * ((az - bz) / 18.0) + ((ayaw - byaw) / 20.0) * ((ayaw - byaw) / 20.0);
+        const double r = std::sqrt (3.0 * d2);
+        return (1.0 + r) * std::exp (-r);
+    };
+
+    struct DistilledAnchor
+    {
+        float xCm = 0.0f, yCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f;
+        int   count = 1;
+        FrontResponses f6, lf;
+    };
+    std::vector<DistilledAnchor> anchors;
+    std::vector<bool> used (cands.size(), false);
+    // Mark frames sitting inside the Front sweet-spot bubble as used (already covered by stationary Front)
+    for (size_t i = 0; i < cands.size(); ++i)
+        if (poseLike4D (cands[i].xCm, cands[i].yCm, cands[i].zCm, cands[i].yawDeg, 0.0, 0.0, 0.0, 0.0) >= 0.968)
+            used[i] = true;
+
+    constexpr size_t kMaxScanAnchors = 24;
+    while (anchors.size() < kMaxScanAnchors)
+    {
+        size_t bestIdx = SIZE_MAX;
+        double minMaxLike = 2.0;   // lowest max-similarity to existing anchors == farthest point in 4D!
+        for (size_t i = 0; i < cands.size(); ++i)
+        {
+            if (used[i]) continue;
+            double ml = poseLike4D (cands[i].xCm, cands[i].yCm, cands[i].zCm, cands[i].yawDeg, 0.0, 0.0, 0.0, 0.0);
+            for (const auto& a : anchors)
+                ml = std::max (ml, poseLike4D (cands[i].xCm, cands[i].yCm, cands[i].zCm, cands[i].yawDeg, a.xCm, a.yCm, a.zCm, a.yawDeg));
+            if (ml < 0.968 && ml < minMaxLike)
+            {
+                minMaxLike = ml;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx == SIZE_MAX) break;
+        used[bestIdx] = true;
+        DistilledAnchor da;
+        da.xCm = cands[bestIdx].xCm; da.yCm = cands[bestIdx].yCm;
+        da.zCm = cands[bestIdx].zCm; da.yawDeg = cands[bestIdx].yawDeg;
+        da.f6  = cands[bestIdx].f6;  da.lf     = cands[bestIdx].lf;
+        anchors.push_back (std::move (da));
+    }
+    // Coherently merge any remaining near-duplicate frames into their closest anchor for extra SNR
+    for (size_t i = 0; i < cands.size(); ++i)
+    {
+        if (used[i] || anchors.empty()) continue;
+        size_t bestA = 0; double bestL = -1.0;
+        for (size_t j = 0; j < anchors.size(); ++j)
+        {
+            const double L = poseLike4D (cands[i].xCm, cands[i].yCm, cands[i].zCm, cands[i].yawDeg,
+                                         anchors[j].xCm, anchors[j].yCm, anchors[j].zCm, anchors[j].yawDeg);
+            if (L > bestL) { bestL = L; bestA = j; }
+        }
+        if (bestL >= 0.968)
+        {
+            auto& dst = anchors[bestA];
+            const double wNew = 1.0 / double (dst.count + 1);
+            const double wOld = 1.0 - wNew;
+            dst.xCm    = (float) (wOld * dst.xCm    + wNew * cands[i].xCm);
+            dst.yCm    = (float) (wOld * dst.yCm    + wNew * cands[i].yCm);
+            dst.zCm    = (float) (wOld * dst.zCm    + wNew * cands[i].zCm);
+            dst.yawDeg = (float) (wOld * dst.yawDeg + wNew * cands[i].yawDeg);
+            for (size_t q = 0; q < 4; ++q)
+            {
+                for (size_t n = 0; n < dst.f6.h[q].size(); ++n)
+                    dst.f6.h[q][n] = (float) (wOld * dst.f6.h[q][n] + wNew * cands[i].f6.h[q][n]);
+                for (size_t n = 0; n < dst.lf.h[q].size(); ++n)
+                    dst.lf.h[q][n] = (float) (wOld * dst.lf.h[q][n] + wNew * cands[i].lf.h[q][n]);
+            }
+            ++dst.count;
+            if ((size_t) cands[i].frameIdx < rep.frames.size())
+                rep.frames[(size_t) cands[i].frameIdx].dupMerged = true;
+        }
+    }
+
+    // 6) Fit delay-normalized 150 ms XTPM pose spectra in parallel (up to 4 threads) for all distilled anchors
+    std::vector<CachedPoseSpectrum> poseSpectra (anchors.size());
+    std::vector<bool> poseOk (anchors.size(), false);
+    auto fitOneAnchor = [&] (size_t idx)
+    {
+        if (cancel != nullptr && cancel->load()) return;
+        DistilledAnchor da = anchors[idx];
+        const double lag = std::clamp (headDelaySeconds (da.xCm, da.zCm, useDist, useAngle),
+                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+        const bool rightIsNear = lag > 0.0;
+        for (auto* h : { rightIsNear ? &da.f6.h[2] : &da.f6.h[0], rightIsNear ? &da.f6.h[3] : &da.f6.h[1],
+                         rightIsNear ? &da.lf.h[2] : &da.lf.h[0], rightIsNear ? &da.lf.h[3] : &da.lf.h[1] })
+            delayLowIR (*h, std::abs (lag), fs);
+        std::vector<FrontResponses> f6v { da.f6 }, lfv { da.lf };
+        auto fit = precomputeDefaultFine (f6v, lfv, fs);
+        if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
+        {
+            CachedPoseSpectrum cp;
+            cp.kind     = 16u + (uint32_t) idx;   // xtc::dyn::kPoseScanBase + idx
+            cp.xCm      = da.xCm;
+            cp.yCm      = da.yCm;
+            cp.zCm      = da.zCm;
+            cp.yawDeg   = da.yawDeg;
+            cp.truePose = true;
+            cp.binHz    = fit.binHz;
+            cp.hL       = std::move (fit.hL);
+            cp.hR       = std::move (fit.hR);
+            poseSpectra[idx] = std::move (cp);
+            poseOk[idx] = true;
+        }
+    };
+    const size_t nThreads = std::min<size_t> (4, std::max<size_t> (1, anchors.size()));
+    std::atomic<size_t> nextIdx { 0 };
+    std::vector<std::future<void>> workers;
+    for (size_t t = 0; t < nThreads; ++t)
+        workers.push_back (std::async (std::launch::async, [&] ()
+        {
+            for (;;)
+            {
+                const size_t i = nextIdx.fetch_add (1);
+                if (i >= anchors.size()) break;
+                fitOneAnchor (i);
+            }
+        }));
+    for (auto& w : workers) w.get();
+    if (cancelled()) return rep;
+
+    // 7) Assemble ready-to-save RawFile (2 full-band Front sittings + up to 24 dense 4D scan anchors in XTPM v3)
+    outRaw.version          = 2u;
+    outRaw.fs               = (uint32_t) std::lround (fs);
+    outRaw.taps             = (uint32_t) taps;
+    outRaw.longTaps         = (uint32_t) longTaps;
+    outRaw.poseHalfAngleDeg = useAngle;
+    outRaw.poseDistCm       = useDist;
+    outRaw.hasPoseGeometry  = true;
+    outRaw.hasAutoGeometry  = rep.hasAutoGeometry;
+    outRaw.autoHalfAngleDeg = rep.autoHalfAngleDeg;
+    outRaw.autoDistCm       = rep.autoDistCm;
+
+    const char* frontNames[2] = { "MyEars-1", "MyEars-5" };
+    for (int f = 0; f < 2; ++f)
+    {
+        RawSubject q;
+        q.name     = frontNames[f];
+        q.priority = 1.0f;
+        q.az       = { (float) useAngle, (float) -useAngle };
+        q.l        = { frontCaps[f].f6.h[0], frontCaps[f].f6.h[2] };
+        q.r        = { frontCaps[f].f6.h[1], frontCaps[f].f6.h[3] };
+        outRaw.subjects.push_back (std::move (q));
+        outRaw.longFront.push_back (frontCaps[f].lf);
+    }
+    for (size_t i = 0; i < poseSpectra.size(); ++i)
+        if (poseOk[i])
+            outRaw.cachedPoses.push_back (std::move (poseSpectra[i]));
+
+    rep.anchorsSaved = (int) outRaw.cachedPoses.size();
+    rep.ok = true;
+    std::string txt = format ("45초 3D 연속 공간 스캔 완료 (%.0f Hz, 시계 %+.0f ppm, 정면 신호 대 잡음 %.0f dB)\n",
+                              fs, rep.clockPpm, rep.frontSnrDb);
+    if (rep.swapped)
+        txt += "왼쪽과 오른쪽 마이크 채널이 바뀌어 있어서 바로잡았어요.\n";
+    txt += format ("  수집 프레임     유효 %d / %d개 (움직임 빠름 제외 %d개 · 잡음 제외 %d개)\n",
+                   rep.framesAccepted, rep.framesTotal, rep.framesMotionRejected, rep.framesSnrRejected);
+    txt += format ("  3D 필터 맵      정면 2회 + 고밀도 4D 앵커 %d개 (총 %d개 공간 자세)\n",
+                   rep.anchorsSaved, 1 + rep.anchorsSaved);
+    if (rep.hasAutoGeometry)
+        txt += format ("  스피커 자동 추정 반각 %.1f° · 거리 %.0f cm\n", rep.autoHalfAngleDeg, rep.autoDistCm);
+    if (rep.anchorsSaved >= 8)
+        txt += "판정: 좋음 · 고밀도 3D 공간 맵이 완성되었어요. 아래에서 미리 들어보거나 바로 적용해 보세요.\n";
+    else if (rep.anchorsSaved >= 3)
+        txt += "판정: 보통 · 3D 앵커가 일부만 수집되었어요. 다음에는 조금 더 천천히 넓은 범위를 움직여 주세요.\n";
+    else
+        txt += "판정: 정면 기준만 수집 · 스캔 중 움직임이 너무 빨랐거나 웹캠 추적이 끊겼어요. 정면 필터는 정상이에요.\n";
+    rep.summaryText = std::move (txt);
+    return rep;
 }
 } // namespace xtc::meas
