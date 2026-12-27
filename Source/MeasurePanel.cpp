@@ -494,10 +494,11 @@ void MeasurePanel::setPreviewing (bool on)
     on = on && hasResultToUse() && ! worker.joinable();
     if (on)
     {
-        const bool passAuto = ! proc.isSpeakerGeometryManual() && result.autoGeomValid;
+        const bool passAuto = result.autoGeomValid;
+        const bool passFrontItd = ! passAuto && result.frontItdAngleValid;
         ClearXtcProcessor::setCandidateAbPreview (resultFile, 7500,
-                                                  passAuto ? result.autoSpkAngle  : 0.0f,
-                                                  passAuto ? result.autoSpkDistCm : 0.0f);
+                                                  passAuto ? result.autoSpkAngle  : (passFrontItd ? result.frontItdAngle : 0.0f),
+                                                  passAuto ? result.autoSpkDistCm : (passFrontItd ? proc.getSpeakerDistCm() : 0.0f));
         previewRenewedMs = juce::Time::currentTimeMillis();
     }
     else if (previewing)
@@ -1202,14 +1203,11 @@ void MeasurePanel::useMeasurement()
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
-    if (! proc.isSpeakerGeometryManual())
-    {
-        if (result.autoGeomValid)
-            proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
-        else if (how.otherSetup)
-            proc.setSpeakerGeometry (result.frontItdAngleValid ? result.frontItdAngle : xtc::ht::kDefaultSpeakerHalfAngleDeg,
-                                     xtc::ht::kDefaultSpeakerDistCm, false, false);
-    }
+    if (result.autoGeomValid)
+        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+    else if (how.otherSetup || proc.isSpeakerGeometryManual())
+        proc.setSpeakerGeometry (result.frontItdAngleValid ? result.frontItdAngle : xtc::ht::kDefaultSpeakerHalfAngleDeg,
+                                 how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
     proc.syncActiveEarProfile();
     if (onProfileChanged) onProfileChanged();
     updateButtons();
@@ -1297,8 +1295,10 @@ void MeasurePanel::saveAsNewProfile()
         result.calibration.hasZero = false;
     }
 
-    if (! proc.isSpeakerGeometryManual() && result.autoGeomValid)
+    if (result.autoGeomValid)
         proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+    else if (result.frontItdAngleValid)
+        proc.setSpeakerGeometry (result.frontItdAngle, xtc::ht::kDefaultSpeakerDistCm, false, false);
 
     juce::String profErr;
     if (! proc.registerCurrentAsNewProfile (desired, profErr))
@@ -1967,10 +1967,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     if (hasLiveSession && job != Job::live)
         xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));
 
-    // 3) Pair with webcam pose session -> auto speaker geometry (unless manual), mirror polarity, speed-of-sound scale, Front-avg zero!
+    // 3) Pair with webcam pose session -> automatic speaker geometry, mirror polarity, speed-of-sound scale, Front-avg zero!
     double effectiveSpkAngle  = spkAngle;
     double effectiveSpkDistCm = spkDistCm;
-    const bool manualGeom = proc.isSpeakerGeometryManual();
     const bool sessionMatches = hasLiveSession && liveSession.webcamUsed
                              && liveSession.zones.size() == a.pos.size()
                              && (job == Job::live || a.matchedHintSchedule
@@ -2004,7 +2003,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             out.frontItdAngle      = (float) itdAng;
         }
     }
-    // Always compute pure auto-estimated geometry (even in manual mode) so XTPG v2 keeps baked & auto distinct!
+    // Always auto-estimate speaker geometry directly from the in-ear measurement (9-pose triangulation or Quick Front ITD)
     {
         double estAng = xtc::ht::kDefaultSpeakerHalfAngleDeg, estDist = xtc::ht::kDefaultSpeakerDistCm;
         if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist))
@@ -2012,13 +2011,16 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             out.autoGeomValid = true;
             out.autoSpkAngle  = (float) estAng;
             out.autoSpkDistCm = (float) estDist;
-            if (! manualGeom)
-            {
-                effectiveSpkAngle  = estAng;
-                effectiveSpkDistCm = estDist;
-                recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-                text << S (format ("스피커 배치 자동 추정: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
-            }
+            effectiveSpkAngle  = estAng;
+            effectiveSpkDistCm = estDist;
+            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
+            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+        }
+        else if (out.frontItdAngleValid)
+        {
+            effectiveSpkAngle = (double) out.frontItdAngle;
+            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
+            text << S (format ("스피커 반각 자동 인식(정면 ITD): %.1f°\n", effectiveSpkAngle));
         }
     }
     if (sessionMatches)

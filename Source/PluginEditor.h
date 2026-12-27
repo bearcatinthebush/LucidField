@@ -226,7 +226,7 @@ private:
     ui::ProfileButton profileButton;                            // listener profile switcher in header
     juce::TextEditor  profileEdit;
     juce::TextButton  profileConfirmButton, profileCancelButton;
-    int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete, 4=speakerGeometry
+    int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete
     int profilePollTick = 0;
     std::string profilePromptTargetId;
     juce::String profilePromptLabel, lastProfileLabel;

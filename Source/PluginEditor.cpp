@@ -830,8 +830,8 @@ juce::String SidePanel::getTooltip()
         {
             const float ang = proc.getSpeakerHalfAngleDeg();
             const float dist = proc.getSpeakerDistCm();
-            return K ("스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1)
-                 + K ("°) · 거리 ") + juce::String ((int) std::lround (dist)) + K (" cm (프로필 메뉴에서 바꿀 수 있어요)");
+            return K ("귀 측정으로 자동 인식된 스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1)
+                 + K ("°) · 거리 ") + juce::String ((int) std::lround (dist)) + K (" cm");
         }
         if (habits.totalSec >= 60 && at.y >= bottom - 108)
         {
@@ -1443,15 +1443,6 @@ void ClearXtcEditor::openProfileMenu()
         menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
     }
     menu.addSeparator();
-    const float curAng  = proc.getSpeakerHalfAngleDeg();
-    const float curDist = proc.getSpeakerDistCm();
-    const bool  isManual = proc.isSpeakerGeometryManual();
-    juce::PopupMenu spkMenu;
-    spkMenu.addItem (2001, K ("자동 (귀 측정으로 자동 추정)"), true, ! isManual);
-    spkMenu.addItem (2010, K ("직접 입력..."), true, isManual);
-    menu.addSubMenu (K ("스피커 배치 (") + K (isManual ? "직접 · " : "자동 · ")
-                     + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
-    menu.addSeparator();
     menu.addItem (2020, K ("고역 위상 확장 (1.25–2.6 kHz)"), true, proc.isAllPassHighEnabled());
     menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
     menu.addSeparator();
@@ -1461,7 +1452,7 @@ void ClearXtcEditor::openProfileMenu()
 
     juce::Component::SafePointer<ClearXtcEditor> safe (this);
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (180),
-                        [safe, st, curAng, curDist] (int choice)
+                        [safe, st] (int choice)
                         {
                             if (safe == nullptr || choice == 0) return;
                             if (choice >= 1 && choice <= (int) st.list.size())
@@ -1476,17 +1467,6 @@ void ClearXtcEditor::openProfileMenu()
                                 }
                                 else if (err.isNotEmpty())
                                     safe->tell (err, true);
-                            }
-                            else if (choice == 2001)
-                            {
-                                safe->proc.setSpeakerGeometryAuto();
-                                safe->tell (K ("스피커 배치를 자동으로 맞췄어요 (")
-                                            + juce::String (safe->proc.getSpeakerHalfAngleDeg(), 1) + K ("° · ")
-                                            + juce::String ((int) std::lround (safe->proc.getSpeakerDistCm())) + K (" cm)."));
-                            }
-                            else if (choice == 2010)
-                            {
-                                safe->beginProfilePrompt (4, juce::String (curAng, 1) + ", " + juce::String ((int) std::lround (curDist)));
                             }
                             else if (choice == 2020)
                             {
@@ -1534,14 +1514,6 @@ void ClearXtcEditor::beginProfilePrompt (int mode, const juce::String& initial)
         profileConfirmButton.setButtonText (K ("삭제"));
         profileEdit.setVisible (false);
     }
-    else if (mode == 4)
-    {
-        profilePromptLabel = K ("각도°, 거리cm");
-        profileConfirmButton.setButtonText (K ("적용"));
-        profileEdit.setTextToShowWhenEmpty (K ("예: 25.9, 200"), ui::mute());
-        profileEdit.setText (initial, false);
-        profileEdit.setVisible (true);
-    }
     else
     {
         profilePromptLabel = mode == 1 ? K ("복제 이름") : K ("새 이름");
@@ -1580,7 +1552,7 @@ void ClearXtcEditor::commitProfilePrompt()
     const auto text = profileEdit.getText().trim();
     const auto targetId = profilePromptTargetId;
     if (mode == 0) return;
-    if ((mode == 1 || mode == 2 || mode == 4) && text.isEmpty())
+    if ((mode == 1 || mode == 2) && text.isEmpty())
     {
         profileEdit.grabKeyboardFocus();
         return;
@@ -1588,31 +1560,6 @@ void ClearXtcEditor::commitProfilePrompt()
     cancelProfilePrompt();
 
     juce::String err;
-    if (mode == 4)
-    {
-        const auto toks = juce::StringArray::fromTokens (text.replaceCharacter (',', ' ').replaceCharacter ('/', ' '), " \t", "");
-        if (toks.isEmpty() || ! toks[0].containsAnyOf ("0123456789"))
-        {
-            tell (K ("'각도, 거리cm' 형식으로 입력해 주세요 (예: 25.9, 200)."), true);
-            return;
-        }
-        const float ang = toks[0].getFloatValue();
-        float dist = proc.getSpeakerDistCm();
-        if (toks.size() >= 2 && toks[1].containsAnyOf ("0123456789"))
-        {
-            dist = toks[1].getFloatValue();
-            if (dist >= 0.45f && dist <= 5.5f)
-                dist *= 100.0f;   // accept meters like "2.0" seamlessly
-        }
-        if (! std::isfinite (ang) || ang < 8.0f || ang > 55.0f || ! std::isfinite (dist) || dist < 45.0f || dist > 500.0f)
-        {
-            tell (K ("각도는 8~55°, 거리는 45~500 cm 범위로 입력해 주세요."), true);
-            return;
-        }
-        proc.setSpeakerGeometry (ang, dist);
-        tell (K ("스피커 배치를 ") + juce::String (ang, 1) + K ("° · ") + juce::String ((int) std::lround (dist)) + K (" cm로 맞췄어요."));
-        return;
-    }
     if (mode == 1)
     {
         if (proc.duplicateCurrentEarProfile (text, err))
