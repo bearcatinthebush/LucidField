@@ -1,0 +1,1060 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>고정 XTC 필터의 음색 딜레마 재검토 — 동료 검토 기술 보고서</title>
+  <meta name="description" content="XTC 음색 연구 정리의 3대 공개 질문에 대한 동료 검토 기술 보고서: 지각 문턱·통계, 양귀 라우드니스 억제와 15분 검증 프로토콜, 그리고 2자유도(Mid-Side) LTI 파레토 경계." />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="고정 XTC 필터의 음색 딜레마 재검토 (기술 보고서)" />
+  <meta property="og:description" content="지각 문턱, 양귀 라우드니스, 2자유도(Mid-Side) LTI 파레토 경계 및 실시간 시뮬레이터 포함." />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --success: #059669;
+      --warn: #b45309;
+      --error: #dc2626;
+      --orange: #ea580c;
+      --purple: #7c3aed;
+      --nav-bg: rgba(255, 255, 255, 0.92);
+      --highlight-row: rgba(37, 99, 235, 0.06);
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --subtle: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #60a5fa;
+      --success: #34d399;
+      --warn: #fbbf24;
+      --error: #f87171;
+      --orange: #fb923c;
+      --purple: #a78bfa;
+      --nav-bg: rgba(17, 24, 39, 0.92);
+      --highlight-row: rgba(96, 165, 250, 0.10);
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Segoe UI", Roboto, sans-serif;
+      font-size: 15px;
+      line-height: 1.75;
+      -webkit-font-smoothing: antialiased;
+    }
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--nav-bg);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+    }
+    .nav-inner {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+    .nav-links::-webkit-scrollbar { display: none; }
+    .nav-brand {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-right: 6px;
+    }
+    .nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 5px 9px;
+      border-radius: 7px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav a:hover { background: var(--subtle); color: var(--text); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: opacity 0.15s, border-color 0.15s;
+    }
+    .btn:hover { opacity: 0.85; border-color: var(--primary); }
+    .btn-primary {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+    main {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 28px 18px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+    }
+    @media (max-width: 640px) {
+      .card { padding: 20px 16px; border-radius: 12px; }
+      main { padding: 16px 12px 40px; gap: 16px; }
+    }
+    h1 {
+      font-size: clamp(22px, 3.3vw, 30px);
+      line-height: 1.32;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 12px 0 12px;
+    }
+    h2 {
+      font-size: 20px;
+      line-height: 1.35;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      margin: 0 0 14px;
+    }
+    h3 {
+      font-size: 16px;
+      line-height: 1.4;
+      font-weight: 700;
+      margin: 20px 0 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    p { margin: 0 0 12px; }
+    p:last-child { margin-bottom: 0; }
+    ul, ol { margin: 0 0 12px; padding-left: 20px; }
+    li { margin-bottom: 6px; }
+    li:last-child { margin-bottom: 0; }
+    .muted { color: var(--muted); }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      background: var(--subtle);
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .b-math { background: rgba(37, 99, 235, 0.12); color: var(--primary); border-color: rgba(37, 99, 235, 0.28); }
+    .b-lit  { background: rgba(5, 150, 105, 0.12); color: var(--success); border-color: rgba(5, 150, 105, 0.28); }
+    .b-sim  { background: rgba(124, 58, 237, 0.12); color: var(--purple);  border-color: rgba(124, 58, 237, 0.28); }
+    .b-op   { background: rgba(217, 119, 6, 0.14);  color: var(--warn);    border-color: rgba(217, 119, 6, 0.30); }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 12px;
+    }
+    @media (max-width: 720px) {
+      .grid-3, .grid-2 { grid-template-columns: 1fr; }
+    }
+    .box {
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .box-title { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; }
+    .box-sub { font-size: 12px; color: var(--muted); }
+    .callout {
+      border-radius: 11px;
+      padding: 14px 16px;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+    .callout-warn {
+      background: rgba(245, 158, 11, 0.10);
+      border: 1px solid rgba(245, 158, 11, 0.36);
+    }
+    .callout-key {
+      background: rgba(37, 99, 235, 0.08);
+      border: 1px solid rgba(37, 99, 235, 0.28);
+    }
+    .eq-box {
+      background: var(--subtle);
+      border-left: 3.5px solid var(--primary);
+      border-radius: 0 10px 10px 0;
+      padding: 13px 16px;
+      margin: 12px 0;
+      font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+      font-size: 15px;
+      overflow-x: auto;
+    }
+    .divider {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 20px 0 4px;
+    }
+    .table-wrap { overflow-x: auto; margin: 14px 0; border-radius: 10px; border: 1px solid var(--border); }
+    table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: 0; }
+    th { background: var(--subtle); font-weight: 700; white-space: nowrap; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .row-hi { background: var(--highlight-row); }
+    .row-sec td {
+      background: var(--subtle);
+      font-weight: 700;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .c-ok { color: var(--success); font-weight: 700; }
+    .c-err { color: var(--error); font-weight: 700; }
+    .c-warn { color: var(--warn); font-weight: 700; }
+    .proto-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--primary);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
+    }
+    .proto-card.g { border-left-color: var(--success); }
+    .proto-card.p { border-left-color: var(--purple); }
+    .fig-wrap {
+      background: var(--subtle);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-top: 14px;
+    }
+    .fig-cap { font-size: 12.5px; font-weight: 700; margin-bottom: 10px; }
+    .slider-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12.5px;
+      margin-bottom: 4px;
+    }
+    input[type="range"] {
+      width: 100%;
+      margin: 0 0 12px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+    .bar-track {
+      position: relative;
+      height: 10px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.25);
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .bar-mid {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--muted);
+      opacity: 0.6;
+    }
+    .bar-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      border-radius: 999px;
+      transition: left 0.08s, width 0.08s;
+    }
+    .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 14px; }
+    .ctr-pill {
+      font-size: 12px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .sec-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .sec-head h2 { margin: 0; }
+    .sec-sub { font-size: 12.5px; color: var(--muted); }
+    .ref-list { font-size: 13.5px; color: var(--muted); line-height: 1.7; }
+    .ref-list strong { color: var(--text); }
+    @media print {
+      .nav, .no-print { display: none !important; }
+      body { background: #fff !important; color: #000 !important; }
+      .card { box-shadow: none !important; break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <div class="nav-links">
+        <span class="nav-brand">Peer Review</span>
+        <a href="#exec">요약</a>
+        <a href="#q1">1. 문턱·통계</a>
+        <a href="#q2">2. 끈 소리·15분 검증</a>
+        <a href="#q3">3. 2-DOF LTI</a>
+        <a href="#sim">4. 시뮬레이터</a>
+        <a href="#roadmap">5. 대안 비교</a>
+        <a href="#refs">참고 문헌</a>
+      </div>
+      <div class="nav-actions no-print">
+        <button class="btn" type="button" onclick="toggleTheme()" id="theme-btn">다크 모드</button>
+        <button class="btn" type="button" onclick="window.print()">PDF / 인쇄</button>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Header -->
+    <header class="card">
+      <div class="badges">
+        <span class="badge b-math">선형대수 증명</span>
+        <span class="badge b-lit">1차 문헌 검증</span>
+        <span class="badge b-sim">수치 검산</span>
+        <span class="badge b-op">사실 / 의견 분리 표기</span>
+      </div>
+      <h1>고정 XTC 필터의 음색 딜레마 재검토:<br />지각 문턱, 양귀 라우드니스, 그리고 2자유도(Mid-Side) LTI 파레토 경계</h1>
+      <p class="muted">
+        공개 연구 노트 <strong>「XTC 음색 연구 정리 — 음색을 더 다듬었지만, 작은 차이는 들리지 않았다」</strong>의 실험 결과와 세 가지 공개 질문에 대한 동료 검토(Peer Review) 기술 보고서입니다. 원저자의 요청에 따라 <strong>수학적 정리·검증 문헌·수치 검산(사실)</strong>과 <strong>해석·실험 제안(의견)</strong>을 배지로 명확히 구분했습니다.
+      </p>
+      <div class="grid-3">
+        <div class="box">
+          <div class="box-sub">질문 1 · "차이가 작아 안 들렸다"</div>
+          <div class="box-title">큰 줄기는 타당, 4가지 보완</div>
+          <div class="box-sub">27 ERB 평균의 사각지대(+6 dB 공진 누락), 피크-딥 비대칭, 2 cm 이동, 검정력 40.6% 한계 및 2중 OR 규칙 제시.</div>
+        </div>
+        <div class="box">
+          <div class="box-sub">질문 2 · "끈 소리가 좋은 까닭 검증"</div>
+          <div class="box-title">양귀 억제(−3 dB) + 15분 3단계</div>
+          <div class="box-sub">기존 2×11 필터 재설계 없이 듀얼 모노 + 전단 선형위상 Side-Only EQ만으로 4개 가설을 15분 내 분리.</div>
+        </div>
+        <div class="box">
+          <div class="box-sub">질문 3 · "가운데 뽑기 외의 길"</div>
+          <div class="box-title">2자유도(M/S) LTI 타깃 돌파구</div>
+          <div class="box-sub">문제 2대역만 분리도를 18→12~15 dB로 양보하면 보컬 0.00 dB 유지 + 잔향·악기 오차 50~98% 해소(순수 LTI).</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Section 0 -->
+    <section id="exec" class="card">
+      <h2>0. 원 연구에 대한 평가와 핵심 요약</h2>
+      <p>
+        원 보고서는 사전 등록된 판정 규칙, 0.22 dB 이내 양귀 음량 정합, 사흘 뒤 재착석 응답 채점, 그리고 "차이가 안 들렸다"는 귀무 결과(12곡 중 7곡 미감지)의 투명한 보고까지 매우 모범적인 실험 규율을 갖추고 있습니다. 특히 <strong>"센터 보존 0은 저역 보컬 붕괴로 12:1 완패한다"</strong>는 결과와 <strong>"완전 소거 고정 필터에서는 보컬과 한쪽 악기 음색을 동시에 지킬 수 없다"</strong>는 진단은 음향학적으로 정확합니다.
+      </p>
+      <p>
+        세 가지 공개 질문을 수학·정신음향학적으로 정밀 검산해 보면, 원 보고서의 결론을 한 단계 더 끌어올릴 수 있는 세 가지 핵심 지점이 드러납니다.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>핵심 쟁점</th>
+              <th>원 보고서의 해석</th>
+              <th>본 검토의 정밀 분석 결과</th>
+              <th>근거</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>27 ERB 평균 및<br />사전 거르기 규칙</strong></td>
+              <td>평균 0.18 dB, 1 dB 초과 2칸 → 안 들림.<br />향후 평균 &lt;0.5 dB &amp; 초과 &lt;4칸이면 생략.</td>
+              <td><strong>사각지대 존재:</strong> 2 ERB 폭 +6.0 dB 공진도 평균 0.44 dB·2칸으로 생략됨. 광대역 + 국소 피크/딥 비대칭(2중 OR) 규칙 필요.</td>
+              <td><span class="badge b-math">수학</span> <span class="badge b-lit">문헌</span></td>
+            </tr>
+            <tr>
+              <td><strong>끈 소리가 항상<br />자연스러운 이유</strong></td>
+              <td>보컬 차이 0.22 dB vs 악기 1.09 dB → 한쪽 악기·잔향 착색 추정.</td>
+              <td>추정 매우 유력. 여기에 <strong>① 양귀 라우드니스 억제(−1.7~−3.0 dB)</strong>와 <strong>② 1.6 kHz Side 채널 −6.7 dB 함몰</strong>이 중첩됨. 단, <code>M</code> 자체의 −0.5~−1.1 dB 및 공간감 요인 분리 필요.</td>
+              <td><span class="badge b-lit">문헌</span> <span class="badge b-sim">검산</span></td>
+            </tr>
+            <tr>
+              <td><strong>고정 필터의 자유도와<br />가운데 뽑기 대안</strong></td>
+              <td>"고정 필터는 모두 센터 보존 0 + EQ 하나와 같다" → 다음 후보는 가운데 뽑기.</td>
+              <td><strong>숨은 전제 발견:</strong> 'EQ 하나(1-DOF)'는 <strong>전 대역 최대 분리도(E<sub>S</sub>=E<sub>M</sub>)</strong> 전제에서만 성립. <strong>2자유도(M/S) LTI</strong>로 문제 2대역만 12~15 dB로 완화하면 가운데 뽑기 없이 보컬 0 dB + 악기·잔향 대폭 복원.</td>
+              <td><span class="badge b-math">정리</span> <span class="badge b-sim">검산</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 1 -->
+    <section id="q1" class="card">
+      <div class="sec-head">
+        <h2>1. [질문 1] "차이가 작아서 안 들렸다"는 해석에 틀린 곳이 있는가?</h2>
+        <span class="sec-sub">정신음향 문턱 · 신호탐지이론(SDT) · 거르기 규칙 감사</span>
+      </div>
+      <p>
+        <strong>큰 줄기("차이가 커질수록 분명히 갈렸다: 1.38 → 0.65 → 0.18 dB")는 옳습니다.</strong>
+        <span class="badge b-lit">문헌</span>
+        Toole &amp; Olive(1988, <em>JAES</em>) 및 Fryer(1975)가 보인 대로 광대역 저-Q 기울기(센터 보존 0의 200~500 Hz −3.7 dB)는 0.5~1 dB에서도 즉각 들리는 반면, 1.65 kHz에 국한된 중-Q 봉우리는 팝 음악에서 탐지 문턱이 훨씬 높습니다.
+        <span class="badge b-sim">검산</span>
+        1.65 kHz에서 청각 필터 1 ERB는 <span class="mono">24.7 × (4.37 × 1.65 + 1) = 202.8 Hz</span>이므로 2 ERB 폭은 약 <span class="mono">405.6 Hz</span>, 등가 품질계수 <strong><span class="mono">Q ≈ 4.07</span></strong>입니다. 이 대역폭에서 <strong>+2.7 dB</strong>는 팝 음악 탐지 문턱(약 1.5~3 dB)의 한가운데에 걸쳐 있으므로, 12곡 중 5곡(41.7%)만 감지되고 7곡에서 미감지된 결과는 심리측정곡선상 지극히 자연스럽습니다.
+      </p>
+      <p>
+        다만 <strong>"평균 차이가 0.18 dB로 작아 안 들렸다"</strong>고 단정하기 전에 아래 <strong>네 가지 보완점</strong>을 짚어야 합니다.
+      </p>
+
+      <hr class="divider" />
+      <h3>1.1. 27 ERB 산술평균의 희석 오류와 9절 거르기 규칙의 사각지대 <span class="badge b-math">수학</span> <span class="badge b-lit">문헌</span></h3>
+      <p>
+        27개 ERB 칸의 산술평균(AAD)은 광대역 틸트에는 유효하지만 <strong>국소 공진·노치의 가청도를 희석</strong>합니다. Olive(2004, AES 117th)의 스피커 선호 모델에서 전체 편차(AAD)와 별도로 협대역 편차(<strong>NBD</strong>, Narrow Band Deviation)를 분리한 이유도 같습니다.
+      </p>
+      <div class="callout callout-warn">
+        <strong>⚠️ 원 보고서 9절 사전 거르기 규칙의 반례 (수학적 사각지대)</strong>
+        <p style="margin-top:6px;">
+          원 규칙: <em>"27 ERB 평균 &lt; 0.5 dB <strong>AND</strong> 1 dB 초과 칸 &lt; 4개이면 청취 생략."</em><br />
+          그런데 2 ERB 폭(Q ≈ 4)에 <strong>+6.0 dB</strong>의 날카로운 공진이 발생해도:
+        </p>
+        <div class="mono" style="font-size:13px; margin:6px 0;">
+          27칸 평균 = (6.0 × 2) / 27 = <strong>0.44 dB (&lt; 0.5 dB)</strong>, &nbsp; 초과 칸 = <strong>2칸 (&lt; 4칸)</strong> → 규칙이 "청취 생략" 판정!
+        </div>
+        <div class="box-sub">3 ERB 폭 +3.8 dB 공진도 평균 0.42 dB · 3칸으로 생략됩니다. 둘 다 Toole &amp; Olive(1988) 문턱을 크게 넘는 명백한 가청 착색입니다.</div>
+      </div>
+      <p>
+        <span class="badge b-op">개선 제안</span>
+        Bücklein(1981)의 피크-딥 비대칭을 반영한 <strong>2중 OR 게이트</strong>가 안전합니다:
+      </p>
+      <div class="eq-box mono" style="font-size:13px;">
+        청취 수행 ⟺ (27 ERB 평균 ≥ 0.5 dB) OR (|Δ| &gt; 1 dB 칸 ≥ 4개) OR (단일 ERB 최대 피크 ≥ +2.5 dB) OR (단일 ERB 최대 딥 ≤ −4.0 dB)
+      </div>
+
+      <hr class="divider" />
+      <h3>1.2. 피크-딥 비대칭(Bücklein 1981)과 1부·2부 방향성 상쇄 <span class="badge b-lit">문헌</span> <span class="badge b-op">해석</span></h3>
+      <p>
+        Bücklein(1981, <em>JAES</em>)은 같은 크기·폭이라도 <strong>피크(봉우리)가 딥(패임)보다 훨씬 잘 들리고 거슬린다</strong>는 비대칭을 확립했습니다. <code>지금 필터</code>는 보컬 1.6 kHz가 평탄(−0.7 dB)하고 악기·잔향에 <strong>딥(−2.8 / −4.5 dB)</strong>이 있는 반면, <code>균형안</code>은 악기 딥을 메우는 대가로 보컬에 <strong>+2.0 dB 피크</strong>를 만듭니다. 기준 없이 선호만 물은 <strong>1부</strong>에서는 보컬 쪽 부담과 악기 쪽 개선이 서로 상쇄되어 판정이 흐려지기 쉽고, "끈 소리에 더 가까운가"만 물은 <strong>2부</strong>에서는 결정 난 3곡이 모두 <code>균형안(3:0)</code>으로 기울었습니다.
+      </p>
+
+      <hr class="divider" />
+      <h3>1.3. 왜 하필 1.65 kHz가 2 cm 머리 이동과 3일 좌석 편차에 가장 취약한가 <span class="badge b-math">물리</span> <span class="badge b-sim">검산</span></h3>
+      <p>
+        ±30° 대칭 스피커에서 청취자가 옆으로 불과 <strong>2 cm</strong> 움직이면 두 스피커 경로차가 <span class="mono">2 × 2 cm × sin 30° = 2.0 cm</span>, 도착 시간차가 <strong><span class="mono">Δt = 58.3 µs</span></strong> 변합니다. 1.65 kHz에서 이는 위상 <strong><span class="mono">34.6°</span></strong> 회전이며, 원래 1650 Hz에 있던 팬텀 콤 노치가 먼 귀 <strong>1384 Hz</strong> · 가까운 귀 <strong>2043 Hz</strong>로 즉시 갈라집니다. 균형안은 사흘 뒤 재착석 응답으로 계산된 값이므로, 실제 청취일의 앉은 자리가 1~2 cm만 달랐어도 좁은 Q≈4 봉우리의 실효 진폭이 +2.7 dB보다 줄었을 가능성이 있습니다. <span class="badge b-op">추정</span>
+      </p>
+
+      <hr class="divider" />
+      <h3>1.4. 신호탐지이론(SDT)의 기준(β) 혼입과 검정력 40.6% <span class="badge b-math">통계</span></h3>
+      <p>
+        비강제 척도("좋음 / 비슷함 / 안 들림")는 감도(<em>d'</em>)와 보수적 판정 기준(<em>β</em>)을 분리하지 못하며, 전곡 1회 청취(느린 전환)는 5~10초 루프 즉시 전환보다 음색 문턱을 크게 높입니다(Toole &amp; Olive 1988). 설령 실제 탐지율이 41.7%(5/12)이고 감지 시 80:20으로 우세한 진짜 차이가 있어도, 12곡 1회 시험에서 <em>"4곡 이상 앞서기"</em> 규칙을 통과할 통계적 검정력은 <strong>40.6%</strong>에 불과합니다(2부 3:0의 양측 부호검정 <em>p</em> = 0.250 역시 표본 부족). 따라서 정확한 결론은 <em>"차이가 0이다"</em>가 아니라 <strong>"일상 감상 조건에서 실용적 이득이 문턱 이하이므로 현행 유지가 합리적이다"</strong>로 정리하는 편이 엄밀합니다.
+      </p>
+
+      <div class="fig-wrap">
+        <div class="fig-cap">그림 A · 27 ERB 평균 거르기 규칙의 사각지대 vs 국소 공진 가청 영역</div>
+        <svg viewBox="0 0 680 235" style="width:100%; height:auto; display:block;" role="img" aria-label="27 ERB 평균 거르기 규칙의 사각지대 도표">
+          <line x1="65" y1="20" x2="65" y2="185" stroke="var(--muted)" stroke-width="1.2" />
+          <line x1="65" y1="185" x2="645" y2="185" stroke="var(--muted)" stroke-width="1.2" />
+          <rect x="66" y="22" width="175" height="94" fill="rgba(220, 38, 38, 0.13)" stroke="var(--error)" stroke-dasharray="4 3" />
+          <text x="153" y="42" text-anchor="middle" font-size="12" font-weight="700" fill="var(--error)">사각지대 (가청인데 생략됨)</text>
+          <text x="153" y="58" text-anchor="middle" font-size="12" fill="var(--error)">평균 &lt; 0.5 dB · 칸 &lt; 4</text>
+          <line x1="65" y1="116" x2="645" y2="116" stroke="var(--warn)" stroke-width="1.5" stroke-dasharray="6 4" />
+          <text x="640" y="111" text-anchor="end" font-size="12" font-weight="600" fill="var(--warn)">제안 국소 피크 상한 (+2.5 dB)</text>
+          <line x1="241" y1="20" x2="241" y2="185" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="5 4" />
+          <text x="247" y="34" font-size="12" font-weight="600" fill="var(--primary)">원 규칙 4칸 경계</text>
+          <text x="56" y="189" text-anchor="end" font-size="12" fill="var(--muted)">0</text>
+          <text x="56" y="158" text-anchor="end" font-size="12" fill="var(--muted)">1</text>
+          <text x="56" y="130" text-anchor="end" font-size="12" fill="var(--muted)">2</text>
+          <text x="56" y="102" text-anchor="end" font-size="12" fill="var(--muted)">3</text>
+          <text x="56" y="75" text-anchor="end" font-size="12" fill="var(--muted)">4</text>
+          <text x="56" y="47" text-anchor="end" font-size="12" fill="var(--muted)">5</text>
+          <text x="56" y="24" text-anchor="end" font-size="12" fill="var(--muted)">6 dB</text>
+          <text x="65" y="203" text-anchor="middle" font-size="12" fill="var(--muted)">0</text>
+          <text x="153" y="203" text-anchor="middle" font-size="12" fill="var(--muted)">2</text>
+          <text x="241" y="203" text-anchor="middle" font-size="12" fill="var(--muted)">4</text>
+          <text x="417" y="203" text-anchor="middle" font-size="12" fill="var(--muted)">8</text>
+          <text x="593" y="203" text-anchor="middle" font-size="12" fill="var(--muted)">12 ERB</text>
+          <text x="355" y="224" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">1 dB 초과 ERB 칸 수 (전체 27칸 중)</text>
+          <circle cx="153" cy="111" r="6" fill="var(--orange)" />
+          <text x="163" y="109" font-size="12" font-weight="700" fill="var(--text)">균형안 (2칸, +2.7 dB, 문턱 경계)</text>
+          <circle cx="153" cy="28" r="6" fill="var(--error)" />
+          <text x="248" y="64" font-size="12" font-weight="700" fill="var(--error)">반례: 2칸 +6.0 dB (평균 0.44 dB)</text>
+          <line x1="159" y1="30" x2="244" y2="59" stroke="var(--error)" stroke-width="1" />
+          <circle cx="373" cy="108" r="6" fill="var(--purple)" />
+          <text x="383" y="104" font-size="12" fill="var(--text)">섞은 방식 (평균 0.65 dB)</text>
+          <circle cx="593" cy="83" r="6" fill="var(--primary)" />
+          <text x="583" y="74" text-anchor="end" font-size="12" font-weight="700" fill="var(--text)">센터 보존 0 (12칸, 12:1 패배)</text>
+        </svg>
+      </div>
+    </section>
+
+    <!-- Section 2 -->
+    <section id="q2" class="card">
+      <div class="sec-head">
+        <h2>2. [질문 2] 끈 소리의 음색이 늘 좋은 까닭 — 물리 분석과 15분 단축 검증법</h2>
+        <span class="sec-sub">양귀 라우드니스 억제 · 1.6 kHz Side 함몰 · 3단계 반증 프로토콜</span>
+      </div>
+      <p>
+        원 보고서에서 "음색이 자연스러움" 점수는 <strong>끈 소리 1.2 &gt; 지금 필터 2.4 &gt; 섞은 방식 2.8 &gt; 센터 보존 0 4.0</strong>이었고, 원저자는 한쪽 악기·잔향의 큰 차이(1.09 dB vs 보컬 0.22 dB)를 주원인으로 추정했습니다.
+      </p>
+
+      <div class="callout callout-key">
+        <strong>🔍 원 보고서 데이터 속에 숨어 있던 두 가지 물리적 증폭 요인</strong>
+        <p style="margin-top:8px;">
+          <span class="badge b-lit">문헌</span> <span class="badge b-sim">검산</span>
+          <strong>① 양귀 라우드니스 억제(Binaural Loudness Summation):</strong> XTC OFF에서 한쪽 악기는 같은 쪽 귀(0 dB)뿐 아니라 반대쪽 귀에도 약 −3 dB 크기로 들어옵니다(|α| ≈ 0.7). XTC ON으로 분리도를 18 dB로 만들면 반대쪽 귀 에너지가 사라집니다. <strong>Sivonen &amp; Ellermeier(2006, <em>JASA</em>)</strong>의 에너지 합 모델에서는 이 단귀화만으로 <strong>−1.7 dB</strong>, <strong>Moore &amp; Glasberg(2007, <em>JASA</em> / ISO 532-2)</strong>의 양귀 억제 모델에서는 중간 음량 기준 약 <strong>−3.0 dB</strong>의 지각 라우드니스 저하가 발생합니다.
+        </p>
+        <ul>
+          <li><strong>200~500 Hz 저역:</strong> 지금 필터의 단귀 +3.5 dB 부스트는 반대귀 소실(−1.7~−3.0 dB)과 일부 상쇄됩니다. 반대로 <strong>센터 보존 0</strong>은 단귀만 0 dB로 맞춰 양귀 체감으로는 저역 악기·잔향까지 −1.8~−4.4 dB 꺼지는 이중 타격을 입습니다.</li>
+          <li><strong>1.6 kHz 팬텀 노치:</strong> 지금 필터에서는 보컬 콤 노치 복사(<strong>−2.8 dB</strong>) 위에 반대귀 소실(<strong>−1.7 dB</strong>)이 <strong>같은 방향으로 누적</strong>되면서 양귀 체감 악기와 넓은 잔향에 <strong>−4.3~−4.5 dB의 깊은 구멍</strong>이 뚫립니다(원 보고서 그림 2 초록 곡선 −4.5 dB · 그림 5 −4.3 dB와 0.2 dB 이내 일치).</li>
+        </ul>
+        <p>
+          <span class="badge b-math">정리</span>
+          <strong>② 1.6 kHz에서 Side(L−R) 채널의 −6.7 dB 함몰:</strong> XTC OFF의 1.6 kHz 교차계수(α ≈ −0.48 − 0.50j)는 역위상이므로, <code>Center(L+R)</code>는 상쇄간섭(|1+α| = −2.8 dB)을 겪는 반면 <code>Side(L−R)</code>는 <strong>보강간섭(|1−α| = +3.9 dB)</strong>을 겪습니다. 그런데 지금 필터는 <code>E<sub>S</sub> = E<sub>M</sub> = 1+α</code>로 묶어 버려 <strong>Side 성분에만 −6.7 dB의 거대한 음색 함몰</strong>을 만듭니다. 넓은 잔향과 스테레오 악기가 1.6 kHz에서 유독 텅 비어 들리는 정확한 수학적 이유입니다.
+        </p>
+      </div>
+
+      <h3>끈 소리가 자연스러운 까닭의 4가지 경쟁 가설</h3>
+      <div class="grid-2">
+        <div class="box">
+          <div class="box-title">H1. Side(한쪽 악기·잔향) 주파수 착색 <span class="badge b-op">원저자 가설</span></div>
+          <div class="box-sub">200~500 Hz 과다(+1.7~+3.5 dB) 및 1.6 kHz 깊은 함몰(−2.8~−4.5 dB, Side −6.7 dB)이라는 순수 스펙트럼 착색.</div>
+        </div>
+        <div class="box">
+          <div class="box-title">H2. 단귀화·IACC·근접 공간감 효과</div>
+          <div class="box-sub">스펙트럼이 0 dB여도 한쪽 귀 집중 시의 양귀 억제 변화, IACC 급변, "귀 옆 근접(헤드폰형)" 음상에 따른 자연스러움 기준 변화.</div>
+        </div>
+        <div class="box">
+          <div class="box-title">H3. 2×11 다중 스피커의 방 에너지·비축 방사 변화</div>
+          <div class="box-sub">2채널 OFF 대비 11개 스피커가 역위상 상쇄파를 방 전체로 방사하면서 초기·후기 잔향의 확산 음장 스펙트럼이 달라짐.</div>
+        </div>
+        <div class="box">
+          <div class="box-title">H4. 센터(M) 자체의 미세 착색(−0.5~−1.1 dB)</div>
+          <div class="box-sub">그림 2 파랑 곡선이 0.0 dB가 아닌 −0.5~−1.1 dB에 머묾. 2×11 필터가 M을 L/R 직통 분리하지 않고 11대로 합성할 때 3일 좌석 편차가 M에 유입.</div>
+        </div>
+      </div>
+
+      <h3>기존 2×11 필터 재설계 없이 끝내는 15분 3단계 정밀 검증 프로토콜 <span class="badge b-op">실험 제안</span></h3>
+      <p class="muted" style="font-size:13.5px;">
+        원 보고서 9절의 가장 큰 제약("끈 소리는 넓이가 달라 블라인드가 깨진다")을 우회해 총 15분 안에 H1~H4를 깔끔하게 분리하는 절차입니다.
+      </p>
+      <div class="proto-card">
+        <div class="box-title">실험 2-A (3분) · 듀얼 모노(M-Only) 진짜 블라인드 — H4 즉시 판별</div>
+        <p style="font-size:14px;">음색 격차가 컸던 5곡을 재생 전 <strong>순수 모노(<span class="mono">L'=R'=(L+R)/2</span>)</strong>로 합쳐 <code>지금 필터(ON)</code> vs <code>끈 소리(OFF)</code>를 블라인드 비교합니다. 순수 모노에서는 <strong>두 조건의 넓이가 완전히 동일</strong>하므로 진짜 블라인드가 성립합니다.</p>
+        <div class="box-sub"><strong>판독:</strong> 차이가 사라지면 <strong>H4 기각</strong>(원인은 100% Side 성분). 여전히 OFF가 나으면 <code>M</code> 경로만 메인 L/R(또는 물리 센터) 직통 바이패스로 분리해 즉시 개선 가능합니다.</div>
+      </div>
+      <div class="proto-card g">
+        <div class="box-title">실험 2-B (5분) · 전단 선형위상 <code>Side-Only EQ</code> 삽입 — H1 vs (H2·H3) 결정타</div>
+        <p style="font-size:14px;">기존 <code>지금 필터</code> <strong>입력 앞단</strong>에 일반 선형위상 M/S EQ 플러그인을 걸어 <strong>Mid는 0.0 dB 고정, Side만</strong> <span class="mono">200~500 Hz −4.0 dB / 1.65 kHz +3.5 dB (Q≈3)</span>로 보정한 뒤 <code>ON(보정)</code> · <code>ON(기존)</code> · <code>OFF</code>를 5곡에서 비교합니다.</p>
+        <div class="box-sub"><strong>판독:</strong> <code>ON(보정)</code>의 음색 점수가 2.4 → ~1.5로 급격히 회복되면 <strong>H1 확정 + 질문 3의 순수 LTI 해법 동시 검증</strong>. 반대로 <code>ON(보정)</code>에서도 OFF(1.2)가 크게 앞서면 원인은 EQ가 아닌 <strong>H2(단귀화·공간감)·H3(11스피커 방 방사)</strong>입니다.</div>
+      </div>
+      <div class="proto-card p">
+        <div class="box-title">실험 2-C (5분) · 100% 하드팬 솔로 악기 4종 대조 — 단귀 SPL vs 양귀 라우드니스 분리</div>
+        <p style="font-size:14px;">드라이 모노 어쿠스틱 기타 또는 보컬을 <strong>왼쪽 100% 단독 패닝(<span class="mono">L=s, R=0</span>)</strong>으로 두고 음량을 맞춰 4조건을 비교합니다: ① <code>지금 필터</code> ② <code>센터 보존 0</code>(단귀 0 dB) ③ <code>센터 보존 0 + 양귀 파워 보정(+1.7 dB)</code> ④ <code>OFF</code>.</p>
+        <div class="box-sub"><strong>판독:</strong> ②·③이 ④(OFF)와 동급이면 스펙트럼·라우드니스 문제로 귀결; ③마저 ④보다 부자연스럽다면 반대귀 신호 소실 자체(H2)가 본질적 한계입니다.</div>
+      </div>
+    </section>
+
+    <!-- Section 3 -->
+    <section id="q3" class="card">
+      <div class="sec-head">
+        <h2>3. [질문 3] 새는 소리를 지우면서 한쪽 악기 음색을 지키는, 가운데 뽑기 말고 다른 길이 있는가?</h2>
+        <span class="sec-sub">Rank-2 불가 정리 · 2자유도(Mid-Side) LTI 돌파구</span>
+      </div>
+
+      <h3>3.1. 정확한 선형대수 불가 정리 <span class="badge b-math">정확한 정리</span></h3>
+      <p>
+        스피커 수 <em>N</em>이 2대든 11대(7.1.4)든 1,000대든, 2채널 입력(<em>x<sub>L</sub>, x<sub>R</sub></em>)에서 두 귀 음압(<em>y<sub>L</sub>, y<sub>R</sub></em>)으로 가는 임의의 LTI 시스템은 2×2 유효 행렬 <em>E(ω) = C(ω)W(ω)</em>로 축약됩니다. 가운데 신호 <strong>x</strong><sub>M</sub> = [1, 1]<sup>T</sup> = [1, 0]<sup>T</sup> + [0, 1]<sup>T</sup> = <strong>x</strong><sub>L</sub> + <strong>x</strong><sub>R</sub>이므로 선형성에 의해 다음 항등식이 성립합니다.
+      </p>
+      <div class="eq-box">
+        y<sub>L</sub>(<b>x</b><sub>M</sub>) = y<sub>L</sub>(<b>x</b><sub>L</sub>) + y<sub>L</sub>(<b>x</b><sub>R</sub>) = E<sub>LL</sub>(ω) + E<sub>LR</sub>(ω)
+        &nbsp;&nbsp;⟹&nbsp;&nbsp;
+        <strong>E<sub>LR</sub>(ω) = 0 (완전 소거) ⟺ y<sub>L</sub>(<b>x</b><sub>M</sub>) ≡ y<sub>L</sub>(<b>x</b><sub>L</sub>)</strong>
+      </div>
+      <p>
+        따라서 <strong>완전 소거(<em>E<sub>LR</sub> → 0</em>)를 강제하는 한</strong>, 물리적 센터 스피커를 포함한 어떤 LTI 어레이도 센터 음색과 한쪽 악기(단귀) 음색을 다르게 만들 수 없습니다. (물리적 센터 스피커는 효율·안정성을 높이고 ±30° 1.6 kHz 콤 노치 자체를 없애는 데 유익하지만, 2입력 LTI의 계수 2 제약 자체를 깨지는 못합니다.)
+      </p>
+
+      <h3>3.2. 핵심 돌파구: "단일 EQ(1-DOF)"의 숨은 전제를 푸는 2자유도(Mid-Side) LTI 타깃 <span class="badge b-math">정확한 정리</span> <span class="badge b-sim">수치 검산</span></h3>
+      <p>
+        원 보고서 4절의 명제 <em>"고정 필터는 모두 '센터 보존 0 + 이퀄라이저 하나'와 같다"</em>는 <strong>"모든 주파수에서 E<sub>S</sub>(ω) = E<sub>M</sub>(ω)(최대 분리도)를 강제한다"</strong>는 숨은 전제 아래에서만 성립합니다. 대칭 LTI 시스템은 사실 <strong>Mid 전달함수 <em>E<sub>M</sub>(ω)</em></strong>와 <strong>Side 전달함수 <em>E<sub>S</sub>(ω) = r(ω)·E<sub>M</sub>(ω)</em></strong>라는 2개의 독립 자유도를 가집니다. <em>E<sub>M</sub> = 1+α</em>로 보컬을 <strong>0.00 dB 완벽 고정</strong>한 채 <em>r(ω)</em>만 조절하면 다음 폐형식 관계가 성립합니다.
+      </p>
+      <div class="eq-box" style="font-size:14px;">
+        <div>E<sub>LL</sub> = E<sub>M</sub> · (1 + r) / 2, &nbsp;&nbsp; E<sub>LR</sub> = E<sub>M</sub> · (1 − r) / 2, &nbsp;&nbsp; <strong>β = E<sub>LR</sub> / E<sub>LL</sub> = (1 − r) / (1 + r)</strong></div>
+        <div style="margin-top:4px;"><strong>분리도 CTR(ω) = 20 log<sub>10</sub> |(1 + r) / (1 − r)|</strong></div>
+        <div style="margin-top:4px;"><strong>보컬 오차 = 0.00 dB</strong> &nbsp;|&nbsp; <strong>단귀 악기 비 = |1 + α| · |(1 + r) / 2|</strong> &nbsp;|&nbsp; <strong>넓은 잔향·양귀합 전력비 = |1 + α|² · (1 + |r|²) / [2(1 + |α|²)]</strong></div>
+      </div>
+      <p>
+        청각적 측면 정위(lateralization)는 ILD 12~15 dB 부근에서 거의 포화됩니다. 따라서 2×11 시스템이 확보한 18 dB 여유 중 <strong>문제가 집중된 두 대역(200~500 Hz와 1.6 kHz)에서만 분리도를 12~15 dB로 양보(<em>r ≠ 1</em>)</strong>하면, 비선형 가운데 뽑기나 보컬 착색 없이 <strong>순수 LTI 안에서</strong> 한쪽 악기와 잔향의 음색 오차를 절반 이상(저역 잔향은 0 dB까지) 복원할 수 있습니다.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>대역 및 설계 방식 (원 보고서 그림 2 기준 α 보정)</th>
+              <th class="num">보컬 (Center)</th>
+              <th class="num">한쪽 악기 (단귀)</th>
+              <th class="num">넓은 잔향 / 양귀합</th>
+              <th class="num">중간 패닝 (−6 dB)</th>
+              <th class="num">분리도 (CTR)</th>
+              <th>비고</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="row-sec"><td colspan="7">대역 A · 저역 200~500 Hz (대표 320 Hz, 끈 소리 |1+α| = +3.50 dB, 잔향 기준 +1.80 dB, OFF 분리도 2.9 dB)</td></tr>
+            <tr>
+              <td>① 지금 필터 (1-DOF, Center=0, r=1.00)</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num c-err">+3.50 dB</td>
+              <td class="num">+1.70 dB</td>
+              <td class="num">+0.29 dB</td>
+              <td class="num">~18 dB</td>
+              <td class="box-sub">현행 기준</td>
+            </tr>
+            <tr>
+              <td>② 센터 보존 0 (1-DOF, IpsiPan=0, r=1.00)</td>
+              <td class="num c-err">−3.50 dB</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num">−1.80 dB</td>
+              <td class="num">−3.21 dB</td>
+              <td class="num">~18 dB</td>
+              <td class="box-sub">12:1 완패</td>
+            </tr>
+            <tr>
+              <td>③ 1-DOF 잔향/양귀 중립 (Reverb=0, r=1.00)</td>
+              <td class="num">−1.70 dB</td>
+              <td class="num">+1.80 dB</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num">−1.41 dB</td>
+              <td class="num">~18 dB</td>
+              <td class="box-sub">단일 EQ 미니맥스</td>
+            </tr>
+            <tr class="row-hi">
+              <td><strong>④ 2-DOF M/S LTI (r=0.60, Side −4.4 dB)</strong></td>
+              <td class="num c-ok">0.00 dB</td>
+              <td class="num"><strong>+1.56 dB</strong></td>
+              <td class="num c-ok">+0.03 dB</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num"><strong>12.0 dB</strong></td>
+              <td class="box-sub">순수 LTI · 잔향 0 dB 복원</td>
+            </tr>
+            <tr class="row-hi">
+              <td><strong>⑤ 2-DOF 복소 M/S (r=0.60∠+25°)</strong></td>
+              <td class="num c-ok">0.00 dB</td>
+              <td class="num"><strong>+1.37 dB</strong></td>
+              <td class="num c-ok">+0.03 dB</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num"><strong>9.5 dB</strong></td>
+              <td class="box-sub">잔여에 자연 +333 µs ITD 유지</td>
+            </tr>
+            <tr>
+              <td><strong>⑥ 혼합 타협안 (M −0.8 dB + r=0.70)</strong></td>
+              <td class="num">−0.80 dB</td>
+              <td class="num">+1.29 dB</td>
+              <td class="num">−0.38 dB</td>
+              <td class="num">−0.74 dB</td>
+              <td class="num"><strong>15.1 dB</strong></td>
+              <td class="box-sub">고분리도(15 dB) 유지</td>
+            </tr>
+            <tr class="row-sec"><td colspan="7">대역 B · 1.6 kHz 팬텀 노치 (대표 1650 Hz, 끈 소리 |1+α| = −2.80 dB, 잔향 기준 +1.70 dB, OFF 분리도 3.2 dB)</td></tr>
+            <tr>
+              <td>① 지금 필터 (1-DOF, Center=0, r=1.00)</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num c-err">−2.80 dB</td>
+              <td class="num c-err">−4.50 dB</td>
+              <td class="num">−1.35 dB</td>
+              <td class="num">~18 dB</td>
+              <td class="box-sub">Side −6.7 dB 함몰</td>
+            </tr>
+            <tr>
+              <td>② 균형안 (1-DOF, IpsiPan=0, r=1.00)</td>
+              <td class="num c-warn">+2.80 dB</td>
+              <td class="num"><strong>0.00 dB</strong></td>
+              <td class="num">−1.70 dB</td>
+              <td class="num">+1.46 dB</td>
+              <td class="num">~18 dB</td>
+              <td class="box-sub">보컬 피크와 맞교환</td>
+            </tr>
+            <tr class="row-hi">
+              <td><strong>④ 2-DOF M/S LTI (r=1.50, Side +3.5 dB)</strong></td>
+              <td class="num c-ok">0.00 dB</td>
+              <td class="num"><strong>−0.86 dB</strong></td>
+              <td class="num"><strong>−2.39 dB</strong></td>
+              <td class="num">−0.84 dB</td>
+              <td class="num"><strong>14.0 dB</strong></td>
+              <td class="box-sub">보컬 무변경 · 분리 14 dB</td>
+            </tr>
+            <tr class="row-hi">
+              <td><strong>⑤ 2-DOF M/S LTI (r=1.65, Side +4.4 dB)</strong></td>
+              <td class="num c-ok">0.00 dB</td>
+              <td class="num c-ok">−0.36 dB</td>
+              <td class="num"><strong>−1.80 dB</strong></td>
+              <td class="num">−0.66 dB</td>
+              <td class="num"><strong>12.2 dB</strong></td>
+              <td class="box-sub">악기 거의 0 dB · 잔향 +2.7 dB 회복</td>
+            </tr>
+            <tr>
+              <td><strong>⑥ 혼합 타협안 (M +0.8 dB + r=1.45)</strong></td>
+              <td class="num">+0.80 dB</td>
+              <td class="num c-ok">−0.24 dB</td>
+              <td class="num">−1.80 dB</td>
+              <td class="num"><strong>−0.09 dB</strong></td>
+              <td class="num"><strong>14.7 dB</strong></td>
+              <td class="box-sub">고분리도(14.7 dB) 유지</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout callout-warn">
+        <strong>⚖️ 2-DOF Mid-Side LTI의 정직한 주의점 두 가지</strong>
+        <ul style="margin-top:6px;">
+          <li><strong>저역(200~500 Hz) 동위상 잔여의 ITD:</strong> 순수 실수 <code>r=0.60</code>을 쓰면 잔여 크로스토크 β=+0.25가 0 µs 동위상이 되어 저역 하드팬 소스가 약간 안쪽으로 당겨질 수 있습니다. 표의 ⑤처럼 <code>S</code>에 약 <strong>+25° 선행 위상</strong>을 주면 잔여 크로스토크가 자연스러운 <strong>+333 µs 측방 ITD</strong>를 유지합니다.</li>
+          <li><strong>전단 M/S EQ 플러그인 vs 솔버 타깃 직접 베이킹:</strong> 기존 18 dB 필터 앞에 선형위상 M/S EQ 플러그인을 거는 방식은 5분 청감 시험용으로 훌륭하지만, 기존 잔여 크로스토크(−18 dB)의 위상에 따라 실효 분리도가 9~18 dB 사이로 변동할 수 있습니다. 청감 효과가 확인되면 최종본은 2×11 역필터 솔버의 목표 행렬 자체를 <span class="mono">E<sub>LL,tgt</sub> = E<sub>M</sub>(1+r)/2, E<sub>LR,tgt</sub> = E<sub>M</sub>(1−r)/2</span>로 직접 설계하는 것이 가장 깨끗합니다. (일반 2×2와 달리 <strong>2×11 어레이는 스피커 헤드룸과 자유도가 압도적</strong>이어서 매우 유리합니다.)</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Section 4: Interactive Simulator -->
+    <section id="sim" class="card">
+      <div class="sec-head">
+        <h2>4. 인터랙티브 2자유도(Mid-Side) LTI 파레토 탐색기</h2>
+        <span class="badge b-sim">실시간 수식 검산</span>
+      </div>
+      <p class="muted" style="font-size:14px;">
+        원 보고서 그림 2의 실측 룸 교차계수(200~500 Hz · 1.6 kHz)에서 <strong>Mid(보컬) 오프셋</strong>과 <strong>Side/Mid 비율 r(dB)</strong>을 직접 조절하며, 순수 LTI 안에서 보컬·한쪽 악기·넓은 잔향·분리도(CTR)의 파레토 경계를 확인해 보세요.
+      </p>
+
+      <div class="preset-row no-print">
+        <button class="btn" type="button" onclick="applyPreset('cur')">지금 필터 (1-DOF)</button>
+        <button class="btn btn-primary" type="button" onclick="applyPreset('ms12')">추천 2-DOF (보컬 0 dB · 분리 12 dB)</button>
+        <button class="btn" type="button" onclick="applyPreset('hyb15')">혼합 타협안 (보컬 ±0.8 dB · 분리 15 dB)</button>
+        <button class="btn" type="button" onclick="applyPreset('c0')">센터 보존 0 (1-DOF)</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="box">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <strong>대역 A · 저역 200~500 Hz</strong>
+            <span id="bass-ctr" class="ctr-pill mono">CTR 12.0 dB</span>
+          </div>
+          <div class="slider-row"><span class="muted">Mid(보컬) 목표 오프셋</span><span id="bass-m-val" class="mono"><strong>0.0 dB</strong></span></div>
+          <input id="bass-m" type="range" min="-3.5" max="1.0" step="0.1" value="0.0" oninput="updateSim()" />
+          <div class="slider-row"><span class="muted">Side / Mid 게인 비율 r</span><span id="bass-r-val" class="mono"><strong>-4.4 dB (0.60)</strong></span></div>
+          <input id="bass-r" type="range" min="-8.0" max="0.0" step="0.1" value="-4.4" oninput="updateSim()" />
+          <div id="bass-bars"></div>
+        </div>
+
+        <div class="box">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <strong>대역 B · 1.6 kHz 팬텀 노치</strong>
+            <span id="mid-ctr" class="ctr-pill mono">CTR 12.2 dB</span>
+          </div>
+          <div class="slider-row"><span class="muted">Mid(보컬) 목표 오프셋</span><span id="mid-m-val" class="mono"><strong>0.0 dB</strong></span></div>
+          <input id="mid-m" type="range" min="-1.0" max="3.0" step="0.1" value="0.0" oninput="updateSim()" />
+          <div class="slider-row"><span class="muted">Side / Mid 게인 비율 r</span><span id="mid-r-val" class="mono"><strong>+4.4 dB (1.65)</strong></span></div>
+          <input id="mid-r" type="range" min="0.0" max="6.0" step="0.1" value="4.4" oninput="updateSim()" />
+          <div id="mid-bars"></div>
+        </div>
+      </div>
+
+      <div class="fig-wrap">
+        <div class="fig-cap">그림 B · 순수 LTI 파레토 경계 (보컬 0.00 dB 고정 시: 목표 분리도 CTR vs 한쪽 악기·잔향 음색 |오차|)</div>
+        <svg id="pareto-svg" viewBox="0 0 680 220" style="width:100%; height:auto; display:block;" role="img" aria-label="2-DOF Mid-Side LTI 파레토 곡선"></svg>
+      </div>
+    </section>
+
+    <!-- Section 5 -->
+    <section id="roadmap" class="card">
+      <h2>5. 가운데 뽑기 외의 5가지 대안 종합 비교</h2>
+      <p>
+        "가운데 뽑기(시간-주파수 음원 분리) 없이 한쪽 악기·잔향 음색을 개선하는 길"을 원리별로 비교했습니다.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>접근 방식</th>
+              <th>분류</th>
+              <th>보컬 보존</th>
+              <th>악기·잔향 개선</th>
+              <th>분리도</th>
+              <th>장점과 정직한 한계</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. 2-DOF Mid-Side LTI</strong><br /><span class="box-sub">문제 2대역만 r ≠ 1</span></td>
+              <td><span class="badge b-math">순수 LTI</span></td>
+              <td><strong>완벽 (0 dB)</strong></td>
+              <td><strong>큼</strong> (오차 50~98% 감소)</td>
+              <td>12~15 dB (2대역)</td>
+              <td><strong>위상 왜곡·펌핑 0.</strong> 2×11 어레이 최적. 18 dB 극한 분리도와 파레토 교환.</td>
+            </tr>
+            <tr>
+              <td><strong>2. 양귀 파워/잔향 중립</strong><br /><span class="box-sub">1-DOF 저역 미니맥스</span></td>
+              <td><span class="badge b-math">순수 LTI</span></td>
+              <td>−1.7 dB</td>
+              <td>잔향 0 dB, 악기 +1.8 dB</td>
+              <td>18 dB 유지</td>
+              <td>센터 보존 0(−3.5 dB)보다 균형적. 단, 1.6 kHz에 그대로 쓰면 보컬 +4.5 dB 피크가 생기므로 대안 1과 결합 필수.</td>
+            </tr>
+            <tr>
+              <td><strong>3. 완속 코히런스 연동 틸트</strong><br /><span class="box-sub">τ = 300~800 ms, 비분리</span></td>
+              <td><span class="badge b-op">완속 적응형</span></td>
+              <td>독창 시 0 dB</td>
+              <td>악기·잔향 단독 구간 0 dB</td>
+              <td>18 dB 유지</td>
+              <td>FFT 마스킹·뮤지컬 노이즈 0. 시간 분리 구간에 유효. <strong>보컬+하드팬 동시 중첩(f<sub>M</sub>≈0.83)</strong>에서는 절반 타협.</td>
+            </tr>
+            <tr>
+              <td><strong>4. M 직통 + 물리 센터 참조</strong><br /><span class="box-sub">기준 음색 재정의</span></td>
+              <td><span class="badge b-lit">음향/기하</span></td>
+              <td>0 dB (또는 콤 제거)</td>
+              <td>간접 개선</td>
+              <td>18 dB 유지</td>
+              <td>M을 메인 L/R 또는 7.1.4 물리 센터에 직통하면 3일 드리프트(−0.5~−1.1 dB) 제거. 2입력 LTI 제약 자체는 유지.</td>
+            </tr>
+            <tr>
+              <td><strong>5. 가운데 뽑기 / PAD</strong><br /><span class="box-sub">BACCH-MCX · Faller 2006</span></td>
+              <td><span class="badge b-lit">비선형 분리</span></td>
+              <td>이론상 0 dB</td>
+              <td>이론상 0 dB</td>
+              <td>18 dB 유지</td>
+              <td>유일하게 3목표 동시 달성 가능. 대신 보컬·악기 동시 대역 중첩 시 <strong>위상 흔들림·잔향 손실·인공감</strong> 위험.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout callout-key">
+        <strong>권장 실전 순서 <span class="badge b-op">의견</span>:</strong>
+        복잡한 가운데 뽑기(대안 5)로 넘어가기 전에, <strong>① 실험 2-A(3분 모노 블라인드)</strong>로 <code>M</code> 자체 착색 유무를 먼저 확인하고, <strong>② 실험 2-B(5분 전단 선형위상 Side-Only EQ: 200~500 Hz −4 dB, 1.65 kHz +3.5 dB)</strong>로 <strong>2자유도 LTI</strong>의 음색 회복 폭과 분리도 체감 손실을 바로 들어 보시기를 권합니다.
+      </div>
+    </section>
+
+    <!-- References -->
+    <section id="refs" class="card">
+      <h2>참고 문헌 (1차 출처 확인 완료)</h2>
+      <ol class="ref-list">
+        <li><strong>Toole, F. E. &amp; Olive, S. E. (1988).</strong> "The Modification of Timbre by Resonances: Perception and Measurement." <em>J. Audio Eng. Soc. (JAES)</em>, 36(3), 122–142.</li>
+        <li><strong>Bücklein, R. (1981).</strong> "The Audibility of Frequency Response Irregularities." <em>JAES</em>, 29(3), 126–131.</li>
+        <li><strong>Olive, S. E. (2004).</strong> "A Multiple Regression Model for Predicting Loudspeaker Preference Using Objective Measurements: Part II - Development of the Model." <em>117th AES Convention</em>, Preprint 6190.</li>
+        <li><strong>Moore, B. C. J. &amp; Glasberg, B. R. (2007).</strong> "Modeling binaural loudness." <em>J. Acoust. Soc. Am. (JASA)</em>, 121(3), 1604–1612. (ISO 532-2 기반)</li>
+        <li><strong>Sivonen, V. P. &amp; Ellermeier, W. (2006).</strong> "Directional loudness in an anechoic sound field, head-related transfer functions, and binaural summation." <em>JASA</em>, 119(5), 2965–2980.</li>
+        <li><strong>Shirley, B., Kendrick, P. &amp; Churchill, C. (2007).</strong> "The Effect of Stereo Crosstalk on Intelligibility: Comparison of a Phantom Stereo Image and a Central Loudspeaker Source." <em>JAES</em>, 55(10), 852–863.</li>
+        <li><strong>Vickers, E. (2009).</strong> "Fixing the Phantom Center: Diffusing Acoustical Crosstalk." <em>127th AES Convention</em>, Paper 7847.</li>
+        <li><strong>Choueiri, E. Y. (2010).</strong> "Optimal Crosstalk Cancellation for Binaural Audio with Two Loudspeakers." Princeton 3D3A Lab Tech Report; 및 <strong>US Patent 9,167,344 B2</strong> ("Spectrally uncolored optimal crosstalk cancellation for audio through loudspeakers").</li>
+        <li><strong>Kirkeby, O., Nelson, P. A. &amp; Hamada, H. (1998/1999).</strong> "The 'Stereo Dipole'—A Virtual Source Imaging System Using Two Closely Spaced Loudspeakers," <em>JAES</em>, 46(5), 387–395; "Digital Filter Design for Inversion Problems in Sound Reproduction," <em>JAES</em>, 47(7/8), 583–595.</li>
+        <li><strong>Takeuchi, T. &amp; Nelson, P. A. (2002).</strong> "Optimal source distribution for binaural synthesis over loudspeakers." <em>JASA</em>, 112(6), 2786–2797. (DOI: 10.1121/1.1513363)</li>
+        <li><strong>Faller, C. (2006).</strong> "Multiple-Loudspeaker Playback of Stereo Signals." <em>JAES</em>, 54(11), 1051–1064.</li>
+      </ol>
+      <p class="box-sub" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+        외부 라이브러리 없이 단일 파일로 동작하는 공개 기술 검토 보고서입니다. 학술 토론·커뮤니티 공유·원저자 회신용으로 자유롭게 인용·배포할 수 있습니다.
+      </p>
+    </section>
+  </main>
+
+  <script>
+    const BANDS = {
+      bass: { aAbs: 0.717, onePlusAbs: Math.pow(10, 3.50 / 20), powSum: 1 + 0.717 * 0.717 },
+      mid:  { aAbs: 0.692, onePlusAbs: Math.pow(10, -2.80 / 20), powSum: 1 + 0.692 * 0.692 }
+    };
+
+    function calcBand(b, mDb, rDb) {
+      const sM = Math.pow(10, mDb / 20);
+      const r  = Math.pow(10, rDb / 20);
+      const beta = Math.abs((1 - r) / (1 + r));
+      const ctr = beta < 1e-4 ? 40.0 : Math.min(40.0, -20 * Math.log10(beta));
+      const dCtr = mDb;
+      const dPan = 20 * Math.log10(sM * b.onePlusAbs * (1 + r) / 2);
+      const dRev = 10 * Math.log10((Math.pow(sM * b.onePlusAbs, 2) * (1 + r * r) / 2) / b.powSum);
+      return { ctr, dCtr, dPan, dRev, r };
+    }
+
+    function renderBars(containerId, res) {
+      const items = [
+        { label: '가운데 보컬 (Center)', val: res.dCtr, color: 'var(--primary)' },
+        { label: '한쪽 악기 (단귀)',     val: res.dPan, color: 'var(--orange)' },
+        { label: '넓은 잔향 / 양귀합',   val: res.dRev, color: 'var(--success)' }
+      ];
+      const maxAbs = 5.5;
+      document.getElementById(containerId).innerHTML = items.map(it => {
+        const clamped = Math.max(-maxAbs, Math.min(maxAbs, it.val));
+        const pct = Math.abs(clamped) / maxAbs * 50;
+        const left = clamped >= 0 ? 50 : 50 - pct;
+        const sign = it.val >= 0 ? '+' : '';
+        return `
+          <div style="margin-top:8px;">
+            <div class="slider-row" style="margin-bottom:2px;">
+              <span class="muted">${it.label}</span>
+              <span class="mono"><strong>${sign}${it.val.toFixed(2)} dB</strong></span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-mid"></div>
+              <div class="bar-fill" style="left:${left.toFixed(1)}%; width:${Math.max(1.4, pct).toFixed(1)}%; background:${it.color};"></div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function drawPareto(bassRes, midRes) {
+      const svg = document.getElementById('pareto-svg');
+      const W = 680, H = 220, x0 = 60, x1 = 650, y0 = 18, y1 = 178;
+      const xOf = ctr => x0 + (Math.max(8, Math.min(24, ctr)) - 8) / 16 * (x1 - x0);
+      const yOf = err => y1 - (Math.max(0, Math.min(5, err)) / 5) * (y1 - y0);
+
+      let bassPanPts = [], bassRevPts = [], midPanPts = [], midRevPts = [];
+      for (let i = 0; i <= 40; i++) {
+        const ctr = 8 + i * 0.4;
+        const beta = Math.pow(10, -ctr / 20);
+        const rB = (1 - beta) / (1 + beta);
+        const rM = (1 + beta) / (1 - beta);
+        const rb = calcBand(BANDS.bass, 0, 20 * Math.log10(rB));
+        const rm = calcBand(BANDS.mid,  0, 20 * Math.log10(rM));
+        bassPanPts.push(`${xOf(ctr).toFixed(1)},${yOf(Math.abs(rb.dPan)).toFixed(1)}`);
+        bassRevPts.push(`${xOf(ctr).toFixed(1)},${yOf(Math.abs(rb.dRev)).toFixed(1)}`);
+        midPanPts.push(`${xOf(ctr).toFixed(1)},${yOf(Math.abs(rm.dPan)).toFixed(1)}`);
+        midRevPts.push(`${xOf(ctr).toFixed(1)},${yOf(Math.abs(rm.dRev)).toFixed(1)}`);
+      }
+
+      const bCtrC = Math.min(24, Math.max(8, bassRes.ctr));
+      const mCtrC = Math.min(24, Math.max(8, midRes.ctr));
+
+      svg.innerHTML = `
+        <line x1="${x0}" y1="${y0}" x2="${x0}" y2="${y1}" stroke="var(--muted)" stroke-width="1.2"/>
+        <line x1="${x0}" y1="${y1}" x2="${x1}" y2="${y1}" stroke="var(--muted)" stroke-width="1.2"/>
+        ${[0,1,2,3,4,5].map(v => `
+          <line x1="${x0}" y1="${yOf(v)}" x2="${x1}" y2="${yOf(v)}" stroke="var(--border)" stroke-width="0.8" stroke-dasharray="3 3"/>
+          <text x="${x0-8}" y="${yOf(v)+4}" text-anchor="end" font-size="12" fill="var(--muted)">${v} dB</text>
+        `).join('')}
+        ${[8,10,12,14,16,18,20,22,24].map(c => `
+          <text x="${xOf(c)}" y="${y1+16}" text-anchor="middle" font-size="12" fill="var(--muted)">${c}</text>
+        `).join('')}
+        <text x="${(x0+x1)/2}" y="${H-5}" text-anchor="middle" font-size="12" font-weight="600" fill="var(--text)">목표 분리도 CTR (dB)  ← 음색 우선 | 분리도 우선 →</text>
+        <rect x="${xOf(11.5)}" y="${y0}" width="${xOf(15)-xOf(11.5)}" height="${y1-y0}" fill="rgba(5,150,105,0.10)"/>
+        <text x="${xOf(13.25)}" y="${y0+14}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--success)">권장 구간</text>
+        <polyline fill="none" stroke="var(--orange)" stroke-width="2.2" points="${bassPanPts.join(' ')}"/>
+        <polyline fill="none" stroke="var(--success)" stroke-width="2.2" stroke-dasharray="5 3" points="${bassRevPts.join(' ')}"/>
+        <polyline fill="none" stroke="var(--primary)" stroke-width="2.2" points="${midPanPts.join(' ')}"/>
+        <polyline fill="none" stroke="var(--purple)" stroke-width="2.2" stroke-dasharray="5 3" points="${midRevPts.join(' ')}"/>
+        <circle cx="${xOf(bCtrC)}" cy="${yOf(Math.abs(bassRes.dPan))}" r="5.5" fill="var(--orange)" stroke="var(--surface)" stroke-width="1.6"/>
+        <circle cx="${xOf(mCtrC)}" cy="${yOf(Math.abs(midRes.dPan))}" r="5.5" fill="var(--primary)" stroke="var(--surface)" stroke-width="1.6"/>
+        <g font-size="12">
+          <line x1="425" y1="30" x2="445" y2="30" stroke="var(--purple)" stroke-width="2.2" stroke-dasharray="5 3"/>
+          <text x="450" y="34" fill="var(--text)">1.6 kHz 잔향 |오차|</text>
+          <line x1="425" y1="48" x2="445" y2="48" stroke="var(--orange)" stroke-width="2.2"/>
+          <text x="450" y="52" fill="var(--text)">저역 한쪽 악기 |오차|</text>
+          <line x1="425" y1="66" x2="445" y2="66" stroke="var(--primary)" stroke-width="2.2"/>
+          <text x="450" y="70" fill="var(--text)">1.6 kHz 한쪽 악기 |오차|</text>
+          <line x1="425" y1="84" x2="445" y2="84" stroke="var(--success)" stroke-width="2.2" stroke-dasharray="5 3"/>
+          <text x="450" y="88" fill="var(--text)">저역 잔향 |오차|</text>
+        </g>
+      `;
+    }
+
+    function updateSim() {
+      const bm = parseFloat(document.getElementById('bass-m').value);
+      const br = parseFloat(document.getElementById('bass-r').value);
+      const mm = parseFloat(document.getElementById('mid-m').value);
+      const mr = parseFloat(document.getElementById('mid-r').value);
+
+      const bassRes = calcBand(BANDS.bass, bm, br);
+      const midRes  = calcBand(BANDS.mid,  mm, mr);
+
+      document.getElementById('bass-m-val').innerHTML = `<strong>${bm >= 0 ? '+' : ''}${bm.toFixed(1)} dB</strong>`;
+      document.getElementById('bass-r-val').innerHTML = `<strong>${br >= 0 ? '+' : ''}${br.toFixed(1)} dB (${bassRes.r.toFixed(2)})</strong>`;
+      document.getElementById('bass-ctr').textContent = bassRes.ctr >= 35 ? 'CTR > 18 dB' : `CTR ${bassRes.ctr.toFixed(1)} dB`;
+
+      document.getElementById('mid-m-val').innerHTML  = `<strong>${mm >= 0 ? '+' : ''}${mm.toFixed(1)} dB</strong>`;
+      document.getElementById('mid-r-val').innerHTML  = `<strong>${mr >= 0 ? '+' : ''}${mr.toFixed(1)} dB (${midRes.r.toFixed(2)})</strong>`;
+      document.getElementById('mid-ctr').textContent  = midRes.ctr >= 35 ? 'CTR > 18 dB' : `CTR ${midRes.ctr.toFixed(1)} dB`;
+
+      renderBars('bass-bars', bassRes);
+      renderBars('mid-bars', midRes);
+      drawPareto(bassRes, midRes);
+    }
+
+    function applyPreset(name) {
+      const set = (bm, br, mm, mr) => {
+        document.getElementById('bass-m').value = bm;
+        document.getElementById('bass-r').value = br;
+        document.getElementById('mid-m').value  = mm;
+        document.getElementById('mid-r').value  = mr;
+        updateSim();
+      };
+      if (name === 'cur')   set(0.0,  0.0,  0.0, 0.0);
+      if (name === 'ms12')  set(0.0, -4.4,  0.0, 4.4);
+      if (name === 'hyb15') set(-0.8,-3.1,  0.8, 3.2);
+      if (name === 'c0')    set(-3.5, 0.0,  2.8, 0.0);
+    }
+
+    function toggleTheme() {
+      const html = document.documentElement;
+      const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      html.setAttribute('data-theme', next);
+      document.getElementById('theme-btn').textContent = next === 'dark' ? '라이트 모드' : '다크 모드';
+    }
+
+    updateSim();
+  </script>
+</body>
+</html>
