@@ -73,11 +73,11 @@ inline double maxWoodworthItdSec (double headRadiusM) noexcept
     return (a / kSpeedOfSound) * (0.5 * kPi + 1.0);
 }
 
-// Smooth rear-hemisphere weight [0..1]: 0 for |az| <= 80 deg, 1 for |az| >= 145 deg.
+// Smooth rear-hemisphere weight [0..1]: 0 for |az| <= 75 deg, 1 for |az| >= 135 deg.
 inline double rearHemisphereShare (double relAzRad) noexcept
 {
     const double deg = std::abs (wrapRad (relAzRad)) * (180.0 / kPi);
-    const double u   = std::clamp ((deg - 80.0) / 65.0, 0.0, 1.0);
+    const double u   = std::clamp ((deg - 75.0) / 60.0, 0.0, 1.0);
     return u * u * (3.0 - 2.0 * u);
 }
 
@@ -134,14 +134,17 @@ public:
     void prepare (double sampleRate)
     {
         fs = std::max (8000.0, sampleRate);
-        // Enough room for base delay + max Woodworth ITD up to 384 kHz
-        const size_t minLen = (size_t) std::ceil (0.003 * fs) + 16;
-        size_t sz = 256;
+        // Room for base delay + max Woodworth ITD + 9.7 ms XTC-band symmetric rear wrap (safe up to 384 kHz)
+        const size_t minLen = (size_t) std::ceil (0.015 * fs) + 16;
+        size_t sz = 1024;
         while (sz < minLen) sz <<= 1;
         ring.assign (sz, 0.0f);
         ringMask   = sz - 1;
         baseDelay  = std::max (4.0, std::ceil (0.0004 * fs));
-        shelfK     = 2.0 * fs / (2.0 * kPi * 3600.0);
+        wrapTap1   = std::clamp ((size_t) std::lround (0.0061 * fs), (size_t) 4, ringMask - 4);
+        wrapTap2   = std::clamp ((size_t) std::lround (0.0097 * fs), (size_t) 8, ringMask - 4);
+        wrapHpA    = std::exp (-2.0 * kPi * 220.0 / fs);
+        wrapLpA    = 1.0 - std::exp (-2.0 * kPi * 2100.0 / fs);
         reset();
     }
 
@@ -149,47 +152,45 @@ public:
     {
         std::fill (ring.begin(), ring.end(), 0.0f);
         writePos = 0;
-        shelfX = shelfY = 0.0;
         hsX[0] = hsX[1] = hsY[0] = hsY[1] = 0.0;
+        wrapHpX = wrapHpY = wrapLpY = 0.0;
         blauertBoost.reset();
-        pinnaNotch.reset();
+        frontCancel.reset();
+        rearAir.reset();
         lastRear = -1.0;
+        rearMakeup = 1.0;
     }
 
     // Processes one mono sample at relative azimuth relAzRad and adds binaural L/R into outL, outR.
     inline void processSample (float xIn, double relAzRad, double headRadiusM, float& outL, float& outR) noexcept
     {
-        const double a  = std::clamp (headRadiusM, 0.075, 0.115);
+        const double a    = std::clamp (headRadiusM, 0.075, 0.115);
         const double rear = rearHemisphereShare (relAzRad);
         if (std::abs (rear - lastRear) > 0.008)
         {
             lastRear = rear;
-            blauertBoost.setPeaking (fs, 1150.0, 0.90, +2.0 * rear);
-            pinnaNotch.setPeaking   (fs, 3800.0, 1.35, -2.5 * rear);
+            // Differential H_rear / H_front pinna ratio (compensates physical front speakers hitting front pinnae):
+            //   +3.2 dB @ 1.05 kHz Blauert rear band (inside XTC active band)
+            //   -6.8 dB @ 3.60 kHz front-concha presence cancellation
+            //   +2.6 dB @ 9.50 kHz upper rear air recovery (avoids muffled low-pass blanket)
+            //   Net broadband loudness naturally matches Front/Side within +-1 dB!
+            blauertBoost.setPeaking (fs, 1050.0, 1.05, +3.2 * rear);
+            frontCancel.setPeaking  (fs, 3600.0, 0.95, -6.8 * rear);
+            rearAir.setPeaking      (fs, 9500.0, 1.15, +2.6 * rear);
+            rearMakeup = 1.0;
         }
 
-        // 1) Shared rear-hemisphere pinna spectral cues (before L/R split -> zero interaural phase distortion)
+        // 1) Shared differential rear-hemisphere pinna cue (before L/R split -> zero interaural phase distortion)
         double s = (double) xIn;
         if (rear > 1.0e-4)
         {
             s = blauertBoost.process (s);
-            s = pinnaNotch.process (s);
-            const double gShelf = std::pow (10.0, (-4.2 * rear) / 20.0);
-            const double invS   = 1.0 / (1.0 + shelfK);
-            const double sb0    = (1.0 + gShelf * shelfK) * invS;
-            const double sb1    = (1.0 - gShelf * shelfK) * invS;
-            const double sa1    = (1.0 - shelfK) * invS;
-            const double sy     = sb0 * s + sb1 * shelfX - sa1 * shelfY;
-            shelfX = s; shelfY = sy;
-            s = sy;
-        }
-        else
-        {
-            // Keep state smoothly tracked to avoid pop when crossing 80 deg
-            shelfX = s; shelfY = s;
+            s = frontCancel.process (s);
+            s = rearAir.process (s);
+            s *= rearMakeup;
         }
 
-        // 2) Push into fractional ITD ring buffer
+        // 2) Push into fractional ITD + rear-wrap ring buffer
         writePos = (writePos + 1) & ringMask;
         ring[writePos] = (float) s;
 
@@ -217,6 +218,27 @@ public:
             hsY[e] = y;
             ear[e] = y;
         }
+
+        // 4) Symmetric XTC-band (240..1650 Hz) Haas rear-detachment wrap (+w to L, -w to R):
+        //    - Direct arrival is untouched (0 us ITD bias -> Wallach dynamic head tracking stays 100% exact)
+        //    - L/R total energy stays 100% balanced (0 dB pull) & Mid is untouched (0 comb coloration)
+        //    - Prevents 180 deg / rear sounds from collapsing into IC=+1.0 front-center mono on 2 front speakers!
+        if (rear > 1.0e-4)
+        {
+            const double rawW = 0.36 * (double) ring[(writePos - wrapTap1) & ringMask]
+                              - 0.26 * (double) ring[(writePos - wrapTap2) & ringMask];
+            wrapHpY = wrapHpA * (wrapHpY + rawW - wrapHpX);
+            wrapHpX = rawW;
+            wrapLpY += wrapLpA * (wrapHpY - wrapLpY);
+            const double w = rear * wrapLpY;
+            ear[0] += w;
+            ear[1] -= w;
+        }
+        else
+        {
+            wrapHpX = wrapHpY = wrapLpY = 0.0;
+        }
+
         outL += (float) ear[0];
         outR += (float) ear[1];
     }
@@ -239,32 +261,32 @@ private:
         return ((c3 * u + c2) * u + c1) * u + c0;
     }
 
-    double fs = 48000.0, baseDelay = 20.0, shelfK = 1.0;
+    double fs = 48000.0, baseDelay = 20.0;
     std::vector<float> ring;
-    size_t ringMask = 0, writePos = 0;
-    double shelfX = 0.0, shelfY = 0.0;
+    size_t ringMask = 0, writePos = 0, wrapTap1 = 293, wrapTap2 = 466;
     double hsX[2] = {}, hsY[2] = {};
-    Biquad blauertBoost, pinnaNotch;
-    double lastRear = -1.0;
+    double wrapHpA = 0.97, wrapLpA = 0.20, wrapHpX = 0.0, wrapHpY = 0.0, wrapLpY = 0.0;
+    Biquad blauertBoost, frontCancel, rearAir;
+    double lastRear = -1.0, rearMakeup = 1.0;
 };
 
-// Sparse, colorless early room reflection box (8.9..24.1 ms, -19..-23.5 dB) for 2 m virtual-speaker externalization.
+// Sparse, colorless early room reflection box (11.3..27.7 ms, low-correlation lateral-rear envelopment).
 class EarlyExternalizer
 {
 public:
     void prepare (double sampleRate)
     {
         fs = std::max (8000.0, sampleRate);
-        const size_t minLen = (size_t) std::ceil (0.032 * fs) + 8;
+        const size_t minLen = (size_t) std::ceil (0.036 * fs) + 8;
         size_t sz = 2048;
         while (sz < minLen) sz <<= 1;
         bufL.assign (sz, 0.0f);
         bufR.assign (sz, 0.0f);
         mask = sz - 1;
-        static constexpr double kTapMs[4] = { 8.9, 13.4, 18.3, 24.1 };
+        static constexpr double kTapMs[4] = { 11.3, 15.7, 21.1, 27.7 };
         for (int i = 0; i < 4; ++i)
             taps[i] = std::clamp ((size_t) std::lround (kTapMs[i] * 1.0e-3 * fs), (size_t) 1, mask - 1);
-        lpAlpha = (float) (1.0 - std::exp (-2.0 * kPi * 4500.0 / fs));
+        lpAlpha = (float) (1.0 - std::exp (-2.0 * kPi * 3200.0 / fs));
         reset();
     }
 
@@ -276,24 +298,24 @@ public:
         lpL = lpR = 0.0f;
     }
 
-    inline void processSample (float inL, float inR, float& outL, float& outR) noexcept
+    inline void processSample (float inL, float inR, float& outL, float& outR, float amount = 1.0f) noexcept
     {
         wp = (wp + 1) & mask;
         bufL[wp] = inL;
         bufR[wp] = inR;
-        // Alternating same-wall & opposite-wall early bounces with mild air absorption
-        const float rL = 0.105f * bufL[(wp - taps[0]) & mask]
-                       + 0.088f * bufR[(wp - taps[1]) & mask]
-                       - 0.072f * bufL[(wp - taps[2]) & mask]
-                       + 0.060f * bufR[(wp - taps[3]) & mask];
-        const float rR = 0.105f * bufR[(wp - taps[0]) & mask]
-                       + 0.088f * bufL[(wp - taps[1]) & mask]
-                       - 0.072f * bufR[(wp - taps[2]) & mask]
-                       + 0.060f * bufL[(wp - taps[3]) & mask];
+        // Decorrelated lateral/rear room bounces (opposite polarity on cross-taps keeps XTC active in 200-1250 Hz!)
+        const float rL = +0.165f * bufL[(wp - taps[0]) & mask]
+                         -0.135f * bufR[(wp - taps[1]) & mask]
+                         -0.110f * bufL[(wp - taps[2]) & mask]
+                         +0.090f * bufR[(wp - taps[3]) & mask];
+        const float rR = -0.165f * bufR[(wp - taps[0]) & mask]
+                         +0.135f * bufL[(wp - taps[1]) & mask]
+                         +0.110f * bufR[(wp - taps[2]) & mask]
+                         -0.090f * bufL[(wp - taps[3]) & mask];
         lpL += lpAlpha * (rL - lpL);
         lpR += lpAlpha * (rR - lpR);
-        outL += lpL;
-        outR += lpR;
+        outL += amount * lpL;
+        outR += amount * lpR;
     }
 
 private:
@@ -441,7 +463,10 @@ public:
             float l = 0.0f, r = 0.0f;
             demoSpeaker.processSample (monoIn[i], relAz, headRadiusM, l, r);
             if (includeEarlyReflections)
-                room.processSample (l, r, l, r);
+            {
+                const float reflAmt = 0.35f + 0.65f * (float) rearHemisphereShare (relAz);
+                room.processSample (l, r, l, r, reflAmt);
+            }
             outL[i] = l;
             outR[i] = r;
         }

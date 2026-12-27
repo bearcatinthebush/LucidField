@@ -4161,18 +4161,36 @@ int main()
                             sr48.renderSingleSource (imp.data(), fL.data(), fR.data(), 1024,   0.0, 0.0, 0.0, 0.0, a, false);
                             sr48.reset();
                             sr48.renderSingleSource (imp.data(), bL.data(), bR.data(), 1024, 180.0, 0.0, 0.0, 0.0, a, false);
-                            // Measure HF energy >3 kHz (rear should be darker than front by >= 2.5 dB!)
-                            auto hfEnergy = [] (const std::vector<float>& x)
+                            // Measure differential rear pinna cut (2.5..5.5 kHz front-presence) + rear loudness parity + XTC-band detachment at 180 deg!
+                            auto bandEnergy = [] (const std::vector<float>& x, size_t k0, size_t k1)
                             {
                                 std::vector<xtc::cd> X (1024, 0.0);
                                 for (size_t i = 0; i < 1024; ++i) X[i] = x[i];
                                 xtc::fft (X, false);
                                 double e = 0.0;
-                                for (size_t k = 64; k < 256; ++k) e += std::norm (X[k]);   // 3..12 kHz
+                                for (size_t k = k0; k < k1; ++k) e += std::norm (X[k]);
                                 return e;
                             };
-                            const double rearHfDb = 10.0 * std::log10 ((hfEnergy (bL) + 1e-30) / (hfEnergy (fL) + 1e-30));
-                            const bool psychoOk = (ild90Db > 5.0 && ild90Db < 18.0) && (rearHfDb < -2.5 && rearHfDb > -9.0);
+                            const double rearPresDb = 10.0 * std::log10 ((bandEnergy (bL, 53, 118) + 1e-30) / (bandEnergy (fL, 53, 118) + 1e-30));
+                            double eF0 = 0.0, eB0 = 0.0, eBL = 0.0, eBR = 0.0, eSide180 = 0.0, eMid180 = 0.0;
+                            for (size_t i = 0; i < 1024; ++i)
+                            {
+                                eF0 += fL[i] * fL[i] + fR[i] * fR[i];
+                                eBL += bL[i] * bL[i];
+                                eBR += bR[i] * bR[i];
+                                const double m180 = 0.5 * (bL[i] + bR[i]), s180 = 0.5 * (bL[i] - bR[i]);
+                                eMid180  += m180 * m180;
+                                eSide180 += s180 * s180;
+                            }
+                            eB0 = eBL + eBR;
+                            const double rearLoudDiffDb = 10.0 * std::log10 ((eB0 + 1e-30) / (eF0 + 1e-30));
+                            const double rearLrBalDb    = 10.0 * std::log10 ((eBL + 1e-30) / (eBR + 1e-30));
+                            const double rearSideDb     = 10.0 * std::log10 ((eSide180 + 1e-30) / (eMid180 + 1e-30));
+                            const bool psychoOk = (ild90Db > 5.0 && ild90Db < 18.0)
+                                               && (rearPresDb < -3.0 && rearPresDb > -10.0)
+                                               && (std::abs (rearLoudDiffDb) < 2.2)
+                                               && (std::abs (rearLrBalDb) < 0.05)
+                                               && (rearSideDb > -18.0 && rearSideDb < -6.0);
 
                             // 384 kHz safety check (zero NaN, valid bounds)
                             SurroundRenderer sr384;
@@ -4222,12 +4240,13 @@ int main()
                             const bool surrRenderedOk = p71.isSpatial71Active() && flRms > 1e-4 && frRms > 1e-4 && ch5Rem < 1e-7;
                             p71.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
 
-                            std::printf ("[v1.3.0 spatial71] wallach=(F:%.0f->%.0f R:%.0f->%.0f 0/180:%+.0f/%+.0f us, ok=%d) ild90=%+.1fdB rearHf=%+.1fdB safe384=%d bus71=(%d,%d) apvts1=%d idle=%d active=%d\n",
+                            std::printf ("[v1.3.1 spatial71] wallach=(F:%.0f->%.0f R:%.0f->%.0f 0/180:%+.0f/%+.0f us, ok=%d) ild90=%+.1fdB rearPres=%+.1fdB loud=%+.1fdB bal=%+.2fdB side180=%+.1fdB safe384=%d bus71=(%d,%d) apvts1=%d idle=%d active=%d\n",
                                          itdF0, itdF15, itdR0, itdR15, itd0T, itd180T, wallachOk ? 1 : 0,
-                                         ild90Db, rearHfDb, safe384 ? 1 : 0, bus71Supported ? 1 : 0, bus71to2Ok ? 1 : 0,
+                                         ild90Db, rearPresDb, rearLoudDiffDb, rearLrBalDb, rearSideDb, safe384 ? 1 : 0,
+                                         bus71Supported ? 1 : 0, bus71to2Ok ? 1 : 0,
                                          apvtsStill1 ? 1 : 0, silentSurrIdle ? 1 : 0, surrRenderedOk ? 1 : 0);
                             check (wallachOk && psychoOk && safe384 && bus71Supported && bus71to2Ok && apvtsStill1 && silentSurrIdle && surrRenderedOk,
-                                   "v1.3.0: Spatial 7.1 satisfies Wallach dynamic ITD, Brown-Duda ILD, rear pinna cues, 384k safety, 7.1 bus & stereo purity");
+                                   "v1.3.1: Spatial 7.1 satisfies Wallach dynamic ITD, Brown-Duda ILD, differential rear pinna, loudness parity, XTC wrap, 384k safety, 7.1 bus & stereo purity");
                         }
                     }
                 }

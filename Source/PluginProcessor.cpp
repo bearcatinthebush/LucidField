@@ -2040,8 +2040,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
                 spatialMap.numSurrounds = 4;
                 spatialMap.surrCh[0] = 6; spatialMap.surrAz[0] = -90.0;
                 spatialMap.surrCh[1] = 7; spatialMap.surrAz[1] = +90.0;
-                spatialMap.surrCh[2] = 4; spatialMap.surrAz[2] = -135.0;
-                spatialMap.surrCh[3] = 5; spatialMap.surrAz[3] = +135.0;
+                spatialMap.surrCh[2] = 4; spatialMap.surrAz[2] = -122.0;
+                spatialMap.surrCh[3] = 5; spatialMap.surrAz[3] = +122.0;
             }
             else if (inSet.size() >= 6)
             {
@@ -2073,8 +2073,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
             {
                 addSurr (chSL, -90.0);
                 addSurr (chSR, +90.0);
-                addSurr (chBL, -135.0);
-                addSurr (chBR, +135.0);
+                addSurr (chBL, -122.0);
+                addSurr (chBR, +122.0);
             }
             else
             {
@@ -2088,8 +2088,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
                     addSurr (chSL, -110.0);
                     addSurr (chSR, +110.0);
                 }
-                addSurr (chBL, -135.0);
-                addSurr (chBR, +135.0);
+                addSurr (chBL, -122.0);
+                addSurr (chBR, +122.0);
             }
         }
     }

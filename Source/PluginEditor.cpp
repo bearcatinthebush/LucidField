@@ -976,8 +976,8 @@ void SidePanel::paintPosition (juce::Graphics& g)
         static constexpr VirtSpk kRing[5] = {
             {   0.0f, "C"  },
             { +90.0f, "SR" },
-            { +135.0f,"RR" },
-            { -135.0f,"RL" },
+            { +122.0f,"RR" },
+            { -122.0f,"RL" },
             { -90.0f, "SL" }
         };
         const float vr = 1.18f * r;
@@ -1833,13 +1833,16 @@ void ClearXtcEditor::timerCallback()
         else if (phase == 1) msg = K ("7.1 체험 · 중앙 (FC)");
         else if (phase == 2) msg = K ("7.1 체험 · 앞 오른쪽 (FR)");
         else if (phase == 3) msg = K ("7.1 체험 · 오른쪽 옆 (SR +90°)");
-        else if (phase == 4) msg = K ("7.1 체험 · 오른쪽 뒤 (RR +135°)");
+        else if (phase == 4) msg = K ("7.1 체험 · 오른쪽 뒤 (RR +122°)");
         else if (phase == 5) msg = K ("7.1 체험 · 정뒤 (180°)");
-        else if (phase == 6) msg = K ("7.1 체험 · 왼쪽 뒤 (RL −135°)");
+        else if (phase == 6) msg = K ("7.1 체험 · 왼쪽 뒤 (RL −122°)");
         else if (phase == 7) msg = K ("7.1 체험 · 왼쪽 옆 (SL −90°)");
         else                 msg = K ("7.1 체험 · 360° 방 고정 회전 (") + juce::String ((int) std::lround (az)) + K ("°)");
-        if (phase >= 3)
-            msg += trackingShown ? K (" — 고개를 좌우로 돌려도 소리가 방에 고정돼요.")
+        if (phase >= 4 && phase <= 6)
+            msg += trackingShown ? K (" — 고개를 좌우로 살짝 돌려 보면 뒤쪽 고정이 뚜렷해요.")
+                                 : K (" — 헤드트래킹을 켜고 고개를 돌리면 앞·뒤가 확실히 갈려요.");
+        else if (phase == 3 || phase == 7 || phase == 8)
+            msg += trackingShown ? K (" — 고개를 돌려도 소리가 방에 고정돼요.")
                                  : K (" — 헤드트래킹을 켜면 고개를 돌려도 방에 고정돼요.");
         tell (msg);
     }

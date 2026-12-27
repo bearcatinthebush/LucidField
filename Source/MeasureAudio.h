@@ -71,7 +71,8 @@ bool playSpatial71Audition (const std::string& outPart, const std::atomic<bool>*
 // Streams stereo made on the fly: fill (L, R, n, sampleRate) writes the next n samples, called on this thread with about
 // 80 ms queued; it returns false to end. Ends with a short fade, also when cancelled. Other channels stay silent.
 bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,
-                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error);
+                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error,
+                       double queueSec = 0.08);
 
 struct LoopbackReport
 {
