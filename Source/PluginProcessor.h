@@ -64,7 +64,7 @@ public:
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
 
-    // LF05 Coherence-Gated All-Pass High-Band (1.25-2.6 kHz, |H|=1.000, default ON) & Ultra-Deep 12 ms Bass Mode (13.5 ms, default OFF)
+    // LF06 Hybrid 60 ms + 6 ms Direct-Sound All-Pass High-Band (1.25-5.2 kHz, |H|=1.000, default ON) & Ultra-Deep 12 ms Bass Mode (13.5 ms, default OFF)
     bool isAllPassHighEnabled() const { return allPassHighEnabled.load (std::memory_order_relaxed); }
     void setAllPassHighEnabled (bool enable, bool persist = true);
     static juce::File getAllPassHighFile();

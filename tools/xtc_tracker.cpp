@@ -5181,7 +5181,7 @@ private:
         const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW (menu, MF_STRING | lf05Dis | (apOn ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdToggleAllPass, utf8W ("고역 위상 확장 (1.25–2.6 kHz)").c_str());
+                     kCmdToggleAllPass, utf8W ("고역 위상 확장 (1.25–5.2 kHz)").c_str());
         AppendMenuW (menu, MF_STRING | lf05Dis | (dbOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
 

@@ -860,7 +860,7 @@ juce::String SidePanel::getTooltip()
         const bool liveFromEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
         const bool apOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagAllPassHighOn) != 0 : proc.isAllPassHighEnabled();
         const bool dbOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagDeepBass12msOn) != 0 : proc.isDeepBassEnabled();
-        return K ("고역 위상 확장 (1.25–2.6 kHz): ") + K (apOn ? "켜짐" : "꺼짐")
+        return K ("고역 위상 확장 (1.25–5.2 kHz): ") + K (apOn ? "켜짐" : "꺼짐")
              + K (" · 초정밀 저역 (13.5 ms): ") + K (dbOn ? "켜짐" : "꺼짐")
              + K (" (프로필 메뉴나 트레이에서 바꿀 수 있어요)");
     }
@@ -1443,7 +1443,7 @@ void ClearXtcEditor::openProfileMenu()
         menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
     }
     menu.addSeparator();
-    menu.addItem (2020, K ("고역 위상 확장 (1.25–2.6 kHz)"), true, proc.isAllPassHighEnabled());
+    menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
     menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
     menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
@@ -1472,7 +1472,7 @@ void ClearXtcEditor::openProfileMenu()
                             {
                                 const bool next = ! safe->proc.isAllPassHighEnabled();
                                 safe->proc.setAllPassHighEnabled (next);
-                                safe->tell (next ? K ("고역 위상 확장(1.25–2.6 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
+                                safe->tell (next ? K ("고역 위상 확장(1.25–5.2 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
                                                  : K ("고역 위상 확장을 껐어요. 1.25 kHz 이상을 자연 통과로 되돌렸어요."));
                             }
                             else if (choice == 2021)

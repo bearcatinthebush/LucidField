@@ -244,6 +244,61 @@ int main (int argc, char** argv)
         }
         std::printf ("  noise with added bass: peak %.2f dBFS at +13 dBFS, apart from the plain limiter below the ceiling %.1e\n", db (wild), apart);
         check (db (wild) <= -0.299 && apart == 0.0, "shared work stays under the ceiling and is transparent below it");
+
+        // v1.6.0 LF06: 4x oversampled true-peak (dBTP) detection with 0 added latency
+        // Worst-case Fs/4 (12 kHz @ 48 kHz) [+A,+A,-A,-A] has sample peak -0.35 dBFS (below -0.30 ceiling)
+        // yet continuous intersample peak +2.66 dBTP (A * sqrt(2) = 1.358): must be clamped <= -0.25 dBTP!
+        LookaheadLimiter limTp, limTpBass;
+        limTp.prepare (48000.0, -0.3f);
+        limTpBass.prepare (48000.0, -0.3f);
+        const int nTp = 4608;   // >= skip(256) + Nz(4096) so FFT slice is 100% periodic with zero truncation Gibbs ringing
+        std::vector<float> tpL ((size_t) nTp), tpR ((size_t) nTp), tpLb ((size_t) nTp), tpRb ((size_t) nTp);
+        std::vector<float> tpAddL ((size_t) nTp), tpAddR ((size_t) nTp);
+        const float aHot = 0.96f;
+        for (int i = 0; i < nTp; ++i)
+        {
+            const float sq = ((i & 2) == 0) ? aHot : -aHot;   // cos(2*pi*0.25*(i+0.5)) * sqrt(2) * aHot
+            tpL[(size_t) i] = sq;
+            tpR[(size_t) i] = -sq;
+            tpAddL[(size_t) i] = 0.15f * std::sin (2.0f * (float) kPi * 100.0f * (float) i / 48000.0f);
+            tpAddR[(size_t) i] = -tpAddL[(size_t) i];
+            tpLb[(size_t) i] = 0.85f * sq + tpAddL[(size_t) i];
+            tpRb[(size_t) i] = -0.85f * sq + tpAddR[(size_t) i];
+        }
+        limTp.process (tpL.data(), tpR.data(), nTp);
+        limTpBass.process (tpLb.data(), tpRb.data(), tpAddL.data(), tpAddR.data(), nTp);
+        auto measure4xTruePeak = [] (const std::vector<float>& x, int skip)
+        {
+            const size_t Nz = 4096, N4 = Nz * 4;
+            std::vector<cd> X (Nz, 0.0);
+            for (size_t i = 0; i < Nz && (size_t) skip + i < x.size(); ++i) X[i] = x[(size_t) skip + i];
+            fft (X, false);
+            std::vector<cd> Y (N4, 0.0);
+            Y[0] = X[0];
+            for (size_t k = 1; k < Nz / 2; ++k) { Y[k] = X[k]; Y[N4 - k] = X[Nz - k]; }
+            Y[Nz / 2] = 0.5 * X[Nz / 2];
+            Y[N4 - Nz / 2] = 0.5 * X[Nz / 2];
+            fft (Y, true);
+            double pk = 0.0;
+            // Skip window edges to avoid circular jump at ends
+            for (size_t i = 256; i < N4 - 256; ++i) pk = std::max (pk, std::abs (Y[i].real()) * 4.0);
+            return pk;
+        };
+        const double outTpPlain = std::max (measure4xTruePeak (tpL, 256), measure4xTruePeak (tpR, 256));
+        const double outTpBass  = std::max (measure4xTruePeak (tpLb, 256), measure4xTruePeak (tpRb, 256));
+        // Below-ceiling 12 kHz tone (-6 dBFS -> -3 dBTP) must pass with exact 0.000 deviation
+        LookaheadLimiter limTpQuiet; limTpQuiet.prepare (48000.0, -0.3f);
+        std::vector<float> qL ((size_t) nTp), qR ((size_t) nTp), qL0, qR0;
+        for (int i = 0; i < nTp; ++i) { qL[(size_t) i] = ((i & 2) == 0 ? 0.5f : -0.5f); qR[(size_t) i] = -qL[(size_t) i]; }
+        qL0 = qL; qR0 = qR;
+        limTpQuiet.process (qL.data(), qR.data(), nTp);
+        double qErr = 0.0;
+        for (int i = la; i < nTp; ++i)
+            qErr = std::max (qErr, (double) std::abs (qL[(size_t) i] - qL0[(size_t) (i - la)]) + std::abs (qR[(size_t) i] - qR0[(size_t) (i - la)]));
+        std::printf ("  4x true-peak (Fs/4 +2.66 dBTP): plain=%.2f dBTP, bassFirst=%.2f dBTP, quietErr=%.1e, lat=%d\n",
+                     db (outTpPlain), db (outTpBass), qErr, limTp.getLatency());
+        check (limTp.getLatency() == la && db (outTpPlain) <= -0.25 && db (outTpBass) <= -0.25 && qErr == 0.0,
+               "4x oversampled true-peak limiter clamps intersample peaks with 0 added latency and exact below-ceiling transparency");
     }
 
     // ---- 4b. custom head size (circumference -> radius, design stays within the envelope) ----
@@ -2450,7 +2505,7 @@ int main (int argc, char** argv)
                     for (int k = 1; k <= Nchk / 2; ++k)
                     {
                         const double fk = (double) k * fs / (double) Nchk;
-                        if (fk < 1300.0 || fk > 2400.0) continue;
+                        if (fk < 1300.0 || fk > 5000.0) continue;
                         for (int ch = 0; ch < 2; ++ch)
                         {
                             const cd a = (ch == 0 ? CL : CR)[(size_t) k];
@@ -2564,6 +2619,90 @@ int main (int argc, char** argv)
             std::printf ("  [v1.5.2 30th] curvesOnly=(maxDiff=%.2edB,anchors=%d,skipFirs=%d) fitCache=(maxFirErr=%.2e,ok=%d)\n",
                          maxCurveDiff, anchorsMatch ? 1 : 0, skippedPoseFirs ? 1 : 0, maxFcErr, fix30Ok ? 1 : 0);
             check (fix30Ok, "v1.5.2 30th curvesOnly bit-exact curves/anchors & 6-slot FitCache multi-slot persistence");
+
+            // ---- [v1.6.0 LF06] Hybrid 6 ms All-Pass (1.6-5.2 kHz) + XTRH v2 All-Pose Bank + XTRH v1 backward compat ----
+            double maxMagErr5k = 0.0, maxPh5kCoh = 0.0, meanPh5kCoh = 0.0, meanPh5kIncoh = 0.0;
+            int n5k = 0;
+            for (int k = 1; k <= Nchk / 2; ++k)
+            {
+                const double fk = (double) k * fs / (double) Nchk;
+                if (fk < 2500.0 || fk > 4600.0) continue;
+                const cd ref = std::polar (1.0, -2.0 * kPi * (double) k * (double) rApOn.latency / (double) Nchk);
+                const cd hOn = XonL[(size_t) k] / ref;
+                maxMagErr5k = std::max (maxMagErr5k, std::abs (db (std::abs (hOn))));
+                const double dCoh = std::abs (std::arg (XonL[(size_t) k] * std::conj (XoffL[(size_t) k]))) * 180.0 / kPi;
+                const double dInc = std::abs (std::arg (XinOn[(size_t) k] * std::conj (XinOff[(size_t) k]))) * 180.0 / kPi;
+                maxPh5kCoh    = std::max (maxPh5kCoh, dCoh);
+                meanPh5kCoh   += dCoh;
+                meanPh5kIncoh += dInc;
+                ++n5k;
+            }
+            meanPh5kCoh   /= std::max (1, n5k);
+            meanPh5kIncoh /= std::max (1, n5k);
+            const bool ap5kOk = (maxMagErr5k < 0.45 && maxPh5kCoh > 4.0 && meanPh5kCoh > meanPh5kIncoh + 1.0);
+
+            // XTRH v1 legacy file backward-compatibility read check
+            const auto histV1Path = (dir / "room-history-v1-legacy.bin").u8string();
+            {
+                std::ofstream ov1 (std::filesystem::u8path (histV1Path), std::ios::binary);
+                auto wu32 = [&] (uint32_t v) { ov1.write ((const char*) &v, 4); };
+                const uint32_t sTaps = (uint32_t) ms7.front[0].h[0].size();
+                const uint32_t lTaps = (uint32_t) ms7.longFront[0].h[0].size();
+                ov1.write ("XTRH", 4);
+                wu32 (1u); wu32 ((uint32_t) std::lround (fs)); wu32 (sTaps); wu32 (lTaps); wu32 (1u);
+                const int64_t ep = 123456789LL;
+                const uint64_t fpv1 = meas::fingerprintFront (ms7.longFront);
+                ov1.write ((const char*) &ep, 8);
+                ov1.write ((const char*) &fpv1, 8);
+                wu32 ((uint32_t) ms7.front.size());
+                for (size_t i = 0; i < ms7.front.size(); ++i)
+                    for (size_t q = 0; q < 4; ++q)
+                    {
+                        ov1.write ((const char*) ms7.front[i].h[q].data(), (std::streamsize) ((size_t) sTaps * 4));
+                        ov1.write ((const char*) ms7.longFront[i].h[q].data(), (std::streamsize) ((size_t) lTaps * 4));
+                    }
+            }
+            std::vector<meas::RoomHistorySitting> v1Loaded;
+            const bool v1CompatOk = meas::loadRoomHistory (histV1Path, fs, v1Loaded)
+                                 && v1Loaded.size() == 1 && v1Loaded[0].poses.empty()
+                                 && v1Loaded[0].epochMs == 123456789LL;
+
+            // XTRH v2 all-pose archive + frequency-selective (>350 Hz) off-center pose pooling (<200 Hz unchanged)
+            const bool v2PoseAttachOk = (! ms29.historyPoses.empty() && ms29.historyPoses.size() == ms7.cachedPoses.size());
+            auto msPoseHist = ms7;
+            msPoseHist.historyPoses = ms7.cachedPoses;
+            for (auto& hp : msPoseHist.historyPoses)
+                for (size_t k = 0; k < hp.hL.size(); ++k)
+                {
+                    // Perturb past sitting pose across all bands so <200 Hz guard vs >400 Hz blend is clearly measurable
+                    const cd rot = std::polar (1.18, 0.35);
+                    hp.hL[k] *= rot;
+                    hp.hR[k] *= std::conj (rot);
+                }
+            Params dpP0 = dpApOff; dpP0.measured = &msPoseHist; dpP0.roomInvariantMix = 0.0;
+            Params dpP8 = dpApOff; dpP8.measured = &msPoseHist; dpP8.roomInvariantMix = 0.85;
+            const auto rP0 = design (dpP0);
+            const auto rP8 = design (dpP8);
+            double poseBassDiff = 0.0, poseMidDiff = 0.0;
+            int nPB = 0, nPM = 0;
+            if (! rP0.poseBank.empty() && ! rP8.poseBank.empty())
+            {
+                const auto Xp0 = specOf (rP0.poseBank[0].hd), Xp8 = specOf (rP8.poseBank[0].hd);
+                for (int k = 1; k <= Nchk / 2; ++k)
+                {
+                    const double fk = (double) k * fs / (double) Nchk;
+                    const double dd = std::abs (db (std::abs (Xp8[(size_t) k]) / std::max (std::abs (Xp0[(size_t) k]), 1e-9)));
+                    if (fk >= 90.0 && fk <= 180.0) { poseBassDiff += dd; ++nPB; }
+                    if (fk >= 450.0 && fk <= 1100.0) { poseMidDiff += dd; ++nPM; }
+                }
+                poseBassDiff /= std::max (1, nPB);
+                poseMidDiff  /= std::max (1, nPM);
+            }
+            const bool v2PoolOk = v1CompatOk && v2PoseAttachOk && poseBassDiff < 0.25 && poseMidDiff > 0.15;
+            std::printf ("  [v1.6.0 LF06] ap5k=(magErr=%.2fdB,maxPh=%.1fdeg,coh=%.1f vs incoh=%.1f,ok=%d) xtrhV2=(v1Compat=%d,attPoses=%zu,bass=%.2fdB,mid=%.2fdB,ok=%d)\n",
+                         maxMagErr5k, maxPh5kCoh, meanPh5kCoh, meanPh5kIncoh, ap5kOk ? 1 : 0,
+                         v1CompatOk ? 1 : 0, ms29.historyPoses.size(), poseBassDiff, poseMidDiff, v2PoolOk ? 1 : 0);
+            check (ap5kOk && v2PoolOk, "v1.6.0 LF06 hybrid 6ms 1.6-5.2kHz all-pass & XTRH v2 multi-day all-pose invariant bank");
         }
 
         std::filesystem::remove_all (dir);

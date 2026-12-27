@@ -1345,10 +1345,29 @@ int main()
                     double loudPeak = 0;
                     for (int c = 0; c < 2; ++c)
                         for (int i = 4800; i < 9600; ++i) loudPeak = std::max (loudPeak, (double) std::abs (loud.getSample (c, i)));
+                    // Compute 4x polyphase Kaiser-sinc true peak alongside sample peak (raw white noise intersample peaks sit ~1.7 dB above sample peaks)
+                    double loudTp = loudPeak;
+                    {
+                        static constexpr double kPh[3][8] = {
+                            { -0.007586013, +0.039136019, -0.136991732, +0.890770930, +0.272374761, -0.074310391, +0.018771617, -0.002165191 },
+                            { -0.006112049, +0.038923949, -0.142501251, +0.609689350, +0.609689350, -0.142501251, +0.038923949, -0.006112049 },
+                            { -0.002165191, +0.018771617, -0.074310391, +0.272374761, +0.890770930, -0.136991732, +0.039136019, -0.007586013 }
+                        };
+                        for (int c = 0; c < 2; ++c)
+                            for (int i = 4800; i + 8 <= 9600; ++i)
+                                for (int ph = 0; ph < 3; ++ph)
+                                {
+                                    double acc = 0.0;
+                                    for (int k = 0; k < 8; ++k) acc += kPh[ph][k] * (double) loud.getSample (c, i + k);
+                                    loudTp = std::max (loudTp, std::abs (acc));
+                                }
+                    }
                     cmp.deleteFile();
                     std::printf ("[A/B] new instance with the flag: first block vs input delayed x Output gain %.2e; "
-                                 "Output +12 dB, noise 0.5: peak %.3f (limit %.3f)\n", firstErr, loudPeak, juce::Decibels::decibelsToGain (-0.3));
-                    check (firstErr < 1e-6 && loudPeak <= juce::Decibels::decibelsToGain (-0.3) + 1e-4 && loudPeak > 0.9,
+                                 "Output +12 dB, noise 0.5: peak %.3f, 4xTP %.3f (limit %.3f)\n",
+                                 firstErr, loudPeak, loudTp, juce::Decibels::decibelsToGain (-0.3));
+                    check (firstErr < 1e-6 && loudPeak <= juce::Decibels::decibelsToGain (-0.3) + 1e-4
+                           && loudTp <= juce::Decibels::decibelsToGain (-0.3) + 0.005 && loudTp > 0.90,
                            "A/B: a new instance starts off at once; XTC off is limited like XTC on");
                 }
 
@@ -4446,6 +4465,44 @@ int main()
                                              warmMs, vAfterOpen, vAfterTick0, vAfterToggle, cWarm.f.size(), ancWarm.size(),
                                              lazyProbe.valid() ? 1 : 0, fix30GuiOk ? 1 : 0);
                                 check (fix30GuiOk, "v1.5.2 30th Equalizer APO warm open (<150ms, zero tick-0 reload) & lazy reload on toggle/aim/geom");
+
+                                // [v1.6.0 LF06] End-to-end 4x True-Peak (dBTP) protection at 0 ms added latency (exact 456 smp @ 48 kHz)
+                                {
+                                    auto pTp = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                                    {
+                                        setParam (a, "output", 0.0f);
+                                        dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (false, false);
+                                    });
+                                    settle (*pTp, 480);
+                                    const int latTp = pTp->getLatencySamples();
+                                    const int nTp = 4800;
+                                    juce::AudioBuffer<float> inTp (2, nTp);
+                                    for (int i = 0; i < nTp; ++i)
+                                    {
+                                        // Pure mono Fs/4 [+0.95,+0.95,-0.95,-0.95]: 0.000 dB XTC center delay, +2.57 dBTP intersample peak!
+                                        const float v = ((i & 2) == 0) ? 0.95f : -0.95f;
+                                        inTp.setSample (0, i, v);
+                                        inTp.setSample (1, i, v);
+                                    }
+                                    const auto outTp = run (*pTp, inTp, 480);
+                                    // Measure 4x FFT reconstructed true peak in steady region
+                                    const size_t Nz = 2048, N4 = Nz * 4;
+                                    std::vector<xtc::cd> X (Nz, 0.0), Y (N4, 0.0);
+                                    for (size_t i = 0; i < Nz; ++i) X[i] = outTp.getSample (0, 1440 + (int) i);
+                                    xtc::fft (X, false);
+                                    Y[0] = X[0];
+                                    for (size_t k = 1; k < Nz / 2; ++k) { Y[k] = X[k]; Y[N4 - k] = X[Nz - k]; }
+                                    Y[Nz / 2] = 0.5 * X[Nz / 2];
+                                    Y[N4 - Nz / 2] = 0.5 * X[Nz / 2];
+                                    xtc::fft (Y, true);
+                                    double tpMax = 0.0;
+                                    for (size_t i = 256; i < N4 - 256; ++i) tpMax = std::max (tpMax, std::abs (Y[i].real()) * 4.0);
+                                    const double tpDb = 20.0 * std::log10 (std::max (tpMax, 1e-12));
+                                    const bool tpOk = (latTp == 456 && tpDb <= -0.20);
+                                    std::printf ("[v1.6.0 LF06 TP] lat=%d (expect 456) in=+2.57dBTP -> out=%+.2fdBTP ok=%d\n",
+                                                 latTp, tpDb, tpOk ? 1 : 0);
+                                    check (tpOk, "v1.6.0 LF06 end-to-end 4x true-peak limiter holds Fs/4 intersample peaks <= -0.20 dBTP at exact 456-smp latency");
+                                }
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
                             }
                         }

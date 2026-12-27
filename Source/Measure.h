@@ -3049,16 +3049,19 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
 }
 
 //------------------------------------------------------------------------------
-// LF05 Rolling Multi-Day Room History Archive ("XTRH" v1):
-// Stores up to 4 recent same-setup front responses (6 ms + 150 ms) in a profile-local sidecar file
-// (`room-history.bin`) without touching the .xtch ABI. Used by the Frequency-Selective Hybrid Multi-Day
-// Room-Invariant solver (> 350 Hz invariant core, < 220 Hz latest sitting only).
+// LF05/LF06 Rolling Multi-Day Room History Archive ("XTRH" v1/v2):
+// Stores up to 4 recent same-setup front responses (6 ms + 150 ms) and (v2) off-center XTPM pose spectra
+// in a profile-local sidecar file (`room-history.bin`) without touching the .xtch ABI. Used by the
+// Frequency-Selective Hybrid Multi-Day Room-Invariant solver (> 350 Hz invariant core, < 220 Hz latest sitting).
 struct RoomHistorySitting
 {
-    int64_t  epochMs     = 0;
-    uint64_t fingerprint = 0;
-    std::vector<FrontResponses> front;
-    std::vector<FrontResponses> longFront;
+    int64_t  epochMs          = 0;
+    uint64_t fingerprint      = 0;
+    double   poseHalfAngleDeg = 25.9;
+    double   poseDistCm       = 200.0;
+    std::vector<FrontResponses>     front;
+    std::vector<FrontResponses>     longFront;
+    std::vector<CachedPoseSpectrum> poses;   // XTRH v2: same-setup off-center XTPM pose spectra
 };
 
 constexpr size_t kMaxRoomHistorySittings = 4;
@@ -3089,7 +3092,7 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
     auto rd = [&] (void* d, size_t n) { if (p + n > b.size()) return false; std::memcpy (d, &b[p], n); p += n; return true; };
     uint32_t ver = 0, fs = 0, sTaps = 0, lTaps = 0, nSit = 0;
     if (! rd (&ver, 4) || ! rd (&fs, 4) || ! rd (&sTaps, 4) || ! rd (&lTaps, 4) || ! rd (&nSit, 4)) return false;
-    if (ver != 1 || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
+    if ((ver != 1 && ver != 2) || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
         || sTaps == 0 || sTaps > 8192 || lTaps == 0 || lTaps > 65536 || nSit > 16)
         return false;
     for (uint32_t s = 0; s < nSit; ++s)
@@ -3109,6 +3112,37 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                     || ! rd (sit.longFront[i].h[q].data(), (size_t) lTaps * 4))
                     return ! out.empty();
             }
+        if (ver >= 2)
+        {
+            float pAng = 25.9f, pDist = 200.0f;
+            uint32_t nPoses = 0;
+            if (! rd (&pAng, 4) || ! rd (&pDist, 4) || ! rd (&nPoses, 4) || nPoses > 8)
+                return ! out.empty();
+            sit.poseHalfAngleDeg = std::isfinite (pAng) ? std::clamp ((double) pAng, 8.0, 55.0) : 25.9;
+            sit.poseDistCm       = std::isfinite (pDist) ? std::clamp ((double) pDist, 45.0, 500.0) : 200.0;
+            for (uint32_t m = 0; m < nPoses; ++m)
+            {
+                CachedPoseSpectrum cp;
+                uint32_t flags = 0, pBins = 0;
+                if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.yCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
+                    || ! rd (&flags, 4) || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
+                    || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
+                    return ! out.empty();
+                cp.truePose  = (flags & 1u) != 0u;
+                cp.legacyTag = (flags & 2u) != 0u;
+                std::vector<float> pbuf ((size_t) pBins * 4);
+                if (! rd (pbuf.data(), pbuf.size() * 4))
+                    return ! out.empty();
+                cp.hL.resize (pBins);
+                cp.hR.resize (pBins);
+                for (uint32_t k = 0; k < pBins; ++k)
+                {
+                    cp.hL[k] = { pbuf[2 * k], pbuf[2 * k + 1] };
+                    cp.hR[k] = { pbuf[2 * (pBins + k)], pbuf[2 * (pBins + k) + 1] };
+                }
+                sit.poses.push_back (std::move (cp));
+            }
+        }
         out.push_back (std::move (sit));
     }
     return ! out.empty();
@@ -3125,8 +3159,9 @@ inline bool saveRoomHistory (const std::string& path, double fs,
     std::ofstream o (pathOf (path), std::ios::binary);
     if (! o) return false;
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
+    auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     o.write ("XTRH", 4);
-    u32 (1u);
+    u32 (2u);
     u32 ((uint32_t) std::lround (fs));
     u32 (sTaps);
     u32 (lTaps);
@@ -3143,6 +3178,32 @@ inline bool saveRoomHistory (const std::string& path, double fs,
                 o.write ((const char*) sit.front[i].h[q].data(), (std::streamsize) ((size_t) sTaps * 4));
                 o.write ((const char*) sit.longFront[i].h[q].data(), (std::streamsize) ((size_t) lTaps * 4));
             }
+        f32 ((float) std::clamp (sit.poseHalfAngleDeg, 8.0, 55.0));
+        f32 ((float) std::clamp (sit.poseDistCm, 45.0, 500.0));
+        std::vector<const CachedPoseSpectrum*> validPoses;
+        for (const auto& cp : sit.poses)
+            if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.hL.size() <= 65536 && cp.binHz > 0.0 && validPoses.size() < 8)
+                validPoses.push_back (&cp);
+        u32 ((uint32_t) validPoses.size());
+        for (const auto* cp : validPoses)
+        {
+            const uint32_t pBins = (uint32_t) cp->hL.size();
+            const uint32_t flags = (cp->truePose ? 1u : 0u) | (cp->legacyTag ? 2u : 0u);
+            u32 (cp->kind);
+            f32 (cp->xCm); f32 (cp->yCm); f32 (cp->zCm); f32 (cp->yawDeg);
+            u32 (flags);
+            o.write ((const char*) &cp->binHz, 8);
+            u32 (pBins);
+            std::vector<float> pbuf ((size_t) pBins * 4);
+            for (uint32_t k = 0; k < pBins; ++k)
+            {
+                pbuf[2 * k]             = (float) cp->hL[k].real();
+                pbuf[2 * k + 1]         = (float) cp->hL[k].imag();
+                pbuf[2 * (pBins + k)]   = (float) cp->hR[k].real();
+                pbuf[2 * (pBins + k) + 1] = (float) cp->hR[k].imag();
+            }
+            o.write ((const char*) pbuf.data(), (std::streamsize) (pbuf.size() * 4));
+        }
     }
     return (bool) o;
 }
@@ -3179,10 +3240,13 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
             || (int) s.front[0].h[0].size() != rf.taps || (int) s.longFront[0].h[0].size() != rf.longTaps;
     }), list.end());
     RoomHistorySitting entry;
-    entry.epochMs     = epochMs;
-    entry.fingerprint = fp;
-    entry.front       = std::move (f6);
-    entry.longFront   = std::move (rf.longFront);
+    entry.epochMs          = epochMs;
+    entry.fingerprint      = fp;
+    entry.poseHalfAngleDeg = rf.poseHalfAngleDeg;
+    entry.poseDistCm       = rf.poseDistCm;
+    entry.front            = std::move (f6);
+    entry.longFront        = std::move (rf.longFront);
+    entry.poses            = std::move (rf.cachedPoses);
     list.push_back (std::move (entry));
     while (list.size() > kMaxRoomHistorySittings)
         list.erase (list.begin());
@@ -3211,6 +3275,7 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
 {
     ms.historyFront.clear();
     ms.historyLongFront.clear();
+    ms.historyPoses.clear();
     if (outCurrentEpochMs != nullptr) *outCurrentEpochMs = 0;
     if (ms.front.empty() || ms.longFront.empty()) return 0;
     std::vector<RoomHistorySitting> list;
@@ -3236,7 +3301,8 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
             continue;
 
         // Align past sitting's right speaker (h[2], h[3]) to current seat arrival lag (+m.speakerLagUs matches adoptMeasurement!)
-        const double shiftSamples = (std::abs (m.speakerLagUs) <= 450.0) ? (m.speakerLagUs * 1.0e-6 * ms.gridFs) : 0.0;
+        const double shiftUs      = (std::abs (m.speakerLagUs) <= 450.0) ? m.speakerLagUs : 0.0;
+        const double shiftSamples = shiftUs * 1.0e-6 * ms.gridFs;
         for (auto f : sit.front)
         {
             if (std::abs (shiftSamples) > 0.02)
@@ -3254,6 +3320,29 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
                 delayIR (l.h[3], shiftSamples);
             }
             ms.historyLongFront.push_back (std::move (l));
+        }
+        // LF06 (XTRH v2): also align and attach same-setup off-center XTPM pose spectra for multi-day pose pooling
+        if (! sit.poses.empty()
+            && std::abs (sit.poseHalfAngleDeg - ms.poseHalfAngleDeg) <= 4.0
+            && std::abs (sit.poseDistCm - ms.poseDistCm) <= 25.0)
+        {
+            for (auto cp : sit.poses)
+            {
+                if (cp.hL.empty() || cp.hL.size() != cp.hR.size() || cp.binHz <= 0.0) continue;
+                if (cp.legacyTag)
+                {
+                    for (size_t k = 0; k < cp.hL.size(); ++k)
+                    {
+                        const cd ph = bassLeadPhasor ((double) k * cp.binHz);
+                        cp.hL[k] *= ph;
+                        cp.hR[k] *= ph;
+                    }
+                    cp.legacyTag = false;
+                }
+                if (std::abs (shiftUs) > 0.2)
+                    shiftSpeakerLag (cp, shiftUs);
+                ms.historyPoses.push_back (std::move (cp));
+            }
         }
         ++addedSittings;
     }

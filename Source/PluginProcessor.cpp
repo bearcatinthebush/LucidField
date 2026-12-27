@@ -387,7 +387,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
                                  ? (int) std::lround (20.0 * (double) std::clamp (roomInvariantMixVal.load (std::memory_order_relaxed), 0.0f, 1.0f))
                                  : 0;
     const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
-    if (cacheStaticKey != 0)
+    if (cacheStaticKey != 0 && ! (eqApoGuiHost && useExtForCurves))
         saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors, r.hd, r.hdR);
 
     {
@@ -493,6 +493,7 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     uint64_t h = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
     mix (xtc::kFineCacheTag);
+    mix (0x4C463036ull);   // "LF06" (6 ms hybrid 1.25-5.2 kHz all-pass + XTRH v2 all-pose bank)
     mix ((uint64_t) f.getLastModificationTime().toMilliseconds());
     mix ((uint64_t) f.getSize());
     mix ((uint64_t) stampVal);

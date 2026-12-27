@@ -352,8 +352,9 @@ struct MeasuredSet
     double autoHalfAngleDeg = 25.9;              // XTPG v2 trailer: pure auto-estimated speaker half-angle (distinct from manual baked)
     double autoDistCm       = 200.0;             // XTPG v2 trailer: pure auto-estimated speaker distance
     bool   hasAutoGeometry  = false;             // true when XTPG v2 carried a valid auto-estimated speaker geometry
-    std::vector<FrontResponses> historyFront;    // optional rolling multi-day 6 ms front archive (room-history.bin)
-    std::vector<FrontResponses> historyLongFront;// optional rolling multi-day 150 ms front archive (room-history.bin)
+    std::vector<FrontResponses>     historyFront;     // optional rolling multi-day 6 ms front archive (room-history.bin)
+    std::vector<FrontResponses>     historyLongFront; // optional rolling multi-day 150 ms front archive (room-history.bin)
+    std::vector<CachedPoseSpectrum> historyPoses;     // LF06 (XTRH v2): lag-aligned multi-day off-center XTPM pose archive
     double frontItdUs       = 0.0;               // mean low-frequency front ITD (200-800 Hz, us) for legacy .xtch auto fallback
     int sittings = 0;                        // how many sittings they come from (0: none usable)
     double gridFs = 48000.0;
@@ -852,9 +853,9 @@ struct Params
     double sideToneMatch = 0.0;
     // "Fine" mode: above this frequency the side sound passes as with XTC off (see kSideNaturalHz). 0 = nowhere.
     double sideNaturalHz = 0.0;
-    // LF05 Coherence-Gated Zero-Coloration All-Pass High-Band (1.25-2.6 kHz, |H|=1.000): keeps side magnitude
-    // strictly unity above 1.56 kHz (0.00 dB coloration) while preserving phase cancellation on bins where the
-    // two front sweeps exhibit high inter-sweep phase coherence (+3.1..+5.9 dB in 1.25-2.5 kHz, 0 ms latency).
+    // LF05/LF06 Hybrid 60 ms + 6 ms Direct-Sound Coherence-Gated All-Pass High-Band (1.25-5.2 kHz, |H|=1.000):
+    // keeps side magnitude strictly unity above 1.56 kHz (0.00 dB coloration) while transitioning 1.55-2.1 kHz
+    // from 60 ms room-coherent phase into 6 ms direct-sound ear-specific phase up to 5.2 kHz (0 ms latency).
     bool   highBandAllPass = false;
     // LF05 Frequency-Selective Hybrid Multi-Day Room-Invariant Core (0..1): below 220 Hz uses ONLY the latest
     // sitting (0 dB bass mode loss); above 350 Hz blends in the rolling multi-day room-invariant core (+1.6..+2.0 dB
@@ -875,7 +876,8 @@ struct Params
 };
 
 constexpr int    kDeepDelay48k       = 576;   // 12.0 ms modeling delay (13.50 ms total latency @ 48 kHz; +0.66 dB bass)
-constexpr double kAllPassHighHz[2]   = { 1600.0, 2600.0 };
+constexpr double kAllPassHighHz[2]   = { 3200.0, 5200.0 };
+constexpr double kAllPassDirectHz[2] = { 1550.0, 2100.0 };
 constexpr double kMultiDaySplitHz[2] = { 220.0, 350.0 };
 
 constexpr int kMeasuredOriginalIndex = 9;
@@ -1293,6 +1295,7 @@ struct PooledFit
 {
     double binHz = 0.0;
     std::vector<cd> hL, hR;
+    std::vector<cd> baseL, baseR;   // 6 ms direct-sound pooled base inverse (LF06 hybrid all-pass)
     std::vector<std::array<std::vector<cd>, 4>> spectra;   // of the front responses, at the same bins
 };
 
@@ -2158,6 +2161,8 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     out.binHz = binHz;
     out.hL.resize ((size_t) H);
     out.hR.resize ((size_t) H);
+    out.baseL = baseL;
+    out.baseR = baseR;
     for (int k = 0; k < H; ++k)
     {
         const double f = double (k) * binHz;
@@ -2760,44 +2765,121 @@ inline Result design (const Params& p)
     const std::vector<cd> HfrontBaseL = (fine && perEar) ? Hraw : std::vector<cd>{};
     const std::vector<cd> HfrontBaseR = (fine && perEar) ? HrawR : std::vector<cd>{};
 
-    // LF05 Inter-sweep contra/ipsi phase coherence squared coh^2(f) in [0, 1] between the two front sweeps
-    // (MyEars-1 & MyEars-5) over 60 ms: gates pure all-pass high-band phase strictly onto stable bins.
-    std::vector<double> frontAllPassCoh;
+    // LF06 Hybrid 60 ms (<1.55 kHz) + 6 ms Direct-Sound (1.55->5.2 kHz) Per-Ear Coherence-Gated All-Pass:
+    // keeps |H| strictly 1.000 above 1.56 kHz (0.00 dB coloration, -71 dB pre-ringing) while extending
+    // uncolored direct-wavefront phase cancellation from 1.6 kHz to 5.2 kHz on ear-specific coherent bins.
+    std::vector<double> frontAllPassCohL, frontAllPassCohR;
+    std::vector<cd>     HdirL, HdirR;
     if (fine && p.sideNaturalHz > 0.0 && p.highBandAllPass && p.measured != nullptr && p.measured->longFront.size() >= 2)
     {
         std::vector<FrontResponses> twoFront { p.measured->longFront[0], p.measured->longFront[1] };
-        const auto sp60 = windowedFrontSpectra (twoFront, p.measured->gridFs, N, 60.0);
         const double spBinHz = p.measured->gridFs / double (N);
-        std::vector<double> cL ((size_t) Hn, 0.0), cR ((size_t) Hn, 0.0);
+        auto computePerEarCoh2 = [&] (double winMs, std::vector<double>& outL, std::vector<double>& outR)
+        {
+            const auto sp = windowedFrontSpectra (twoFront, p.measured->gridFs, N, winMs);
+            outL.assign ((size_t) Hn, 0.0);
+            outR.assign ((size_t) Hn, 0.0);
+            for (int k = 0; k < Hn; ++k)
+            {
+                const size_t b = (size_t) std::clamp ((int) std::lround ((double (k) * fs / double (N)) / spBinHz), 0, Hn - 1);
+                const cd g0L = sp[0][1][b] / (sp[0][0][b] + cd (1e-12, 0.0));
+                const cd g1L = sp[1][1][b] / (sp[1][0][b] + cd (1e-12, 0.0));
+                const cd g0R = sp[0][2][b] / (sp[0][3][b] + cd (1e-12, 0.0));
+                const cd g1R = sp[1][2][b] / (sp[1][3][b] + cd (1e-12, 0.0));
+                outL[(size_t) k] = std::cos (std::arg (g0L * std::conj (g1L)));
+                outR[(size_t) k] = std::cos (std::arg (g0R * std::conj (g1R)));
+            }
+            octaveMean (outL, 1.0 / 3.0);
+            octaveMean (outR, 1.0 / 3.0);
+            for (int k = 0; k < Hn; ++k)
+            {
+                const double cl = std::clamp (outL[(size_t) k], 0.0, 1.0);
+                const double cr = std::clamp (outR[(size_t) k], 0.0, 1.0);
+                outL[(size_t) k] = cl * cl;
+                outR[(size_t) k] = cr * cr;
+            }
+        };
+        std::vector<double> c60L, c60R, c6L, c6R;
+        computePerEarCoh2 (60.0, c60L, c60R);
+        computePerEarCoh2 (6.0,  c6L,  c6R);
+        frontAllPassCohL.resize ((size_t) Hn, 0.0);
+        frontAllPassCohR.resize ((size_t) Hn, 0.0);
         for (int k = 0; k < Hn; ++k)
         {
-            const size_t b = (size_t) std::clamp ((int) std::lround ((double (k) * fs / double (N)) / spBinHz), 0, Hn - 1);
-            const cd g0L = sp60[0][1][b] / (sp60[0][0][b] + cd (1e-12, 0.0));
-            const cd g1L = sp60[1][1][b] / (sp60[1][0][b] + cd (1e-12, 0.0));
-            const cd g0R = sp60[0][2][b] / (sp60[0][3][b] + cd (1e-12, 0.0));
-            const cd g1R = sp60[1][2][b] / (sp60[1][3][b] + cd (1e-12, 0.0));
-            cL[(size_t) k] = std::cos (std::arg (g0L * std::conj (g1L)));
-            cR[(size_t) k] = std::cos (std::arg (g0R * std::conj (g1R)));
+            const double wd = octaveRamp (double (k) * fs / double (N), kAllPassDirectHz[0], kAllPassDirectHz[1]);
+            frontAllPassCohL[(size_t) k] = (1.0 - wd) * c60L[(size_t) k] + wd * c6L[(size_t) k];
+            frontAllPassCohR[(size_t) k] = (1.0 - wd) * c60R[(size_t) k] + wd * c6R[(size_t) k];
         }
-        octaveMean (cL, 1.0 / 3.0);
-        octaveMean (cR, 1.0 / 3.0);
-        frontAllPassCoh.resize ((size_t) Hn, 0.0);
-        for (int k = 0; k < Hn; ++k)
+
+        // 6 ms direct-sound base inverse (reused directly from fitLong or cached in LFC1 with roomTail=false)
+        double dirBinHz = measuredBinHz;
+        std::vector<cd> bL = fit.baseL, bR = fit.baseR;
+        if (bL.empty() || bL.size() != bR.size())
         {
-            const double c = std::clamp (0.5 * (cL[(size_t) k] + cR[(size_t) k]), 0.0, 1.0);
-            frontAllPassCoh[(size_t) k] = c * c;
+            const auto baseKey = makeFitCacheKey ({}, p.measured->front, p.measured->gridFs,
+                                                  p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
+                                                  p.fadeStartHz, p.fadeEndHz, false);
+            PooledFit baseCached;
+            if (loadFitCache (p.fitCachePathUtf8, baseKey, baseCached))
+            {
+                dirBinHz = baseCached.binHz;
+                bL = std::move (baseCached.hL);
+                bR = std::move (baseCached.hR);
+            }
+            else
+            {
+                auto bf = fitLong (p.measured->front, {}, p.measured->gridFs,
+                                   p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
+                                   p.delay48k, p.fadeStartHz, p.fadeEndHz, false, false);
+                storeFitCache (p.fitCachePathUtf8, baseKey, bf, p.fitCacheMoveFn);
+                dirBinHz = bf.binHz;
+                bL = std::move (bf.hL);
+                bR = std::move (bf.hR);
+            }
+        }
+        if (! bL.empty() && bL.size() == bR.size() && dirBinHz > 0.0)
+        {
+            if (std::abs (dirBinHz * double (N) / fs - 1.0) > 1e-9)
+            {
+                for (auto* h : { &bL, &bR })
+                {
+                    const size_t n = 2 * (h->size() - 1), big = 8 * n;
+                    std::vector<cd> t (n, 0.0), wide (big, 0.0);
+                    for (size_t k = 1; k < n / 2; ++k) { t[k] = (*h)[k] - 1.0; t[n - k] = std::conj (t[k]); }
+                    t[0] = (*h)[0].real() - 1.0;
+                    fft (t, true);
+                    for (size_t i = 0; i < n; ++i) wide[i < n / 2 ? i : big - n + i] = t[i].real();
+                    fft (wide, false);
+                    h->resize (big / 2 + 1);
+                    for (size_t k = 0; k < h->size(); ++k) (*h)[k] = wide[k] + 1.0;
+                }
+                dirBinHz /= 8.0;
+            }
+            HdirL.resize ((size_t) Hn);
+            HdirR.resize ((size_t) Hn);
+            for (int k = 0; k < Hn; ++k)
+            {
+                const double b = double (k) * fs / double (N) / dirBinHz;
+                const size_t b0 = (size_t) (b + 1e-6);
+                const double fb = std::max (0.0, b - double (b0));
+                auto val = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (1.0); };
+                HdirL[(size_t) k] = val (bL);
+                HdirR[(size_t) k] = val (bR);
+            }
         }
     }
 
     // Natural top (see kSideNaturalHz): C1-smooth unit-chord polar crossover toward 1.0.
     // Preserves exact log-linear magnitude |H|^(1-w) without linear complex-cancellation dips, while
     // using the unit-chord direction ap*(H/|H|) + (1-ap) so phase stays smooth across +-pi without winding.
-    // When cohPtr is non-null (LF05 All-Pass High-Band), magnitude still fades to 1.000 above 1.56 kHz
-    // (0.00 dB coloration) while unit-magnitude phase stays active up to 2.6 kHz on coherent bins.
-    const auto* cohUse = (naturalTop && ! frontAllPassCoh.empty()) ? &frontAllPassCoh : nullptr;
-    const bool apCone = (cohUse != nullptr);
+    // When cohPtr is non-null (LF05/LF06 Hybrid All-Pass), magnitude still fades to 1.000 above 1.56 kHz
+    // (0.00 dB coloration) while unit-magnitude phase transitions 1.55-2.1 kHz into 6 ms direct phase up to 5.2 kHz.
+    const auto* cohUseL = (naturalTop && ! frontAllPassCohL.empty()) ? &frontAllPassCohL : nullptr;
+    const auto* cohUseR = (naturalTop && ! frontAllPassCohR.empty()) ? &frontAllPassCohR : nullptr;
+    const bool apCone = (cohUseL != nullptr);
     auto crossToNatural = [&] (std::vector<cd>& H, const std::vector<double>* cohPtr = nullptr,
-                               const std::vector<cd>* frontRefPtr = nullptr)
+                               const std::vector<cd>* frontRefPtr = nullptr,
+                               const std::vector<cd>* directRefPtr = nullptr)
     {
         const double fLo = p.sideNaturalHz / 1.25, fHi = p.sideNaturalHz * 1.25;
         for (int k = 0; k < Hn && k < (int) H.size(); ++k)
@@ -2816,7 +2898,7 @@ inline Result design (const Params& p)
             if (ap <= 0.0 || m < 1e-12) H[(size_t) k] = cd (1.0);
             else if (am < 1.0 || ap < 1.0)
             {
-                const cd up = v / m;
+                cd up = v / m;
                 cd z;
                 if (cohPtr != nullptr && frontRefPtr != nullptr && (size_t) k < frontRefPtr->size())
                 {
@@ -2829,6 +2911,19 @@ inline Result design (const Params& p)
                 }
                 else
                 {
+                    if (cohPtr != nullptr && directRefPtr != nullptr && (size_t) k < directRefPtr->size())
+                    {
+                        const double wd = octaveRamp (fk, kAllPassDirectHz[0], kAllPassDirectHz[1]);
+                        if (wd > 0.0)
+                        {
+                            const cd vd = (*directRefPtr)[(size_t) k];
+                            const double md = std::abs (vd);
+                            const cd ud = md > 1e-12 ? (vd / md) : cd (1.0);
+                            const cd umix = (1.0 - wd) * up + wd * ud;
+                            const double um = std::abs (umix);
+                            if (um > 1e-12) up = umix / um;
+                        }
+                    }
                     z = ap * up + (1.0 - ap);
                 }
                 const double zm = std::abs (z);
@@ -2843,9 +2938,13 @@ inline Result design (const Params& p)
         // Use 4 quick POCS passes ONLY for the pre-sideTone 1/3-octave energy probe (<=0.033 dB vs 36 passes);
         // matchSideTone immediately follows with full 36 passes for the final output FIR.
         const int prePasses = (sideTone && ! fit.spectra.empty()) ? 4 : -1;
-        crossToNatural (Hraw, cohUse);
+        crossToNatural (Hraw, cohUseL, nullptr, HdirL.empty() ? nullptr : &HdirL);
         res.hd = firFrom (Hraw, apCone, prePasses);
-        if (perEar) { crossToNatural (HrawR, cohUse); res.hdR = firFrom (HrawR, apCone, prePasses); }
+        if (perEar)
+        {
+            crossToNatural (HrawR, cohUseR, nullptr, HdirR.empty() ? nullptr : &HdirR);
+            res.hdR = firFrom (HrawR, apCone, prePasses);
+        }
     }
 
     // Side tone (see kSideToneMatch): a gain on the side filters HL, HR (of which hL, hR are the FIRs) that brings the
@@ -3050,6 +3149,46 @@ inline Result design (const Params& p)
                 if (! p.curvesOnly)
                 {
                     std::vector<cd> srcHL = cp.hL, srcHR = cp.hR;
+                    // Keep legacy LF03 XTPM off-center poses phase-coherent with LF04 Front in 105-280 Hz
+                    if (cp.legacyTag && fine)
+                    {
+                        for (size_t k = 0; k < srcHL.size(); ++k)
+                        {
+                            const cd phLead = bassLeadPhasor ((double) k * cp.binHz);
+                            srcHL[k] *= phLead;
+                            srcHR[k] *= phLead;
+                        }
+                    }
+                    // LF06 Multi-Day All-Pose Invariant Bank (XTRH v2): keep < 220 Hz on latest sitting
+                    // while blending same-setup historical poses > 350 Hz (+0.91 dB across 5 off-center poses in LODO).
+                    if (fine && p.roomInvariantMix > 0.01 && ! p.measured->historyPoses.empty())
+                    {
+                        std::vector<const CachedPoseSpectrum*> matched;
+                        for (const auto& hp : p.measured->historyPoses)
+                        {
+                            if (hp.kind != cp.kind || hp.truePose != cp.truePose) continue;
+                            if (hp.hL.size() != srcHL.size() || hp.hR.size() != srcHR.size()
+                                || std::abs (hp.binHz - cp.binHz) > 1e-6) continue;
+                            if (std::abs (hp.xCm - cp.xCm) > 6.0f || std::abs (hp.yCm - cp.yCm) > 6.0f
+                                || std::abs (hp.zCm - cp.zCm) > 8.0f || std::abs (hp.yawDeg - cp.yawDeg) > 10.0f) continue;
+                            matched.push_back (&hp);
+                        }
+                        if (! matched.empty())
+                        {
+                            const double invN = 1.0 / double (matched.size() + 1);
+                            const double mix  = std::clamp (p.roomInvariantMix, 0.0, 1.0);
+                            for (size_t k = 0; k < srcHL.size(); ++k)
+                            {
+                                const double wHi = mix * octaveRamp ((double) k * cp.binHz, kMultiDaySplitHz[0], kMultiDaySplitHz[1]);
+                                if (wHi <= 0.0) continue;
+                                cd avgL = srcHL[k], avgR = srcHR[k];
+                                for (const auto* hp : matched) { avgL += hp->hL[k]; avgR += hp->hR[k]; }
+                                avgL *= invN; avgR *= invN;
+                                srcHL[k] = (1.0 - wHi) * srcHL[k] + wHi * avgL;
+                                srcHR[k] = (1.0 - wHi) * srcHR[k] + wHi * avgR;
+                            }
+                        }
+                    }
                     // Re-warp baked XTPM low-frequency wavefront phase if playback speaker geometry differs from measured geometry
                     if (cp.truePose)
                     {
@@ -3080,22 +3219,12 @@ inline Result design (const Params& p)
                             }
                         }
                     }
-                    // Keep legacy LF03 XTPM off-center poses phase-coherent with LF04 Front in 105-280 Hz
-                    if (cp.legacyTag && fine)
-                    {
-                        for (size_t k = 0; k < srcHL.size(); ++k)
-                        {
-                            const cd phLead = bassLeadPhasor ((double) k * cp.binHz);
-                            srcHL[k] *= phLead;
-                            srcHR[k] *= phLead;
-                        }
-                    }
                     std::vector<cd> pHL, pHR;
                     resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
                     if (naturalTop)
                     {
-                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                        crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                     }
                     const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
                     const int posePrePasses = willMatchTone ? 2 : -1;
@@ -3193,8 +3322,8 @@ inline Result design (const Params& p)
                         }
                         if (naturalTop)
                         {
-                            crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                            crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                            crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                            crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         }
                         pf.hd  = firFrom (pHL, apCone);
                         pf.hdR = firFrom (pHR, apCone);
@@ -3309,8 +3438,8 @@ inline Result design (const Params& p)
                     {
                         auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
                         auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
-                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                        crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         if (sideTone)
                             for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                         pf.hd  = firFrom (pHL, apCone);
