@@ -10,7 +10,6 @@
 #include <sapi.h>
 
 #include "MeasureAudio.h"
-#include "SpatialSurround.h"
 
 #include <algorithm>
 #include <cmath>
@@ -907,8 +906,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
 }
 
 bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,
-                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error,
-                       double queueSec)
+                       const std::function<bool (float*, float*, int, double)>& fill, std::string& error)
 {
     Com com;
     Ptr<IMMDevice> outDev;
@@ -922,10 +920,7 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     Ptr<IAudioRenderClient> rr;
     if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
-    const double qSec   = std::clamp (queueSec, 0.018, 0.12);
-    const UINT32 queue  = std::min<UINT32> (out.frames, (UINT32) std::lround (qSec * fs));
-    const UINT32 minRef = std::max<UINT32> (64u, (UINT32) std::lround (std::min (0.010, 0.35 * qSec) * fs));
-    const DWORD  sleepMs = qSec <= 0.03 ? 3u : 5u;
+    const UINT32 queue = std::min<UINT32> (out.frames, (UINT32) std::lround (0.08 * fs));
     std::vector<float> L (queue), R (queue);
     bool ok = true, last = false;
     out.client->Start();
@@ -934,7 +929,7 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad))) { error = "출력 장치가 끊겼어요."; ok = false; break; }
         const UINT32 n = pad < queue ? queue - pad : 0;
-        if (n >= minRef)
+        if (n >= (UINT32) std::lround (0.01 * fs))
         {
             last = (cancel != nullptr && cancel->load()) || ! fill (L.data(), R.data(), (int) n, fs);
             BYTE* ptr = nullptr;
@@ -950,7 +945,7 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
             }
             rr->ReleaseBuffer (n, 0);
         }
-        Sleep (sleepMs);
+        Sleep (5);
     }
     for (int i = 0; ok && i < 40; ++i)
     {
@@ -960,120 +955,6 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     }
     out.client->Stop();
     return ok;
-}
-
-bool playSpatial71Audition (const std::string& outPart, const std::atomic<bool>* cancel, float headRadiusM,
-                            const std::function<void (float& outRoomYawDeg, float& outXCm, float& outZCm)>& readHeadPose,
-                            const std::function<void (int, float)>& statusCallback, std::string& error)
-{
-    struct Stage { double durSec; double azDeg; bool orbit; };
-    static constexpr Stage kStages[9] = {
-        { 2.4,  -26.0, false },   // 0: Front Left (true front-speaker width, NOT hard-panned 90 deg!)
-        { 2.0,    0.0, false },   // 1: Front Centre
-        { 2.4,  +26.0, false },   // 2: Front Right
-        { 3.6,  +90.0, false },   // 3: Side Right (ear-side XTC leap!)
-        { 5.2, +122.0, false },   // 4: Rear Right (loudness-matched + rear pinna + Wallach head-turn window)
-        { 5.2,  180.0, false },   // 5: Dead Behind (XTC-band rear wrap + Wallach left/right turn lock)
-        { 5.2, -122.0, false },   // 6: Rear Left
-        { 3.6,  -90.0, false },   // 7: Side Left
-        { 8.0,    0.0, true  }    // 8: Smooth 360-deg room-locked orbit
-    };
-    double totalSec = 0.0;
-    for (const auto& s : kStages) totalSec += s.durSec;
-
-    xtc::spatial::SurroundRenderer renderer;
-    bool prepared = false;
-    double elapsedSec = 0.0;
-    int lastPhase = -1;
-    uint32_t rng = 0x71A0D103u;
-    double pk0 = 0.0, pk1 = 0.0, pk2 = 0.0, pk3 = 0.0, hpState = 0.0, hpPrev = 0.0, lpState = 0.0;
-    double pulsePhase = 0.0;
-    std::vector<float> mono;
-
-    // 22 ms low-latency WASAPI render queue so Wallach head turns feel locked to the room!
-    return playStereoStream (outPart, cancel, [&] (float* outL, float* outR, int n, double fs) -> bool
-    {
-        if (! prepared)
-        {
-            renderer.prepare (fs);
-            prepared = true;
-        }
-        if (elapsedSec >= totalSec * 2.0)   // up to 2 cycles (~75 s); user can stop anytime
-            return false;
-
-        mono.resize ((size_t) n);
-        const double cycleT = std::fmod (elapsedSec, totalSec);
-        int stageIdx = 8;
-        double stageLocal = 0.0, acc = 0.0;
-        for (int k = 0; k < 9; ++k)
-        {
-            if (cycleT < acc + kStages[k].durSec || k == 8)
-            {
-                stageIdx = k;
-                stageLocal = std::max (0.0, cycleT - acc);
-                break;
-            }
-            acc += kStages[k].durSec;
-        }
-
-        const Stage& st = kStages[stageIdx];
-        const double srcAz = st.orbit
-                           ? xtc::spatial::wrapDeg (360.0 * (stageLocal / std::max (0.1, st.durSec)))
-                           : st.azDeg;
-
-        if (stageIdx != lastPhase || st.orbit)
-        {
-            lastPhase = stageIdx;
-            if (statusCallback)
-                statusCallback (stageIdx, (float) srcAz);
-        }
-
-        // Full-bandwidth (180 Hz..11.5 kHz) crisp percussive broadband bursts (no 440 Hz room-mode drone,
-        // preserves 9.5 kHz rear-pinna air band AND 250-1250 Hz XTC ITD/envelopment transients!)
-        const double hpA = std::exp (-2.0 * xtc::spatial::kPi * 180.0 / fs);
-        const double lpA = 1.0 - std::exp (-2.0 * xtc::spatial::kPi * 11500.0 / fs);
-        const double dt  = 1.0 / fs;
-        const double stageDur = st.durSec;
-        for (int i = 0; i < n; ++i)
-        {
-            const double tInStage = stageLocal + (double) i * dt;
-            double edgeEnv = 1.0;
-            if (! st.orbit)
-            {
-                if (tInStage < 0.030) edgeEnv = 0.5 - 0.5 * std::cos (xtc::spatial::kPi * tInStage / 0.030);
-                else if (stageDur - tInStage < 0.040) edgeEnv = std::max (0.0, 0.5 - 0.5 * std::cos (xtc::spatial::kPi * (stageDur - tInStage) / 0.040));
-            }
-            // Rhythmic double-tap transient (4.0 Hz pulse with crisp 4 ms attack for maximum Precedence/ITD lock)
-            pulsePhase += 4.0 * dt;
-            if (pulsePhase >= 1.0) pulsePhase -= 1.0;
-            const double env = (pulsePhase < 0.012 ? (pulsePhase / 0.012) : std::exp (-7.5 * (pulsePhase - 0.012))) * 0.90 + 0.10;
-
-            rng = rng * 1664525u + 1013904223u;
-            const double w = (((rng >> 8) / 16777216.0) * 2.0 - 1.0);
-            pk0 = 0.997 * pk0 + w * 0.029;
-            pk1 = 0.985 * pk1 + w * 0.032;
-            pk2 = 0.950 * pk2 + w * 0.048;
-            pk3 = 0.850 * pk3 + w * 0.095;
-            const double pink = (pk0 + pk1 + pk2 + pk3 + 0.095 * w);
-            hpState = hpA * (hpState + pink - hpPrev);
-            hpPrev  = pink;
-            lpState += lpA * (hpState - lpState);
-            mono[(size_t) i] = (float) (0.34 * edgeEnv * env * lpState);
-        }
-
-        float headYaw = 0.0f, headX = 0.0f, headZ = 0.0f;
-        if (readHeadPose)
-            readHeadPose (headYaw, headX, headZ);
-
-        // Render EVERY stage (including Front -26/0/+26 deg!) through the same room-locked engine so Front stays
-        // naturally inside the speaker triangle, Side leaps out beside the ears, and Rear wraps loudness-matched behind!
-        const bool wantRoom = (stageIdx >= 3);
-        renderer.renderSingleSource (mono.data(), outL, outR, n, srcAz, (double) headYaw, (double) headX, (double) headZ,
-                                     (double) headRadiusM, wantRoom);
-
-        elapsedSec += (double) n * dt;
-        return true;
-    }, error, 0.022);
 }
 
 bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, const std::atomic<bool>* cancel)

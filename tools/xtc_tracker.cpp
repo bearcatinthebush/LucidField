@@ -3316,22 +3316,6 @@ struct TrayActions
         return readLeaseFile (std::filesystem::u8path (sigFolder) / "LucidField-compare-off.flag") > xtc::ht::nowEpochMs();
     }
 
-    static bool isSpatial71Enabled (const std::string& sigFolder)
-    {
-        std::ifstream in (std::filesystem::u8path (sigFolder) / "LucidField-spatial71.flag", std::ios::binary);
-        if (! in) return true;   // default ON (only activates on 5.1/7.1 inputs; zero impact on stereo)
-        std::string s;
-        std::getline (in, s);
-        while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-        return ! (s == "0" || s == "off" || s == "false");
-    }
-
-    static bool setSpatial71Enabled (const std::string& sigFolder, bool enable)
-    {
-        return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / "LucidField-spatial71.flag",
-                                               enable ? "1" : "0");
-    }
-
     static bool writeCompareOffLease (const std::string& sigFolder, int64_t durationMs = 8000)
     {
         const int64_t until = xtc::ht::nowEpochMs() + std::max<int64_t> (1500, durationMs);
@@ -4670,7 +4654,6 @@ private:
     static constexpr UINT     kCmdToggleXtc = 100;
     static constexpr UINT     kCmdToggleHt  = 101;
     static constexpr UINT     kCmdRecenter  = 102;
-    static constexpr UINT     kCmdToggleSp71 = 103;
     static constexpr UINT     kCmdExit      = 109;
     static constexpr UINT     kCmdProfBase  = 200;
 
@@ -4923,11 +4906,6 @@ private:
         AppendMenuW (menu, MF_STRING | (htOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleHt, utf8W ("헤드트래킹 켜기").c_str());
 
-        // 7.1 head-tracked virtual surround toggle
-        const bool sp71On = TrayActions::isSpatial71Enabled (sigFolder);
-        AppendMenuW (menu, MF_STRING | (sp71On ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdToggleSp71, utf8W ("7.1 공간 음향").c_str());
-
         // 3-second countdown recenter
         const bool counting = (recenterDueMs > nowMs);
         AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
@@ -4980,11 +4958,6 @@ private:
         {
             if (htOn) recenterDueMs = 0;
             TrayActions::setHeadTrackingEnabled (sigFolder, shm, ! htOn);
-            refreshTrayVisuals (h);
-        }
-        else if (cmd == kCmdToggleSp71)
-        {
-            TrayActions::setSpatial71Enabled (sigFolder, ! sp71On);
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdRecenter)

@@ -11,7 +11,6 @@
 #include "ContentPhaseGuard.h"
 #include "ListeningHabits.h"
 #include "EarProfiles.h"
-#include "SpatialSurround.h"
 
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
@@ -64,11 +63,6 @@ public:
     bool isPhaseGuardEnabled() const { return phaseGuardEnabled.load (std::memory_order_relaxed); }
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
-    bool isSpatial71Enabled() const { return spatial71Enabled.load (std::memory_order_relaxed); }
-    bool isSpatial71Active() const  { return spatial71Active.load (std::memory_order_relaxed); }
-    void setSpatial71Enabled (bool enable, bool persist = true);
-    static juce::File getSpatial71File();
-    float getMeasuredHeadRadiusM() const noexcept { return measuredHeadRadiusM.load (std::memory_order_relaxed); }
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -158,7 +152,6 @@ private:
     void checkMeasuringFlag();
     void checkCompareFlag();
     void checkPhaseGuardFlag();
-    void checkSpatial71Flag();
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -182,11 +175,6 @@ private:
     xtc::dyn::ContentPhaseGuard phaseGuard;
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<float> meterGuardShare { 1.0f };
-    xtc::spatial::SurroundRenderer spatialSurround;
-    xtc::spatial::ChannelMap spatialMap {};
-    std::atomic<bool> spatial71Enabled { true };
-    std::atomic<bool> spatial71Active { false };
-    std::atomic<float> measuredHeadRadiusM { 0.092f };
 
     xtc::MeasuredSet myEars;
     xtc::MeasuredSet candidateEars;

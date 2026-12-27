@@ -36,9 +36,7 @@ enum EngineFlags : uint32_t
     kFlagHeadTrackOn      = 1u << 6,
     kFlagHeadTrackLocked  = 1u << 7,
     kFlagCandidateAbOn    = 1u << 8,
-    kFlagPhaseGuardOn     = 1u << 9,
-    kFlagSpatial71On      = 1u << 10,
-    kFlagSpatial71Active  = 1u << 11
+    kFlagPhaseGuardOn     = 1u << 9
 };
 
 struct EngineTelemetry
