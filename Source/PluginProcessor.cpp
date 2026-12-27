@@ -24,6 +24,8 @@ constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
 constexpr const char* kLiveTelemetryFileName = "LucidField-live-v4.bin";
 constexpr const char* kHeadTrackMapFileName  = "LucidField-headtrack-v1.bin";
 constexpr const char* kHabitsFileName        = "LucidField-habits.txt";
+constexpr const char* kFitCacheFileName      = "LucidField-fitcache-v1.bin";
+constexpr const char* kGuiCurvesCacheFileName= "LucidField-curves-v1.bin";
 
 juce::String exeName()
 {
@@ -129,13 +131,36 @@ ClearXtcProcessor::ClearXtcProcessor()
         engineTelemetryOut.open (getLiveTelemetryFile(), true);
 
     checkHeadTrackBridge();
-    checkMyEarsFile();
     checkMeasuringFlag();
     checkCompareFlag();
     checkPhaseGuardFlag();
     checkAllPassHighFlag();
     checkDeepBassFlag();
     checkCandidateAbFile();
+    if (eqApoGuiHost)
+    {
+        if (! tryLoadGuiCurvesCache())
+        {
+            // Cold cache miss: peek 20-byte XTCH header (<0.1 ms) so frame 0 shows "필터를 계산하고 있어요"
+            // instead of flashing "먼저 귀를 재 주세요", and let the background designer thread load & solve.
+            const auto f = getMyEarsFile();
+            if (f != juce::File() && f.existsAsFile())
+            {
+                juce::FileInputStream in (f);
+                uint32_t hdr[5] = {};
+                if (in.openedOk() && in.read (hdr, sizeof (hdr)) == sizeof (hdr)
+                    && std::memcmp (&hdr[0], "XTCH", 4) == 0 && hdr[4] > 0 && hdr[4] <= 32)
+                {
+                    myEarsCount.store ((int) hdr[4], std::memory_order_relaxed);
+                }
+            }
+            dirty = true;
+        }
+    }
+    else
+    {
+        checkMyEarsFile();
+    }
     if (engineStatusWriter)
         publishTelemetry (false, juce::Time::currentTimeMillis());
 
@@ -183,6 +208,9 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.delay48k            = deepBassEnabled.load (std::memory_order_relaxed) ? xtc::kDeepDelay48k : 384;
     p.roomInvariantMix    = (double) roomInvariantMixVal.load (std::memory_order_relaxed);
     p.synthAnalyticZ      = true;
+    p.curvesOnly          = eqApoGuiHost;
+    p.fitCachePathUtf8    = getFitCacheFile().getFullPathName().toStdString();
+    p.fitCacheMoveFn      = &xtc::meas::moveFileOver;
     return p;
 }
 
@@ -260,7 +288,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     activePoseBins   = numPoseBins;
     tailSeconds      = (double) r.hd.size() / designRate;
 
-    if (hasAudioRate && std::abs (designRate - liveRate) < 1.0)
+    if ((! eqApoGuiHost || audioChainPrepared) && hasAudioRate && std::abs (designRate - liveRate) < 1.0)
     {
         // The low-only alignment (SpeakerWavefrontTracker) looks ahead by borrowedLookahead samples. The side filters start
         // that much earlier and the centre waits that much less, so the latency stays. Their first 128 taps hold -71 dB of
@@ -288,6 +316,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
         for (const auto& pf : r.poseBank)
         {
             if ((int) bank.size() >= xtc::dyn::kMaxPoseBins) break;
+            if (pf.hd.empty()) continue;
             xtc::dyn::PoseFilterTapSet item;
             item.kind   = pf.kind;
             item.xCm    = pf.xCm;
@@ -315,7 +344,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     Curves c;
     c.f = r.freqs; c.spkD = r.spkD; c.spkDR = r.spkDR; c.match = r.sideMatch;
     c.sep = r.separation; c.sepWorst = r.sepWorst; c.ref = r.stereoRef;
-    const int limLat = (prepared && ! useExtForCurves)
+    const int limLat = (audioChainPrepared && ! useExtForCurves)
                      ? (wavefrontTracker.getBaseLatency() - borrowedLookahead + limiter.getLatency())
                      : std::max (2, (int) std::round (1.5e-3 * designRate));
     c.latency     = r.latency + limLat;
@@ -341,6 +370,14 @@ void ClearXtcProcessor::redesign (bool loadNow)
             });
         }
     }
+    const int64_t measMsForCache = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
+    const int savedMixQForCache  = roomHistoryCount.load (std::memory_order_relaxed) > 0
+                                 ? (int) std::lround (20.0 * (double) std::clamp (roomInvariantMixVal.load (std::memory_order_relaxed), 0.0f, 1.0f))
+                                 : 0;
+    const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
+    if (cacheStaticKey != 0)
+        saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors);
+
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
         curves = std::move (c);
@@ -427,8 +464,189 @@ std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePose
 }
 juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
 juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
-juce::File ClearXtcProcessor::getHeadTrackMapFile()  { return getSignalFolder().getChildFile (kHeadTrackMapFileName); }
-juce::File ClearXtcProcessor::getHabitsFile()        { return getSignalFolder().getChildFile (kHabitsFileName); }
+juce::File ClearXtcProcessor::getHeadTrackMapFile()   { return getSignalFolder().getChildFile (kHeadTrackMapFileName); }
+juce::File ClearXtcProcessor::getHabitsFile()         { return getSignalFolder().getChildFile (kHabitsFileName); }
+juce::File ClearXtcProcessor::getFitCacheFile()       { return getSignalFolder().getChildFile (kFitCacheFileName); }
+juce::File ClearXtcProcessor::getGuiCurvesCacheFile() { return getSignalFolder().getChildFile (kGuiCurvesCacheFileName); }
+
+uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
+{
+    const auto f = getMyEarsFile();
+    if (f == juce::File() || ! f.existsAsFile()) return 0;
+    const auto hist = f.getSiblingFile (kRoomHistoryFileName);
+    const auto sf   = getSignalFolder().getChildFile ("LucidField-ears-stamp.txt");
+    const int64_t stampVal = sf.existsAsFile() ? sf.loadFileAsString().trim().getLargeIntValue() : 0;
+    const bool hasHist     = hist.existsAsFile() && hist.getSize() > 32;
+
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&] (uint64_t v) noexcept { h = (h ^ v) * 1099511628211ull; };
+    mix (xtc::kFineCacheTag);
+    mix ((uint64_t) f.getLastModificationTime().toMilliseconds());
+    mix ((uint64_t) f.getSize());
+    mix ((uint64_t) stampVal);
+    mix (hasHist ? (uint64_t) hist.getLastModificationTime().toMilliseconds() : 0ull);
+    mix (hasHist ? (uint64_t) hist.getSize() : 0ull);
+    mix ((uint64_t) std::llround (targetRate));
+    mix ((uint64_t) std::llround (getSpeakerHalfAngleDeg() * 20.0f));
+    mix ((uint64_t) std::llround (getSpeakerDistCm() * 2.0f));
+    mix (allPassHighEnabled.load (std::memory_order_relaxed) ? 1ull : 0ull);
+    mix (deepBassEnabled.load (std::memory_order_relaxed) ? 1ull : 0ull);
+    return h == 0 ? 1ull : h;
+}
+
+void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
+                                            const Curves& c, const std::vector<PoseAnchorPoint>& anchors) const
+{
+    if (staticKey == 0 || c.f.empty() || c.sep.size() != c.f.size()) return;
+    std::string cachedId;
+    {
+        const juce::ScopedLock sl (htCtrlLock);
+        cachedId = seatEarsId;
+    }
+    juce::MemoryBlock mb;
+    juce::MemoryOutputStream o (mb, false);
+    o.writeInt ((int) 0x32434647u);   // "GFC2"
+    o.writeInt (2);
+    o.writeInt64 ((int64_t) staticKey);
+    o.writeInt64 (measEpochMs);
+    o.writeInt (savedMixQ);
+    o.writeDouble (c.sampleRate);
+    o.writeInt (c.latency);
+    o.writeInt (c.numPlants);
+    o.writeInt (c.numMeasured);
+    o.writeInt (mySittings.load (std::memory_order_relaxed));
+    o.writeInt (c.activeTaps);
+    o.writeInt (c.numPoseBins);
+    o.writeInt (roomHistoryCount.load (std::memory_order_relaxed));
+    o.writeFloat (roomInvariantMixVal.load (std::memory_order_relaxed));
+    o.writeString (juce::String (cachedId));
+    const uint32_t nPts = (uint32_t) c.f.size();
+    o.writeInt ((int) nPts);
+    for (const auto* v : { &c.f, &c.spkD, &c.spkDR, &c.match, &c.sep, &c.sepWorst, &c.ref })
+    {
+        const uint32_t vn = (uint32_t) v->size();
+        o.writeInt ((int) vn);
+        if (vn > 0)
+            o.write (v->data(), (size_t) vn * sizeof (float));
+    }
+    const uint32_t nAnc = (uint32_t) std::min<size_t> (anchors.size(), 16);
+    o.writeInt ((int) nAnc);
+    for (uint32_t i = 0; i < nAnc; ++i)
+    {
+        o.writeInt ((int) anchors[i].kind);
+        o.writeFloat (anchors[i].xCm);
+        o.writeFloat (anchors[i].zCm);
+        o.writeByte (anchors[i].synthetic ? 1 : 0);
+    }
+    o.flush();
+
+    const auto dst = getGuiCurvesCacheFile();
+    dst.getParentDirectory().createDirectory();
+    const auto tmp = dst.getSiblingFile (dst.getFileName() + "." + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".new");
+    if (tmp.replaceWithData (mb.getData(), mb.getSize()))
+        xtc::meas::moveFileOver (tmp.getFullPathName().toStdString(), dst.getFullPathName().toStdString());
+    tmp.deleteFile();
+}
+
+bool ClearXtcProcessor::tryLoadGuiCurvesCache()
+{
+    if (candidateAbActive.load (std::memory_order_relaxed)) return false;
+    bool fromExt = false;
+    const auto tel = getLiveTelemetry (fromExt);
+    const double wantRate = (fromExt && tel.sampleRate >= 8000) ? (double) tel.sampleRate : 48000.0;
+    const uint64_t wantKey = computeGuiCurvesStaticKey (wantRate);
+    if (wantKey == 0) return false;
+
+    juce::MemoryBlock mb;
+    if (! getGuiCurvesCacheFile().loadFileAsData (mb) || mb.getSize() < 80) return false;
+    juce::MemoryInputStream in (mb, false);
+    if ((uint32_t) in.readInt() != 0x32434647u || in.readInt() != 2) return false;
+    if ((uint64_t) in.readInt64() != wantKey) return false;
+    const int64_t measEpochMs = in.readInt64();
+    const int     savedMixQ   = in.readInt();
+
+    Curves c;
+    c.sampleRate  = in.readDouble();
+    c.latency     = in.readInt();
+    c.numPlants   = in.readInt();
+    c.numMeasured = in.readInt();
+    const int sittings = in.readInt();
+    c.activeTaps  = in.readInt();
+    c.numPoseBins = in.readInt();
+    const int histCnt  = in.readInt();
+    const float invMix = in.readFloat();
+    const auto cachedEarsId = in.readString().toStdString();
+    const int nPts = in.readInt();
+    if (nPts <= 1 || nPts > 1024) return false;
+
+    // Verify multi-day age ramp matches the true room-history measurement epoch (even after profile switch mtime changes)
+    if (histCnt > 0 && measEpochMs > 0)
+    {
+        const double ageH = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measEpochMs) / 3600000.0);
+        const int curMixQ = (int) std::lround (20.0 * std::clamp ((ageH - 6.0) / 12.0, 0.0, 1.0));
+        if (curMixQ != savedMixQ)
+            return false;
+    }
+
+    for (auto* v : { &c.f, &c.spkD, &c.spkDR, &c.match, &c.sep, &c.sepWorst, &c.ref })
+    {
+        const int vn = in.readInt();
+        if (vn < 0 || vn > 1024 || (vn != 0 && vn != nPts))
+            return false;
+        v->resize ((size_t) vn);
+        if (vn > 0 && in.read (v->data(), (size_t) vn * sizeof (float)) != (int) ((size_t) vn * sizeof (float)))
+            return false;
+    }
+    if ((int) c.f.size() != nPts || (int) c.sep.size() != nPts)
+        return false;
+    const int nAnc = in.readInt();
+    if (nAnc < 0 || nAnc > 16) return false;
+    std::vector<PoseAnchorPoint> anchors ((size_t) nAnc);
+    for (int i = 0; i < nAnc; ++i)
+    {
+        anchors[(size_t) i].kind      = (uint32_t) in.readInt();
+        anchors[(size_t) i].xCm       = in.readFloat();
+        anchors[(size_t) i].zCm       = in.readFloat();
+        anchors[(size_t) i].synthetic = in.readByte() != 0;
+    }
+
+    // Record exact file timestamps so run() tick 0 does NOT immediately re-read .xtch unless files actually change
+    const auto f    = getMyEarsFile();
+    const auto hist = f.getSiblingFile (kRoomHistoryFileName);
+    const auto sf   = getSignalFolder().getChildFile ("LucidField-ears-stamp.txt");
+    {
+        const juce::ScopedLock slCheck (myEarsCheckLock);
+        myEarsTime     = f.getLastModificationTime();
+        myEarsSize     = f.getSize();
+        myEarsStampVal = sf.existsAsFile() ? sf.loadFileAsString().trim().getLargeIntValue() : 0;
+        myEarsHistTime = hist.existsAsFile() ? hist.getLastModificationTime() : juce::Time();
+        myEarsHistSize = hist.existsAsFile() ? hist.getSize() : -1;
+        myEarsFullLoaded.store (false, std::memory_order_release);
+    }
+    myEarsMeasuredEpochMs.store (measEpochMs, std::memory_order_relaxed);
+    displaySampleRate.store (c.sampleRate, std::memory_order_relaxed);
+    myEarsCount.store (c.numMeasured, std::memory_order_relaxed);
+    mySittings.store (sittings, std::memory_order_relaxed);
+    activeFilterTaps.store (c.activeTaps, std::memory_order_relaxed);
+    activePoseBins.store (c.numPoseBins, std::memory_order_relaxed);
+    reportedLatencySamples.store (c.latency, std::memory_order_relaxed);
+    roomHistoryCount.store (histCnt, std::memory_order_relaxed);
+    roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
+    if (! cachedEarsId.empty())
+    {
+        const juce::ScopedLock sl (htCtrlLock);
+        seatEarsId    = cachedEarsId;
+        seatEarsStamp = f.getLastModificationTime().toMilliseconds() * 31 + f.getSize();
+    }
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        curves = std::move (c);
+        activePoseAnchors = std::move (anchors);
+    }
+    curveVersion.store (1, std::memory_order_release);
+    dirty.store (false, std::memory_order_release);
+    return true;
+}
 
 bool ClearXtcProcessor::setCandidateAbPreview (const juce::File& candidateXtch, int64_t durationMs,
                                                float overrideHalfAngleDeg, float overrideDistCm)
@@ -943,6 +1161,8 @@ void ClearXtcProcessor::renewHeadTrackPreviewLease (int64_t durationMs)
 
 xtc::aim::Probe ClearXtcProcessor::makeAimProbe()
 {
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
     xtc::MeasuredSet ears;
     {
         const juce::ScopedLock sl (designLock);
@@ -1084,7 +1304,7 @@ void ClearXtcProcessor::notifyEarsFileReplaced()
         seatCheckedMs = 0;
     }
     bumpEarsStamp();
-    checkMyEarsFile();
+    checkMyEarsFile (true);
 }
 
 xtc::profiles::ProfileStoreState ClearXtcProcessor::getEarProfiles() const
@@ -1138,6 +1358,8 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
 
 void ClearXtcProcessor::setSpeakerGeometryAuto()
 {
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
     float autoAng  = xtc::ht::kDefaultSpeakerHalfAngleDeg;
     float autoDist = xtc::ht::kDefaultSpeakerDistCm;
     {
@@ -1919,20 +2141,40 @@ void ClearXtcProcessor::bumpEarsStamp()
     notify();
 }
 
-void ClearXtcProcessor::checkMyEarsFile()
+void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
 {
     const juce::ScopedLock slCheck (myEarsCheckLock);
     const auto f = getMyEarsFile();
     if (f == juce::File() || ! f.existsAsFile())
     {
         myEarsReadError = false;
+        const bool hadEars = myEarsCount.load (std::memory_order_relaxed) > 0;
+        if (hadEars || myEarsSize >= 0)
+        {
+            const juce::ScopedLock sl (designLock);
+            myEars = xtc::MeasuredSet();
+            myEarsCount = 0;
+            mySittings  = 0;
+            myEarsSize  = -1;
+            myEarsTime  = juce::Time();
+            myEarsHistSize = -1;
+            myEarsHistTime = juce::Time();
+            roomHistoryCount.store (0, std::memory_order_relaxed);
+            roomInvariantMixVal.store (0.0f, std::memory_order_relaxed);
+            dirty = true;
+        }
+        myEarsFullLoaded.store (true, std::memory_order_release);
         return;
     }
     const auto t = f.getLastModificationTime();
     const auto size = f.getSize();
     const auto sf = getSignalFolder().getChildFile ("LucidField-ears-stamp.txt");
     const int64_t stampVal = sf.existsAsFile() ? sf.loadFileAsString().trim().getLargeIntValue() : 0;
-    if (t == myEarsTime && size == myEarsSize && stampVal == myEarsStampVal && ! myEarsReadError.load())
+    const auto histFile = f.getSiblingFile (kRoomHistoryFileName);
+    const auto histTime = histFile.existsAsFile() ? histFile.getLastModificationTime() : juce::Time();
+    const auto histSize = histFile.existsAsFile() ? histFile.getSize() : -1;
+    if (! forceReload && t == myEarsTime && size == myEarsSize && stampVal == myEarsStampVal
+        && histTime == myEarsHistTime && histSize == myEarsHistSize && ! myEarsReadError.load())
         return;
     juce::MemoryBlock mb;
     if (! f.loadFileAsData (mb))
@@ -1940,9 +2182,11 @@ void ClearXtcProcessor::checkMyEarsFile()
         myEarsReadError = true;
         return;
     }
-    myEarsTime = t;
-    myEarsSize = size;
+    myEarsTime     = t;
+    myEarsSize     = size;
     myEarsStampVal = stampVal;
+    myEarsHistTime = histTime;
+    myEarsHistSize = histSize;
     xtc::MeasuredSet fresh;
     if (! xtc::loadMeasuredSet (mb.getData(), mb.getSize(), fresh, true) || fresh.empty())
     {
@@ -1950,7 +2194,19 @@ void ClearXtcProcessor::checkMyEarsFile()
         return;
     }
     myEarsReadError = false;
-    const auto histFile = f.getSiblingFile (kRoomHistoryFileName);
+    // Compute FNV-1a 64-bit earsFileId from the already-loaded memory buffer (avoids re-reading 1.46 MB in getSeatZeroState)
+    if (mb.getSize() > 0)
+    {
+        uint64_t hId = 1469598103934665603ull;
+        const auto* bytes = static_cast<const uint8_t*> (mb.getData());
+        for (size_t i = 0, n = mb.getSize(); i < n; ++i)
+            hId = (hId ^ bytes[i]) * 1099511628211ull;
+        char hex[24];
+        std::snprintf (hex, sizeof (hex), "%llx", (unsigned long long) hId);
+        const juce::ScopedLock slHt (htCtrlLock);
+        seatEarsId    = hex;
+        seatEarsStamp = t.toMilliseconds() * 31 + size;
+    }
     int64_t histEpochMs = 0;
     const int histCount = histFile.existsAsFile()
                         ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs)
@@ -1967,6 +2223,7 @@ void ClearXtcProcessor::checkMyEarsFile()
         myEarsCount = (int) myEars.subjects.size();
         mySittings = myEars.sittings;
     }
+    myEarsFullLoaded.store (true, std::memory_order_release);
     dirty = true;
 }
 
@@ -2100,7 +2357,11 @@ void ClearXtcProcessor::run()
         }
 
         if (dirty.load())
+        {
+            if (! myEarsFullLoaded.load (std::memory_order_acquire))
+                checkMyEarsFile (true);
             redesign();
+        }
 
         if (dirChanged || flagExpired || tick % 4 == 0)
         {
@@ -2120,9 +2381,10 @@ void ClearXtcProcessor::run()
    #endif
 }
 
-void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesPerBlock)
 {
-    const juce::ScopedLock sl (designLock);
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
     currentSampleRate = sampleRate;
     maxBlock = juce::jmax (1, samplesPerBlock);
     const juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maxBlock, 2 };
@@ -2149,6 +2411,7 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
+    audioChainPrepared = true;
     redesign (true);
     dynamicConvolver.reset();
     bassConvolver.reset();
@@ -2194,6 +2457,29 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         publishTelemetry (false, juce::Time::currentTimeMillis());
 }
 
+void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    if (eqApoGuiHost)
+    {
+        // Panel-only process (--edit-pipe / Editor.exe): avoid blocking the UI thread or double-running redesign(true)
+        // when opening the panel. If Editor.exe's headless Analysis Panel actually invokes processBlock (activeEditors == 0),
+        // the audio chain initializes lazily on the first analysis block.
+        currentSampleRate = sampleRate;
+        maxBlock = juce::jmax (1, samplesPerBlock);
+        audioChainPrepared = false;
+        int scale = 1;
+        while (sampleRate > 48000.0 * scale * 1.5) scale *= 2;
+        const int xtcDelay = (deepBassEnabled.load (std::memory_order_relaxed) ? xtc::kDeepDelay48k : xtc::Params().delay48k) * scale;
+        const int totalLookahead = std::max (2, (int) std::round (1.5e-3 * sampleRate));
+        reportedLatencySamples.store (xtcDelay + totalLookahead, std::memory_order_relaxed);
+        setLatencySamples (xtcDelay + totalLookahead);
+        prepared = true;
+        return;
+    }
+    const juce::ScopedLock sl (designLock);
+    prepareAudioChainLocked (sampleRate, samplesPerBlock);
+}
+
 float ClearXtcProcessor::processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit)
 {
     for (int i = 0; i < n; ++i)
@@ -2218,6 +2504,12 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     }
     if (buffer.getNumChannels() < 2 || ! prepared)
         return;
+    if (eqApoGuiHost && ! audioChainPrepared)
+    {
+        const juce::ScopedLock sl (designLock);
+        if (! audioChainPrepared)
+            prepareAudioChainLocked (currentSampleRate.load (std::memory_order_relaxed), maxBlock);
+    }
     const int64_t t0Ticks = juce::Time::getHighResolutionTicks();
     clearBadSamples (buffer);
     ++blocksProcessed;
@@ -2408,6 +2700,12 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     }
     if (buffer.getNumChannels() < 2 || ! prepared)
         return;
+    if (eqApoGuiHost && ! audioChainPrepared)
+    {
+        const juce::ScopedLock sl (designLock);
+        if (! audioChainPrepared)
+            prepareAudioChainLocked (currentSampleRate.load (std::memory_order_relaxed), maxBlock);
+    }
     const int64_t t0Ticks = juce::Time::getHighResolutionTicks();
     clearBadSamples (buffer);
     ++blocksProcessed;
@@ -2489,7 +2787,7 @@ void ClearXtcProcessor::setStateInformation (const void* data, int size)
 
 juce::AudioProcessorEditor* ClearXtcProcessor::createEditor()
 {
-    if (curveVersion.load() == 0)
+    if (! eqApoGuiHost && curveVersion.load() == 0)
         redesign (false);
     return new ClearXtcEditor (*this);
 }

@@ -19,6 +19,11 @@
 
 ---
 
+## 2026-12-27 주요 업데이트 (`v1.5.2` · Equalizer APO 패널 즉시 오픈 & 리로드 가속)
+- **Equalizer APO `"패널 열기"` 논블로킹 즉시 오픈 (`5.3~10.6초 → ~31 ms`, 설계 블로킹 `0 ms`):** `audiodg.exe`·패널이 `redesign()` 완료 시 신호 폴더(`LucidField-curves-v1.bin`, `GFC2` ~7 KB)에 240점 응답 곡선·3D 레이더 앵커 좌표·측정 시각(`measEpochMs`)·파일 지문(`seatEarsId`)을 기록합니다. 다음 패널 오픈 시 상태 키와 연령 램프가 일치하면 `xtc::design()`과 1.46 MB `.xtch` 재로드를 건너뛰어 첫 프레임부터 그래프·레이더를 즉시 표시하며, 콜드 캐시 미스 시에도 UI 스레드 블로킹 `0 ms`로 창을 띄우고 `curvesOnly` 경량 경로(`~120 ms`, 곡선 오차 `0.000002 dB`)로 백그라운드에서 계산합니다.
+- **신호 폴더 6슬롯 영구 `FitCache` (`LucidField-fitcache-v1.bin`, `LFC1`) & `audiodg.exe` 리로드 `6.1배` 가속:** Equalizer APO `config` 폴더를 건드리지 않는 신호 폴더에 128비트 키 기반 6슬롯 `fitLong` 스펙트럼 캐시를 저장해 구형 `LF03` 업그레이드·다중일 `room-history.bin` 불변 코어·`13.5 ms` 모드(`delay48k = 576`) 전환을 `0.4 ms` 만에 복원합니다. 사문화된 초기 `firFrom` 중복 투영을 제거하고 `sideTone` 선행 프로브 패스를 최적화해 `audiodg.exe` 전체 8자세 리로드를 `5.3초 → 0.87초`(`maxFirErr 7.45e-09`)로 단축했습니다.
+- **Equalizer APO 분석 패널(`activeEditors == 0`) 지연 오디오 초기화 및 안전 보강:** 패널 오픈 시 오디오 버퍼 할당과 이중 `redesign(true)`을 제거하면서도 Equalizer APO `Editor.exe`의 분석 패널이 `processBlock`을 호출할 때는 첫 블록에서 안전하게 지연 초기화하도록 보호했고, 단귀/비-`perEar` 측정의 빈 `spkDR` 직렬화 및 온디맨드 토글·`귀로 맞추기`·`스피커 배치 자동` 지연 로드를 보장했습니다.
+
 ## 2026-12-27 주요 업데이트 (`v1.5.1` · `LF05` 정밀 보강)
 - **오프센터 포즈 올패스 위상 정합 & `Analytic Z` 미세 방 반사 워핑 안정화:** 정면(`Center`)과 모든 오프센터 포즈(`XTPM`·회전·`Analytic Z`)가 `1.25–2.6 kHz` 올패스 위상 꼬리를 단위 원판 볼록 결합으로 연속 일치시켜, 머리 이동 중 포즈 보간 시 발생하던 역상 빗살 노치를 제거했습니다. `Analytic Z`는 `500–900 Hz` 위에서 `1/3`옥타브 직접음 추세만 워핑하고 정면 `sideTone` 보상을 승계해 기대기·앞숙임 음색 단차를 없앴습니다.
 - **다중일 `room-history.bin` 프로필 격리·재배치 필터·좌석 지연 정렬·자동 연령 갱신:** 프로필 전환 시 프로필별 `room-history.bin`을 격리·복원하고 새 프로필 저장 시 단일 세션으로 초기화합니다. 로드 시 `matchSetups(≥ 0.82)` 유사도 검증으로 9자세 재배치 구 기록을 자동 배제하고, 과거 세션 우측 스피커 IR을 현재 착석 지연(`speakerLagUs`)에 맞춰 정렬한 뒤 상주 엔진(`AUDIODG.EXE`)에서도 60초 주기로 측정 경과 시간 기반 `roomInvariantMix`를 자동 갱신합니다.

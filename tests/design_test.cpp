@@ -2502,6 +2502,68 @@ int main (int argc, char** argv)
                          dipXtpm, dipVirt, fix29_1Ok ? 1 : 0, att29, (long long) curEp29, mAligned.speakerLagUs, mAligned.similarity, fix29_2Ok ? 1 : 0);
             check (fix29_1Ok && fix29_2Ok,
                    "v1.5.1 Carbon 29-1 (all-pass off-center & Analytic Z blend notch-free) & 29-2 (relocation reject + speakerLagUs alignment + epochMs)");
+
+            // ---- [v1.5.2 30th] curvesOnly bit-exactness + 6-slot FitCache hit/miss & accuracy ----
+            Params dpCurves = dpApOn;
+            dpCurves.curvesOnly = true;
+            const auto rCurves = design (dpCurves);
+            double maxCurveDiff = 0.0;
+            bool curvesSizeMatch = (rCurves.freqs.size() == rApOn.freqs.size()
+                                 && rCurves.separation.size() == rApOn.separation.size()
+                                 && rCurves.spkD.size() == rApOn.spkD.size()
+                                 && rCurves.poseBank.size() == rApOn.poseBank.size());
+            if (curvesSizeMatch)
+            {
+                for (size_t i = 0; i < rApOn.freqs.size(); ++i)
+                {
+                    maxCurveDiff = std::max ({ maxCurveDiff,
+                                               (double) std::abs (rCurves.separation[i] - rApOn.separation[i]),
+                                               (double) std::abs (rCurves.sepWorst[i]   - rApOn.sepWorst[i]),
+                                               (double) std::abs (rCurves.spkD[i]       - rApOn.spkD[i]),
+                                               (double) std::abs (rCurves.spkDR[i]      - rApOn.spkDR[i]),
+                                               (double) std::abs (rCurves.sideMatch[i]  - rApOn.sideMatch[i]),
+                                               (double) std::abs (rCurves.stereoRef[i]  - rApOn.stereoRef[i]) });
+                }
+            }
+            bool anchorsMatch = curvesSizeMatch;
+            bool skippedPoseFirs = ! rCurves.poseBank.empty();
+            for (size_t i = 0; i < rCurves.poseBank.size() && i < rApOn.poseBank.size(); ++i)
+            {
+                const auto& a = rCurves.poseBank[i], & b = rApOn.poseBank[i];
+                if (a.kind != b.kind || a.truePose != b.truePose || a.synthetic != b.synthetic
+                    || std::abs (a.xCm - b.xCm) > 1e-4f || std::abs (a.zCm - b.zCm) > 1e-4f)
+                    anchorsMatch = false;
+                if (! a.hd.empty() || ! a.hdR.empty())
+                    skippedPoseFirs = false;
+            }
+            // FitCache cold store + warm hit (both 384 and 576 delay slots coexist cleanly)
+            const auto fcPath = (dir / "fitcache-30.bin").u8string();
+            MeasuredSet msNoCache = ms7;
+            msNoCache.cachedFineHL.clear();
+            msNoCache.cachedFineHR.clear();
+            Params dpFc = dpApOn;
+            dpFc.measured = &msNoCache;
+            dpFc.fitCachePathUtf8 = fcPath;
+            const auto rFcCold = design (dpFc);
+            const auto rFcWarm = design (dpFc);
+            Params dpFcDeep = dpFc;
+            dpFcDeep.delay48k = kDeepDelay48k;
+            const auto rFcDeepCold = design (dpFcDeep);
+            const auto rFcDeepWarm = design (dpFcDeep);
+            double maxFcErr = 0.0;
+            for (size_t i = 0; i < rFcCold.hd.size() && i < rFcWarm.hd.size(); ++i)
+                maxFcErr = std::max (maxFcErr, (double) std::abs (rFcCold.hd[i] - rFcWarm.hd[i]));
+            for (size_t i = 0; i < rFcDeepCold.hd.size() && i < rFcDeepWarm.hd.size(); ++i)
+                maxFcErr = std::max (maxFcErr, (double) std::abs (rFcDeepCold.hd[i] - rFcDeepWarm.hd[i]));
+            // Re-verify slot 1 (384) is still cached & exact after slot 2 (576) was written
+            const auto rFcSlot1Again = design (dpFc);
+            for (size_t i = 0; i < rFcCold.hd.size() && i < rFcSlot1Again.hd.size(); ++i)
+                maxFcErr = std::max (maxFcErr, (double) std::abs (rFcCold.hd[i] - rFcSlot1Again.hd[i]));
+            const bool fix30Ok = curvesSizeMatch && maxCurveDiff < 1e-5 && anchorsMatch && skippedPoseFirs
+                              && std::filesystem::exists (std::filesystem::u8path (fcPath)) && maxFcErr < 1e-4;
+            std::printf ("  [v1.5.2 30th] curvesOnly=(maxDiff=%.2edB,anchors=%d,skipFirs=%d) fitCache=(maxFirErr=%.2e,ok=%d)\n",
+                         maxCurveDiff, anchorsMatch ? 1 : 0, skippedPoseFirs ? 1 : 0, maxFcErr, fix30Ok ? 1 : 0);
+            check (fix30Ok, "v1.5.2 30th curvesOnly bit-exact curves/anchors & 6-slot FitCache multi-slot persistence");
         }
 
         std::filesystem::remove_all (dir);

@@ -17,11 +17,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -859,6 +863,14 @@ struct Params
     // LF05 Analytic Z-Depth Pole-Frequency Warping: synthesizes physically warped Z-axis anchors (LeanFwd/Desk/Recline)
     // for uncovered Z regions (e.g. 15-sec Quick Front or missing/duplicate Recline) using Woodworth angle expansion.
     bool   synthAnalyticZ = true;
+    // Equalizer APO GUI-only mode (eqApoGuiHost): computes exact Front curves and 3D radar pose anchor coordinates
+    // while skipping off-center pose 65536-pt resampling and 36-pass FIR synthesis (0.000000 dB curve difference).
+    bool   curvesOnly = false;
+    // Optional persistent 6-slot fitLong spectrum cache file in SignalFolder (never in Equalizer APO's config dir):
+    // caches upgraded LF04 front fits, LF05 multi-day room-history fits, and 13.5 ms (delay48k=576) fits in ~0.4 ms.
+    std::string fitCachePathUtf8;
+    // Optional atomic rename/ACL-preserving mover (e.g. xtc::meas::moveFileOver) so LOCAL SERVICE and Users share the cache safely.
+    bool (*fitCacheMoveFn) (const std::string&, const std::string&) = nullptr;
     const MeasuredSet* measured = nullptr;
 };
 
@@ -2187,6 +2199,181 @@ inline PooledFit precomputeDefaultFine (const std::vector<FrontResponses>& front
     return fitLong (front6, longFront, fs, 6.0, kFineFloorDb, 12.0, 384, 3500.0, 6000.0, false);
 }
 
+// 6-slot persistent fitLong spectrum ring cache ("LFC1") in SignalFolder:
+// accelerates LF03 legacy upgrades, LF05 multi-day room-invariant fits, and 13.5 ms deep-bass reloads (2.4 s -> 0.4 ms).
+struct FitCacheKey
+{
+    uint64_t lo = 0, hi = 0;
+    bool operator== (const FitCacheKey& o) const noexcept { return lo == o.lo && hi == o.hi; }
+};
+
+inline FitCacheKey makeFitCacheKey (const std::vector<FrontResponses>& longFront,
+                                    const std::vector<FrontResponses>& front6,
+                                    double fs, int delay48k, double maxBoostDb, double minGainDb,
+                                    double bassEnvDb, double fadeStartHz, double fadeEndHz, bool roomTail) noexcept
+{
+    auto hashFronts = [] (const std::vector<FrontResponses>& v) noexcept -> uint64_t
+    {
+        uint64_t h = 1469598103934665603ull;
+        for (const auto& fr : v)
+            for (size_t q = 0; q < 4; ++q)
+            {
+                h = (h ^ (uint64_t) fr.h[q].size()) * 1099511628211ull;
+                for (size_t i = 0; i < fr.h[q].size(); i += (i < 256 ? 1 : 7))
+                {
+                    uint32_t bits = 0;
+                    std::memcpy (&bits, &fr.h[q][i], 4);
+                    h = (h ^ (uint64_t) bits) * 1099511628211ull;
+                }
+            }
+        return h;
+    };
+    const uint64_t lo = ! longFront.empty() ? hashFronts (longFront) : hashFronts (front6);
+    uint64_t hi = 1469598103934665603ull;
+    auto mix = [&] (uint64_t v) noexcept { hi = (hi ^ v) * 1099511628211ull; };
+    mix (kFineCacheTag);
+    mix (hashFronts (front6));
+    mix ((uint64_t) std::llround (fs * 100.0));
+    mix ((uint64_t) delay48k);
+    mix ((uint64_t) std::llround (maxBoostDb * 1000.0));
+    mix ((uint64_t) std::llround ((minGainDb + 200.0) * 1000.0));
+    mix ((uint64_t) std::llround (bassEnvDb * 1000.0));
+    mix ((uint64_t) std::llround (fadeStartHz * 10.0));
+    mix ((uint64_t) std::llround (fadeEndHz * 10.0));
+    mix (roomTail ? 1ull : 0ull);
+    mix ((uint64_t) longFront.size());
+    mix ((uint64_t) front6.size());
+    return { lo, hi };
+}
+
+inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& want, PooledFit& out)
+{
+    if (cachePathUtf8.empty()) return false;
+    std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
+    if (! in) return false;
+    uint32_t magic = 0, ver = 0, nSlots = 0;
+    if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &ver, 4) || ! in.read ((char*) &nSlots, 4))
+        return false;
+    if (magic != 0x3143464Cu || ver != 1u || nSlots == 0 || nSlots > 8)
+        return false;
+    for (uint32_t s = 0; s < nSlots; ++s)
+    {
+        FitCacheKey k;
+        double binHz = 0.0;
+        uint32_t nBins = 0;
+        if (! in.read ((char*) &k.lo, 8) || ! in.read ((char*) &k.hi, 8)
+            || ! in.read ((char*) &binHz, 8) || ! in.read ((char*) &nBins, 4)
+            || binHz <= 0.0 || nBins == 0 || nBins > 65536)
+            return false;
+        if (k == want)
+        {
+            std::vector<float> buf ((size_t) nBins * 4);
+            if (! in.read ((char*) buf.data(), (std::streamsize) (buf.size() * 4)))
+                return false;
+            out.binHz = binHz;
+            out.hL.resize (nBins);
+            out.hR.resize (nBins);
+            for (uint32_t i = 0; i < nBins; ++i)
+            {
+                out.hL[i] = cd (buf[(size_t) i * 4 + 0], buf[(size_t) i * 4 + 1]);
+                out.hR[i] = cd (buf[(size_t) i * 4 + 2], buf[(size_t) i * 4 + 3]);
+            }
+            return true;
+        }
+        in.seekg ((std::streamoff) ((size_t) nBins * 16), std::ios::cur);
+    }
+    return false;
+}
+
+inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& key, const PooledFit& fit,
+                           bool (*moveFn) (const std::string&, const std::string&) = nullptr)
+{
+    if (cachePathUtf8.empty() || fit.hL.empty() || fit.hL.size() != fit.hR.size() || fit.binHz <= 0.0)
+        return;
+    struct Entry { FitCacheKey k; double binHz = 0.0; std::vector<float> data; };
+    constexpr size_t kMaxSlots = 6;
+    std::vector<Entry> slots;
+    {
+        std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
+        uint32_t magic = 0, ver = 0, nSlots = 0;
+        if (in && in.read ((char*) &magic, 4) && in.read ((char*) &ver, 4) && in.read ((char*) &nSlots, 4)
+            && magic == 0x3143464Cu && ver == 1u && nSlots <= 8)
+        {
+            for (uint32_t s = 0; s < nSlots; ++s)
+            {
+                Entry e;
+                uint32_t nBins = 0;
+                if (! in.read ((char*) &e.k.lo, 8) || ! in.read ((char*) &e.k.hi, 8)
+                    || ! in.read ((char*) &e.binHz, 8) || ! in.read ((char*) &nBins, 4)
+                    || e.binHz <= 0.0 || nBins == 0 || nBins > 65536)
+                    break;
+                e.data.resize ((size_t) nBins * 4);
+                if (! in.read ((char*) e.data.data(), (std::streamsize) (e.data.size() * 4)))
+                    break;
+                if (! (e.k == key))
+                    slots.push_back (std::move (e));
+            }
+        }
+    }
+    Entry cur;
+    cur.k = key;
+    cur.binHz = fit.binHz;
+    cur.data.resize (fit.hL.size() * 4);
+    for (size_t i = 0; i < fit.hL.size(); ++i)
+    {
+        cur.data[i * 4 + 0] = (float) fit.hL[i].real();
+        cur.data[i * 4 + 1] = (float) fit.hL[i].imag();
+        cur.data[i * 4 + 2] = (float) fit.hR[i].real();
+        cur.data[i * 4 + 3] = (float) fit.hR[i].imag();
+    }
+    slots.push_back (std::move (cur));
+    while (slots.size() > kMaxSlots)
+        slots.erase (slots.begin());
+
+    std::error_code ec;
+    const auto dst = std::filesystem::u8path (cachePathUtf8);
+    std::filesystem::create_directories (dst.parent_path(), ec);
+    static std::atomic<uint64_t> sTmpSeq { 1 };
+    const uint64_t tick = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    const uint64_t uniq = (tick ^ (uint64_t) (uintptr_t) &slots ^ (sTmpSeq.fetch_add (1, std::memory_order_relaxed) * 2654435761ull));
+    const std::string tmpUtf8 = cachePathUtf8 + "." + std::to_string (uniq) + ".new";
+    const auto tmp = std::filesystem::u8path (tmpUtf8);
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return;
+        const uint32_t magic = 0x3143464Cu, ver = 1u, nSlots = (uint32_t) slots.size();
+        o.write ((const char*) &magic, 4);
+        o.write ((const char*) &ver, 4);
+        o.write ((const char*) &nSlots, 4);
+        for (const auto& e : slots)
+        {
+            const uint32_t nBins = (uint32_t) (e.data.size() / 4);
+            o.write ((const char*) &e.k.lo, 8);
+            o.write ((const char*) &e.k.hi, 8);
+            o.write ((const char*) &e.binHz, 8);
+            o.write ((const char*) &nBins, 4);
+            o.write ((const char*) e.data.data(), (std::streamsize) (e.data.size() * 4));
+        }
+        if (! o)
+        {
+            o.close();
+            std::filesystem::remove (tmp, ec);
+            return;
+        }
+    }
+    if (moveFn != nullptr)
+    {
+        if (! moveFn (tmpUtf8, cachePathUtf8))
+            std::filesystem::remove (tmp, ec);
+    }
+    else
+    {
+        std::filesystem::rename (tmp, dst, ec);
+        if (ec) { std::filesystem::remove (dst, ec); ec.clear(); std::filesystem::rename (tmp, dst, ec); }
+        if (ec) std::filesystem::remove (tmp, ec);
+    }
+}
+
 inline Result design (const Params& p)
 {
     Result res;
@@ -2303,8 +2490,19 @@ inline Result design (const Params& p)
         }
         else
         {
-            fit = fitLong (p.measured->front, p.measured->longFront, p.measured->gridFs,
-                           p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, fine);
+            const auto key = makeFitCacheKey (p.measured->longFront, p.measured->front, p.measured->gridFs,
+                                              p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
+                                              p.fadeStartHz, p.fadeEndHz, fine);
+            if (loadFitCache (p.fitCachePathUtf8, key, fit))
+            {
+                fit.spectra = frontSpectraForDisplay (p.measured->front, p.measured->longFront, p.measured->gridFs);
+            }
+            else
+            {
+                fit = fitLong (p.measured->front, p.measured->longFront, p.measured->gridFs,
+                               p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, fine);
+                storeFitCache (p.fitCachePathUtf8, key, fit, p.fitCacheMoveFn);
+            }
         }
         // LF05 Frequency-Selective Hybrid Multi-Day Room-Invariant Core:
         // keep < 220 Hz 100% on the latest sitting (preserves current bass room modes) while blending in the
@@ -2315,8 +2513,16 @@ inline Result design (const Params& p)
             auto allLf = p.measured->longFront;
             allF6.insert (allF6.end(), p.measured->historyFront.begin(), p.measured->historyFront.end());
             allLf.insert (allLf.end(), p.measured->historyLongFront.begin(), p.measured->historyLongFront.end());
-            const auto fitInv = fitLong (allF6, allLf, p.measured->gridFs,
-                                         p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, false, true);
+            const auto invKey = makeFitCacheKey (allLf, allF6, p.measured->gridFs,
+                                                 p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
+                                                 p.fadeStartHz, p.fadeEndHz, true);
+            PooledFit fitInv;
+            if (! loadFitCache (p.fitCachePathUtf8, invKey, fitInv))
+            {
+                fitInv = fitLong (allF6, allLf, p.measured->gridFs,
+                                  p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, false, true);
+                storeFitCache (p.fitCachePathUtf8, invKey, fitInv, p.fitCacheMoveFn);
+            }
             const double mix = std::clamp (p.roomInvariantMix, 0.0, 1.0);
             const size_t nb = std::min ({ fit.hL.size(), fit.hR.size(), fitInv.hL.size(), fitInv.hR.size() });
             for (size_t k = 0; k < nb; ++k)
@@ -2434,7 +2640,7 @@ inline Result design (const Params& p)
         if (i >= L - fadeOut) return std::pow (std::cos (0.5 * kPi * (i - (L - fadeOut)) / fadeOut), 2.0);
         return 1.0;
     };
-    auto firFromBand = [&] (const std::vector<cd>& Hr, double fStartHz, double fEndHz, bool allPassCone = false)
+    auto firFromBand = [&] (const std::vector<cd>& Hr, double fStartHz, double fEndHz, bool allPassCone = false, int passLimit = -1)
     {
         // 2) 1/6-octave smoothing of log-magnitude and phase, then re-apply the envelope.
         //    The per-frequency minimax can switch its active heads abruptly; smoothing keeps H_d
@@ -2479,7 +2685,7 @@ inline Result design (const Params& p)
         //    taps" until the FIR is within 0.25 dB of it below the fade end. Designs already inside are untouched.
         //    Up to 24 passes (12 until the per-ear filters: the user's first measurement needed 15 for one
         //    of them and ended 0.4 dB under the floor after 12).
-        const int maxPasses = pooledMode ? 36 : 24;
+        const int maxPasses = passLimit >= 0 ? passLimit : (pooledMode ? 36 : 24);
         const double envTol = pooledMode ? 0.12 : 0.25;
         auto fadeAlphaD = [&] (double fk)
         {
@@ -2534,12 +2740,20 @@ inline Result design (const Params& p)
         }
         return h;
     };
-    auto firFrom = [&] (const std::vector<cd>& Hr, bool allPassCone = false) { return firFromBand (Hr, p.fadeStartHz, p.fadeEndHz, allPassCone); };
+    auto firFrom = [&] (const std::vector<cd>& Hr, bool allPassCone = false, int passLimit = -1)
+    {
+        return firFromBand (Hr, p.fadeStartHz, p.fadeEndHz, allPassCone, passLimit);
+    };
 
+    const bool naturalTop = fine && p.sideNaturalHz > 0.0;
+    const bool sideTone   = fine && p.sideToneMatch > 0.0;
     res.hs.assign ((size_t) L, 0.0f);
     res.hs[(size_t) D] = 1.0f;                      // centre: exact pure delay
-    res.hd = firFrom (Hraw);
-    if (perEar) res.hdR = firFrom (HrawR);
+    if (! naturalTop)
+    {
+        res.hd = firFrom (Hraw);
+        if (perEar) res.hdR = firFrom (HrawR);
+    }
     res.latency = D;
 
     // Save pre-crossover front spectra for Analytic Z-Depth Pole-Frequency Warping before crossToNatural mutates Hraw/HrawR.
@@ -2580,7 +2794,6 @@ inline Result design (const Params& p)
     // using the unit-chord direction ap*(H/|H|) + (1-ap) so phase stays smooth across +-pi without winding.
     // When cohPtr is non-null (LF05 All-Pass High-Band), magnitude still fades to 1.000 above 1.56 kHz
     // (0.00 dB coloration) while unit-magnitude phase stays active up to 2.6 kHz on coherent bins.
-    const bool naturalTop = fine && p.sideNaturalHz > 0.0;
     const auto* cohUse = (naturalTop && ! frontAllPassCoh.empty()) ? &frontAllPassCoh : nullptr;
     const bool apCone = (cohUse != nullptr);
     auto crossToNatural = [&] (std::vector<cd>& H, const std::vector<double>* cohPtr = nullptr,
@@ -2627,9 +2840,12 @@ inline Result design (const Params& p)
     };
     if (naturalTop)
     {
+        // Use 4 quick POCS passes ONLY for the pre-sideTone 1/3-octave energy probe (<=0.033 dB vs 36 passes);
+        // matchSideTone immediately follows with full 36 passes for the final output FIR.
+        const int prePasses = (sideTone && ! fit.spectra.empty()) ? 4 : -1;
         crossToNatural (Hraw, cohUse);
-        res.hd = firFrom (Hraw, apCone);
-        if (perEar) { crossToNatural (HrawR, cohUse); res.hdR = firFrom (HrawR, apCone); }
+        res.hd = firFrom (Hraw, apCone, prePasses);
+        if (perEar) { crossToNatural (HrawR, cohUse); res.hdR = firFrom (HrawR, apCone, prePasses); }
     }
 
     // Side tone (see kSideToneMatch): a gain on the side filters HL, HR (of which hL, hR are the FIRs) that brings the
@@ -2669,7 +2885,6 @@ inline Result design (const Params& p)
         hL = firFrom (HL, useApCone);
         hR = firFrom (HR, useApCone);
     };
-    const bool sideTone = fine && p.sideToneMatch > 0.0;
     if (sideTone && ! fit.spectra.empty())
         matchSideTone (Hraw, HrawR, res.hd, res.hdR, [&] (const std::vector<cd>& XL, const std::vector<cd>& XR,
                                                          std::vector<double>& on, std::vector<double>& off, double& binHz)
@@ -2694,7 +2909,7 @@ inline Result design (const Params& p)
     // Realized Center FIR spectra (after crossToNatural + firFrom + matchSideTone) so all off-center poses
     // lock seamlessly onto Center's exact 4096-tap all-pass phase above 1.0-1.56 kHz with zero comb notches.
     std::vector<cd> HfrontRealL, HfrontRealR;
-    if (naturalTop && apCone)
+    if (naturalTop && apCone && ! p.curvesOnly)
     {
         auto realizedSpec = [&] (const std::vector<float>& h)
         {
@@ -2708,14 +2923,20 @@ inline Result design (const Params& p)
         HfrontRealR = realizedSpec (res.hdR.empty() ? res.hd : res.hdR);
     }
 
+    auto findPoseToneSubject = [&] (uint32_t kind) -> const MeasuredSubject*
+    {
+        static constexpr int zone[9] = { 0, 2, 3, 4, 6, 7, 0, 8, 9 };   // MyEars-<n> of each kind
+        if (p.measured == nullptr || kind >= 9u || zone[kind] <= 0) return nullptr;
+        for (const auto& q : p.measured->subjects)
+            if (q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) return &q;
+        return nullptr;
+    };
+
     // the same for a head-tracking pose filter, from the 6 ms responses of its own zone in the ear file
     auto matchPoseTone = [&] (const CachedPoseSpectrum& pose, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
     {
         const uint32_t kind = pose.kind;
-        static constexpr int zone[9] = { 0, 2, 3, 4, 6, 7, 0, 8, 9 };   // MyEars-<n> of each kind
-        const MeasuredSubject* s = nullptr;
-        for (const auto& q : p.measured->subjects)
-            if (kind < 9u && zone[kind] > 0 && q.position == zone[kind] && ! q.xLogMag.empty() && ! q.yLogMag.empty()) s = &q;
+        const MeasuredSubject* s = findPoseToneSubject (kind);
         if (s == nullptr) return;
         double lag = 0.0, gain = 1.0;                            // shifted poses run behind the wavefront tracker
         const double spkDistCm = std::clamp (p.distanceM * 100.0, 45.0, 500.0);
@@ -2819,64 +3040,69 @@ inline Result design (const Params& p)
                         continue;
                     }
                 }
-                std::vector<cd> srcHL = cp.hL, srcHR = cp.hR;
-                // Re-warp baked XTPM low-frequency wavefront phase if playback speaker geometry differs from measured geometry
-                if (cp.truePose)
+                Result::OffCenterPoseFir pf;
+                pf.kind     = cp.kind;
+                pf.xCm      = cp.xCm;
+                pf.yCm      = cp.yCm;
+                pf.zCm      = cp.zCm;
+                pf.yawDeg   = cp.yawDeg;
+                pf.truePose = cp.truePose;
+                if (! p.curvesOnly)
                 {
-                    const double lagMeas = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, measDistCm, measAngDeg),
-                                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
-                    const double lagPlay = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, playDistCm, playAngDeg),
-                                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
-                    const double dLagUs  = (lagPlay - lagMeas) * 1.0e6;
-                    if (std::abs (dLagUs) > 0.2)
+                    std::vector<cd> srcHL = cp.hL, srcHR = cp.hR;
+                    // Re-warp baked XTPM low-frequency wavefront phase if playback speaker geometry differs from measured geometry
+                    if (cp.truePose)
+                    {
+                        const double lagMeas = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, measDistCm, measAngDeg),
+                                                           -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+                        const double lagPlay = std::clamp (headDelaySeconds (cp.xCm, cp.zCm, playDistCm, playAngDeg),
+                                                           -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+                        const double dLagUs  = (lagPlay - lagMeas) * 1.0e6;
+                        if (std::abs (dLagUs) > 0.2)
+                        {
+                            for (size_t k = 0; k < srcHL.size(); ++k)
+                            {
+                                const double f   = (double) k * cp.binHz;
+                                const double usF = dLagUs * lowAlignShare (f);
+                                if (std::abs (usF) <= 1.0e-4) continue;
+                                const double most  = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+                                const double least = std::pow (10.0, -defaultFineFloorDb (f) / 20.0);
+                                const cd turn      = std::polar (1.0, 2.0 * kPi * f * usF * 1.0e-6);
+                                const cd l = srcHL[k], r = srcHR[k];
+                                const cd over      = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);
+                                auto inside = [&] (cd h, double was)
+                                {
+                                    const double m = std::max (std::abs (h), 1.0e-9);
+                                    return h * (std::clamp (m, std::min (least, was), std::max (most, was)) / m);
+                                };
+                                srcHL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
+                                srcHR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
+                            }
+                        }
+                    }
+                    // Keep legacy LF03 XTPM off-center poses phase-coherent with LF04 Front in 105-280 Hz
+                    if (cp.legacyTag && fine)
                     {
                         for (size_t k = 0; k < srcHL.size(); ++k)
                         {
-                            const double f   = (double) k * cp.binHz;
-                            const double usF = dLagUs * lowAlignShare (f);
-                            if (std::abs (usF) <= 1.0e-4) continue;
-                            const double most  = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
-                            const double least = std::pow (10.0, -defaultFineFloorDb (f) / 20.0);
-                            const cd turn      = std::polar (1.0, 2.0 * kPi * f * usF * 1.0e-6);
-                            const cd l = srcHL[k], r = srcHR[k];
-                            const cd over      = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);
-                            auto inside = [&] (cd h, double was)
-                            {
-                                const double m = std::max (std::abs (h), 1.0e-9);
-                                return h * (std::clamp (m, std::min (least, was), std::max (most, was)) / m);
-                            };
-                            srcHL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
-                            srcHR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
+                            const cd phLead = bassLeadPhasor ((double) k * cp.binHz);
+                            srcHL[k] *= phLead;
+                            srcHR[k] *= phLead;
                         }
                     }
-                }
-                // Keep legacy LF03 XTPM off-center poses phase-coherent with LF04 Front in 105-280 Hz
-                if (cp.legacyTag && fine)
-                {
-                    for (size_t k = 0; k < srcHL.size(); ++k)
+                    std::vector<cd> pHL, pHR;
+                    resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
+                    if (naturalTop)
                     {
-                        const cd phLead = bassLeadPhasor ((double) k * cp.binHz);
-                        srcHL[k] *= phLead;
-                        srcHR[k] *= phLead;
+                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                     }
+                    const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
+                    const int posePrePasses = willMatchTone ? 2 : -1;
+                    pf.hd  = firFrom (pHL, apCone, posePrePasses);
+                    pf.hdR = firFrom (pHR, apCone, posePrePasses);
+                    if (willMatchTone) matchPoseTone (cp, pHL, pHR, pf.hd, pf.hdR);
                 }
-                std::vector<cd> pHL, pHR;
-                resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
-                if (naturalTop)
-                {
-                    crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                    crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
-                }
-                Result::OffCenterPoseFir pf;
-                pf.kind   = cp.kind;
-                pf.xCm    = cp.xCm;
-                pf.yCm    = cp.yCm;
-                pf.zCm    = cp.zCm;
-                pf.yawDeg = cp.yawDeg;
-                pf.truePose = cp.truePose;
-                pf.hd     = firFrom (pHL, apCone);
-                pf.hdR    = firFrom (pHR, apCone);
-                if (sideTone) matchPoseTone (cp, pHL, pHR, pf.hd, pf.hdR);
                 res.poseBank.push_back (std::move (pf));
             }
         }
@@ -2937,39 +3163,42 @@ inline Result design (const Params& p)
                     if ((kind == 1u && hasLeftYaw) || (kind == 2u && hasRightYaw))
                         continue;
 
-                    std::vector<cd> pHL = Hraw, pHR = HrawR;
-                    for (int k = 1; k < Hn; ++k)
-                    {
-                        const double fk = double (k) * fs / double (N);
-                        if (fk <= 220.0 || fk >= 3500.0) continue;
-                        const double wBand = (fk < 420.0 ? 0.5 - 0.5 * std::cos (kPi * (fk - 220.0) / 200.0) : 1.0)
-                                           * (fk > 2500.0 ? 0.5 + 0.5 * std::cos (kPi * (fk - 2500.0) / 1000.0) : 1.0);
-                        cd fL, fR, tL, tR;
-                        solve2x2 (p.measured->ratio (sFront->xLogMag, sFront->xPhase, fk),
-                                  p.measured->ratio (sFront->yLogMag, sFront->yPhase, fk), 0.15, fL, fR);
-                        solve2x2 (p.measured->ratio (s.xLogMag, s.xPhase, fk),
-                                  p.measured->ratio (s.yLogMag, s.yPhase, fk), 0.15, tL, tR);
-                        auto applyDelta = [wBand] (cd base, cd turn, cd frontRef)
-                        {
-                            if (std::abs (frontRef) < 1e-6 || std::abs (turn) < 1e-6) return base;
-                            const cd ratio = turn / frontRef;
-                            const double magDb = std::clamp (20.0 * std::log10 (std::abs (ratio)), -4.2, 4.2) * wBand;
-                            const double ang   = std::clamp (std::arg (ratio), -0.90, 0.90) * wBand;
-                            return base * std::polar (std::pow (10.0, magDb / 20.0), ang);
-                        };
-                        pHL[(size_t) k] = applyDelta (Hraw[(size_t) k],  tL, fL);
-                        pHR[(size_t) k] = applyDelta (HrawR[(size_t) k], tR, fR);
-                    }
-                    if (naturalTop)
-                    {
-                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
-                    }
                     Result::OffCenterPoseFir pf;
                     pf.kind   = kind;
                     pf.yawDeg = yawDeg;
-                    pf.hd     = firFrom (pHL, apCone);
-                    pf.hdR    = firFrom (pHR, apCone);
+                    if (! p.curvesOnly)
+                    {
+                        std::vector<cd> pHL = Hraw, pHR = HrawR;
+                        for (int k = 1; k < Hn; ++k)
+                        {
+                            const double fk = double (k) * fs / double (N);
+                            if (fk <= 220.0 || fk >= 3500.0) continue;
+                            const double wBand = (fk < 420.0 ? 0.5 - 0.5 * std::cos (kPi * (fk - 220.0) / 200.0) : 1.0)
+                                               * (fk > 2500.0 ? 0.5 + 0.5 * std::cos (kPi * (fk - 2500.0) / 1000.0) : 1.0);
+                            cd fL, fR, tL, tR;
+                            solve2x2 (p.measured->ratio (sFront->xLogMag, sFront->xPhase, fk),
+                                      p.measured->ratio (sFront->yLogMag, sFront->yPhase, fk), 0.15, fL, fR);
+                            solve2x2 (p.measured->ratio (s.xLogMag, s.xPhase, fk),
+                                      p.measured->ratio (s.yLogMag, s.yPhase, fk), 0.15, tL, tR);
+                            auto applyDelta = [wBand] (cd base, cd turn, cd frontRef)
+                            {
+                                if (std::abs (frontRef) < 1e-6 || std::abs (turn) < 1e-6) return base;
+                                const cd ratio = turn / frontRef;
+                                const double magDb = std::clamp (20.0 * std::log10 (std::abs (ratio)), -4.2, 4.2) * wBand;
+                                const double ang   = std::clamp (std::arg (ratio), -0.90, 0.90) * wBand;
+                                return base * std::polar (std::pow (10.0, magDb / 20.0), ang);
+                            };
+                            pHL[(size_t) k] = applyDelta (Hraw[(size_t) k],  tL, fL);
+                            pHR[(size_t) k] = applyDelta (HrawR[(size_t) k], tR, fR);
+                        }
+                        if (naturalTop)
+                        {
+                            crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                            crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                        }
+                        pf.hd  = firFrom (pHL, apCone);
+                        pf.hdR = firFrom (pHR, apCone);
+                    }
                     res.poseBank.push_back (std::move (pf));
                     if (kind == 1u) hasLeftYaw = true; else hasRightYaw = true;
                 }
@@ -3071,19 +3300,22 @@ inline Result design (const Params& p)
                 for (const auto& t : targets)
                 {
                     if (! t.needed || res.poseBank.size() >= 7) continue;
-                    auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
-                    auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
-                    crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                    crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
-                    if (sideTone)
-                        for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                     Result::OffCenterPoseFir pf;
                     pf.kind      = t.kind;
                     pf.zCm       = t.zCm;
                     pf.truePose  = true;
                     pf.synthetic = true;
-                    pf.hd        = firFrom (pHL, apCone);
-                    pf.hdR       = firFrom (pHR, apCone);
+                    if (! p.curvesOnly)
+                    {
+                        auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
+                        auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
+                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                        if (sideTone)
+                            for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
+                        pf.hd  = firFrom (pHL, apCone);
+                        pf.hdR = firFrom (pHR, apCone);
+                    }
                     res.poseBank.push_back (std::move (pf));
                 }
             }

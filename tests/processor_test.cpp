@@ -4329,6 +4329,48 @@ int main()
                                 check (apDefaultOn && dbDefaultOff && latStd == 456 && latDeep == 648 && latBack == 456
                                        && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty() && histIsoOk,
                                        "v1.5.0/v1.5.1 LF05 all-pass/deep-bass flags, 456<->648 smp callAsync latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
+
+                                // [v1.5.2 30th] Equalizer APO GUI warm open (<150 ms, no tick-0 reload) + lazy toggle/aim/geom load
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
+                                {
+                                    // Seed GFC2 + LFC1 caches cleanly for xtpgFile (just as audiodg.exe does on load)
+                                    ClearXtcProcessor cpSeed;
+                                    cpSeed.prepareToPlay (48000.0, 480);
+                                    settle (cpSeed, 480);
+                                }
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                                const double tWarm0 = juce::Time::getMillisecondCounterHiRes();
+                                ClearXtcProcessor cpWarm;
+                                cpWarm.prepareToPlay (48000.0, 480);
+                                const double warmMs = juce::Time::getMillisecondCounterHiRes() - tWarm0;
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                                const int vAfterOpen = cpWarm.getCurveVersion();
+                                const auto cWarm = cpWarm.getCurves();
+                                const auto ancWarm = cpWarm.getActivePoseAnchors();
+                                juce::Thread::sleep (120);   // well past run() tick 0 (15 ms) — must NOT trigger redundant reload!
+                                const int vAfterTick0 = cpWarm.getCurveVersion();
+                                // Lazy load on toggle: flipping AllPass must lazily load myEars and redesign curves!
+                                cpWarm.setAllPassHighEnabled (false);
+                                for (int w = 0; w < 200 && cpWarm.getCurveVersion() <= vAfterTick0; ++w)
+                                    juce::Thread::sleep (15);
+                                const int vAfterToggle = cpWarm.getCurveVersion();
+                                const auto cAfterToggle = cpWarm.getCurves();
+                                cpWarm.setAllPassHighEnabled (true);
+                                // Lazy load on makeAimProbe + setSpeakerGeometryAuto from a fresh warm panel
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                                ClearXtcProcessor cpWarm2;
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                                const auto lazyProbe = cpWarm2.makeAimProbe();
+                                cpWarm2.setSpeakerGeometryAuto();
+                                const bool fix30GuiOk = (vAfterOpen == 1 && vAfterTick0 == 1 && warmMs < 150.0
+                                                      && cWarm.f.size() > 100 && ! ancWarm.empty()
+                                                      && vAfterToggle > vAfterTick0 && cAfterToggle.f.size() > 100
+                                                      && lazyProbe.valid());
+                                std::printf ("[v1.5.2 30th GUI] warmMs=%.2f v=(open=%d,tick0=%d,tog=%d) pts=%zu anc=%zu probe=%d ok=%d\n",
+                                             warmMs, vAfterOpen, vAfterTick0, vAfterToggle, cWarm.f.size(), ancWarm.size(),
+                                             lazyProbe.valid() ? 1 : 0, fix30GuiOk ? 1 : 0);
+                                check (fix30GuiOk, "v1.5.2 30th Equalizer APO warm open (<150ms, zero tick-0 reload) & lazy reload on toggle/aim/geom");
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
                             }
                         }
                     }

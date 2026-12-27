@@ -174,11 +174,18 @@ private:
     void stepListeningHabits (int64_t nowMs);
     void flushListeningHabits();
     void publishTelemetry (bool fromAudioThread, int64_t nowMs) noexcept;
-    void checkMyEarsFile();
+    void checkMyEarsFile (bool forceReload = false);
+    uint64_t computeGuiCurvesStaticKey (double targetRate) const;
+    bool tryLoadGuiCurvesCache();
+    void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
+                             const Curves& c, const std::vector<PoseAnchorPoint>& anchors) const;
+    static juce::File getFitCacheFile();
+    static juce::File getGuiCurvesCacheFile();
 
     juce::CriticalSection designLock;
     xtc::Params readParams (double sampleRate, const xtc::MeasuredSet* setOverride = nullptr) const;
     void redesign (bool loadNow = false);
+    void prepareAudioChainLocked (double sampleRate, int samplesPerBlock);
     void updateAudioHeadPose (int64_t nowMs, int blockSamples = 0) noexcept;
 
     float processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit);
@@ -206,9 +213,10 @@ private:
 
     std::atomic<int> myEarsCount { 0 }, mySittings { 0 }, activeFilterTaps { 0 }, activePoseBins { 1 };
     std::atomic<bool> myEarsReadError { false };
+    std::atomic<bool> myEarsFullLoaded { false };
     juce::CriticalSection myEarsCheckLock;
-    juce::Time myEarsTime;
-    juce::int64 myEarsSize = -1;
+    juce::Time myEarsTime, myEarsHistTime;
+    juce::int64 myEarsSize = -1, myEarsHistSize = -1;
     int64_t myEarsStampVal = 0;
     std::atomic<int64_t> myEarsMeasuredEpochMs { 0 };
     std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>> (true);
@@ -307,6 +315,7 @@ private:
     std::atomic<int> reportedLatencySamples { 456 };
     int maxBlock = 512;
     bool prepared = false;
+    bool audioChainPrepared = false;
     std::atomic<double> tailSeconds { 0.1 };
 
     mutable juce::SpinLock curveLock;
