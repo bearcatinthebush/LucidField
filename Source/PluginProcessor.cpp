@@ -7,6 +7,7 @@ namespace
 const char* kParamIds[] = { "output" };
 
 constexpr double kWideEnvelopeDb = 6.0;
+constexpr double kWideFloorDb    = 9.0;   // matches xtc::kFineFloorDb (-9 dB asymmetric floor, +6 dB ceiling unchanged)
 constexpr double kBassEnvelopeDb = 12.0;
 
 constexpr const char* kMyEarsFileName        = "LucidField-my-ears.xtch";
@@ -165,7 +166,7 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.headModel      = xtc::kMeasuredOriginalIndex;
     p.fitIterations  = xtc::kOwnEarsFitIterations;
     p.maxBoostDb          = kWideEnvelopeDb;
-    p.minGainDb           = -kWideEnvelopeDb;
+    p.minGainDb           = -kWideFloorDb;
     p.bassEnvelopeDb      = kBassEnvelopeDb;
     p.finePerEar          = true;
     p.enableTrackedHiBand = false;   // the 6-9 kHz extension lowered the side sound by 1-1.6 dB at 5-8 kHz without separating better (2026-12-23)

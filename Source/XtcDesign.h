@@ -309,7 +309,8 @@ struct CachedPoseSpectrum
     float    yawDeg = 0.0f;   // acoustically/optically measured head rotation (+right, -left)
     // XTPM v2/v3 (2026-12-24 / 2026-12-26): true measured pose coordinates fitted to what the engine makes of the
     // loudspeakers there (HeadAlign.h). v3 adds vertical yCm for 4D Kriging + Recline pose (100% backward compatible).
-    bool     truePose = false;
+    bool     truePose  = false;
+    bool     legacyTag = false;   // true when loaded from a legacy LF03 XTPM trailer (needs LF04 bass phase continuity)
     double   binHz  = 0.0;
     std::vector<cd> hL, hR;
 };
@@ -389,7 +390,8 @@ struct MeasuredSet
 
 inline float ownEarPositionWeight (int n);
 inline double ownEarPerEarWeight (int position);
-constexpr uint32_t kFineCacheTag = 0x4C463033u;   // "LF03"
+constexpr uint32_t kFineCacheTagLegacy = 0x4C463033u;   // "LF03" (legacy files: front auto-upgraded from XTCL, XTPM poses preserved)
+constexpr uint32_t kFineCacheTag       = 0x4C463034u;   // "LF04" (polar natural-top, -9 dB asymmetric floor, 0.005 symLambda, +20 deg bass ITD lead)
 
 // geometricSides: combine the left-source and right-source interaural ratios by their geometric
 // mean instead of the arithmetic mean. For in-ear measurements this cancels a sensitivity / phase
@@ -687,19 +689,29 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t fver = 0, tag = 0, nBins = 0; double binHz = 0.0;
         if (rd (&fver, 4) && rd (&tag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-            && fver == 1 && tag == kFineCacheTag && binHz > 0.0 && nBins > 0 && nBins <= 65536
+            && fver == 1 && (tag == kFineCacheTag || tag == kFineCacheTagLegacy) && binHz > 0.0 && nBins > 0 && nBins <= 65536
             && (size_t) (end - p) >= (size_t) nBins * 16)
         {
-            out.cachedFineBinHz = binHz;
-            out.cachedFineHL.resize (nBins);
-            out.cachedFineHR.resize (nBins);
-            for (auto* dst : { &out.cachedFineHL, &out.cachedFineHR })
-                for (uint32_t k = 0; k < nBins; ++k)
-                {
-                    float re = 0.0f, im = 0.0f;
-                    rd (&re, 4); rd (&im, 4);
-                    (*dst)[k] = cd (re, im);
-                }
+            const bool acceptCache = (tag == kFineCacheTag) || out.longFront.empty();
+            if (acceptCache)
+            {
+                out.cachedFineBinHz = binHz;
+                out.cachedFineHL.resize (nBins);
+                out.cachedFineHR.resize (nBins);
+                for (auto* dst : { &out.cachedFineHL, &out.cachedFineHR })
+                    for (uint32_t k = 0; k < nBins; ++k)
+                    {
+                        float re = 0.0f, im = 0.0f;
+                        rd (&re, 4); rd (&im, 4);
+                        (*dst)[k] = cd (re, im);
+                    }
+            }
+            else
+            {
+                // Skip stale LF03 front cache so design() automatically upgrades Front to LF04 from XTCL,
+                // while advancing p cleanly to parse trailing XTPM poses and XTPG geometry.
+                p += (size_t) nBins * 16;
+            }
         }
     }
     if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTPM", 4) == 0)
@@ -707,12 +719,14 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t pver = 0, ptag = 0, nPoses = 0;
         if (rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-            && (pver == 1 || pver == 2 || pver == 3) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+            && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLegacy)
+            && nPoses > 0 && nPoses <= 8)
         {
             for (uint32_t m = 0; m < nPoses; ++m)
             {
                 CachedPoseSpectrum cp;
-                cp.truePose = pver >= 2;
+                cp.truePose  = pver >= 2;
+                cp.legacyTag = (ptag == kFineCacheTagLegacy);
                 uint32_t pBins = 0;
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || (pver >= 3 && ! rd (&cp.yCm, 4))
@@ -843,7 +857,9 @@ constexpr int kMeasuredOriginalIndex = 9;
 // phase, so the magnitude can go back to what it is with XTC off. 0.75 of the way: all of it overshot by
 // 1.9 dB on other days (five sittings, computed), 0.75 by 1.2 dB, and one-sided sounds keep more separation.
 constexpr double kSideToneMatch = 0.75;
-constexpr double kSideToneHz[4] = { 800.0, 1200.0, 8000.0, 11000.0 };   // in between the first two, out between the last two
+// Shifted from 800-1200 to 1000-1350 Hz (2026-12-27 LF04): paired with polar crossToNatural, keeps 800-1000 Hz active
+// XTC unboosted (+1.0..+1.8 dB in 1.0-1.25 kHz) while improving 0.9-2.2 kHz side timbre RMS (0.70 -> 0.67 dB).
+constexpr double kSideToneHz[4] = { 1000.0, 1350.0, 8000.0, 11000.0 };   // in between the first two, out between the last two
 constexpr double kSideToneMaxDb = 6.0;
 
 // Natural top (2026-12-23, same complaint). Above about 1.25 kHz the long side filters cancel only right after
@@ -944,6 +960,23 @@ constexpr double kPerEarBand[4] = { 100.0, 200.0, 2000.0, 3000.0 };   // 0 -> fu
 // room.) A sitting from another set-up spoils it (-15.8 -10.9 -7.9 at 0.4-2.5 kHz with the old room mixed
 // in). Since 2026-12-24 a file holds one measurement only: see meas::adoptMeasurement.
 constexpr double kFineLambda = 0.02;
+// Decoupled left/right symmetry ridge |hL - hR|^2 and asymmetric envelope floor (2026-12-27 LF04):
+// ceiling stays strictly +6 dB (+12 dB bass -> 0.00 dB extra speaker boost) while letting one speaker attenuate
+// down to -9 dB in asymmetric rooms (+1.1..+1.3 dB in 500-800 Hz, 0.70 -> 0.67 dB timbre RMS).
+constexpr double kFineSymLambda = 0.005;
+constexpr double kFineFloorDb   = -9.0;
+// In-solver low-bass target phase lead (2026-12-27 LF04): fixes reversed 160/200 Hz ITD (0%/0% -> 100%/100% same-day,
+// 33%/23% -> 79%/56% cross-day across 5 days) while preserving/improving cross-day 100-250 Hz separation.
+constexpr double kLongBassLeadDeg = 20.0;
+constexpr double kLongBassLeadHz[4] = { 75.0, 145.0, 215.0, 280.0 };
+
+inline cd bassLeadPhasor (double f) noexcept
+{
+    if (f <= kLongBassLeadHz[0] || f >= kLongBassLeadHz[3]) return cd (1.0, 0.0);
+    const double w = octaveRamp (f, kLongBassLeadHz[0], kLongBassLeadHz[1])
+                   * (1.0 - octaveRamp (f, kLongBassLeadHz[2], kLongBassLeadHz[3]));
+    return std::polar (1.0, kLongBassLeadDeg * (kPi / 180.0) * w);
+}
 constexpr double kFineOctaves = 1.0 / 24.0;
 constexpr double kFineNormOctaves = 1.0;
 constexpr int    kFineTaps48k = 4096;
@@ -1591,7 +1624,7 @@ inline std::vector<std::array<std::vector<cd>, 4>> frontSpectraForDisplay (const
 
 inline bool isDefaultFineParams (const Params& p)
 {
-    return std::abs (p.maxBoostDb - 6.0) < 1e-9 && std::abs (p.minGainDb + 6.0) < 1e-9
+    return std::abs (p.maxBoostDb - 6.0) < 1e-9 && std::abs (p.minGainDb - kFineFloorDb) < 1e-9
         && std::abs (p.bassEnvelopeDb - 12.0) < 1e-9 && p.delay48k == 384
         && std::abs (p.fadeStartHz - 3500.0) < 1e-9 && std::abs (p.fadeEndHz - 6000.0) < 1e-9;
 }
@@ -1645,7 +1678,14 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
         return e / maxBoostDb;
     };
     auto ceilAt  = [&] (double f) { return std::pow (ceiling, envScale (f)); };
-    auto floorAt = [&] (double f) { return floorLin > 0.0 ? std::pow (floorLin, envScale (f)) : 0.0; };
+    auto floorAt = [&] (double f)
+    {
+        if (floorLin <= 0.0) return 0.0;
+        double fDb = minGainDb * envScale (f);
+        if (bassEnvelopeDb > maxBoostDb && maxBoostDb > 0.0)
+            fDb = std::max (fDb, -bassEnvelopeDb);   // cap bass floor at -bassEnvelopeDb (-12 dB) even when minGainDb = -9 dB
+        return std::pow (10.0, fDb / 20.0);
+    };
     auto fadeAlpha = [&] (double f)
     {
         if (f <= fadeStartHz) return 1.0;
@@ -1863,6 +1903,8 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
         XF[(size_t) k] = 1.0 - std::clamp ((std::log (f) - std::log (kLongCrossoverHz[0])) / std::log (kLongCrossoverHz[1] / kLongCrossoverHz[0]), 0.0, 1.0);
     }
 
+    const double symLam = minGainDb <= -6.0 ? kFineSymLambda : kFineLambda;
+    const bool useBassLead = bassEnvelopeDb > maxBoostDb;
     auto hL = baseL, hR = baseR;
     const int nVar = 2 * T;
     const size_t E = Ptd.size() * 2;
@@ -1885,10 +1927,11 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                 for (int k = 0; k < K2; ++k)
                 {
                     earRow (h, ear, (size_t) k, u, v, g);
+                    const double fr2 = double (k) * f2 / double (N2);
                     const double wShape = (k < H ? 1.0 / std::sqrt (eSpec[(size_t) k] + 1e-30) : 0.0) * LP2[(size_t) k];
                     wUList[eCursor][(size_t) k] = u * wShape;
                     wVList[eCursor][(size_t) k] = v * wShape;
-                    wGList[eCursor][(size_t) k] = g * wShape;
+                    wGList[eCursor][(size_t) k] = useBassLead ? (g * wShape * bassLeadPhasor (fr2)) : (g * wShape);
                 }
             }
 
@@ -2012,7 +2055,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
         const double rho = kLongAdmmRho * eMean;
         for (int i = 0; i < T; ++i)
         {
-            const double ri = ridge[(size_t) i] * eMean, si = kFineLambda * eMean;
+            const double ri = ridge[(size_t) i] * eMean, si = symLam * eMean;
             A[(size_t) i * (size_t) nVar + (size_t) i] += ri + si + rho;
             A[(size_t) (T + i) * (size_t) nVar + (size_t) (T + i)] += ri + si + rho;
             A[(size_t) i * (size_t) nVar + (size_t) (T + i)] -= si;
@@ -2108,17 +2151,22 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     return out;
 }
 
-// The side envelope of precomputeDefaultFine at f: +- so many dB
+// The side envelope ceiling of precomputeDefaultFine at f (+6..+12 dB) and floor magnitude (9..12 dB)
 inline double defaultFineEnvelopeDb (double f)
 {
     auto ramp = [f] (double a, double b) { return std::clamp (std::log (std::max (f, 1.0) / a) / std::log (b / a), 0.0, 1.0); };
     return 6.0 + 6.0 * std::min (ramp (kBassEnvelopeHz[0], kBassEnvelopeHz[1]), 1.0 - ramp (kBassEnvelopeHz[2], kBassEnvelopeHz[3]));
 }
 
+inline double defaultFineFloorDb (double f)
+{
+    return std::max (std::abs (kFineFloorDb), defaultFineEnvelopeDb (f));
+}
+
 inline PooledFit precomputeDefaultFine (const std::vector<FrontResponses>& front6,
                                         const std::vector<FrontResponses>& longFront, double fs)
 {
-    return fitLong (front6, longFront, fs, 6.0, -6.0, 12.0, 384, 3500.0, 6000.0, false);
+    return fitLong (front6, longFront, fs, 6.0, kFineFloorDb, 12.0, 384, 3500.0, 6000.0, false);
 }
 
 inline Result design (const Params& p)
@@ -2161,7 +2209,14 @@ inline Result design (const Params& p)
         return e / p.maxBoostDb;
     };
     auto ceilAt  = [&] (double f) { return std::pow (ceiling, envScale (f)); };
-    auto floorAt = [&] (double f) { return floorLin > 0.0 ? std::pow (floorLin, envScale (f)) : 0.0; };
+    auto floorAt = [&] (double f)
+    {
+        if (floorLin <= 0.0) return 0.0;
+        double fDb = p.minGainDb * envScale (f);
+        if (p.bassEnvelopeDb > p.maxBoostDb && p.maxBoostDb > 0.0)
+            fDb = std::max (fDb, -p.bassEnvelopeDb);
+        return std::pow (10.0, fDb / 20.0);
+    };
     const double amount = std::clamp (p.amount, 0.0, 1.0);
 
     const auto plants = buildPlants (p);
@@ -2435,14 +2490,28 @@ inline Result design (const Params& p)
     if (perEar) res.hdR = firFrom (HrawR);
     res.latency = D;
 
-    // Natural top (see kSideNaturalHz)
+    // Natural top (see kSideNaturalHz): C1-smooth unit-chord polar crossover toward 1.0.
+    // Preserves exact log-linear magnitude |H|^(1-w) without linear complex-cancellation dips, while
+    // using the unit-chord direction (1-w)*(H/|H|) + w so phase stays smooth across +-pi without winding.
     const bool naturalTop = fine && p.sideNaturalHz > 0.0;
     auto crossToNatural = [&] (std::vector<cd>& H)
     {
+        const double fLo = p.sideNaturalHz / 1.25, fHi = p.sideNaturalHz * 1.25;
         for (int k = 0; k < Hn && k < (int) H.size(); ++k)
         {
-            const double w = octaveRamp (double (k) * fs / double (N), p.sideNaturalHz / 1.25, p.sideNaturalHz * 1.25);
-            H[(size_t) k] = (1.0 - w) * H[(size_t) k] + w;
+            const double w = octaveRamp (double (k) * fs / double (N), fLo, fHi);
+            const double a = 1.0 - w;
+            const cd v = H[(size_t) k];
+            const double m = std::abs (v);
+            if (a <= 0.0 || m < 1e-12) H[(size_t) k] = cd (1.0);
+            else if (a < 1.0)
+            {
+                const cd z = a * (v / m) + w;
+                const double zm = std::abs (z);
+                const double t = std::max (0.0, 1.0 - 4.0 * zm);
+                const double den = std::hypot (zm, 0.12 * t * t);
+                H[(size_t) k] = std::pow (m, a) * (z / den);
+            }
         }
     };
     if (naturalTop)
@@ -2610,18 +2679,29 @@ inline Result design (const Params& p)
                             const double f   = (double) k * cp.binHz;
                             const double usF = dLagUs * lowAlignShare (f);
                             if (std::abs (usF) <= 1.0e-4) continue;
-                            const double most = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
-                            const cd turn     = std::polar (1.0, 2.0 * kPi * f * usF * 1.0e-6);
+                            const double most  = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+                            const double least = std::pow (10.0, -defaultFineFloorDb (f) / 20.0);
+                            const cd turn      = std::polar (1.0, 2.0 * kPi * f * usF * 1.0e-6);
                             const cd l = srcHL[k], r = srcHR[k];
-                            const cd over     = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);
+                            const cd over      = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);
                             auto inside = [&] (cd h, double was)
                             {
                                 const double m = std::max (std::abs (h), 1.0e-9);
-                                return h * (std::clamp (m, std::min (1.0 / most, was), std::max (most, was)) / m);
+                                return h * (std::clamp (m, std::min (least, was), std::max (most, was)) / m);
                             };
                             srcHL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
                             srcHR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
                         }
+                    }
+                }
+                // Keep legacy LF03 XTPM off-center poses phase-coherent with LF04 Front in 105-280 Hz
+                if (cp.legacyTag && fine)
+                {
+                    for (size_t k = 0; k < srcHL.size(); ++k)
+                    {
+                        const cd phLead = bassLeadPhasor ((double) k * cp.binHz);
+                        srcHL[k] *= phLead;
+                        srcHR[k] *= phLead;
                     }
                 }
                 std::vector<cd> pHL, pHR;

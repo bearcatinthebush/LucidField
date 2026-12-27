@@ -1103,7 +1103,7 @@ int main()
             xtc::Params prm; prm.sampleRate = 48000.0; prm.measured = &set; prm.headModel = xtc::kMeasuredOriginalIndex;
             prm.fitIterations = xtc::kOwnEarsFitIterations;
             prm.halfAngleDeg = ClearXtcProcessor::kSpeakerHalfAngleDeg;
-            prm.maxBoostDb = 6.0; prm.minGainDb = -6.0; prm.bassEnvelopeDb = 12.0; prm.finePerEar = true;
+            prm.maxBoostDb = 6.0; prm.minGainDb = xtc::kFineFloorDb; prm.bassEnvelopeDb = 12.0; prm.finePerEar = true;
             prm.sideToneMatch = xtc::kSideToneMatch; prm.sideNaturalHz = xtc::kSideNaturalHz;
             const auto r = xtc::design (prm);
             auto p = make (48000.0, 480);
@@ -4045,7 +4045,7 @@ int main()
                             xtc::Params dp;
                             dp.sampleRate = 48000.0; dp.halfAngleDeg = 15.0; dp.distanceM = 2.0;
                             dp.headModel = xtc::kMeasuredOriginalIndex;
-                            dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0;
+                            dp.maxBoostDb = 6.0; dp.minGainDb = xtc::kFineFloorDb; dp.bassEnvelopeDb = 12.0;
                             dp.finePerEar = true; dp.perEar = true; dp.measured = &msXtpg;
                             const auto res15 = xtc::design (dp);
                             double warpSepDb = 0.0, unwarpedSepDb = 0.0;

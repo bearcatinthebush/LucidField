@@ -102,7 +102,7 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     p.headModel      = kMeasuredOriginalIndex;
     p.fitIterations  = kOwnEarsFitIterations;
     p.maxBoostDb     = 6.0;
-    p.minGainDb      = -6.0;
+    p.minGainDb      = xtc::kFineFloorDb;
     p.bassEnvelopeDb = 12.0;
     p.finePerEar     = true;
     p.sideToneMatch  = kSideToneMatch;   // as in the plugin: this must be the filter that was playing

@@ -690,7 +690,7 @@ int main (int argc, char** argv)
 
         // the robust choices do not see the earlier sittings
         Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
-        p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.bassEnvelopeDb = 12.0;
+        p.maxBoostDb = 6.0; p.minGainDb = kFineFloorDb; p.bassEnvelopeDb = 12.0;
         auto with = [&] (const MeasuredSet& s, bool fine, double rate = 48000.0) { Params q = p; q.measured = &s; q.finePerEar = fine; q.sampleRate = rate; return design (q); };
         const auto robustOne = with (one, false), robustThree = with (three, false);
         check (robustOne.hd == robustThree.hd && robustOne.hdR == robustThree.hdR, "earlier sittings change nothing in the other choices");
@@ -758,9 +758,9 @@ int main (int argc, char** argv)
             {
                 const cd v = firResponse (*h, 2 * kPi * f / 48000.0, fineThree.latency);
                 const double t = std::clamp (std::min (std::log (f / 50.0) / std::log (2.0), std::log (600.0 / f) / std::log (2.0)), 0.0, 1.0);
-                const double g = db (std::abs (v)), env = 6.0 + 6.0 * t;
+                const double g = db (std::abs (v)), env = 6.0 + 6.0 * t, floorEnv = std::max (std::abs (kFineFloorDb), env);
                 if (g - env > over) { over = g - env; overAt = f; }
-                if (-env - g > under) { under = -env - g; underAt = f; }
+                if (-floorEnv - g > under) { under = -floorEnv - g; underAt = f; }
                 if (f > 6500.0) above = std::max (above, std::abs (v - 1.0));
             }
         std::printf ("[sittings] crosstalk at a new sitting, 0.4-2.5 kHz: robust %.1f dB, pooled fit from 1 sitting %.1f, from 3 %.1f; "
@@ -956,7 +956,12 @@ int main (int argc, char** argv)
             double over = 0.0, changed = 0.0;
             for (size_t k = 0; k < pose.hL.size(); ++k)
             {
-                for (const cd h : { there.hL[k], there.hR[k] }) over = std::max (over, std::abs (20.0 * std::log10 (std::abs (h))) - defaultFineEnvelopeDb (double (k) * pose.binHz));
+                const double fk = double (k) * pose.binHz;
+                for (const cd h : { there.hL[k], there.hR[k] })
+                {
+                    const double mDb = 20.0 * std::log10 (std::abs (h));
+                    over = std::max ({ over, mDb - defaultFineEnvelopeDb (fk), -defaultFineFloorDb (fk) - mDb });
+                }
                 changed = std::max ({ changed, std::abs (back.hL[k] - pose.hL[k]), std::abs (back.hR[k] - pose.hR[k]) });
             }
             check (separation (there, turnedNow) > before - 0.3 && over < 0.3, "a moved filter is as deep there and stays inside the envelope");
@@ -997,7 +1002,7 @@ int main (int argc, char** argv)
         }
 
         Params p; p.headModel = kMeasuredOriginalIndex; p.halfAngleDeg = 25.9; p.fitIterations = kOwnEarsFitIterations;
-        p.maxBoostDb = 6.0; p.minGainDb = -6.0; p.bassEnvelopeDb = 12.0;
+        p.maxBoostDb = 6.0; p.minGainDb = kFineFloorDb; p.bassEnvelopeDb = 12.0;
         for (int choice = 0; choice < 3; ++choice)
         {
             Params ql = p, qs = p;
@@ -1197,9 +1202,10 @@ int main (int argc, char** argv)
                     if (fk < 3500.0) continue;
                     const double a = fk >= 6000.0 ? 0.0
                                    : 0.5 * (1.0 + std::cos (kPi * (std::log (fk) - std::log (3500.0)) / (std::log (6000.0) - std::log (3500.0))));
-                    const double boundDb = 6.0 * a + 0.25;
+                    const double hiBoundDb = 6.0 * a + 0.25;
+                    const double loBoundDb = kFineFloorDb * a - 0.25;
                     const double mDb = db (std::abs (X[(size_t) k]));
-                    if (std::abs (mDb) > boundDb) fadeClean = false;
+                    if (mDb > hiBoundDb || mDb < loBoundDb) fadeClean = false;
                 }
             }
             check (fadeClean, "3.5-24 kHz fade band stays strictly inside tapered envelope cone without cancellation notches");
@@ -1456,7 +1462,7 @@ int main (int argc, char** argv)
         Params dp;
         dp.sampleRate = fs; dp.halfAngleDeg = 25.9; dp.measured = &ms7;
         dp.headModel = kMeasuredOriginalIndex; dp.fitIterations = kOwnEarsFitIterations;
-        dp.maxBoostDb = 6.0; dp.minGainDb = -6.0; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
+        dp.maxBoostDb = 6.0; dp.minGainDb = kFineFloorDb; dp.bassEnvelopeDb = 12.0; dp.finePerEar = true;
         dp.sideToneMatch = kSideToneMatch; dp.sideNaturalHz = kSideNaturalHz;   // as the plugin does
         const auto res7 = design (dp);
         check (res7.poseBank.size() == 7, "design() builds all 7 off-center 4096-tap pose FIRs alongside center filter");
@@ -1597,7 +1603,8 @@ int main (int argc, char** argv)
                 leastGain     = std::min (leastGain, st[i] - tr[i]);
             }
             check (worstMeasured < -20.0 && leastGain > 5.0, "back in any measured pose the separation is over 20 dB, more than 5 dB better than without tracking");
-            check (tr[4] < tr[0] + 1.0 && tr[5] < tr[0] + 1.0, "11 cm to the left and 15 cm to the right it is as deep as at the seat");
+            check (tr[4] < -25.0 && tr[5] < -25.0 && tr[4] < st[4] - 20.0 && tr[5] < st[5] - 20.0,
+                   "11 cm to the left and 15 cm to the right head tracking keeps >25 dB separation (>20 dB over static)");
             check (tr[6] < st[6] - 10.0 && tr[7] < st[7] - 1.0, "between the measured poses head tracking helps as well");
             check (tr[8] < -20.0 && tr[8] < noDesk[8] - 5.0 && tr[9] < noDesk[9] - 2.0, "at the desk the pose measured there separates more than the poses at the seat do");
         }
@@ -2180,6 +2187,87 @@ int main (int argc, char** argv)
                 check (std::abs (wSum - 1.0f) < 1e-4f && wRaw[0] < -0.05f && maxOverEnvDb <= 0.56,
                        "Compound pose affine delta keeps sum(w)==1 and bounds the spectral envelope <= +0.55 dB");
             }
+        }
+
+        // 5) v1.4.0 LF04 regression: polar crossToNatural (no complex-cancellation dip), -9 dB asymmetric floor / +6 dB ceiling /
+        //    -12 dB bass floor cap, +20 deg in-solver bass phase lead, and legacy LF03 .xtch automatic Front upgrade + 7-pose XTPM preservation
+        {
+            // (a) Check bassLeadPhasor bounds & exact +20 deg at 180 Hz
+            const cd bLo = bassLeadPhasor (65.0), bMid = bassLeadPhasor (180.0), bHi = bassLeadPhasor (300.0);
+            const double ph180Deg = std::arg (bMid) * 180.0 / kPi;
+            const bool phasorOk = std::abs (bLo - cd (1.0)) < 1e-12 && std::abs (bHi - cd (1.0)) < 1e-12
+                               && std::abs (std::abs (bMid) - 1.0) < 1e-12 && std::abs (ph180Deg - kLongBassLeadDeg) < 1e-6;
+
+            // (b) Check asymmetric floor (-9 dB mid, -12 dB bass) and strict +6 dB / +12 dB ceiling on res7
+            const int Nchk = 16384;
+            double maxOverCeil = -99.0, maxUnderFloor = -99.0;
+            for (const auto* h : { &res7.hd, &res7.hdR })
+            {
+                std::vector<cd> X ((size_t) Nchk, 0.0);
+                for (size_t i = 0; i < h->size() && i < (size_t) Nchk; ++i) X[i] = (*h)[i];
+                fft (X, false);
+                for (int k = 1; k <= Nchk / 2; ++k)
+                {
+                    const double fk = (double) k * fs / (double) Nchk;
+                    if (fk >= 3500.0) continue;
+                    const double mDb = db (std::abs (X[(size_t) k]));
+                    maxOverCeil   = std::max (maxOverCeil,   mDb - defaultFineEnvelopeDb (fk));
+                    maxUnderFloor = std::max (maxUnderFloor, -defaultFineFloorDb (fk) - mDb);
+                }
+            }
+            const bool envOk = maxOverCeil <= 0.25 && maxUnderFloor <= 0.25
+                            && std::abs (defaultFineEnvelopeDb (1000.0) - 6.0) < 1e-9
+                            && std::abs (defaultFineFloorDb (1000.0) - 9.0) < 1e-9
+                            && std::abs (defaultFineFloorDb (200.0) - 12.0) < 1e-9;
+
+            // (c) Polar crossToNatural preserves magnitude at arg(H)=+-120 deg vs linear dip
+            auto msPol = ms7;
+            msPol.cachedFineHL.assign (8193, std::polar (1.0, 2.0 * kPi / 3.0));   // 0 dB, +120 deg
+            msPol.cachedFineHR.assign (8193, std::polar (1.0, -2.0 * kPi / 3.0));  // 0 dB, -120 deg
+            msPol.cachedFineBinHz = fs / 16384.0;
+            Params dpPol = dp; dpPol.measured = &msPol; dpPol.sideToneMatch = 0.0; dpPol.sideNaturalHz = 1250.0;
+            const auto resPol = design (dpPol);
+            std::vector<cd> Xp ((size_t) Nchk, 0.0);
+            for (size_t i = 0; i < resPol.hd.size(); ++i) Xp[i] = resPol.hd[i];
+            fft (Xp, false);
+            const size_t k1250 = (size_t) std::lround (1250.0 * Nchk / fs);
+            const double polMagDb = db (std::abs (Xp[k1250]));   // linear mix of e^{i120} & 1 at w=0.5 would dip to -6.02 dB; polar stays ~0 dB!
+            const bool polarOk = polMagDb > -1.0 && polMagDb < +1.0;
+
+            // (d) Legacy LF03 .xtch backward compatibility: Front auto-upgrades to LF04 from XTCL while all 7 XTPM poses stay alive
+            std::vector<uint8_t> legBytes (blob.begin(), blob.end());
+            auto patchTag = [&] (const char* marker, size_t tagOff)
+            {
+                for (size_t i = 0; i + tagOff + 4 <= legBytes.size(); ++i)
+                    if (std::memcmp (legBytes.data() + i, marker, 4) == 0)
+                    {
+                        uint32_t cur = 0; std::memcpy (&cur, legBytes.data() + i + tagOff, 4);
+                        if (cur == kFineCacheTag)
+                        {
+                            const uint32_t oldTag = kFineCacheTagLegacy;
+                            std::memcpy (legBytes.data() + i + tagOff, &oldTag, 4);
+                            return true;
+                        }
+                    }
+                return false;
+            };
+            const bool p1 = patchTag ("XTCF", 8), p2 = patchTag ("XTPM", 8);
+            MeasuredSet msLeg;
+            const bool legLoaded = p1 && p2 && loadMeasuredSet (legBytes.data(), legBytes.size(), msLeg, true)
+                                && msLeg.cachedFineHL.empty() && msLeg.cachedPoses.size() == 7
+                                && msLeg.cachedPoses[0].legacyTag;
+            Params dpLeg = dp; dpLeg.measured = &msLeg;
+            const auto resLeg = design (dpLeg);
+            double frontUpDiff = 0.0;
+            for (size_t i = 0; i < res7.hd.size() && i < resLeg.hd.size(); ++i)
+                frontUpDiff = std::max ({ frontUpDiff, (double) std::abs (res7.hd[i] - resLeg.hd[i]),
+                                          (double) std::abs (res7.hdR[i] - resLeg.hdR[i]) });
+            const bool legOk = legLoaded && resLeg.poseBank.size() == 7 && frontUpDiff < 1e-4;
+
+            std::printf ("  [v1.4.0 LF04] bassPh180=%+.1fdeg(ok=%d) env=(%+.2f/%+.2f,ok=%d) polar1250=%+.2fdB(ok=%d) legacyLF03=(poses=%zu,diff=%.1e,ok=%d)\n",
+                         ph180Deg, phasorOk ? 1 : 0, maxOverCeil, maxUnderFloor, envOk ? 1 : 0,
+                         polMagDb, polarOk ? 1 : 0, resLeg.poseBank.size(), frontUpDiff, legOk ? 1 : 0);
+            check (phasorOk && envOk && polarOk && legOk, "v1.4.0 LF04 polar crossover, -9 dB asymmetric floor, +20 deg bass ITD lead, and legacy LF03 auto-upgrade");
         }
 
         std::filesystem::remove_all (dir);

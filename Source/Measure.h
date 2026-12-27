@@ -2402,6 +2402,7 @@ struct RawFile
     std::vector<RawSubject> subjects;
     std::vector<FrontResponses> longFront;
     double cachedBinHz = 0.0;
+    bool   cachedTagLegacy = false;
     std::vector<cd> cachedHL, cachedHR;
     std::vector<CachedPoseSpectrum> cachedPoses;
 };
@@ -2474,12 +2475,13 @@ inline bool readXtch (const std::string& path, RawFile& out)
                 double binHz = 0.0;
                 if (rd (magic, 4) && std::memcmp (magic, "XTCF", 4) == 0
                     && rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-                    && fver == 1 && ftag == kFineCacheTag && binHz > 0.0 && nBins > 0 && nBins <= 65536)
+                    && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLegacy) && binHz > 0.0 && nBins > 0 && nBins <= 65536)
                 {
                     std::vector<float> buf ((size_t) nBins * 4);
                     if (rd (buf.data(), buf.size() * 4))
                     {
                         out.cachedBinHz = binHz;
+                        out.cachedTagLegacy = (ftag == kFineCacheTagLegacy);
                         out.cachedHL.resize (nBins);
                         out.cachedHR.resize (nBins);
                         for (uint32_t k = 0; k < nBins; ++k)
@@ -2491,13 +2493,15 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         bool hasNextMagic = rd (magic, 4);
                         if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0
                             && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && (pver == 1 || pver == 2 || pver == 3) && ptag == kFineCacheTag && nPoses > 0 && nPoses <= 8)
+                            && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLegacy)
+                            && nPoses > 0 && nPoses <= 8)
                         {
                             bool posesOk = true;
                             for (uint32_t m = 0; m < nPoses; ++m)
                             {
                                 CachedPoseSpectrum cp;
-                                cp.truePose = pver >= 2;
+                                cp.truePose  = pver >= 2;
+                                cp.legacyTag = (ptag == kFineCacheTagLegacy);
                                 uint32_t pBins = 0;
                                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                                     || (pver >= 3 && ! rd (&cp.yCm, 4))
@@ -2690,13 +2694,15 @@ inline void shiftSpeakerLag (CachedPoseSpectrum& cp, double us)
     if (cp.hL.size() != cp.hR.size()) return;
     for (size_t k = 0; k < cp.hL.size(); ++k)
     {
-        const double f = double (k) * cp.binHz, most = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+        const double f = double (k) * cp.binHz;
+        const double most  = std::pow (10.0, defaultFineEnvelopeDb (f) / 20.0);
+        const double least = std::pow (10.0, -defaultFineFloorDb (f) / 20.0);
         const cd turn = std::polar (1.0, 2.0 * kPi * f * us * 1.0e-6), l = cp.hL[k], r = cp.hR[k];
         const cd over = std::conj (l + r) / (std::norm (l + r) + 1.0e-3);      // 1 / (l + r), harmless where the two cancel
         auto inside = [&] (cd h, double was)
         {
             const double m = std::max (std::abs (h), 1.0e-9);
-            return h * (std::clamp (m, std::min (1.0 / most, was), std::max (most, was)) / m);
+            return h * (std::clamp (m, std::min (least, was), std::max (most, was)) / m);
         };
         cp.hL[k] = inside (l + (1.0 - std::conj (turn)) * (1.0 - l * l) * over, std::abs (l));
         cp.hR[k] = inside (r + (1.0 - turn) * (1.0 - r * r) * over, std::abs (r));
@@ -2764,12 +2770,25 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
     if (res.keptPoses)
     {
         const double us = res.match.speakerLagUs;
-        auto front = [] (const RawFile& f) { CachedPoseSpectrum s; s.binHz = f.cachedBinHz; s.hL = f.cachedHL; s.hR = f.cachedHR; return s; };
+        auto liftBass = [] (CachedPoseSpectrum& s)
+        {
+            for (size_t k = 0; k < s.hL.size() && k < s.hR.size(); ++k)
+            {
+                const cd ph = bassLeadPhasor ((double) k * s.binHz);
+                s.hL[k] *= ph;
+                s.hR[k] *= ph;
+            }
+            s.legacyTag = false;
+        };
+        auto front = [] (const RawFile& f) { CachedPoseSpectrum s; s.binHz = f.cachedBinHz; s.hL = f.cachedHL; s.hR = f.cachedHR; s.legacyTag = f.cachedTagLegacy; return s; };
         auto oldFront = front (b);
-        const auto newFront = front (a);
+        auto newFront = front (a);
+        if (oldFront.legacyTag) liftBass (oldFront);
+        if (newFront.legacyTag) liftBass (newFront);
         shiftSpeakerLag (oldFront, us);
         for (auto& cp : b.cachedPoses)
         {
+            if (cp.legacyTag) liftBass (cp);
             shiftSpeakerLag (cp, us);
             if (cp.truePose) mixWithNewFront (cp, oldFront, newFront);      // older files' filters carry the delay of their place, a front filter does not
         }
@@ -2786,6 +2805,22 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
                 for (size_t i = 0; i < q.az.size(); ++i)
                     if (q.az[i] < 0.0f) { delayIR (q.l[i], us * 1.0e-6 * a.fs); delayIR (q.r[i], us * 1.0e-6 * a.fs); }
                 a.subjects.push_back (std::move (q));
+            }
+    }
+    if (a.cachedTagLegacy && a.longTaps > 0)
+    {
+        a.cachedHL.clear();
+        a.cachedHR.clear();
+        for (auto& cp : a.cachedPoses)
+            if (cp.legacyTag)
+            {
+                for (size_t k = 0; k < cp.hL.size() && k < cp.hR.size(); ++k)
+                {
+                    const cd ph = bassLeadPhasor ((double) k * cp.binHz);
+                    cp.hL[k] *= ph;
+                    cp.hR[k] *= ph;
+                }
+                cp.legacyTag = false;
             }
     }
     if (res.keptPoses || (a.longTaps > 0 && a.cachedHL.empty()))      // the second: its filter is from an older version
