@@ -4226,6 +4226,66 @@ int main()
                                          dBase, dCand, dRest, candGeomOk ? 1 : 0, (wasMan && nowAuto) ? 1 : 0);
                             check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && auto28_1Ok && migManualOk && xtpgV2AutoOk && candGeomOk && wasMan && nowAuto,
                                    "v1.3.3: Carbon 28th fixes (28-1 acoustic triangulation/yaw/off-axis, 28-2 manual migration/XTPG v2, 28-3 candidate geom sync) pass");
+
+                            // [v1.5.0 LF05] All-pass high-band toggle (default ON), 13.5 ms deep-bass toggle (default OFF 456 -> 648 smp
+                            // with exact 0.000 mono centre parity), telemetry flags, and active pose anchors for 3D radar
+                            {
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
+                                ClearXtcProcessor cp5;
+                                cp5.prepareToPlay (48000.0, 480);
+                                setParam (cp5, "output", 0.0f);
+                                settle (cp5, 480);
+                                const bool apDefaultOn  = cp5.isAllPassHighEnabled();
+                                const bool dbDefaultOff = ! cp5.isDeepBassEnabled();
+                                const int  latStd       = cp5.getLatencySamples();
+                                bool ext5 = false;
+                                const auto telStd = cp5.getLiveTelemetry (ext5);
+                                const bool telStdOk = (telStd.flags & xtc::bridge::kFlagAllPassHighOn) != 0
+                                                   && (telStd.flags & xtc::bridge::kFlagDeepBass12msOn) == 0;
+                                const auto anchors = cp5.getActivePoseAnchors();
+
+                                // Toggle all-pass OFF and deep-bass ON -> latency updates seamlessly from 456 to 648 smp
+                                cp5.setAllPassHighEnabled (false);
+                                cp5.setDeepBassEnabled (true);
+                                for (int w = 0; w < 200 && cp5.getLatencySamples() != 648; ++w)
+                                    juce::Thread::sleep (20);
+                                settle (cp5, 480);
+                                const int latDeep = cp5.getLatencySamples();
+                                const auto telDeep = cp5.getLiveTelemetry (ext5);
+                                const bool telDeepOk = (telDeep.flags & xtc::bridge::kFlagAllPassHighOn) == 0
+                                                    && (telDeep.flags & xtc::bridge::kFlagDeepBass12msOn) != 0;
+
+                                // Verify pure LTI mono centre (L = R) impulse lands at exact latDeep = 648 with 0.000 error
+                                juce::AudioBuffer<float> imp (2, 2400);
+                                imp.clear();
+                                imp.setSample (0, 0, 0.5f);
+                                imp.setSample (1, 0, 0.5f);
+                                const auto impOut = run (cp5, imp, 480);
+                                float monoErr = 0.0f;
+                                for (int i = 0; i < impOut.getNumSamples(); ++i)
+                                {
+                                    const float expected = (i == latDeep) ? 0.5f : 0.0f;
+                                    monoErr = std::max ({ monoErr,
+                                                          std::abs (impOut.getSample (0, i) - expected),
+                                                          std::abs (impOut.getSample (1, i) - expected) });
+                                }
+
+                                // Toggle back to defaults (all-pass ON, deep-bass OFF -> 456 smp)
+                                cp5.setAllPassHighEnabled (true);
+                                cp5.setDeepBassEnabled (false);
+                                for (int w = 0; w < 200 && cp5.getLatencySamples() != 456; ++w)
+                                    juce::Thread::sleep (20);
+                                settle (cp5, 480);
+                                const int latBack = cp5.getLatencySamples();
+                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
+
+                                std::printf ("[v1.5.0 LF05] apDef=%d dbDefOff=%d lat=(%d->%d->%d) monoErr648=%.2e tel=(%d/%d) anchors=%zu\n",
+                                             apDefaultOn ? 1 : 0, dbDefaultOff ? 1 : 0, latStd, latDeep, latBack,
+                                             monoErr, telStdOk ? 1 : 0, telDeepOk ? 1 : 0, anchors.size());
+                                check (apDefaultOn && dbDefaultOff && latStd == 456 && latDeep == 648 && latBack == 456
+                                       && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty(),
+                                       "v1.5.0 LF05 all-pass/deep-bass flags, 456<->648 smp seamless latency & 0.000 mono parity, telemetry bits, and radar anchors");
+                            }
                         }
                     }
                 }

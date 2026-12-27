@@ -754,7 +754,10 @@ juce::StringPairArray SidePanel::monitorRows() const
 
     const int poses = (int) tel.earsPositions, sittings = (int) tel.sittingsMerged, taps = (int) tel.activeTaps;
     const double fs = tel.sampleRate >= 8000 ? (double) tel.sampleRate : 48000.0;
-    rows.set (K ("측정"), poses <= 0 ? K ("없음") : (sittings > 1 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세"));
+    juce::String measStr = poses <= 0 ? K ("없음") : (sittings > 1 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세");
+    if (poses > 0 && proc.getRoomHistoryCount() > 1 && proc.getRoomInvariantMix() > 0.05f)
+        measStr += K (" · 다중일");
+    rows.set (K ("측정"), measStr);
     rows.set (K ("필터"), poses <= 0 || taps <= 0 ? K ("없음") : juce::String (taps) + K ("탭, ") + juce::String ((int) std::lround (1000.0 * taps / fs)) + " ms");
     if (trackingOn)
         rows.set (K ("보정"), headSeen ? ui::number (tel.trackDelayUs, 0, true) + K (" μs") : K ("기다리는 중"));
@@ -850,7 +853,18 @@ juce::String SidePanel::getTooltip()
         case 3:  return K ("소리가 넘칠 때만 잠깐 줄여요. 0이면 쉬고 있는 거예요.");
         default: break;
     }
-    const float gy = rowTop + (float) monitorRows().size() * rowHeight;
+    const auto rows = monitorRows();
+    const float filtY = rowTop + 2.0f * rowHeight;
+    if (at.y >= filtY && at.y < filtY + rowHeight && tel.earsPositions > 0)
+    {
+        const bool liveFromEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
+        const bool apOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagAllPassHighOn) != 0 : proc.isAllPassHighEnabled();
+        const bool dbOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagDeepBass12msOn) != 0 : proc.isDeepBassEnabled();
+        return K ("고역 위상 확장 (1.25–2.6 kHz): ") + K (apOn ? "켜짐" : "꺼짐")
+             + K (" · 초정밀 저역 (13.5 ms): ") + K (dbOn ? "켜짐" : "꺼짐")
+             + K (" (프로필 메뉴나 트레이에서 바꿀 수 있어요)");
+    }
+    const float gy = rowTop + (float) rows.size() * rowHeight;
     if (at.y >= gy && at.y <= gy + rowHeight)
     {
         juce::String tip = K ("인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요. 일반 스테레오는 건드리지 않아요.");
@@ -972,6 +986,47 @@ void SidePanel::paintPosition (juce::Graphics& g)
         if (const float d = p.getDistanceFromOrigin(); d > 1.12f * r) p *= 1.12f * r / d;
         return c + p;
     };
+    // Live 3D sweet-spot acoustic field contours (4 cm peak & 9 cm core around measured seat) + pose anchors
+    const float seatX = seat.off ? -seat.xCm : 0.0f;
+    const float seatZ = seat.off ? -seat.zCm : 0.0f;
+    if (tel.earsPositions > 0)
+    {
+        const auto sc = at (seatX, seatZ);
+        const float coreR = juce::jmin (0.95f * r, perCm * 9.0f);
+        const float peakR = juce::jmin (0.65f * r, perCm * 4.0f);
+        if (coreR > 4.0f)
+        {
+            g.setColour (ui::accent().withAlpha (trackingOn ? 0.06f : 0.03f));
+            g.fillEllipse (sc.x - coreR, sc.y - coreR, 2.0f * coreR, 2.0f * coreR);
+            g.setColour (ui::accent().withAlpha (trackingOn ? 0.22f : 0.12f));
+            g.drawEllipse (sc.x - coreR, sc.y - coreR, 2.0f * coreR, 2.0f * coreR, 1.0f);
+        }
+        if (peakR > 2.5f)
+        {
+            g.setColour (ui::accent().withAlpha (trackingOn ? 0.11f : 0.05f));
+            g.fillEllipse (sc.x - peakR, sc.y - peakR, 2.0f * peakR, 2.0f * peakR);
+            g.setColour (ui::accent().withAlpha (trackingOn ? 0.36f : 0.18f));
+            g.drawEllipse (sc.x - peakR, sc.y - peakR, 2.0f * peakR, 2.0f * peakR, 1.0f);
+        }
+        const auto anchors = proc.getActivePoseAnchors();
+        for (const auto& a : anchors)
+        {
+            if (std::hypot (a.xCm, a.zCm) < 3.0f) continue;
+            const juce::Point<float> ap (perCm * (seatX + a.xCm), -perCm * (seatZ + a.zCm));
+            if (ap.getDistanceFromOrigin() > 1.08f * r) continue;
+            const auto pt = c + ap;
+            if (a.synthetic)
+            {
+                g.setColour (ui::accent().withAlpha (trackingOn ? 0.42f : 0.22f));
+                g.drawEllipse (pt.x - 2.3f, pt.y - 2.3f, 4.6f, 4.6f, 1.1f);
+            }
+            else
+            {
+                g.setColour (ui::accent().withAlpha (trackingOn ? 0.46f : 0.24f));
+                g.fillEllipse (pt.x - 2.2f, pt.y - 2.2f, 4.4f, 4.4f);
+            }
+        }
+    }
     if (seat.off)          // the measured seat, seen from the zero in the middle
     {
         const auto p = at (-seat.xCm, -seat.zCm);
@@ -998,6 +1053,40 @@ void SidePanel::paintPosition (juce::Graphics& g)
     {
         paintMessage (g, message, (float) bottom - 72.0f);
         return;
+    }
+    if (trackingOn && headSeen && tel.earsPositions > 0)
+    {
+        const float dx = xCm - seatX, dz = zCm - seatZ;
+        const float distCm = std::hypot (dx, dz);
+        juce::String coach;
+        juce::Colour coachCol = ui::sub();
+        if (distCm <= 4.0f)
+        {
+            coach    = K ("스위트스팟 정중앙");
+            coachCol = ui::accent();
+        }
+        else
+        {
+            juce::StringArray dirs;
+            const int ax = (int) std::lround (std::abs (dx));
+            const int az = (int) std::lround (std::abs (dz));
+            if (std::abs (dx) >= 2.5f && ax > 0)
+                dirs.add ((dx > 0.0f ? K ("왼쪽 ") : K ("오른쪽 ")) + juce::String (ax) + " cm");
+            if (std::abs (dz) >= 2.5f && az > 0)
+                dirs.add ((dz > 0.0f ? K ("뒤로 ") : K ("앞으로 ")) + juce::String (az) + " cm");
+            if (dirs.isEmpty())
+            {
+                coach    = K ("핵심 영역");
+                coachCol = ui::accent();
+            }
+            else
+            {
+                coach    = (distCm <= 9.0f ? K ("핵심 영역 · ") : K ("권장 이동: ")) + dirs.joinIntoString (K (" · "));
+                coachCol = distCm <= 9.0f ? ui::sub() : ui::ink();
+            }
+        }
+        const float coachY = (float) bottom - (habits.totalSec >= 60 ? 113.0f : 95.0f);
+        ui::sayIn (g, ui::font (11.5f), coachCol, coach, (float) left, coachY, width);
     }
     if (habits.totalSec >= 60)
     {
@@ -1363,6 +1452,9 @@ void ClearXtcEditor::openProfileMenu()
     menu.addSubMenu (K ("스피커 배치 (") + K (isManual ? "직접 · " : "자동 · ")
                      + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
     menu.addSeparator();
+    menu.addItem (2020, K ("고역 위상 확장 (1.25–2.6 kHz)"), true, proc.isAllPassHighEnabled());
+    menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
+    menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
     menu.addItem (1002, K ("이름 바꾸기..."));
     menu.addItem (1003, K ("현재 프로필 삭제"), st.list.size() > 1);
@@ -1395,6 +1487,20 @@ void ClearXtcEditor::openProfileMenu()
                             else if (choice == 2010)
                             {
                                 safe->beginProfilePrompt (4, juce::String (curAng, 1) + ", " + juce::String ((int) std::lround (curDist)));
+                            }
+                            else if (choice == 2020)
+                            {
+                                const bool next = ! safe->proc.isAllPassHighEnabled();
+                                safe->proc.setAllPassHighEnabled (next);
+                                safe->tell (next ? K ("고역 위상 확장(1.25–2.6 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
+                                                 : K ("고역 위상 확장을 껐어요. 1.25 kHz 이상을 자연 통과로 되돌렸어요."));
+                            }
+                            else if (choice == 2021)
+                            {
+                                const bool next = ! safe->proc.isDeepBassEnabled();
+                                safe->proc.setDeepBassEnabled (next);
+                                safe->tell (next ? K ("초정밀 저역 모드(지연 13.5 ms)를 켰어요. 100–500 Hz 분리도가 깊어져요.")
+                                                 : K ("표준 저지연 모드(지연 9.5 ms)로 되돌렸어요."));
                             }
                             else if (choice == 1001)
                             {

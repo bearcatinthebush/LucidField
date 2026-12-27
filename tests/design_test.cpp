@@ -2270,6 +2270,174 @@ int main (int argc, char** argv)
             check (phasorOk && envOk && polarOk && legOk, "v1.4.0 LF04 polar crossover, -9 dB asymmetric floor, +20 deg bass ITD lead, and legacy LF03 auto-upgrade");
         }
 
+        // 6) v1.5.0 LF05 regression: Coherence-Gated Zero-Coloration All-Pass High-Band (1.25-2.6 kHz),
+        //    Analytic Z-Depth Warping + duplicate anchor skip, Age-Aware Frequency-Selective Multi-Day Room-Invariant Core
+        //    + XTRH archive round-trip, and Ultra-Deep 12 ms (kDeepDelay48k = 576) modeling delay
+        {
+            const int Nchk = 16384;
+            auto specOf = [&] (const std::vector<float>& h)
+            {
+                std::vector<cd> X ((size_t) Nchk, 0.0);
+                for (size_t i = 0; i < h.size() && i < (size_t) Nchk; ++i) X[i] = h[i];
+                fft (X, false);
+                return X;
+            };
+
+            // (a) Coherence-Gated All-Pass High-Band: |H| stays ~0 dB in 1.7-2.4 kHz while phase shifts for coherent sweeps,
+            //     and gates cleanly to ~0 deg when sweeps are incoherent (coh^2 -> 0)
+            auto msAp = ms7;
+            msAp.cachedFineHL.clear(); msAp.cachedFineHR.clear();
+            Params dpApOff = dp; dpApOff.measured = &msAp; dpApOff.highBandAllPass = false;
+            Params dpApOn  = dp; dpApOn.measured  = &msAp; dpApOn.highBandAllPass  = true;
+            const auto rApOff = design (dpApOff);
+            const auto rApOn  = design (dpApOn);
+            const auto XoffL = specOf (rApOff.hd), XonL = specOf (rApOn.hd);
+            double maxMagErrDb = 0.0, maxPhShiftDeg = 0.0;
+            for (int k = 1; k <= Nchk / 2; ++k)
+            {
+                const double fk = (double) k * fs / (double) Nchk;
+                if (fk < 1750.0 || fk > 2350.0) continue;
+                const cd ref = std::polar (1.0, -2.0 * kPi * (double) k * (double) rApOn.latency / (double) Nchk);
+                const cd hOn = XonL[(size_t) k] / ref;
+                const cd hOf = XoffL[(size_t) k] / ref;
+                maxMagErrDb   = std::max (maxMagErrDb, std::abs (db (std::abs (hOn))));
+                maxPhShiftDeg = std::max (maxPhShiftDeg, std::abs (std::arg (hOn / std::max (std::abs (hOf), 1e-9) * std::conj (hOf / std::max (std::abs (hOf), 1e-9)))) * 180.0 / kPi);
+            }
+            // Incoherent pair: negate second longFront sweep so C = sum conj(A)*B cancels / cross-coherence drops
+            auto msIncoh = msAp;
+            if (msIncoh.longFront.size() >= 2)
+            {
+                auto& s1 = msIncoh.longFront[1];
+                // Replace second sweep's contralateral IRs with a shifted uncorrelated reflection pattern
+                for (int ch : { 1, 2 })
+                    for (size_t i = 0; i < s1.h[ch].size(); ++i)
+                        s1.h[ch][i] = (i >= 47) ? -msIncoh.longFront[0].h[ch][i - 47] : 0.0f;
+                for (int ch : { 0, 3 })
+                    for (size_t i = 0; i < s1.h[ch].size(); ++i)
+                        s1.h[ch][i] = (i >= 19) ? msIncoh.longFront[0].h[ch][i - 19] : 0.0f;
+            }
+            Params dpIncoh = dpApOn; dpIncoh.measured = &msIncoh;
+            const auto rIncohOn = design (dpIncoh);
+            dpIncoh.highBandAllPass = false;
+            const auto rIncohOff = design (dpIncoh);
+            const auto XinOn = specOf (rIncohOn.hd), XinOff = specOf (rIncohOff.hd);
+            double meanPhIncoh = 0.0, meanPhCoh = 0.0;
+            int nBins = 0;
+            for (int k = 1; k <= Nchk / 2; ++k)
+            {
+                const double fk = (double) k * fs / (double) Nchk;
+                if (fk < 1750.0 || fk > 2350.0) continue;
+                meanPhCoh   += std::abs (std::arg (XonL[(size_t) k] * std::conj (XoffL[(size_t) k]))) * 180.0 / kPi;
+                meanPhIncoh += std::abs (std::arg (XinOn[(size_t) k] * std::conj (XinOff[(size_t) k]))) * 180.0 / kPi;
+                ++nBins;
+            }
+            meanPhCoh /= std::max (1, nBins);
+            meanPhIncoh /= std::max (1, nBins);
+            const bool apOk = maxMagErrDb < 0.45 && maxPhShiftDeg > 8.0 && meanPhCoh > meanPhIncoh + 3.0;
+
+            // (b) Analytic Z-Depth Warping (quickFront2 0-XTPM front-only -> 3 virtual Z anchors) + duplicate Recline (-1.4 cm) auto-skip
+            auto msQuick = ms7;
+            msQuick.cachedPoses.clear();
+            msQuick.subjects.erase (std::remove_if (msQuick.subjects.begin(), msQuick.subjects.end(),
+                                                    [] (const auto& s) { return s.position != 1 && s.position != 5; }),
+                                    msQuick.subjects.end());
+            Params dpQuick = dp; dpQuick.measured = &msQuick; dpQuick.synthAnalyticZ = true;
+            const auto rQuick = design (dpQuick);
+            bool hasLF = false, hasDk = false, hasRc = false, allSynth = (rQuick.poseBank.size() == 3);
+            for (const auto& pf : rQuick.poseBank)
+            {
+                allSynth = allSynth && pf.synthetic && pf.hd.size() == rQuick.hd.size();
+                if (pf.kind == dyn::kPoseLeanFwd && pf.zCm > 10.0f)  hasLF = true;
+                if (pf.kind == dyn::kPoseDesk    && pf.zCm > 22.0f)  hasDk = true;
+                if (pf.kind == dyn::kPoseRecline && pf.zCm < -8.0f)  hasRc = true;
+            }
+            auto msDup = ms7;
+            for (auto& cp : msDup.cachedPoses)
+                if (cp.kind == dyn::kPoseRecline)
+                {
+                    cp.truePose = true; cp.xCm = 0.2f; cp.yCm = 0.0f; cp.zCm = -1.4f; cp.yawDeg = 0.1f;
+                }
+            Params dpDup = dp; dpDup.measured = &msDup; dpDup.synthAnalyticZ = true;
+            const auto rDup = design (dpDup);
+            bool dupReplaced = false;
+            for (const auto& pf : rDup.poseBank)
+                if (pf.kind == dyn::kPoseRecline && pf.synthetic && pf.zCm <= -10.0f)
+                    dupReplaced = true;
+            const bool zWarpOk = allSynth && hasLF && hasDk && hasRc && dupReplaced;
+
+            // (c) Frequency-Selective Multi-Day Room-Invariant Hybrid + RoomHistory XTRH round-trip
+            auto msHist = msAp;
+            msHist.historyFront = msAp.front;
+            msHist.historyLongFront = msAp.longFront;
+            // Perturb history sitting strongly in both bass (gain x1.35) and mid/high (delayed reflection +17 smp)
+            for (auto& lf : msHist.historyLongFront)
+                for (int ch = 0; ch < 4; ++ch)
+                {
+                    std::vector<float> mod (lf.h[ch].size(), 0.0f);
+                    for (size_t i = 0; i < lf.h[ch].size(); ++i)
+                    {
+                        const float orig = lf.h[ch][i];
+                        const float echo = (i >= 17) ? 0.35f * lf.h[ch][i - 17] : 0.0f;
+                        mod[i] = 1.15f * orig + ((ch == 1 || ch == 2) ? echo : -0.20f * echo);
+                    }
+                    lf.h[ch] = std::move (mod);
+                }
+            Params dpH0 = dpApOff; dpH0.measured = &msHist; dpH0.roomInvariantMix = 0.0;
+            Params dpH7 = dpApOff; dpH7.measured = &msHist; dpH7.roomInvariantMix = 0.70;
+            const auto rH0 = design (dpH0);
+            const auto rH7 = design (dpH7);
+            const auto Xh0 = specOf (rH0.hd), Xh7 = specOf (rH7.hd);
+            double bassDiffDb = 0.0, midDiffDb = 0.0;
+            int nBass = 0, nMid = 0;
+            for (int k = 1; k <= Nchk / 2; ++k)
+            {
+                const double fk = (double) k * fs / (double) Nchk;
+                const double dd = std::abs (db (std::abs (Xh7[(size_t) k]) / std::max (std::abs (Xh0[(size_t) k]), 1e-9)));
+                if (fk >= 90.0 && fk <= 180.0) { bassDiffDb += dd; ++nBass; }
+                if (fk >= 450.0 && fk <= 1150.0) { midDiffDb += dd; ++nMid; }
+            }
+            bassDiffDb /= std::max (1, nBass);
+            midDiffDb  /= std::max (1, nMid);
+
+            // XTRH archive append, dedup, attach & clearFirst round-trip
+            const auto histPath = (dir / "room-history.bin").u8string();
+            std::vector<meas::RoomHistorySitting> hList1, hListDup, hList2, hListClr;
+            const bool ap1 = meas::appendRoomHistoryFromXtch (histPath, f7, 1000, false)
+                          && meas::loadRoomHistory (histPath, fs, hList1);
+            const bool apDup = meas::appendRoomHistoryFromXtch (histPath, f7, 2000, false)
+                            && meas::loadRoomHistory (histPath, fs, hListDup);   // same fingerprint dedups
+            meas::RawFile rawDay2;
+            meas::readXtch (f7, rawDay2);
+            if (! rawDay2.longFront.empty() && rawDay2.longFront[0].h[1].size() > 30)
+                rawDay2.longFront[0].h[1][25] += 0.08f;
+            const auto f7b = (dir / "track7_day2.xtch").u8string();
+            meas::writeXtch (f7b, rawDay2);
+            const bool ap2 = meas::appendRoomHistoryFromXtch (histPath, f7b, 3000, false)
+                          && meas::loadRoomHistory (histPath, fs, hList2);
+            MeasuredSet msAttach = ms7;
+            const int attachedSittings = meas::attachRoomHistoryToMeasuredSet (histPath, msAttach);
+            const bool apClr = meas::appendRoomHistoryFromXtch (histPath, f7b, 4000, true)
+                            && meas::loadRoomHistory (histPath, fs, hListClr);
+            const bool histIoOk = ap1 && apDup && ap2 && apClr
+                               && hList1.size() == 1 && hListDup.size() == 1 && hList2.size() == 2 && hListClr.size() == 1
+                               && attachedSittings == 1 && msAttach.historyLongFront.size() >= 2;
+            const bool multiDayOk = bassDiffDb < 0.25 && midDiffDb > 0.15 && histIoOk;
+
+            // (d) Ultra-Deep 12 ms (kDeepDelay48k = 576) modeling delay
+            Params dpDeep = dp; dpDeep.delay48k = kDeepDelay48k;
+            const auto rDeep = design (dpDeep);
+            const double deepCentreErr = impulseError (rDeep.hs, rDeep.latency);
+            const bool deepOk = rDeep.latency == kDeepDelay48k && deepCentreErr < 1e-6 && rDeep.hd.size() == rApOff.hd.size();
+
+            std::printf ("  [v1.5.0 LF05] allPass=(magErr=%.2fdB,maxPh=%.1fdeg,coh=%.1f vs incoh=%.1f,ok=%d) zWarp=(quick=%zu,dupRep=%d,ok=%d) multiDay=(bass=%.2fdB,mid=%.2fdB,xtrh=%zu/%d,ok=%d) deep12ms=(lat=%d,err=%.1e,ok=%d)\n",
+                         maxMagErrDb, maxPhShiftDeg, meanPhCoh, meanPhIncoh, apOk ? 1 : 0,
+                         rQuick.poseBank.size(), dupReplaced ? 1 : 0, zWarpOk ? 1 : 0,
+                         bassDiffDb, midDiffDb, hList2.size(), attachedSittings, multiDayOk ? 1 : 0,
+                         rDeep.latency, deepCentreErr, deepOk ? 1 : 0);
+            check (apOk && zWarpOk && multiDayOk && deepOk,
+                   "v1.5.0 LF05 all-pass high-band, analytic Z-warping + dup skip, frequency-selective multi-day XTRH, and 12 ms deep-bass mode");
+        }
+
         std::filesystem::remove_all (dir);
     }
 

@@ -3316,6 +3316,45 @@ struct TrayActions
         return readLeaseFile (std::filesystem::u8path (sigFolder) / "LucidField-compare-off.flag") > xtc::ht::nowEpochMs();
     }
 
+    static bool readBoolFlag (const std::string& sigFolder, const char* fileName, bool defaultVal)
+    {
+        std::ifstream in (std::filesystem::u8path (sigFolder) / fileName, std::ios::binary);
+        if (! in) return defaultVal;
+        std::string s ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        for (char ch : s)
+        {
+            if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') return true;
+            if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') return false;
+        }
+        return defaultVal;
+    }
+
+    static bool writeBoolFlag (const std::string& sigFolder, const char* fileName, bool enabled)
+    {
+        return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / fileName,
+                                               enabled ? "1" : "0");
+    }
+
+    static bool isAllPassHighEnabled (const std::string& sigFolder)
+    {
+        return readBoolFlag (sigFolder, "LucidField-allpass.flag", true);
+    }
+
+    static bool setAllPassHighEnabled (const std::string& sigFolder, bool enabled)
+    {
+        return writeBoolFlag (sigFolder, "LucidField-allpass.flag", enabled);
+    }
+
+    static bool isDeepBassEnabled (const std::string& sigFolder)
+    {
+        return readBoolFlag (sigFolder, "LucidField-deepbass.flag", false);
+    }
+
+    static bool setDeepBassEnabled (const std::string& sigFolder, bool enabled)
+    {
+        return writeBoolFlag (sigFolder, "LucidField-deepbass.flag", enabled);
+    }
+
     static bool writeCompareOffLease (const std::string& sigFolder, int64_t durationMs = 8000)
     {
         const int64_t until = xtc::ht::nowEpochMs() + std::max<int64_t> (1500, durationMs);
@@ -4591,13 +4630,25 @@ int runSelfTest()
             shm.readControl (ctrlOff);
             const auto cfgOff = xtc::ht::loadPersistedConfig (sig);
 
+            // 5. v1.5.0 LF05: all-pass high-band (default ON) and ultra-deep 13.5 ms bass (default OFF) flags
+            const bool apDef = TrayActions::isAllPassHighEnabled (sig);
+            const bool dbDef = TrayActions::isDeepBassEnabled (sig);
+            TrayActions::setAllPassHighEnabled (sig, false);
+            TrayActions::setDeepBassEnabled (sig, true);
+            const bool apOff = ! TrayActions::isAllPassHighEnabled (sig);
+            const bool dbOn  = TrayActions::isDeepBassEnabled (sig);
+            TrayActions::setAllPassHighEnabled (sig, true);
+            TrayActions::setDeepBassEnabled (sig, false);
+            const bool lf05FlagsOk = apDef && ! dbDef && apOff && dbOn
+                                  && TrayActions::isAllPassHighEnabled (sig) && ! TrayActions::isDeepBassEnabled (sig);
+
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
-            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption & clean disable",
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05 flags & clean disable",
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk);
         }
     }
 
@@ -4640,22 +4691,26 @@ public:
     bool isRunning() const noexcept  { return running.load (std::memory_order_acquire); }
     bool shouldQuit() const noexcept { return quitFlag.load (std::memory_order_acquire); }
 
-    void setLiveStatus (uint32_t status, uint32_t zeroCalibrated, bool lensBlank) noexcept
+    void setLiveStatus (uint32_t status, uint32_t zeroCalibrated, bool lensBlank, float xCm = 0.0f, float zCm = 0.0f) noexcept
     {
         liveStatus.store (status, std::memory_order_relaxed);
         liveZeroCal.store (zeroCalibrated, std::memory_order_relaxed);
         liveBlank.store (lensBlank, std::memory_order_relaxed);
+        liveXCm.store (xCm, std::memory_order_relaxed);
+        liveZCm.store (zCm, std::memory_order_relaxed);
     }
 
 private:
-    static constexpr UINT     kWmTrayIcon   = WM_APP + 101;
-    static constexpr UINT_PTR kTimerId      = 1;
-    static constexpr UINT     kTrayUid      = 0x4C465452u;
-    static constexpr UINT     kCmdToggleXtc = 100;
-    static constexpr UINT     kCmdToggleHt  = 101;
-    static constexpr UINT     kCmdRecenter  = 102;
-    static constexpr UINT     kCmdExit      = 109;
-    static constexpr UINT     kCmdProfBase  = 200;
+    static constexpr UINT     kWmTrayIcon        = WM_APP + 101;
+    static constexpr UINT_PTR kTimerId           = 1;
+    static constexpr UINT     kTrayUid           = 0x4C465452u;
+    static constexpr UINT     kCmdToggleXtc      = 100;
+    static constexpr UINT     kCmdToggleHt       = 101;
+    static constexpr UINT     kCmdRecenter       = 102;
+    static constexpr UINT     kCmdToggleAllPass  = 103;
+    static constexpr UINT     kCmdToggleDeepBass = 104;
+    static constexpr UINT     kCmdExit           = 109;
+    static constexpr UINT     kCmdProfBase       = 200;
 
     std::string resolveEarsPath()
     {
@@ -4851,7 +4906,33 @@ private:
         {
             tip += " · XTC 켜짐";
             if      (st == xtc::ht::kStatusOff)           tip += " · 헤드트래킹 꺼짐";
-            else if (st == xtc::ht::kStatusTracking)      tip += (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach) ? " · 영점 필요" : " · 추적 중";
+            else if (st == xtc::ht::kStatusTracking)
+            {
+                if (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach)
+                    tip += " · 영점 필요";
+                else
+                {
+                    const float x = liveXCm.load (std::memory_order_relaxed);
+                    const float z = liveZCm.load (std::memory_order_relaxed);
+                    const float d = std::hypot (x, z);
+                    if (d <= 4.0f)
+                        tip += " · 스위트스팟 정중앙";
+                    else
+                    {
+                        std::string nudge;
+                        const int ax = (int) std::lround (std::abs (x));
+                        const int az = (int) std::lround (std::abs (z));
+                        if (std::abs (x) >= 2.5f && ax > 0)
+                            nudge += (x > 0.0f ? "왼쪽 " : "오른쪽 ") + std::to_string (ax) + " cm";
+                        if (std::abs (z) >= 2.5f && az > 0)
+                        {
+                            if (! nudge.empty()) nudge += " · ";
+                            nudge += (z > 0.0f ? "뒤로 " : "앞으로 ") + std::to_string (az) + " cm";
+                        }
+                        tip += nudge.empty() ? " · 추적 중" : (" · " + nudge);
+                    }
+                }
+            }
             else if (st == xtc::ht::kStatusSearchingFace) tip += blank ? " · 렌즈 덮개 확인" : " · 얼굴 찾는 중";
             else if (st == xtc::ht::kStatusCameraError)   tip += " · 카메라 오류";
             else                                          tip += " · 웹캠 기다리는 중";
@@ -4911,6 +4992,16 @@ private:
         AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
+        // v1.5.0 LF05 acoustic engine toggles
+        const bool apOn = TrayActions::isAllPassHighEnabled (sigFolder);
+        const bool dbOn = TrayActions::isDeepBassEnabled (sigFolder);
+        const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
+        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW (menu, MF_STRING | lf05Dis | (apOn ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdToggleAllPass, utf8W ("고역 위상 확장 (1.25–2.6 kHz)").c_str());
+        AppendMenuW (menu, MF_STRING | lf05Dis | (dbOn ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
+
         // Listener profile submenu
         HMENU profMenu = nullptr;
         if (! profState.list.empty())
@@ -4966,6 +5057,16 @@ private:
                 recenterDueMs = 0;
             else if (htOn)
                 recenterDueMs = xtc::ht::nowEpochMs() + 3000;
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdToggleAllPass && hasEars && ! measuring)
+        {
+            TrayActions::setAllPassHighEnabled (sigFolder, ! apOn);
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdToggleDeepBass && hasEars && ! measuring)
+        {
+            TrayActions::setDeepBassEnabled (sigFolder, ! dbOn);
             refreshTrayVisuals (h);
         }
         else if (cmd >= kCmdProfBase && cmd < kCmdProfBase + 90)
@@ -5164,6 +5265,8 @@ private:
     std::atomic<uint32_t>        liveStatus { xtc::ht::kStatusOff };
     std::atomic<uint32_t>        liveZeroCal { xtc::ht::kZeroNone };
     std::atomic<bool>            liveBlank { false };
+    std::atomic<float>           liveXCm { 0.0f };
+    std::atomic<float>           liveZCm { 0.0f };
     std::mutex                   readyMtx;
     std::condition_variable      readyCv;
     bool                         readyDone = false;
@@ -5778,7 +5881,7 @@ int runTrackerDaemon (bool noTrayArg = false)
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);
-        tray.setLiveStatus (outPose.status, outPose.zeroCalibrated, follower.blank());
+        tray.setLiveStatus (outPose.status, outPose.zeroCalibrated, follower.blank(), outPose.xCm, outPose.zCm);
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)
         {

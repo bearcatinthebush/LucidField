@@ -63,6 +63,19 @@ public:
     bool isPhaseGuardEnabled() const { return phaseGuardEnabled.load (std::memory_order_relaxed); }
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
+
+    // LF05 Coherence-Gated All-Pass High-Band (1.25-2.6 kHz, |H|=1.000, default ON) & Ultra-Deep 12 ms Bass Mode (13.5 ms, default OFF)
+    bool isAllPassHighEnabled() const { return allPassHighEnabled.load (std::memory_order_relaxed); }
+    void setAllPassHighEnabled (bool enable, bool persist = true);
+    static juce::File getAllPassHighFile();
+    bool isDeepBassEnabled() const { return deepBassEnabled.load (std::memory_order_relaxed); }
+    void setDeepBassEnabled (bool enable, bool persist = true);
+    static juce::File getDeepBassFile();
+    int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }
+    float getRoomInvariantMix() const { return roomInvariantMixVal.load (std::memory_order_relaxed); }
+
+    struct PoseAnchorPoint { uint32_t kind = 0; float xCm = 0.0f; float zCm = 0.0f; bool synthetic = false; };
+    std::vector<PoseAnchorPoint> getActivePoseAnchors() const;
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -153,6 +166,8 @@ private:
     void checkMeasuringFlag();
     void checkCompareFlag();
     void checkPhaseGuardFlag();
+    void checkAllPassHighFlag();
+    void checkDeepBassFlag();
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -175,6 +190,10 @@ private:
     std::vector<float> guardLo, guardMd;
     xtc::dyn::ContentPhaseGuard phaseGuard;
     std::atomic<bool> phaseGuardEnabled { false };
+    std::atomic<bool> allPassHighEnabled { true };
+    std::atomic<bool> deepBassEnabled { false };
+    std::atomic<int>  roomHistoryCount { 0 };
+    std::atomic<float> roomInvariantMixVal { 0.0f };
     std::atomic<float> meterGuardShare { 1.0f };
 
     xtc::MeasuredSet myEars;
@@ -271,8 +290,10 @@ private:
     juce::AudioBuffer<float> bassBuf;
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
-    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 12 };
-    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 12 };
+    std::atomic<int> pendingXtcDelaySamples { 0 };
+    int appliedXtcDelaySamples = 0;
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 13 };
+    juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 13 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 1 << 16 };
     juce::SmoothedValue<float> outGain;
     LookaheadLimiter limiter;
@@ -288,6 +309,7 @@ private:
 
     mutable juce::SpinLock curveLock;
     Curves curves;
+    std::vector<PoseAnchorPoint> activePoseAnchors;
     std::atomic<int> curveVersion { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClearXtcProcessor)

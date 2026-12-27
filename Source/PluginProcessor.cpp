@@ -15,6 +15,9 @@ constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
+constexpr const char* kAllPassHighFileName   = "LucidField-allpass.flag";
+constexpr const char* kDeepBassFileName      = "LucidField-deepbass.flag";
+constexpr const char* kRoomHistoryFileName   = "room-history.bin";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
@@ -130,6 +133,8 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkMeasuringFlag();
     checkCompareFlag();
     checkPhaseGuardFlag();
+    checkAllPassHighFlag();
+    checkDeepBassFlag();
     checkCandidateAbFile();
     if (engineStatusWriter)
         publishTelemetry (false, juce::Time::currentTimeMillis());
@@ -172,6 +177,10 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.enableTrackedHiBand = false;   // the 6-9 kHz extension lowered the side sound by 1-1.6 dB at 5-8 kHz without separating better (2026-12-23)
     p.sideToneMatch       = xtc::kSideToneMatch;
     p.sideNaturalHz       = xtc::kSideNaturalHz;
+    p.highBandAllPass     = allPassHighEnabled.load (std::memory_order_relaxed);
+    p.delay48k            = deepBassEnabled.load (std::memory_order_relaxed) ? xtc::kDeepDelay48k : 384;
+    p.roomInvariantMix    = (double) roomInvariantMixVal.load (std::memory_order_relaxed);
+    p.synthAnalyticZ      = true;
     return p;
 }
 
@@ -221,7 +230,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     {
         int s = 1;
         while (designRate > 48000.0 * s * 1.5) s *= 2;
-        r.latency = xtc::Params().delay48k * s;
+        r.latency = params.delay48k * s;
         r.hd.assign ((size_t) r.latency + 1, 0.0f);
         r.hd[(size_t) r.latency] = 1.0f;
         r.hs = r.hd;
@@ -229,14 +238,21 @@ void ClearXtcProcessor::redesign (bool loadNow)
 
     int scale = 1;
     while (designRate > 48000.0 * scale * 1.5) scale *= 2;
-    jassert (r.latency == xtc::Params().delay48k * scale);
+    jassert (r.latency == params.delay48k * scale);
     juce::ignoreUnused (scale);
     jassert (r.hdR.empty() || r.hdR.size() == r.hd.size());
 
     int spatialPoses = 0;
+    std::vector<PoseAnchorPoint> anchors;
     for (const auto& pf : r.poseBank)
+    {
         if (xtc::dyn::isOffSeatPose (pf.kind))
+        {
             ++spatialPoses;
+            if (pf.truePose)
+                anchors.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.synthetic });
+        }
+    }
     const int numPoseBins = active ? (1 + spatialPoses) : 1;
     activeFilterTaps = active ? (int) r.hd.size() : 0;
     activePoseBins   = numPoseBins;
@@ -289,6 +305,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.hdR = xtc::addedBassFilter (item.hdR, centreTap, designRate);
         }
         bassConvolver.loadPoseBank (bank, &dynamicConvolver);
+        pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
     }
 
     Curves c;
@@ -303,7 +320,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     c.activeTaps  = activeFilterTaps.load();
     c.numPoseBins = numPoseBins;
     c.sampleRate  = designRate;
-    if (! prepared)
+    if (! prepared || (hasAudioRate && std::abs (designRate - liveRate) < 1.0 && c.latency != reportedLatencySamples.load (std::memory_order_relaxed)))
     {
         reportedLatencySamples = c.latency;
         setLatencySamples (c.latency);
@@ -311,6 +328,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
         curves = std::move (c);
+        activePoseAnchors = std::move (anchors);
     }
     ++curveVersion;
 }
@@ -382,7 +400,15 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
+juce::File ClearXtcProcessor::getAllPassHighFile()   { return getSignalFolder().getChildFile (kAllPassHighFileName); }
+juce::File ClearXtcProcessor::getDeepBassFile()      { return getSignalFolder().getChildFile (kDeepBassFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
+
+std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePoseAnchors() const
+{
+    const juce::SpinLock::ScopedLockType lock (curveLock);
+    return activePoseAnchors;
+}
 juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
 juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
 juce::File ClearXtcProcessor::getHeadTrackMapFile()  { return getSignalFolder().getChildFile (kHeadTrackMapFileName); }
@@ -1490,6 +1516,8 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
+    if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
+    if (deepBassEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDeepBass12msOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -1549,7 +1577,10 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
             inactive.flags          = xtc::bridge::kFlagEngineNotRunning
                                     | (isCompareOff() ? xtc::bridge::kFlagCompareOff : 0u)
                                     | (measureBypass.load() ? xtc::bridge::kFlagMeasuring : 0u)
-                                    | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u);
+                                    | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u)
+                                    | (phaseGuardEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagPhaseGuardOn : 0u)
+                                    | (allPassHighEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagAllPassHighOn : 0u)
+                                    | (deepBassEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagDeepBass12msOn : 0u);
             inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
             return inactive;
         }
@@ -1575,6 +1606,8 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
+    if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
+    if (deepBassEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDeepBass12msOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -1712,6 +1745,62 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
 }
 
+void ClearXtcProcessor::checkAllPassHighFlag()
+{
+    const auto f = getAllPassHighFile();
+    bool want = true;
+    if (f != juce::File() && f.existsAsFile())
+    {
+        const auto t = f.loadFileAsString().trim();
+        if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
+            want = false;
+        else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
+            want = true;
+    }
+    if (allPassHighEnabled.exchange (want, std::memory_order_relaxed) != want)
+        dirty = true;
+}
+
+void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
+{
+    const bool prev = allPassHighEnabled.exchange (enable, std::memory_order_relaxed);
+    if (persist)
+        writeSignalFile (getAllPassHighFile(), enable ? "1" : "0");
+    if (prev != enable)
+    {
+        dirty = true;
+        notify();
+    }
+}
+
+void ClearXtcProcessor::checkDeepBassFlag()
+{
+    const auto f = getDeepBassFile();
+    bool want = false;
+    if (f != juce::File() && f.existsAsFile())
+    {
+        const auto t = f.loadFileAsString().trim();
+        if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
+            want = true;
+        else if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
+            want = false;
+    }
+    if (deepBassEnabled.exchange (want, std::memory_order_relaxed) != want)
+        dirty = true;
+}
+
+void ClearXtcProcessor::setDeepBassEnabled (bool enable, bool persist)
+{
+    const bool prev = deepBassEnabled.exchange (enable, std::memory_order_relaxed);
+    if (persist)
+        writeSignalFile (getDeepBassFile(), enable ? "1" : "0");
+    if (prev != enable)
+    {
+        dirty = true;
+        notify();
+    }
+}
+
 void ClearXtcProcessor::checkMeasuringFlag()
 {
     const auto f = getMeasuringFlagFile();
@@ -1845,6 +1934,14 @@ void ClearXtcProcessor::checkMyEarsFile()
         return;
     }
     myEarsReadError = false;
+    const auto histFile = f.getSiblingFile (kRoomHistoryFileName);
+    const int histCount = histFile.existsAsFile()
+                        ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh)
+                        : 0;
+    const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - t.toMilliseconds()) / 3600000.0);
+    const float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
+    roomHistoryCount.store (histCount, std::memory_order_relaxed);
+    roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
     {
         const juce::ScopedLock sl (designLock);
         myEars = std::move (fresh);
@@ -1927,6 +2024,8 @@ void ClearXtcProcessor::run()
             checkCompareFlag();
             checkMeasuringFlag();
             checkPhaseGuardFlag();
+            checkAllPassHighFlag();
+            checkDeepBassFlag();
             checkCandidateAbFile();
             checkMyEarsFile();
             if (engineStatusWriter)
@@ -1996,7 +2095,8 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     int scale = 1;
     while (sampleRate > 48000.0 * scale * 1.5) scale *= 2;
-    const int xtcDelay = xtc::Params().delay48k * scale;
+    const int xtcDelay = (deepBassEnabled.load (std::memory_order_relaxed) ? xtc::kDeepDelay48k : xtc::Params().delay48k) * scale;
+    const int maxXtcDelay = xtc::kDeepDelay48k * scale;
     const int totalLookahead = std::max (2, (int) std::round (1.5e-3 * sampleRate));
     const int wfBaseDelay    = std::min (xtc::dyn::SpeakerWavefrontTracker::kSincHalfTaps, totalLookahead / 2);
     const int limLookahead   = std::max (1, totalLookahead - wfBaseDelay);
@@ -2019,13 +2119,16 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     bassConvolver.reset();
     hasSentPose = false;
 
+    appliedXtcDelaySamples = xtcDelay;
+    pendingXtcDelaySamples.store (xtcDelay, std::memory_order_release);
+
     centreDelay.prepare (mono);
-    centreDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    centreDelay.setMaximumDelayInSamples (maxXtcDelay + 1);
     centreDelay.setDelay ((float) (xtcDelay - borrowedLookahead));
     centreDelay.reset();
 
     sideRefDelay.prepare (mono);
-    sideRefDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    sideRefDelay.setMaximumDelayInSamples (maxXtcDelay + 1);
     sideRefDelay.setDelay ((float) (xtcDelay - borrowedLookahead));
     sideRefDelay.reset();
     scratch.setSize (2, maxBlock);
@@ -2038,7 +2141,7 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     setLatencySamples (latency);
 
     bypassDelay.prepare (spec);
-    bypassDelay.setMaximumDelayInSamples (xtcDelay + 1);
+    bypassDelay.setMaximumDelayInSamples (maxXtcDelay + 1);
     bypassDelay.setDelay ((float) xtcDelay);
     bypassDelay.reset();
     dryLimiter.prepareWithSamples (sampleRate, wfBaseDelay + limiter.getLatency());
@@ -2087,6 +2190,14 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     const int n = buffer.getNumSamples();
     const int64_t nowMs = juce::Time::currentTimeMillis();
+    const int wantXtcDelay = pendingXtcDelaySamples.load (std::memory_order_acquire);
+    if (wantXtcDelay > 0 && wantXtcDelay != appliedXtcDelaySamples)
+    {
+        centreDelay.setDelay ((float) std::max (0, wantXtcDelay - borrowedLookahead));
+        sideRefDelay.setDelay ((float) std::max (0, wantXtcDelay - borrowedLookahead));
+        bypassDelay.setDelay ((float) wantXtcDelay);
+        appliedXtcDelaySamples = wantXtcDelay;
+    }
     updateAudioHeadPose (nowMs, n);
     double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
     float blkPeak = 0.0f;

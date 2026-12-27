@@ -78,10 +78,17 @@ juce::File newestRecorderWav()
 bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Adopted& how)
 {
     target.getParentDirectory().createDirectory();
+    const auto histFile = target.getSiblingFile ("room-history.bin");
     const auto tmp = target.getSiblingFile (target.getFileName() + ".new");
     how = xtc::meas::adoptMeasurement (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
+    if (how.ok && target.existsAsFile() && ! how.otherSetup)
+        xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
+                                              target.getLastModificationTime().toMilliseconds(), false);
     const bool ok = how.ok && xtc::meas::moveFileOver (U (tmp.getFullPathName()), U (target.getFullPathName()));
     tmp.deleteFile();
+    if (ok)
+        xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
+                                              juce::Time::currentTimeMillis(), how.otherSetup);
     return ok;
 }
 

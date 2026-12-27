@@ -3047,4 +3047,186 @@ inline std::string report (const Analysis& a, bool* good = nullptr, const std::s
     if (good != nullptr) *good = warnings == 0;
     return t;
 }
+
+//------------------------------------------------------------------------------
+// LF05 Rolling Multi-Day Room History Archive ("XTRH" v1):
+// Stores up to 4 recent same-setup front responses (6 ms + 150 ms) in a profile-local sidecar file
+// (`room-history.bin`) without touching the .xtch ABI. Used by the Frequency-Selective Hybrid Multi-Day
+// Room-Invariant solver (> 350 Hz invariant core, < 220 Hz latest sitting only).
+struct RoomHistorySitting
+{
+    int64_t  epochMs     = 0;
+    uint64_t fingerprint = 0;
+    std::vector<FrontResponses> front;
+    std::vector<FrontResponses> longFront;
+};
+
+constexpr size_t kMaxRoomHistorySittings = 4;
+
+inline uint64_t fingerprintFront (const std::vector<FrontResponses>& lf) noexcept
+{
+    uint64_t h = 1469598103934665603ull;
+    for (const auto& fr : lf)
+        for (size_t q = 0; q < 4; ++q)
+            for (size_t i = 0; i < fr.h[q].size(); i += (i < 256 ? 1 : 7))
+            {
+                uint32_t bits = 0;
+                std::memcpy (&bits, &fr.h[q][i], 4);
+                h = (h ^ (uint64_t) bits) * 1099511628211ull;
+            }
+    return h;
+}
+
+inline bool loadRoomHistory (const std::string& path, double wantFs,
+                             std::vector<RoomHistorySitting>& out)
+{
+    out.clear();
+    std::ifstream in (pathOf (path), std::ios::binary);
+    if (! in) return false;
+    std::vector<char> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    if (b.size() < 24 || std::memcmp (b.data(), "XTRH", 4) != 0) return false;
+    size_t p = 4;
+    auto rd = [&] (void* d, size_t n) { if (p + n > b.size()) return false; std::memcpy (d, &b[p], n); p += n; return true; };
+    uint32_t ver = 0, fs = 0, sTaps = 0, lTaps = 0, nSit = 0;
+    if (! rd (&ver, 4) || ! rd (&fs, 4) || ! rd (&sTaps, 4) || ! rd (&lTaps, 4) || ! rd (&nSit, 4)) return false;
+    if (ver != 1 || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
+        || sTaps == 0 || sTaps > 8192 || lTaps == 0 || lTaps > 65536 || nSit > 16)
+        return false;
+    for (uint32_t s = 0; s < nSit; ++s)
+    {
+        RoomHistorySitting sit;
+        uint32_t nFront = 0;
+        if (! rd (&sit.epochMs, 8) || ! rd (&sit.fingerprint, 8) || ! rd (&nFront, 4) || nFront == 0 || nFront > 4)
+            return ! out.empty();
+        sit.front.resize (nFront);
+        sit.longFront.resize (nFront);
+        for (uint32_t i = 0; i < nFront; ++i)
+            for (size_t q = 0; q < 4; ++q)
+            {
+                sit.front[i].h[q].resize (sTaps);
+                sit.longFront[i].h[q].resize (lTaps);
+                if (! rd (sit.front[i].h[q].data(), (size_t) sTaps * 4)
+                    || ! rd (sit.longFront[i].h[q].data(), (size_t) lTaps * 4))
+                    return ! out.empty();
+            }
+        out.push_back (std::move (sit));
+    }
+    return ! out.empty();
+}
+
+inline bool saveRoomHistory (const std::string& path, double fs,
+                             const std::vector<RoomHistorySitting>& sittings)
+{
+    if (sittings.empty() || sittings[0].front.empty() || sittings[0].longFront.empty())
+        return false;
+    const uint32_t sTaps = (uint32_t) sittings[0].front[0].h[0].size();
+    const uint32_t lTaps = (uint32_t) sittings[0].longFront[0].h[0].size();
+    if (sTaps == 0 || lTaps == 0) return false;
+    std::ofstream o (pathOf (path), std::ios::binary);
+    if (! o) return false;
+    auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
+    o.write ("XTRH", 4);
+    u32 (1u);
+    u32 ((uint32_t) std::lround (fs));
+    u32 (sTaps);
+    u32 (lTaps);
+    u32 ((uint32_t) sittings.size());
+    for (const auto& sit : sittings)
+    {
+        o.write ((const char*) &sit.epochMs, 8);
+        o.write ((const char*) &sit.fingerprint, 8);
+        const uint32_t nFront = (uint32_t) std::min (sit.front.size(), sit.longFront.size());
+        u32 (nFront);
+        for (uint32_t i = 0; i < nFront; ++i)
+            for (size_t q = 0; q < 4; ++q)
+            {
+                o.write ((const char*) sit.front[i].h[q].data(), (std::streamsize) ((size_t) sTaps * 4));
+                o.write ((const char*) sit.longFront[i].h[q].data(), (std::streamsize) ((size_t) lTaps * 4));
+            }
+    }
+    return (bool) o;
+}
+
+inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std::string& xtchPath,
+                                       int64_t epochMs, bool clearFirst = false)
+{
+    if (clearFirst)
+    {
+        std::error_code ec;
+        std::filesystem::remove (pathOf (historyPath), ec);
+    }
+    RawFile rf;
+    if (! readXtch (xtchPath, rf) || rf.longFront.empty() || rf.taps <= 0 || rf.longTaps <= 0)
+        return false;
+    std::vector<FrontResponses> f6;
+    for (const auto& s : rf.subjects)
+    {
+        if (s.az.size() != 2 || s.az[0] * s.az[1] >= 0.0) continue;
+        const size_t dash = s.name.rfind ('-');
+        const int pos = (dash == std::string::npos || s.name.rfind ("MyEars-", 0) != 0) ? 0 : std::atoi (s.name.c_str() + dash + 1);
+        if (ownEarPerEarWeight (pos) <= 0.0) continue;
+        const size_t li = s.az[0] > 0.0 ? 0 : 1, ri = 1 - li;
+        f6.push_back ({ { s.l[li], s.r[li], s.l[ri], s.r[ri] } });
+    }
+    if (f6.size() != rf.longFront.size() || f6.empty()) return false;
+    const uint64_t fp = fingerprintFront (rf.longFront);
+
+    std::vector<RoomHistorySitting> list;
+    if (! clearFirst) loadRoomHistory (historyPath, rf.fs, list);
+    // Keep only compatible tap dimensions and deduplicate identical measurements
+    list.erase (std::remove_if (list.begin(), list.end(), [&] (const RoomHistorySitting& s) {
+        return s.fingerprint == fp || s.front.empty() || s.longFront.empty()
+            || (int) s.front[0].h[0].size() != rf.taps || (int) s.longFront[0].h[0].size() != rf.longTaps;
+    }), list.end());
+    RoomHistorySitting entry;
+    entry.epochMs     = epochMs;
+    entry.fingerprint = fp;
+    entry.front       = std::move (f6);
+    entry.longFront   = std::move (rf.longFront);
+    list.push_back (std::move (entry));
+    while (list.size() > kMaxRoomHistorySittings)
+        list.erase (list.begin());
+    const std::string tmp = historyPath + ".new";
+    if (! saveRoomHistory (tmp, rf.fs, list)) return false;
+    std::error_code ec;
+    const auto pTmp = pathOf (tmp), pDst = pathOf (historyPath);
+    std::filesystem::rename (pTmp, pDst, ec);
+    if (ec)
+    {
+        std::error_code ecRm;
+        std::filesystem::remove (pDst, ecRm);
+        ec.clear();
+        std::filesystem::rename (pTmp, pDst, ec);
+    }
+    if (ec)
+    {
+        std::error_code ecCleanup;
+        std::filesystem::remove (pTmp, ecCleanup);
+        return false;
+    }
+    return true;
+}
+
+inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms)
+{
+    ms.historyFront.clear();
+    ms.historyLongFront.clear();
+    if (ms.front.empty() || ms.longFront.empty()) return 0;
+    std::vector<RoomHistorySitting> list;
+    if (! loadRoomHistory (historyPath, ms.gridFs, list)) return 0;
+    const uint64_t curFp = fingerprintFront (ms.longFront);
+    const size_t wantSTaps = ms.front[0].h[0].size();
+    const size_t wantLTaps = ms.longFront[0].h[0].size();
+    int addedSittings = 0;
+    for (const auto& sit : list)
+    {
+        if (sit.fingerprint == curFp) continue;
+        if (sit.front.empty() || sit.longFront.empty()) continue;
+        if (sit.front[0].h[0].size() != wantSTaps || sit.longFront[0].h[0].size() != wantLTaps) continue;
+        for (const auto& f : sit.front)     ms.historyFront.push_back (f);
+        for (const auto& l : sit.longFront) ms.historyLongFront.push_back (l);
+        ++addedSittings;
+    }
+    return addedSittings;
+}
 } // namespace xtc::meas
