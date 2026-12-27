@@ -146,6 +146,8 @@ ClearXtcProcessor::ClearXtcProcessor()
 
 ClearXtcProcessor::~ClearXtcProcessor()
 {
+    if (aliveFlag != nullptr)
+        aliveFlag->store (false, std::memory_order_release);
     stopThread (2000);
     flushListeningHabits();
     if (engineStatusWriter)
@@ -297,14 +299,16 @@ void ClearXtcProcessor::redesign (bool loadNow)
             item.hdR    = early (pf.hdR.empty() ? pf.hd : pf.hdR);
             bank.push_back (std::move (item));
         }
-        dynamicConvolver.loadPoseBank (bank);
         const int centreTap = r.latency - borrowedLookahead;
-        for (auto& item : bank)
+        std::vector<xtc::dyn::PoseFilterTapSet> bassBank = bank;
+        for (auto& item : bassBank)
         {
             item.hd  = xtc::addedBassFilter (item.hd, centreTap, designRate);
             item.hdR = xtc::addedBassFilter (item.hdR, centreTap, designRate);
         }
-        bassConvolver.loadPoseBank (bank, &dynamicConvolver);
+        // Commit side bank, bass bank, and delay target back-to-back with zero heavy FFT work in between
+        dynamicConvolver.loadPoseBank (bank);
+        bassConvolver.loadPoseBank (bassBank, &dynamicConvolver);
         pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
     }
 
@@ -322,8 +326,20 @@ void ClearXtcProcessor::redesign (bool loadNow)
     c.sampleRate  = designRate;
     if (! prepared || (hasAudioRate && std::abs (designRate - liveRate) < 1.0 && c.latency != reportedLatencySamples.load (std::memory_order_relaxed)))
     {
-        reportedLatencySamples = c.latency;
-        setLatencySamples (c.latency);
+        const int newLat = c.latency;
+        reportedLatencySamples.store (newLat, std::memory_order_release);
+        auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+        if (! prepared || engineStatusWriter || mm == nullptr || mm->isThisTheMessageThread())
+            setLatencySamples (newLat);
+        else
+        {
+            auto alive = aliveFlag;
+            juce::MessageManager::callAsync ([this, alive, newLat] ()
+            {
+                if (alive != nullptr && alive->load (std::memory_order_acquire))
+                    setLatencySamples (newLat);
+            });
+        }
     }
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -1935,10 +1951,13 @@ void ClearXtcProcessor::checkMyEarsFile()
     }
     myEarsReadError = false;
     const auto histFile = f.getSiblingFile (kRoomHistoryFileName);
+    int64_t histEpochMs = 0;
     const int histCount = histFile.existsAsFile()
-                        ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh)
+                        ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs)
                         : 0;
-    const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - t.toMilliseconds()) / 3600000.0);
+    const int64_t measMs = histEpochMs > 0 ? histEpochMs : t.toMilliseconds();
+    myEarsMeasuredEpochMs.store (measMs, std::memory_order_relaxed);
+    const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measMs) / 3600000.0);
     const float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
     roomHistoryCount.store (histCount, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
@@ -2063,6 +2082,22 @@ void ClearXtcProcessor::run()
 
         if (tick % 66 == 0)
             stepListeningHabits (nowMs);
+
+        // Refresh age-aware multi-day room-invariant mix every ~60 s so long-running AUDIODG.EXE ramps smoothly as a sitting ages
+        if (tick % 4000 == 0 && roomHistoryCount.load (std::memory_order_relaxed) > 0)
+        {
+            const int64_t measMs = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
+            if (measMs > 0)
+            {
+                const double ageHours = std::max (0.0, (double) (nowMs - measMs) / 3600000.0);
+                const float wantMix   = (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0);
+                if (std::abs (wantMix - roomInvariantMixVal.load (std::memory_order_relaxed)) >= 0.05f)
+                {
+                    roomInvariantMixVal.store (wantMix, std::memory_order_relaxed);
+                    dirty = true;
+                }
+            }
+        }
 
         if (dirty.load())
             redesign();

@@ -495,6 +495,7 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     syncOptional (std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)),  pDir / "reftpl.bin");
     syncOptional (std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)), pDir / "seat-reftpl.bin");
     syncOptional (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)),     pDir / "seat-zero.txt");
+    syncOptional (std::filesystem::u8path (myEarsPathUtf8).parent_path() / "room-history.bin", pDir / "room-history.bin");
 
     const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     ProfileHeadTrack ht;
@@ -609,12 +610,12 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     if (! copyFileAtomic (targetEars, std::filesystem::u8path (myEarsPathUtf8), true))
         return false;
 
-    // 3. Swap per-listener seat zero & face templates (remove stale files from previous listener if target lacks them)
-    auto restoreOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst) -> bool
+    // 3. Swap per-listener seat zero, face templates & room-history archive (remove stale files from previous listener if target lacks them)
+    auto restoreOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst, bool inheritAcl = false) -> bool
     {
         std::error_code ec;
         if (fileExistsNonEmpty (src))
-            return copyFileAtomic (src, dst, false);
+            return copyFileAtomic (src, dst, inheritAcl);
         std::filesystem::remove (dst, ec);
         return false;
     };
@@ -623,6 +624,7 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     outHasRefTpl = restoreOptional (targetDir / "reftpl.bin", std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)));
     restoreOptional (targetDir / "seat-reftpl.bin", std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)));
     restoreOptional (targetDir / "seat-zero.txt",   std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)));
+    restoreOptional (targetDir / "room-history.bin", std::filesystem::u8path (myEarsPathUtf8).parent_path() / "room-history.bin", true);
 
     loadProfileHeadTrack (targetDir, outHt);
 

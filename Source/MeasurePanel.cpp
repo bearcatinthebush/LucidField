@@ -81,14 +81,26 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
     const auto histFile = target.getSiblingFile ("room-history.bin");
     const auto tmp = target.getSiblingFile (target.getFileName() + ".new");
     how = xtc::meas::adoptMeasurement (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
-    if (how.ok && target.existsAsFile() && ! how.otherSetup)
+    bool setupChanged = how.otherSetup;
+    if (how.ok && target.existsAsFile() && ! setupChanged)
+    {
+        xtc::meas::RawFile rNew, rOld;
+        if (xtc::meas::readXtch (U (tmp.getFullPathName()), rNew) && xtc::meas::readXtch (U (target.getFullPathName()), rOld)
+            && ! rNew.longFront.empty() && ! rOld.longFront.empty() && rNew.fs == rOld.fs)
+        {
+            const auto sm = xtc::meas::matchSetups (rNew.longFront, rOld.longFront, (double) rNew.fs);
+            if (sm.similarity < xtc::meas::kSameSetupSimilarity)
+                setupChanged = true;
+        }
+    }
+    if (how.ok && target.existsAsFile() && ! setupChanged)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
                                               target.getLastModificationTime().toMilliseconds(), false);
     const bool ok = how.ok && xtc::meas::moveFileOver (U (tmp.getFullPathName()), U (target.getFullPathName()));
     tmp.deleteFile();
     if (ok)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
-                                              juce::Time::currentTimeMillis(), how.otherSetup);
+                                              juce::Time::currentTimeMillis(), setupChanged);
     return ok;
 }
 
@@ -1244,6 +1256,10 @@ void MeasurePanel::saveAsNewProfile()
         refresh();
         return;
     }
+    // Seed a clean single-sitting room-history.bin for this brand-new listener profile so the previous listener's history never leaks in
+    const auto histFile = target.getSiblingFile ("room-history.bin");
+    xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
+                                          juce::Time::currentTimeMillis(), true);
     applied = true;
     proc.notifyEarsFileReplaced();
 

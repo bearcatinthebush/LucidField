@@ -4244,11 +4244,24 @@ int main()
                                                    && (telStd.flags & xtc::bridge::kFlagDeepBass12msOn) == 0;
                                 const auto anchors = cp5.getActivePoseAnchors();
 
-                                // Toggle all-pass OFF and deep-bass ON -> latency updates seamlessly from 456 to 648 smp
+                                // Toggle all-pass OFF and deep-bass ON -> latency updates seamlessly from 456 to 648 smp via message-thread callAsync (29-3)
+                                auto pumpEvents = [] ()
+                                {
+                                    MSG msg {};
+                                    while (PeekMessageW (&msg, nullptr, 0, 0, PM_REMOVE))
+                                    {
+                                        TranslateMessage (&msg);
+                                        DispatchMessageW (&msg);
+                                    }
+                                };
                                 cp5.setAllPassHighEnabled (false);
                                 cp5.setDeepBassEnabled (true);
                                 for (int w = 0; w < 200 && cp5.getLatencySamples() != 648; ++w)
+                                {
+                                    pumpEvents();
                                     juce::Thread::sleep (20);
+                                }
+                                pumpEvents();
                                 settle (cp5, 480);
                                 const int latDeep = cp5.getLatencySamples();
                                 const auto telDeep = cp5.getLiveTelemetry (ext5);
@@ -4274,17 +4287,48 @@ int main()
                                 cp5.setAllPassHighEnabled (true);
                                 cp5.setDeepBassEnabled (false);
                                 for (int w = 0; w < 200 && cp5.getLatencySamples() != 456; ++w)
+                                {
+                                    pumpEvents();
                                     juce::Thread::sleep (20);
+                                }
+                                pumpEvents();
                                 settle (cp5, 480);
                                 const int latBack = cp5.getLatencySamples();
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
 
-                                std::printf ("[v1.5.0 LF05] apDef=%d dbDefOff=%d lat=(%d->%d->%d) monoErr648=%.2e tel=(%d/%d) anchors=%zu\n",
+                                // [v1.5.1 29-2] Profile-isolated room-history.bin: switching profiles swaps per-listener history without leaking
+                                bool histIsoOk = false;
+                                {
+                                    const auto isoDir = profRoot.getChildFile ("hist_iso");
+                                    const auto isoSig = isoDir.getChildFile ("sig");
+                                    const auto isoCfg = isoDir.getChildFile ("cfg");
+                                    isoSig.createDirectory(); isoCfg.createDirectory();
+                                    const auto isoEars = isoCfg.getChildFile ("ClearXTC-my-ears.xtch");
+                                    const auto isoHist = isoCfg.getChildFile ("room-history.bin");
+                                    xtpgFile.copyFileTo (isoEars);
+                                    isoHist.replaceWithText ("HIST_ALPHA_PAYLOAD");
+                                    const std::string sSig = isoSig.getFullPathName().toStdString();
+                                    const std::string sEars = isoEars.getFullPathName().toStdString();
+                                    auto stIso = xtc::profiles::ensureInitialized (sSig, sEars);
+                                    const std::string idAlpha = stIso.activeId;
+                                    std::string idBeta;
+                                    xtc::profiles::createProfileFromActive (sSig, sEars, "Beta", idBeta, true);
+                                    isoHist.deleteFile();   // Beta has no history yet
+                                    xtc::profiles::syncActiveProfile (sSig, sEars);
+                                    xtc::profiles::ProfileHeadTrack htIso; bool hasTpl = false;
+                                    const bool swBackAlpha = xtc::profiles::activateProfile (sSig, sEars, idAlpha, htIso, hasTpl);
+                                    const bool alphaRestored = isoHist.existsAsFile() && isoHist.loadFileAsString() == "HIST_ALPHA_PAYLOAD";
+                                    const bool swToBeta = xtc::profiles::activateProfile (sSig, sEars, idBeta, htIso, hasTpl);
+                                    const bool betaClean = ! isoHist.existsAsFile();
+                                    histIsoOk = swBackAlpha && alphaRestored && swToBeta && betaClean;
+                                }
+
+                                std::printf ("[v1.5.0/v1.5.1 LF05+29th] apDef=%d dbDefOff=%d lat=(%d->%d->%d) monoErr648=%.2e tel=(%d/%d) anchors=%zu histIso=%d\n",
                                              apDefaultOn ? 1 : 0, dbDefaultOff ? 1 : 0, latStd, latDeep, latBack,
-                                             monoErr, telStdOk ? 1 : 0, telDeepOk ? 1 : 0, anchors.size());
+                                             monoErr, telStdOk ? 1 : 0, telDeepOk ? 1 : 0, anchors.size(), histIsoOk ? 1 : 0);
                                 check (apDefaultOn && dbDefaultOff && latStd == 456 && latDeep == 648 && latBack == 456
-                                       && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty(),
-                                       "v1.5.0 LF05 all-pass/deep-bass flags, 456<->648 smp seamless latency & 0.000 mono parity, telemetry bits, and radar anchors");
+                                       && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty() && histIsoOk,
+                                       "v1.5.0/v1.5.1 LF05 all-pass/deep-bass flags, 456<->648 smp callAsync latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
                             }
                         }
                     }

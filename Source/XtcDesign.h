@@ -2581,7 +2581,10 @@ inline Result design (const Params& p)
     // When cohPtr is non-null (LF05 All-Pass High-Band), magnitude still fades to 1.000 above 1.56 kHz
     // (0.00 dB coloration) while unit-magnitude phase stays active up to 2.6 kHz on coherent bins.
     const bool naturalTop = fine && p.sideNaturalHz > 0.0;
-    auto crossToNatural = [&] (std::vector<cd>& H, const std::vector<double>* cohPtr = nullptr)
+    const auto* cohUse = (naturalTop && ! frontAllPassCoh.empty()) ? &frontAllPassCoh : nullptr;
+    const bool apCone = (cohUse != nullptr);
+    auto crossToNatural = [&] (std::vector<cd>& H, const std::vector<double>* cohPtr = nullptr,
+                               const std::vector<cd>* frontRefPtr = nullptr)
     {
         const double fLo = p.sideNaturalHz / 1.25, fHi = p.sideNaturalHz * 1.25;
         for (int k = 0; k < Hn && k < (int) H.size(); ++k)
@@ -2600,7 +2603,21 @@ inline Result design (const Params& p)
             if (ap <= 0.0 || m < 1e-12) H[(size_t) k] = cd (1.0);
             else if (am < 1.0 || ap < 1.0)
             {
-                const cd z = ap * (v / m) + (1.0 - ap);
+                const cd up = v / m;
+                cd z;
+                if (cohPtr != nullptr && frontRefPtr != nullptr && (size_t) k < frontRefPtr->size())
+                {
+                    // frontRefPtr is Center's already-realized FIR spectrum (after crossToNatural + firFrom + matchSideTone),
+                    // so its unit phasor `uc` has zero pre-window phase windings and is strictly 4096-tap realizable.
+                    const cd vf = (*frontRefPtr)[(size_t) k];
+                    const double mf = std::abs (vf);
+                    const cd uc = mf > 1e-12 ? (vf / mf) : cd (1.0);
+                    z = am * up + (1.0 - am) * uc;
+                }
+                else
+                {
+                    z = ap * up + (1.0 - ap);
+                }
                 const double zm = std::abs (z);
                 const double t = std::max (0.0, 1.0 - 4.0 * zm);
                 const double den = std::hypot (zm, 0.12 * t * t);
@@ -2610,8 +2627,6 @@ inline Result design (const Params& p)
     };
     if (naturalTop)
     {
-        const auto* cohUse = frontAllPassCoh.empty() ? nullptr : &frontAllPassCoh;
-        const bool apCone = (cohUse != nullptr);
         crossToNatural (Hraw, cohUse);
         res.hd = firFrom (Hraw, apCone);
         if (perEar) { crossToNatural (HrawR, cohUse); res.hdR = firFrom (HrawR, apCone); }
@@ -2620,7 +2635,9 @@ inline Result design (const Params& p)
     // Side tone (see kSideToneMatch): a gain on the side filters HL, HR (of which hL, hR are the FIRs) that brings the
     // side sound at the two ears toward its XTC-off level. energy (XL, XR, on, off, binHz): the side sound's energy
     // per bin with the filters and without, summed over the ears of the measured position(s) the filters are for.
-    auto matchSideTone = [&] (std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR, auto&& energy, bool apCone = false)
+    std::vector<double> frontSideToneGain ((size_t) Hn, 1.0);
+    auto matchSideTone = [&] (std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR,
+                              auto&& energy, bool useApCone = false, std::vector<double>* outGain = nullptr)
     {
         auto spectrumOf = [&] (const std::vector<float>& h)
         {
@@ -2639,7 +2656,7 @@ inline Result design (const Params& p)
         {
             const double f = double (k) * fs / double (N);
             double w = octaveRamp (f, kSideToneHz[0], kSideToneHz[1]) * (1.0 - octaveRamp (f, kSideToneHz[2], kSideToneHz[3]));
-            if (apCone && naturalTop)
+            if (useApCone && naturalTop)
                 w *= (1.0 - octaveRamp (f, p.sideNaturalHz / 1.25, p.sideNaturalHz * 1.25));
             const size_t m = (size_t) std::lround (f / binHz);
             if (w <= 0.0 || m >= on.size()) continue;
@@ -2647,9 +2664,10 @@ inline Result design (const Params& p)
             const double g = std::pow (10.0, w * std::clamp (p.sideToneMatch * lostDb, 0.0, kSideToneMaxDb) / 20.0);
             HL[(size_t) k] *= g;
             HR[(size_t) k] *= g;
+            if (outGain != nullptr && (size_t) k < outGain->size()) (*outGain)[(size_t) k] = g;
         }
-        hL = firFrom (HL, apCone);
-        hR = firFrom (HR, apCone);
+        hL = firFrom (HL, useApCone);
+        hR = firFrom (HR, useApCone);
     };
     const bool sideTone = fine && p.sideToneMatch > 0.0;
     if (sideTone && ! fit.spectra.empty())
@@ -2672,7 +2690,24 @@ inline Result design (const Params& p)
                         on[k]  += std::norm (u * ((1.0 - fb) * XL[b0] + fb * XL[b0 + 1]) + v * ((1.0 - fb) * XR[b0] + fb * XR[b0 + 1]));
                         off[k] += std::norm (u + v);
                     }
-        }, ! frontAllPassCoh.empty());
+        }, apCone, &frontSideToneGain);
+    // Realized Center FIR spectra (after crossToNatural + firFrom + matchSideTone) so all off-center poses
+    // lock seamlessly onto Center's exact 4096-tap all-pass phase above 1.0-1.56 kHz with zero comb notches.
+    std::vector<cd> HfrontRealL, HfrontRealR;
+    if (naturalTop && apCone)
+    {
+        auto realizedSpec = [&] (const std::vector<float>& h)
+        {
+            std::vector<cd> X ((size_t) N, 0.0);
+            for (int i = 0; i < L && i < (int) h.size(); ++i) X[(size_t) ((i - D + N) % N)] = h[(size_t) i];
+            fft (X, false);
+            X.resize ((size_t) Hn);
+            return X;
+        };
+        HfrontRealL = realizedSpec (res.hd);
+        HfrontRealR = realizedSpec (res.hdR.empty() ? res.hd : res.hdR);
+    }
+
     // the same for a head-tracking pose filter, from the 6 ms responses of its own zone in the ear file
     auto matchPoseTone = [&] (const CachedPoseSpectrum& pose, std::vector<cd>& HL, std::vector<cd>& HR, std::vector<float>& hL, std::vector<float>& hR)
     {
@@ -2707,7 +2742,7 @@ inline Result design (const Params& p)
                 on[(size_t) k]  = std::norm (XL[(size_t) k] - x * XR[(size_t) k]) + std::norm (y * XL[(size_t) k] - XR[(size_t) k]);
                 off[(size_t) k] = std::norm (1.0 - x) + std::norm (y - 1.0);
             }
-        });
+        }, apCone);
     };
 
     // Multi-pose head-tracking filter bank (delay-normalized to peak at D so convex interpolation is 100% comb-free):
@@ -2827,7 +2862,11 @@ inline Result design (const Params& p)
                 }
                 std::vector<cd> pHL, pHR;
                 resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
-                if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
+                if (naturalTop)
+                {
+                    crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                    crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                }
                 Result::OffCenterPoseFir pf;
                 pf.kind   = cp.kind;
                 pf.xCm    = cp.xCm;
@@ -2835,8 +2874,8 @@ inline Result design (const Params& p)
                 pf.zCm    = cp.zCm;
                 pf.yawDeg = cp.yawDeg;
                 pf.truePose = cp.truePose;
-                pf.hd     = firFrom (pHL);
-                pf.hdR    = firFrom (pHR);
+                pf.hd     = firFrom (pHL, apCone);
+                pf.hdR    = firFrom (pHR, apCone);
                 if (sideTone) matchPoseTone (cp, pHL, pHR, pf.hd, pf.hdR);
                 res.poseBank.push_back (std::move (pf));
             }
@@ -2921,12 +2960,16 @@ inline Result design (const Params& p)
                         pHL[(size_t) k] = applyDelta (Hraw[(size_t) k],  tL, fL);
                         pHR[(size_t) k] = applyDelta (HrawR[(size_t) k], tR, fR);
                     }
-                    if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
+                    if (naturalTop)
+                    {
+                        crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                    }
                     Result::OffCenterPoseFir pf;
                     pf.kind   = kind;
                     pf.yawDeg = yawDeg;
-                    pf.hd     = firFrom (pHL);
-                    pf.hdR    = firFrom (pHR);
+                    pf.hd     = firFrom (pHL, apCone);
+                    pf.hdR    = firFrom (pHR, apCone);
                     res.poseBank.push_back (std::move (pf));
                     if (kind == 1u) hasLeftYaw = true; else hasRightYaw = true;
                 }
@@ -2955,29 +2998,67 @@ inline Result design (const Params& p)
                 const double distCm = std::clamp (p.distanceM * 100.0, 45.0, 500.0);
                 const double sx = distCm * std::sin (th0), sz = distCm * std::cos (th0);
                 const double f0 = th0 + std::sin (th0);
-                auto warpForZ = [&] (const std::vector<cd>& Hsrc, double dzCm)
+                auto smoothOct3 = [&] (const std::vector<cd>& H)
+                {
+                    std::vector<double> cl ((size_t) Hn + 1, 0.0);
+                    std::vector<cd> cpSum ((size_t) Hn + 1, 0.0);
+                    for (int k = 0; k < Hn; ++k)
+                    {
+                        const double m = std::abs (H[(size_t) k]);
+                        cl[(size_t) k + 1]    = cl[(size_t) k] + std::log (std::max (m, 1e-9));
+                        cpSum[(size_t) k + 1] = cpSum[(size_t) k] + (m > 1e-12 ? H[(size_t) k] / m : cd (1.0));
+                    }
+                    const double r12 = std::pow (2.0, 1.0 / 6.0);
+                    std::vector<cd> sm ((size_t) Hn, cd (1.0));
+                    for (int k = 0; k < Hn; ++k)
+                    {
+                        const int lo = std::max (0, (int) std::floor (k / r12));
+                        const int hi = std::min (Hn - 1, (int) std::ceil (k * r12));
+                        sm[(size_t) k] = std::polar (std::exp ((cl[(size_t) hi + 1] - cl[(size_t) lo]) / double (hi - lo + 1)),
+                                                     std::arg (cpSum[(size_t) hi + 1] - cpSum[(size_t) lo]));
+                    }
+                    return sm;
+                };
+                const auto HsmL = smoothOct3 (HfrontBaseL), HsmR = smoothOct3 (HfrontBaseR);
+                auto warpForZ = [&] (const std::vector<cd>& Hsrc, const std::vector<cd>& Hsm, double dzCm)
                 {
                     const double th1 = std::atan2 (sx, std::max (35.0, sz - dzCm));
                     const double ratio = std::clamp ((th1 + std::sin (th1)) / std::max (f0, 1e-6), 0.72, 1.45);
                     const double binHzOut = fs / double (N);
                     std::vector<cd> out ((size_t) Hn, cd (1.0, 0.0));
+                    auto interpPolar = [&] (const std::vector<cd>& arr, int b0, double fb, double& magOut, cd& uOut)
+                    {
+                        const cd v0 = arr[(size_t) b0], v1 = arr[(size_t) (b0 + 1)];
+                        const double m0 = std::max (std::abs (v0), 1e-9), m1 = std::max (std::abs (v1), 1e-9);
+                        magOut = std::exp ((1.0 - fb) * std::log (m0) + fb * std::log (m1));
+                        const cd u = (1.0 - fb) * (v0 / m0) + fb * (v1 / m1);
+                        const double um = std::abs (u);
+                        uOut = um > 1e-9 ? u / um : cd (1.0);
+                    };
                     for (int k = 0; k < Hn; ++k)
                     {
                         const double fk = double (k) * binHzOut;
                         const double b = std::clamp (fk * ratio / binHzOut, 0.0, double (Hn - 1) - 1e-6);
                         const int b0 = (int) b;
                         const double fb = b - double (b0);
-                        const cd v0 = Hsrc[(size_t) b0], v1 = Hsrc[(size_t) (b0 + 1)];
-                        const double m0 = std::max (std::abs (v0), 1e-9), m1 = std::max (std::abs (v1), 1e-9);
-                        const double mag = std::exp ((1.0 - fb) * std::log (m0) + fb * std::log (m1));
-                        const cd u = (1.0 - fb) * (v0 / m0) + fb * (v1 / m1);
-                        const double um = std::abs (u);
+                        double mf = 1.0, ms = 1.0; cd uf (1.0), us (1.0);
+                        interpPolar (Hsrc, b0, fb, mf, uf);
+                        interpPolar (Hsm,  b0, fb, ms, us);
+                        const double ms0 = std::max (std::abs (Hsm[(size_t) k]), 1e-9);
+                        const cd     us0 = Hsm[(size_t) k] / ms0;
+                        const double mb0 = std::max (std::abs (Hsrc[(size_t) k]), 1e-9);
+                        const cd     ub0 = Hsrc[(size_t) k] / mb0;
+                        // Above 500-900 Hz, warp only the 1/3-octave smooth direct-sound trend so fine room combs stay in-phase with Front
+                        const double wFine = 1.0 - octaveRamp (fk, 500.0, 900.0);
+                        const double mDir  = mb0 * (ms / ms0);
+                        const cd     uDir  = ub0 * (us * std::conj (us0));
+                        const double mWarp = std::pow (mf, wFine) * std::pow (mDir, 1.0 - wFine);
+                        const cd     uMix  = wFine * uf + (1.0 - wFine) * uDir;
+                        const cd     uWarp = std::abs (uMix) > 1e-9 ? uMix / std::abs (uMix) : ub0;
                         const double wBlend = 1.0 - octaveRamp (fk, 1200.0, 1800.0);
-                        const double mBase = std::max (std::abs (Hsrc[(size_t) k]), 1e-9);
-                        const double mFin = std::pow (mag, wBlend) * std::pow (mBase, 1.0 - wBlend);
-                        const cd uFin = wBlend * (um > 1e-9 ? u / um : cd (1.0)) + (1.0 - wBlend) * (Hsrc[(size_t) k] / mBase);
-                        const double ufm = std::abs (uFin);
-                        out[(size_t) k] = ufm > 1e-9 ? (mFin * (uFin / ufm)) : Hsrc[(size_t) k];
+                        const double mFin   = std::pow (mWarp, wBlend) * std::pow (mb0, 1.0 - wBlend);
+                        const cd     uFin   = wBlend * uWarp + (1.0 - wBlend) * ub0;
+                        out[(size_t) k] = std::abs (uFin) > 1e-9 ? (mFin * (uFin / std::abs (uFin))) : Hsrc[(size_t) k];
                     }
                     return out;
                 };
@@ -2990,16 +3071,19 @@ inline Result design (const Params& p)
                 for (const auto& t : targets)
                 {
                     if (! t.needed || res.poseBank.size() >= 7) continue;
-                    auto pHL = warpForZ (HfrontBaseL, (double) t.zCm);
-                    auto pHR = warpForZ (HfrontBaseR, (double) t.zCm);
-                    if (naturalTop) { crossToNatural (pHL); crossToNatural (pHR); }
+                    auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
+                    auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
+                    crossToNatural (pHL, cohUse, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                    crossToNatural (pHR, cohUse, HfrontRealR.empty() ? nullptr : &HfrontRealR);
+                    if (sideTone)
+                        for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                     Result::OffCenterPoseFir pf;
                     pf.kind      = t.kind;
                     pf.zCm       = t.zCm;
                     pf.truePose  = true;
                     pf.synthetic = true;
-                    pf.hd        = firFrom (pHL);
-                    pf.hdR      = firFrom (pHR);
+                    pf.hd        = firFrom (pHL, apCone);
+                    pf.hdR       = firFrom (pHR, apCone);
                     res.poseBank.push_back (std::move (pf));
                 }
             }

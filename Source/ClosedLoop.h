@@ -88,25 +88,34 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     if (! loadMeasuredSet (blob.data(), blob.size(), ms, true) || ms.empty())
         return false;
 
-    if (useStoredCache && ! raw.cachedHL.empty() && raw.cachedHL.size() == raw.cachedHR.size() && raw.cachedBinHz > 0.0)
+    if (useStoredCache && ! raw.cachedTagLegacy && ! raw.cachedHL.empty()
+        && raw.cachedHL.size() == raw.cachedHR.size() && raw.cachedBinHz > 0.0)
     {
         ms.cachedFineBinHz = raw.cachedBinHz;
         ms.cachedFineHL = raw.cachedHL;
         ms.cachedFineHR = raw.cachedHR;
     }
+    if (raw.hasPoseGeometry)
+    {
+        ms.hasPoseGeometry  = true;
+        ms.poseHalfAngleDeg = raw.poseHalfAngleDeg;
+        ms.poseDistCm       = raw.poseDistCm;
+    }
 
     Params p;
-    p.sampleRate     = fs;
-    p.halfAngleDeg   = 25.9;
-    p.measured       = &ms;
-    p.headModel      = kMeasuredOriginalIndex;
-    p.fitIterations  = kOwnEarsFitIterations;
-    p.maxBoostDb     = 6.0;
-    p.minGainDb      = xtc::kFineFloorDb;
-    p.bassEnvelopeDb = 12.0;
-    p.finePerEar     = true;
-    p.sideToneMatch  = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
-    p.sideNaturalHz  = kSideNaturalHz;
+    p.sampleRate      = fs;
+    p.halfAngleDeg    = raw.hasPoseGeometry ? raw.poseHalfAngleDeg : 25.9;
+    p.distanceM       = raw.hasPoseGeometry ? (0.01 * raw.poseDistCm) : 2.0;
+    p.measured        = &ms;
+    p.headModel       = kMeasuredOriginalIndex;
+    p.fitIterations   = kOwnEarsFitIterations;
+    p.maxBoostDb      = 6.0;
+    p.minGainDb       = xtc::kFineFloorDb;
+    p.bassEnvelopeDb  = 12.0;
+    p.finePerEar      = true;
+    p.sideToneMatch   = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
+    p.sideNaturalHz   = kSideNaturalHz;
+    p.highBandAllPass = true;
     outRes = design (p);
     if (outSet != nullptr)
         *outSet = std::move (ms);

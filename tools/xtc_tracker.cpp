@@ -31,6 +31,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include "HeadTrackBridge.h"
+#include "HeadAlign.h"
 #include "EarProfiles.h"
 #include "HeadFit.h"
 #include "DrawnHead.h"
@@ -3355,6 +3356,63 @@ struct TrayActions
         return writeBoolFlag (sigFolder, "LucidField-deepbass.flag", enabled);
     }
 
+    // Computes exact editor-parity seating-coach offset (listener relative to measured seat, in cm)
+    // using the same trustedDepthConcordantCm + trustedLateralCm + SeatZero math as AUDIODG and SidePanel.
+    static void computeCoachOffset (const xtc::ht::PoseBlock& pose, const xtc::ht::PosePrecisionBlock& prec,
+                                    const xtc::ht::PersistedConfig& pcfg, const xtc::ht::ControlBlock& ctrl,
+                                    const xtc::ht::SeatZero& seat, const std::string& activeEarsId,
+                                    bool webcamStands, float& outXCm, float& outZCm) noexcept
+    {
+        const float camDist = pose.cameraDistCm > 1.0f ? pose.cameraDistCm : pcfg.cameraDistCm;
+        const float rYaw    = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, camDist);
+        const float tz      = xtc::ht::trustedDepthConcordantCm (pose.zCm, camDist, rYaw, prec.nodDeg,
+                                                                 prec.picBoxRatio, prec.zeroPicBoxRatio,
+                                                                 (prec.flags & 1u) != 0u);
+        const float tx      = xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, tz,
+                                                         pose.rawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor);
+        float seatX = 0.0f, seatZ = 0.0f;
+        if (seat.valid && pcfg.hasZero && pose.zeroCalibrated != xtc::ht::kZeroOutOfReach
+            && ! activeEarsId.empty() && seat.earsId == activeEarsId && seat.camera == pcfg.preferredCamera
+            && (webcamStands || ! xtc::ht::webcamMovedSince (seat, pcfg.zeroFaceW, pcfg.zeroCy)))
+        {
+            float sxOff = 0.0f, szOff = 0.0f;
+            xtc::ht::zeroOffsetFromSeat (seat, pcfg, pcfg.mirrorX, pcfg.acousticScaleFactor, sxOff, szOff);
+            const float syOff = xtc::ht::computeHeightCm (pcfg.zeroCy, pcfg.zeroFaceW, seat.cy, seat.faceW,
+                                                          xtc::ht::distanceByFaceCm (seat.faceW), pcfg.acousticScaleFactor);
+            if (std::abs (sxOff) > 2.5f || std::abs (szOff) > 6.5f || std::abs (syOff) > 3.5f)
+            {
+                seatX = -sxOff;
+                seatZ = -szOff;
+            }
+        }
+        outXCm = tx - seatX;
+        outZCm = tz - seatZ;
+    }
+
+    // Formats concise seating-coach tooltip text with 0.6 cm deadband hysteresis so .5 cm boundary jitter
+    // does not spam Shell_NotifyIconW(NIM_MODIFY) every 500 ms.
+    static std::string formatCoachTip (float xCm, float zCm, float& dispXCm, float& dispZCm, bool& hasDisp)
+    {
+        if (! hasDisp || std::abs (xCm - dispXCm) >= 0.6f) dispXCm = xCm;
+        if (! hasDisp || std::abs (zCm - dispZCm) >= 0.6f) dispZCm = zCm;
+        hasDisp = true;
+
+        const float d = std::hypot (dispXCm, dispZCm);
+        if (d <= 4.0f)
+            return "스위트스팟 정중앙";
+        std::string nudge;
+        const int ax = (int) std::lround (std::abs (dispXCm));
+        const int az = (int) std::lround (std::abs (dispZCm));
+        if (std::abs (dispXCm) >= 2.5f && ax > 0)
+            nudge += (dispXCm > 0.0f ? "왼쪽 " : "오른쪽 ") + std::to_string (ax) + " cm";
+        if (std::abs (dispZCm) >= 2.5f && az > 0)
+        {
+            if (! nudge.empty()) nudge += " · ";
+            nudge += (dispZCm > 0.0f ? "뒤로 " : "앞으로 ") + std::to_string (az) + " cm";
+        }
+        return nudge.empty() ? "추적 중" : nudge;
+    }
+
     static bool writeCompareOffLease (const std::string& sigFolder, int64_t durationMs = 8000)
     {
         const int64_t until = xtc::ht::nowEpochMs() + std::max<int64_t> (1500, durationMs);
@@ -4630,7 +4688,7 @@ int runSelfTest()
             shm.readControl (ctrlOff);
             const auto cfgOff = xtc::ht::loadPersistedConfig (sig);
 
-            // 5. v1.5.0 LF05: all-pass high-band (default ON) and ultra-deep 13.5 ms bass (default OFF) flags
+            // 5. v1.5.0 LF05 + Carbon 29-4: all-pass/deep-bass flags, trusted concordant coach + SeatZero parity & 0.6 cm hysteresis
             const bool apDef = TrayActions::isAllPassHighEnabled (sig);
             const bool dbDef = TrayActions::isDeepBassEnabled (sig);
             TrayActions::setAllPassHighEnabled (sig, false);
@@ -4642,13 +4700,48 @@ int runSelfTest()
             const bool lf05FlagsOk = apDef && ! dbDef && apOff && dbOn
                                   && TrayActions::isAllPassHighEnabled (sig) && ! TrayActions::isDeepBassEnabled (sig);
 
+            // 29-4: 6 deg nod false depth jump (+11.23 cm raw at 192.3 cm cam) gated to sweet spot, and 8 cm off-seat SeatZero nudges back
+            xtc::ht::PersistedConfig c29 {};
+            c29.hasZero = true; c29.zeroCx = 0.50f; c29.zeroCy = 0.50f; c29.zeroFaceW = 0.0569f; c29.cameraDistCm = 192.3f; c29.acousticScaleFactor = 1.0f;
+            xtc::ht::ControlBlock ctl29 {};
+            ctl29.acousticScaleFactor = 1.0f;
+            xtc::ht::PoseBlock pNod {};
+            pNod.cameraDistCm = 192.3f; pNod.xCm = 0.0f; pNod.zCm = 11.23f; pNod.rawCx = 0.50f; pNod.zeroCalibrated = xtc::ht::kZeroFits;
+            xtc::ht::PosePrecisionBlock prNod {};
+            prNod.flags = 1u; prNod.nodDeg = 6.0f; prNod.picBoxRatio = 0.94f; prNod.zeroPicBoxRatio = 1.00f;
+            xtc::ht::SeatZero emptySeat {};
+            float cx1 = 99.0f, cz1 = 99.0f;
+            TrayActions::computeCoachOffset (pNod, prNod, c29, ctl29, emptySeat, "", false, cx1, cz1);
+            float dxH = 0.0f, dzH = 0.0f; bool hasH = false;
+            const std::string tipNod = TrayActions::formatCoachTip (cx1, cz1, dxH, dzH, hasH);
+
+            // SeatZero 8 cm right of measured seat: sitting at zero (tx=0) must nudge LEFT 8 cm back toward measured seat
+            xtc::ht::SeatZero offSeat {};
+            offSeat.valid = true; offSeat.earsId = "EID29"; offSeat.cx = 0.50f; offSeat.cy = 0.50f; offSeat.faceW = 0.0569f; offSeat.camDistCm = 192.3f;
+            xtc::ht::PersistedConfig cOff = c29;
+            cOff.zeroCx = 0.50f - (8.0f / (192.3f * xtc::ht::kDefaultTanHalfHfov2));   // zero sits +8 cm right of measured seat
+            xtc::ht::PoseBlock pAtZero {};
+            pAtZero.cameraDistCm = 192.3f; pAtZero.xCm = 0.0f; pAtZero.zCm = 0.0f; pAtZero.rawCx = cOff.zeroCx; pAtZero.zeroCalibrated = xtc::ht::kZeroFits;
+            xtc::ht::PosePrecisionBlock prZero {}; prZero.flags = 1u; prZero.picBoxRatio = 1.0f; prZero.zeroPicBoxRatio = 1.0f;
+            float cx2 = 0.0f, cz2 = 0.0f;
+            TrayActions::computeCoachOffset (pAtZero, prZero, cOff, ctl29, offSeat, "EID29", true, cx2, cz2);
+            float dx2 = 0.0f, dz2 = 0.0f; bool has2 = false;
+            const std::string tipOff = TrayActions::formatCoachTip (cx2, cz2, dx2, dz2, has2);
+            // 0.6 cm hysteresis: small +/-0.35 cm wobble around 5.4 cm does not flip the tip string
+            float dx3 = 0.0f, dz3 = 0.0f; bool has3 = false;
+            const std::string tA = TrayActions::formatCoachTip (0.0f, 5.4f, dx3, dz3, has3);
+            const std::string tB = TrayActions::formatCoachTip (0.0f, 5.75f, dx3, dz3, has3);
+            const bool coach29_4Ok = (std::abs (cz1) < 2.5f && tipNod == "스위트스팟 정중앙"
+                                   && cx2 > 6.5f && cx2 < 9.5f && tipOff.find ("왼쪽 ") != std::string::npos
+                                   && tA == "뒤로 5 cm" && tB == tA);
+
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
-            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05 flags & clean disable",
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05 flags, 29-4 coach & clean disable",
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && coach29_4Ok);
         }
     }
 
@@ -4914,23 +5007,7 @@ private:
                 {
                     const float x = liveXCm.load (std::memory_order_relaxed);
                     const float z = liveZCm.load (std::memory_order_relaxed);
-                    const float d = std::hypot (x, z);
-                    if (d <= 4.0f)
-                        tip += " · 스위트스팟 정중앙";
-                    else
-                    {
-                        std::string nudge;
-                        const int ax = (int) std::lround (std::abs (x));
-                        const int az = (int) std::lround (std::abs (z));
-                        if (std::abs (x) >= 2.5f && ax > 0)
-                            nudge += (x > 0.0f ? "왼쪽 " : "오른쪽 ") + std::to_string (ax) + " cm";
-                        if (std::abs (z) >= 2.5f && az > 0)
-                        {
-                            if (! nudge.empty()) nudge += " · ";
-                            nudge += (z > 0.0f ? "뒤로 " : "앞으로 ") + std::to_string (az) + " cm";
-                        }
-                        tip += nudge.empty() ? " · 추적 중" : (" · " + nudge);
-                    }
+                    tip += " · " + TrayActions::formatCoachTip (x, z, coachDispXCm, coachDispZCm, coachHasDisp);
                 }
             }
             else if (st == xtc::ht::kStatusSearchingFace) tip += blank ? " · 렌즈 덮개 확인" : " · 얼굴 찾는 중";
@@ -5281,6 +5358,8 @@ private:
     int64_t     recenterDueMs = 0;
     uint32_t    pendingRecenterTok = 0;
     int64_t     pendingRecenterSentMs = 0;
+    float       coachDispXCm = 0.0f, coachDispZCm = 0.0f;
+    bool        coachHasDisp = false;
     bool        pendingRecenterAdoptsSeat = false;
 };
 
@@ -5881,7 +5960,23 @@ int runTrackerDaemon (bool noTrayArg = false)
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);
-        tray.setLiveStatus (outPose.status, outPose.zeroCalibrated, follower.blank(), outPose.xCm, outPose.zCm);
+        float coachX = outPose.xCm, coachZ = outPose.zCm;
+        if (following && outPose.cameraDistCm > 1.0f)
+        {
+            static int64_t lastSeatLoadMs = 0;
+            static xtc::ht::SeatZero cachedSeat {};
+            static std::string cachedEarsId;
+            if (nowMs - lastSeatLoadMs >= 1000)
+            {
+                lastSeatLoadMs = nowMs;
+                cachedSeat     = xtc::ht::loadSeatZero (sigFolder);
+                const auto ep  = xtc::ht::findActiveEarsFileUtf8 (sigFolder);
+                cachedEarsId   = ep.empty() ? std::string() : xtc::ht::computeEarsFileIdUtf8 (ep);
+            }
+            const bool stands = (outPose.zeroCalibrated == xtc::ht::kZeroInRoom);
+            TrayActions::computeCoachOffset (outPose, prec, pcfg, ctrl, cachedSeat, cachedEarsId, stands, coachX, coachZ);
+        }
+        tray.setLiveStatus (outPose.status, outPose.zeroCalibrated, follower.blank(), coachX, coachZ);
 
         if ((ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs) && nowMs - lastPreviewMs >= 30)
         {

@@ -3207,24 +3207,54 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
     return true;
 }
 
-inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms)
+inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms, int64_t* outCurrentEpochMs = nullptr)
 {
     ms.historyFront.clear();
     ms.historyLongFront.clear();
+    if (outCurrentEpochMs != nullptr) *outCurrentEpochMs = 0;
     if (ms.front.empty() || ms.longFront.empty()) return 0;
     std::vector<RoomHistorySitting> list;
     if (! loadRoomHistory (historyPath, ms.gridFs, list)) return 0;
     const uint64_t curFp = fingerprintFront (ms.longFront);
     const size_t wantSTaps = ms.front[0].h[0].size();
     const size_t wantLTaps = ms.longFront[0].h[0].size();
+
+    for (const auto& sit : list)
+        if (sit.fingerprint == curFp && sit.epochMs > 0 && outCurrentEpochMs != nullptr)
+            *outCurrentEpochMs = sit.epochMs;
+
     int addedSittings = 0;
     for (const auto& sit : list)
     {
         if (sit.fingerprint == curFp) continue;
         if (sit.front.empty() || sit.longFront.empty()) continue;
         if (sit.front[0].h[0].size() != wantSTaps || sit.longFront[0].h[0].size() != wantLTaps) continue;
-        for (const auto& f : sit.front)     ms.historyFront.push_back (f);
-        for (const auto& l : sit.longFront) ms.historyLongFront.push_back (l);
+
+        // Reject any sitting from a relocated speaker setup (including 9-pose re-measurements) or a different listener
+        const auto m = matchSetups (ms.longFront, sit.longFront, ms.gridFs);
+        if (m.similarity < kSameSetupSimilarity)
+            continue;
+
+        // Align past sitting's right speaker (h[2], h[3]) to current seat arrival lag (+m.speakerLagUs matches adoptMeasurement!)
+        const double shiftSamples = (std::abs (m.speakerLagUs) <= 450.0) ? (m.speakerLagUs * 1.0e-6 * ms.gridFs) : 0.0;
+        for (auto f : sit.front)
+        {
+            if (std::abs (shiftSamples) > 0.02)
+            {
+                delayIR (f.h[2], shiftSamples);
+                delayIR (f.h[3], shiftSamples);
+            }
+            ms.historyFront.push_back (std::move (f));
+        }
+        for (auto l : sit.longFront)
+        {
+            if (std::abs (shiftSamples) > 0.02)
+            {
+                delayIR (l.h[2], shiftSamples);
+                delayIR (l.h[3], shiftSamples);
+            }
+            ms.historyLongFront.push_back (std::move (l));
+        }
         ++addedSittings;
     }
     return addedSittings;

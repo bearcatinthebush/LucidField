@@ -210,6 +210,8 @@ private:
     juce::Time myEarsTime;
     juce::int64 myEarsSize = -1;
     int64_t myEarsStampVal = 0;
+    std::atomic<int64_t> myEarsMeasuredEpochMs { 0 };
+    std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>> (true);
     void bumpEarsStamp();
 
     std::atomic<bool> measureBypass { false };

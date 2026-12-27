@@ -2436,6 +2436,72 @@ int main (int argc, char** argv)
                          rDeep.latency, deepCentreErr, deepOk ? 1 : 0);
             check (apOk && zWarpOk && multiDayOk && deepOk,
                    "v1.5.0 LF05 all-pass high-band, analytic Z-warping + dup skip, frequency-selective multi-day XTRH, and 12 ms deep-bass mode");
+
+            // (e) v1.5.1 Carbon 29-1 & 29-2 regression:
+            //     - 50/50 Center + Off-Center PoseBlend with highBandAllPass=true stays comb-notch-free across ALL XTPM & Analytic Z poses
+            //     - attachRoomHistoryToMeasuredSet rejects relocated setup (<0.82), aligns +75 us speakerLagUs to <3 us, and extracts current epochMs
+            auto worstBlendDipDb = [&] (const Result& r)
+            {
+                const auto CL = specOf (r.hd), CR = specOf (r.hdR);
+                double worst = 0.0;
+                for (const auto& pf : r.poseBank)
+                {
+                    const auto PL = specOf (pf.hd), PR = specOf (pf.hdR);
+                    for (int k = 1; k <= Nchk / 2; ++k)
+                    {
+                        const double fk = (double) k * fs / (double) Nchk;
+                        if (fk < 1300.0 || fk > 2400.0) continue;
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            const cd a = (ch == 0 ? CL : CR)[(size_t) k];
+                            const cd b = (ch == 0 ? PL : PR)[(size_t) k];
+                            const double denom = std::max (0.5 * (std::abs (a) + std::abs (b)), 1e-6);
+                            const double dip = db (std::abs (0.5 * (a + b)) / denom);
+                            worst = std::min (worst, dip);
+                        }
+                    }
+                }
+                return worst;
+            };
+            Params dpQuickAp = dpQuick; dpQuickAp.highBandAllPass = true;
+            const auto rQuickAp = design (dpQuickAp);
+            const double dipXtpm = worstBlendDipDb (rApOn);
+            const double dipVirt = worstBlendDipDb (rQuickAp);
+            const bool fix29_1Ok = (! rApOn.poseBank.empty() && ! rQuickAp.poseBank.empty()
+                                 && dipXtpm > -1.5 && dipVirt > -1.5);
+
+            // 29-2: Lagged same-setup (+75 us right speaker) vs relocated setup (different speaker angle/polarity)
+            meas::RawFile rawLag, rawReloc;
+            meas::readXtch (f7, rawLag);
+            meas::readXtch (f7, rawReloc);
+            const double lag75Smp = 75.0 * 1.0e-6 * fs;
+            for (auto& s : rawLag.subjects)
+                for (size_t i = 0; i < s.az.size(); ++i)
+                    if (s.az[i] < 0.0f) { meas::delayIR (s.l[i], lag75Smp); meas::delayIR (s.r[i], lag75Smp); }
+            for (auto& lf : rawLag.longFront) { meas::delayIR (lf.h[2], lag75Smp); meas::delayIR (lf.h[3], lag75Smp); }
+            for (auto& lf : rawReloc.longFront)
+                for (int q = 0; q < 4; ++q)
+                    for (size_t i = 0; i < lf.h[q].size(); ++i)
+                        lf.h[q][i] = (i >= 180) ? -lf.h[q][i - 180] : 0.0f;
+            const auto fLag   = (dir / "track7_lag75.xtch").u8string();
+            const auto fReloc = (dir / "track7_reloc.xtch").u8string();
+            meas::writeXtch (fLag, rawLag);
+            meas::writeXtch (fReloc, rawReloc);
+            const auto hist29 = (dir / "room-history-29.bin").u8string();
+            meas::appendRoomHistoryFromXtch (hist29, f7,     1111000LL, true);
+            meas::appendRoomHistoryFromXtch (hist29, fLag,   2222000LL, false);
+            meas::appendRoomHistoryFromXtch (hist29, fReloc, 3333000LL, false);
+            MeasuredSet ms29 = ms7;
+            int64_t curEp29 = 0;
+            const int att29 = meas::attachRoomHistoryToMeasuredSet (hist29, ms29, &curEp29);
+            const auto mAligned = meas::matchSetups (ms29.longFront, ms29.historyLongFront, fs);
+            const bool fix29_2Ok = (curEp29 == 1111000LL && att29 == 1 && ms29.historyLongFront.size() == ms7.longFront.size()
+                                 && mAligned.similarity >= meas::kSameSetupSimilarity && std::abs (mAligned.speakerLagUs) < 3.0);
+
+            std::printf ("  [v1.5.1 29th] allPassBlendDip=(xtpm=%.2fdB,virt=%.2fdB,ok=%d) hist29=(att=%d,ep=%lld,resLag=%.2fus,sim=%.3f,ok=%d)\n",
+                         dipXtpm, dipVirt, fix29_1Ok ? 1 : 0, att29, (long long) curEp29, mAligned.speakerLagUs, mAligned.similarity, fix29_2Ok ? 1 : 0);
+            check (fix29_1Ok && fix29_2Ok,
+                   "v1.5.1 Carbon 29-1 (all-pass off-center & Analytic Z blend notch-free) & 29-2 (relocation reject + speakerLagUs alignment + epochMs)");
         }
 
         std::filesystem::remove_all (dir);
