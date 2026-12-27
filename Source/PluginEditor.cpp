@@ -689,7 +689,9 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
         add (proc.getSpeakerHalfAngleDeg(), 0.2f); add (proc.getSpeakerDistCm(), 2.0f);
-        look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60);
+        look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60)
+             << ' ' << (int) spatialDemoOn << ' ' << (int) std::lround (spatialDemoAzDeg)
+             << ' ' << (int) ((tel.flags & kFlagSpatial71Active) != 0);
     }
     else
         look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' '
@@ -757,7 +759,9 @@ juce::StringPairArray SidePanel::monitorRows() const
     if (trackingOn)
         rows.set (K ("보정"), headSeen ? ui::number (tel.trackDelayUs, 0, true) + K (" μs") : K ("기다리는 중"));
     const double khz = 0.001 * fs, delay = 1000.0 * (tel.latencySamples > 0 ? (double) tel.latencySamples : (double) proc.getLatencySamples()) / fs;
-    rows.set (K ("형식"), juce::String (khz, std::abs (khz - std::round (khz)) < 0.001 ? 0 : 1) + K (" kHz, 지연 ") + juce::String (delay, 1) + " ms");
+    const bool sp71Act = (tel.flags & xtc::bridge::kFlagSpatial71Active) != 0;
+    rows.set (K ("형식"), juce::String (khz, std::abs (khz - std::round (khz)) < 0.001 ? 0 : 1)
+                        + K (sp71Act ? " kHz · 7.1, 지연 " : " kHz, 지연 ") + juce::String (delay, 1) + " ms");
     return rows;
 }
 
@@ -962,6 +966,45 @@ void SidePanel::paintPosition (juce::Graphics& g)
         g.setColour (speaker);
         g.strokePath (box, juce::PathStrokeType (1.3f), turned);
         g.fillPath (front, turned);
+    }
+
+    // Draw virtual 7.1 surround speaker ring whenever live 5.1/7.1 audio or the 7.1 head-tracking demo is active
+    const bool showSpatialRing = spatialDemoOn || (tel.flags & xtc::bridge::kFlagSpatial71Active) != 0;
+    if (showSpatialRing)
+    {
+        struct VirtSpk { float azDeg; const char* tag; };
+        static constexpr VirtSpk kRing[5] = {
+            {   0.0f, "C"  },
+            { +90.0f, "SR" },
+            { +135.0f,"RR" },
+            { -135.0f,"RL" },
+            { -90.0f, "SL" }
+        };
+        const float vr = 1.18f * r;
+        for (const auto& vs : kRing)
+        {
+            const float rad = juce::degreesToRadians (vs.azDeg);
+            const float vx  = c.x + vr * std::sin (rad);
+            const float vy  = c.y - vr * std::cos (rad);
+            float diffDeg = std::abs (spatialDemoAzDeg - vs.azDeg);
+            if (diffDeg > 180.0f) diffDeg = 360.0f - diffDeg;
+            const bool lit = spatialDemoOn ? (diffDeg < 18.0f) : true;
+            g.setColour (lit ? ui::accent() : ui::mute());
+            g.fillEllipse (vx - (lit ? 4.5f : 3.2f), vy - (lit ? 4.5f : 3.2f), lit ? 9.0f : 6.4f, lit ? 9.0f : 6.4f);
+            ui::say (g, ui::font (9.5f), lit ? ui::accent() : ui::mute(), vs.tag, vx, vy + (vs.azDeg == 0.0f ? -8.0f : 14.0f), 0.5f);
+        }
+        if (spatialDemoOn)
+        {
+            // Live orbiting / active virtual sound source marker on the 360-deg room ring
+            const float sRad = juce::degreesToRadians (spatialDemoAzDeg);
+            const float sx   = c.x + vr * std::sin (sRad);
+            const float sy   = c.y - vr * std::cos (sRad);
+            g.setColour (ui::accent().withAlpha (0.28f));
+            g.fillEllipse (sx - 10.0f, sy - 10.0f, 20.0f, 20.0f);
+            g.setColour (ui::accent());
+            g.drawEllipse (sx - 10.0f, sy - 10.0f, 20.0f, 20.0f, 1.5f);
+            g.fillEllipse (sx - 4.0f, sy - 4.0f, 8.0f, 8.0f);
+        }
     }
 
     auto at = [&] (float x, float z)
@@ -1360,6 +1403,8 @@ void ClearXtcEditor::openProfileMenu()
     spkMenu.addItem (2010, K ("직접 입력..."), true, isManual);
     menu.addSubMenu (K ("스피커 배치 (") + K (isManual ? "직접 · " : "자동 · ")
                      + juce::String (curAng, 1) + K ("° · ") + juce::String (curDist * 0.01f, 2) + " m)", spkMenu);
+    const bool sp71On = proc.isSpatial71Enabled();
+    menu.addItem (2020, K ("7.1 공간 음향 (5.1/7.1 입력)"), true, sp71On);
     menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
     menu.addItem (1002, K ("이름 바꾸기..."));
@@ -1393,6 +1438,13 @@ void ClearXtcEditor::openProfileMenu()
                             else if (choice == 2010)
                             {
                                 safe->beginProfilePrompt (4, juce::String (curAng, 1) + ", " + juce::String ((int) std::lround (curDist)));
+                            }
+                            else if (choice == 2020)
+                            {
+                                const bool next = ! safe->proc.isSpatial71Enabled();
+                                safe->proc.setSpatial71Enabled (next);
+                                safe->tell (K (next ? "7.1 공간 음향을 켰어요 (5.1/7.1 입력 시 자동 작동, 2채널 음악은 원음 유지)."
+                                                    : "7.1 공간 음향을 껐어요."));
                             }
                             else if (choice == 1001)
                             {
@@ -1570,6 +1622,8 @@ void ClearXtcEditor::stopHelper()
     activeHelper = HelperTask::none;
     helperDone = false;
     auditionPhase = -1;
+    spatialDemoAz = 0.0f;
+    side.setSpatialDemo (false, 0.0f);
     helperResult = {};
     auditionButton.setButtonText (K ("입체 체감음"));
     resized();
@@ -1579,11 +1633,32 @@ void ClearXtcEditor::toggleAudition()
 {
     if (measurePanel.isBusy())
         return;
-    const bool wasPlaying = activeHelper == HelperTask::audition;
+    if (activeHelper == HelperTask::audition || activeHelper == HelperTask::spatial71)
+    {
+        stopHelper();
+        tell ({});
+        return;
+    }
+
+    juce::PopupMenu menu;
+    menu.addItem (1, K ("7.1 헤드트래킹 공간 체험 (360°)"));
+    menu.addItem (2, K ("스테레오 좌·중앙·우 체감"));
+    juce::Component::SafePointer<ClearXtcEditor> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&auditionButton).withMinimumWidth (210),
+                        [safe] (int choice)
+                        {
+                            if (safe == nullptr) return;
+                            if (choice == 1)      safe->startSpatial71Audition();
+                            else if (choice == 2) safe->startStereoAudition();
+                        });
+}
+
+void ClearXtcEditor::startStereoAudition()
+{
+    if (measurePanel.isBusy())
+        return;
     stopHelper();
     tell ({});
-    if (wasPlaying)
-        return;
     side.stopAim();
     helperCancel = false;
     auditionPhase = 0;
@@ -1595,6 +1670,70 @@ void ClearXtcEditor::toggleAudition()
     {
         std::string error;
         const bool ok = xtc::meas::playStereoAudition (device, &helperCancel, [this] (int phase) { auditionPhase = phase; }, error);
+        if (! ok && ! helperCancel.load())
+        {
+            const std::lock_guard<std::mutex> l (resultLock);
+            helperResult = juce::String::fromUTF8 (error.c_str());
+            helperResultWarns = true;
+        }
+        helperDone = true;
+    });
+    timerCallback();
+}
+
+void ClearXtcEditor::startSpatial71Audition()
+{
+    if (measurePanel.isBusy())
+        return;
+    stopHelper();
+    tell ({});
+    side.stopAim();
+    side.setTab (SidePanel::Tab::position);
+    helperCancel = false;
+    auditionPhase = 0;
+    spatialDemoAz = -30.0f;
+    side.setSpatialDemo (true, -30.0f);
+    activeHelper = HelperTask::spatial71;
+    auditionButton.setButtonText (K ("멈추기"));
+    resized();
+
+    const float headRadM = proc.getMeasuredHeadRadiusM();
+    helperThread = std::thread ([this, headRadM, device = MeasurePanel::outputDevice().toStdString()]
+    {
+        std::string error;
+        const bool ok = xtc::meas::playSpatial71Audition (
+            device, &helperCancel, headRadM,
+            [this] (float& outYaw, float& outX, float& outZ)
+            {
+                xtc::ht::ControlBlock c {};
+                xtc::ht::PoseBlock p {};
+                xtc::ht::PosePrecisionBlock prec {};
+                if (! proc.getHeadTrackState (c, p) || c.enabled == 0
+                    || p.status != xtc::ht::kStatusTracking
+                    || (p.zeroCalibrated != xtc::ht::kZeroFits && p.zeroCalibrated != xtc::ht::kZeroInRoom)
+                    || (xtc::ht::nowEpochMs() - p.frameMs) > 700)
+                {
+                    outYaw = outX = outZ = 0.0f;
+                    return;
+                }
+                const float camDist = xtc::ht::webcamDistanceCm (p, c);
+                const float yaw0    = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
+                const bool havePrec = proc.getHeadTrackPrecision (prec) && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+                const float tz      = havePrec
+                                    ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, yaw0, prec.nodDeg,
+                                                                         prec.picBoxRatio, prec.zeroPicBoxRatio, (prec.flags & 1u) != 0u)
+                                    : xtc::ht::trustedDepthCm (p.zCm, camDist, yaw0);
+                const float tx      = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+                outX   = tx;
+                outZ   = tz;
+                outYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (tx, tz, camDist);
+            },
+            [this] (int phase, float azDeg)
+            {
+                auditionPhase.store (phase, std::memory_order_relaxed);
+                spatialDemoAz.store (azDeg, std::memory_order_relaxed);
+            },
+            error);
         if (! ok && ! helperCancel.load())
         {
             const std::lock_guard<std::mutex> l (resultLock);
@@ -1682,6 +1821,26 @@ void ClearXtcEditor::timerCallback()
         else                 msg = K ("360° 입체 회전 중: 소리가 왼쪽·앞으로 돌아와요.");
         if (hasFileNow)
             msg += (phase == 1 ? K (" 켜고 꺼도 음색이 같아요.") : K (" 아래에서 XTC를 껐다 켜며 비교해 보세요."));
+        tell (msg);
+    }
+    else if (activeHelper == HelperTask::spatial71 && ! helperDone.load())
+    {
+        const int phase = auditionPhase.load (std::memory_order_relaxed);
+        const float az  = spatialDemoAz.load (std::memory_order_relaxed);
+        side.setSpatialDemo (true, az);
+        juce::String msg;
+        if      (phase == 0) msg = K ("7.1 체험 · 앞 왼쪽 (FL)");
+        else if (phase == 1) msg = K ("7.1 체험 · 중앙 (FC)");
+        else if (phase == 2) msg = K ("7.1 체험 · 앞 오른쪽 (FR)");
+        else if (phase == 3) msg = K ("7.1 체험 · 오른쪽 옆 (SR +90°)");
+        else if (phase == 4) msg = K ("7.1 체험 · 오른쪽 뒤 (RR +135°)");
+        else if (phase == 5) msg = K ("7.1 체험 · 정뒤 (180°)");
+        else if (phase == 6) msg = K ("7.1 체험 · 왼쪽 뒤 (RL −135°)");
+        else if (phase == 7) msg = K ("7.1 체험 · 왼쪽 옆 (SL −90°)");
+        else                 msg = K ("7.1 체험 · 360° 방 고정 회전 (") + juce::String ((int) std::lround (az)) + K ("°)");
+        if (phase >= 3)
+            msg += trackingShown ? K (" — 고개를 좌우로 돌려도 소리가 방에 고정돼요.")
+                                 : K (" — 헤드트래킹을 켜면 고개를 돌려도 방에 고정돼요.");
         tell (msg);
     }
     if (helperDone.load())

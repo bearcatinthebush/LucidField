@@ -10,6 +10,7 @@
 #include <sapi.h>
 
 #include "MeasureAudio.h"
+#include "SpatialSurround.h"
 
 #include <algorithm>
 #include <cmath>
@@ -955,6 +956,137 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     }
     out.client->Stop();
     return ok;
+}
+
+bool playSpatial71Audition (const std::string& outPart, const std::atomic<bool>* cancel, float headRadiusM,
+                            const std::function<void (float& outRoomYawDeg, float& outXCm, float& outZCm)>& readHeadPose,
+                            const std::function<void (int, float)>& statusCallback, std::string& error)
+{
+    struct Stage { double durSec; double azDeg; bool orbit; };
+    static constexpr Stage kStages[9] = {
+        { 2.6,  -30.0, false },   // 0: Front Left
+        { 2.2,    0.0, false },   // 1: Front Centre
+        { 2.6,  +30.0, false },   // 2: Front Right
+        { 3.5,  +90.0, false },   // 3: Side Right
+        { 4.2, +135.0, false },   // 4: Rear Right (Wallach front-back test)
+        { 4.2,  180.0, false },   // 5: Dead Behind
+        { 4.2, -135.0, false },   // 6: Rear Left
+        { 3.5,  -90.0, false },   // 7: Side Left
+        { 7.0,    0.0, true  }    // 8: Smooth 360-deg room-locked orbit
+    };
+    double totalSec = 0.0;
+    for (const auto& s : kStages) totalSec += s.durSec;
+
+    xtc::spatial::SurroundRenderer renderer;
+    bool prepared = false;
+    double elapsedSec = 0.0;
+    int lastPhase = -1;
+    uint32_t rng = 0x71A0D103u;
+    double pk0 = 0.0, pk1 = 0.0, pk2 = 0.0, pk3 = 0.0, hpState = 0.0, hpPrev = 0.0, lpState = 0.0;
+    double pulsePhase = 0.0;
+    double tonePhase  = 0.0;
+    std::vector<float> mono;
+
+    return playStereoStream (outPart, cancel, [&] (float* outL, float* outR, int n, double fs) -> bool
+    {
+        if (! prepared)
+        {
+            renderer.prepare (fs);
+            prepared = true;
+        }
+        if (elapsedSec >= totalSec * 2.0)   // up to 2 cycles (~68 s); user can stop anytime
+            return false;
+
+        mono.resize ((size_t) n);
+        const double cycleT = std::fmod (elapsedSec, totalSec);
+        int stageIdx = 8;
+        double stageLocal = 0.0, acc = 0.0;
+        for (int k = 0; k < 9; ++k)
+        {
+            if (cycleT < acc + kStages[k].durSec || k == 8)
+            {
+                stageIdx = k;
+                stageLocal = std::max (0.0, cycleT - acc);
+                break;
+            }
+            acc += kStages[k].durSec;
+        }
+
+        const Stage& st = kStages[stageIdx];
+        const double srcAz = st.orbit
+                           ? xtc::spatial::wrapDeg (360.0 * (stageLocal / std::max (0.1, st.durSec)))
+                           : st.azDeg;
+
+        if (stageIdx != lastPhase || st.orbit)
+        {
+            lastPhase = stageIdx;
+            if (statusCallback)
+                statusCallback (stageIdx, (float) srcAz);
+        }
+
+        // Crisp localization-optimized broadband plucked bursts (3.2 plucks/sec, 200 Hz..7.5 kHz pink + subtle woody chord)
+        const double hpA = std::exp (-2.0 * xtc::spatial::kPi * 160.0 / fs);
+        const double lpA = 1.0 - std::exp (-2.0 * xtc::spatial::kPi * 7200.0 / fs);
+        const double dt  = 1.0 / fs;
+        const double stageDur = st.durSec;
+        for (int i = 0; i < n; ++i)
+        {
+            const double tInStage = stageLocal + (double) i * dt;
+            // Gentle 35 ms crossfade at stage boundaries (zero click between virtual speakers)
+            double edgeEnv = 1.0;
+            if (! st.orbit)
+            {
+                if (tInStage < 0.035) edgeEnv = 0.5 - 0.5 * std::cos (xtc::spatial::kPi * tInStage / 0.035);
+                else if (stageDur - tInStage < 0.045) edgeEnv = std::max (0.0, 0.5 - 0.5 * std::cos (xtc::spatial::kPi * (stageDur - tInStage) / 0.045));
+            }
+            pulsePhase += 3.2 * dt;
+            if (pulsePhase >= 1.0) pulsePhase -= 1.0;
+            const double env = (pulsePhase < 0.015 ? (pulsePhase / 0.015) : std::exp (-6.5 * (pulsePhase - 0.015))) * 0.85 + 0.15;
+
+            rng = rng * 1664525u + 1013904223u;
+            const double w = (((rng >> 8) / 16777216.0) * 2.0 - 1.0);
+            pk0 = 0.997 * pk0 + w * 0.029;
+            pk1 = 0.985 * pk1 + w * 0.032;
+            pk2 = 0.950 * pk2 + w * 0.048;
+            pk3 = 0.850 * pk3 + w * 0.095;
+            const double pink = (pk0 + pk1 + pk2 + pk3 + 0.055 * w);
+            hpState = hpA * (hpState + pink - hpPrev);
+            hpPrev  = pink;
+            lpState += lpA * (hpState - lpState);
+
+            tonePhase += 2.0 * xtc::spatial::kPi * 440.0 * dt;
+            if (tonePhase > 2.0 * xtc::spatial::kPi) tonePhase -= 2.0 * xtc::spatial::kPi;
+            const double body = 0.08 * (std::sin (tonePhase) + 0.5 * std::sin (1.5 * tonePhase));
+            mono[(size_t) i] = (float) (0.28 * edgeEnv * env * (lpState + body));
+        }
+
+        float headYaw = 0.0f, headX = 0.0f, headZ = 0.0f;
+        if (readHeadPose)
+            readHeadPose (headYaw, headX, headZ);
+
+        // Front Left / Centre / Front Right play directly as crisp stereo reference;
+        // Side / Rear / 360-deg Orbit run through the live head-tracked binaural surround engine!
+        if (stageIdx == 0)
+        {
+            for (int i = 0; i < n; ++i) { outL[i] = mono[(size_t) i] * 0.85f; outR[i] = 0.0f; }
+        }
+        else if (stageIdx == 1)
+        {
+            for (int i = 0; i < n; ++i) { outL[i] = outR[i] = mono[(size_t) i] * 0.62f; }
+        }
+        else if (stageIdx == 2)
+        {
+            for (int i = 0; i < n; ++i) { outL[i] = 0.0f; outR[i] = mono[(size_t) i] * 0.85f; }
+        }
+        else
+        {
+            renderer.renderSingleSource (mono.data(), outL, outR, n, srcAz, (double) headYaw, (double) headX, (double) headZ,
+                                         (double) headRadiusM, true);
+        }
+
+        elapsedSec += (double) n * dt;
+        return true;
+    }, error);
 }
 
 bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, const std::atomic<bool>* cancel)

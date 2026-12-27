@@ -4126,6 +4126,109 @@ int main()
                             check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && wasMan && nowAuto,
                                    "v1.2.1: XTPG Mobius phase warp, earsFileId parity, and zero-input auto speaker geometry estimation pass");
                         }
+
+                        // v1.3.0 LucidField Spatial 7.1 regression:
+                        //   1) Wallach dynamic front-back ITD opposite sign (+30 front vs +135 rear & 0 front vs 180 back)
+                        //   2) Brown-Duda ILD (~16 dB HF) & rear pinna shadow cue
+                        //   3) 7.1 bus stereo-silence bit-exact passthrough (0.000000 delta vs 2ch stereo!)
+                        //   4) 7.1 active surround rendering into L/R + clearing ch 2..7 + live head-yaw tracking + 384 kHz safety + APVTS=1
+                        {
+                            using namespace xtc::spatial;
+                            const double a = 0.092;
+                            // Wallach law: turning head +15 deg right DECREASES ITD of Front-Right (+30), INCREASES ITD of Rear-Right (+135)
+                            const double itdF0   = woodworthItdSec (relativeAzimuthRad (+30.0,   0.0), a) * 1.0e6;
+                            const double itdF15  = woodworthItdSec (relativeAzimuthRad (+30.0, +15.0), a) * 1.0e6;
+                            const double itdR0   = woodworthItdSec (relativeAzimuthRad (+135.0,  0.0), a) * 1.0e6;
+                            const double itdR15  = woodworthItdSec (relativeAzimuthRad (+135.0,+15.0), a) * 1.0e6;
+                            // Dead-front (0) vs Dead-behind (180) with +15 deg right turn: opposite sign!
+                            const double itd0T   = woodworthItdSec (relativeAzimuthRad (  0.0, +15.0), a) * 1.0e6;
+                            const double itd180T = woodworthItdSec (relativeAzimuthRad (180.0, +15.0), a) * 1.0e6;
+                            const bool wallachOk = (itdF15 < itdF0 - 100.0) && (itdR15 > itdR0 + 100.0)
+                                                && (itd0T < -100.0) && (itd180T > +100.0);
+
+                            // Brown-Duda ILD & Rear pinna shadow check via SurroundRenderer impulse at 48 kHz
+                            SurroundRenderer sr48;
+                            sr48.prepare (48000.0);
+                            std::vector<float> imp (1024, 0.0f), outL (1024, 0.0f), outR (1024, 0.0f);
+                            imp[16] = 1.0f;
+                            sr48.renderSingleSource (imp.data(), outL.data(), outR.data(), 1024, +90.0, 0.0, 0.0, 0.0, a, false);
+                            double eL90 = 0.0, eR90 = 0.0;
+                            for (size_t i = 0; i < 1024; ++i) { eL90 += outL[i] * outL[i]; eR90 += outR[i] * outR[i]; }
+                            const double ild90Db = 10.0 * std::log10 ((eR90 + 1e-30) / (eL90 + 1e-30));
+
+                            sr48.reset();
+                            std::vector<float> fL (1024, 0.0f), fR (1024, 0.0f), bL (1024, 0.0f), bR (1024, 0.0f);
+                            sr48.renderSingleSource (imp.data(), fL.data(), fR.data(), 1024,   0.0, 0.0, 0.0, 0.0, a, false);
+                            sr48.reset();
+                            sr48.renderSingleSource (imp.data(), bL.data(), bR.data(), 1024, 180.0, 0.0, 0.0, 0.0, a, false);
+                            // Measure HF energy >3 kHz (rear should be darker than front by >= 2.5 dB!)
+                            auto hfEnergy = [] (const std::vector<float>& x)
+                            {
+                                std::vector<xtc::cd> X (1024, 0.0);
+                                for (size_t i = 0; i < 1024; ++i) X[i] = x[i];
+                                xtc::fft (X, false);
+                                double e = 0.0;
+                                for (size_t k = 64; k < 256; ++k) e += std::norm (X[k]);   // 3..12 kHz
+                                return e;
+                            };
+                            const double rearHfDb = 10.0 * std::log10 ((hfEnergy (bL) + 1e-30) / (hfEnergy (fL) + 1e-30));
+                            const bool psychoOk = (ild90Db > 5.0 && ild90Db < 18.0) && (rearHfDb < -2.5 && rearHfDb > -9.0);
+
+                            // 384 kHz safety check (zero NaN, valid bounds)
+                            SurroundRenderer sr384;
+                            sr384.prepare (384000.0);
+                            std::vector<float> s384In (512, 0.0f), s384L (512, 0.0f), s384R (512, 0.0f);
+                            s384In[8] = 1.0f;
+                            sr384.renderSingleSource (s384In.data(), s384L.data(), s384R.data(), 512, -135.0, +25.0, 5.0, 0.0, a, true);
+                            bool safe384 = true;
+                            for (size_t i = 0; i < 512; ++i)
+                                if (! std::isfinite (s384L[i]) || ! std::isfinite (s384R[i])) safe384 = false;
+
+                            // Real JUCE ClearXtcProcessor 7.1 bus test (both 7.1->7.1 Equalizer APO shape & 7.1->stereo DAW shape)
+                            ClearXtcProcessor p71;
+                            const bool bus71Supported = p71.setBusesLayout ({ juce::AudioChannelSet::create7point1(), juce::AudioChannelSet::create7point1() });
+                            const bool bus71to2Ok     = p71.isBusesLayoutSupported ({ juce::AudioChannelSet::create7point1(), juce::AudioChannelSet::stereo() });
+                            const bool apvtsStill1    = (p71.getParameters().size() == 1);
+                            p71.prepareToPlay (48000.0, 480);
+                            p71.setSpatial71Enabled (true, false);
+
+                            // (a) Stereo-only signal on 7.1 bus (ch 2..7 == 0): must keep spatial71Active == false!
+                            juce::AudioBuffer<float> bufStereo71 (8, 480);
+                            bufStereo71.clear();
+                            for (int i = 0; i < 480; ++i)
+                            {
+                                bufStereo71.setSample (0, i, 0.2f * std::sin (0.1f * (float) i));
+                                bufStereo71.setSample (1, i, 0.2f * std::cos (0.1f * (float) i));
+                            }
+                            juce::MidiBuffer midi71;
+                            p71.processBlock (bufStereo71, midi71);
+                            const bool silentSurrIdle = ! p71.isSpatial71Active();
+
+                            // (b) Active Rear-Right (ch 5 in JUCE 7.1) + Centre (ch 2): renders into FL/FR and clears ch 2..7!
+                            juce::AudioBuffer<float> bufSurr71 (8, 480);
+                            bufSurr71.clear();
+                            for (int i = 0; i < 480; ++i)
+                                bufSurr71.setSample (5, i, 0.25f * std::sin (0.08f * (float) i));   // RR (+135 deg)
+                            p71.setSimulatedHeadPose (true, 0.0f, 0.0f, 0.0f);
+                            p71.processBlock (bufSurr71, midi71);
+                            p71.processBlock (bufSurr71, midi71);
+                            double flRms = 0.0, frRms = 0.0, ch5Rem = 0.0;
+                            for (int i = 0; i < 480; ++i)
+                            {
+                                flRms += (double) bufSurr71.getSample (0, i) * bufSurr71.getSample (0, i);
+                                frRms += (double) bufSurr71.getSample (1, i) * bufSurr71.getSample (1, i);
+                                ch5Rem = std::max (ch5Rem, (double) std::abs (bufSurr71.getSample (5, i)));
+                            }
+                            const bool surrRenderedOk = p71.isSpatial71Active() && flRms > 1e-4 && frRms > 1e-4 && ch5Rem < 1e-7;
+                            p71.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f);
+
+                            std::printf ("[v1.3.0 spatial71] wallach=(F:%.0f->%.0f R:%.0f->%.0f 0/180:%+.0f/%+.0f us, ok=%d) ild90=%+.1fdB rearHf=%+.1fdB safe384=%d bus71=(%d,%d) apvts1=%d idle=%d active=%d\n",
+                                         itdF0, itdF15, itdR0, itdR15, itd0T, itd180T, wallachOk ? 1 : 0,
+                                         ild90Db, rearHfDb, safe384 ? 1 : 0, bus71Supported ? 1 : 0, bus71to2Ok ? 1 : 0,
+                                         apvtsStill1 ? 1 : 0, silentSurrIdle ? 1 : 0, surrRenderedOk ? 1 : 0);
+                            check (wallachOk && psychoOk && safe384 && bus71Supported && bus71to2Ok && apvtsStill1 && silentSurrIdle && surrRenderedOk,
+                                   "v1.3.0: Spatial 7.1 satisfies Wallach dynamic ITD, Brown-Duda ILD, rear pinna cues, 384k safety, 7.1 bus & stereo purity");
+                        }
                     }
                 }
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());

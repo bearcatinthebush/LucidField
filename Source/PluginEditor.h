@@ -86,6 +86,7 @@ public:
     std::function<juce::String()> beforeAim;                        // makes room for the probe sound, returns the output device
     std::function<void()> onCheckOutput;
     void setCheckEnabled (bool on) { checkButton.setEnabled (on); }
+    void setSpatialDemo (bool active, float sourceAzDeg) noexcept { spatialDemoOn = active; spatialDemoAzDeg = sourceAzDeg; }
     float getDisplayedXCm() const noexcept { return xCm; }
     juce::Rectangle<int> getGuardSwitchBounds() const noexcept { return guardSwitch.getBounds(); }
     juce::Rectangle<int> getCheckButtonBounds() const noexcept { return checkButton.getBounds(); }
@@ -142,6 +143,8 @@ private:
     static constexpr float kNearCm = 25.0f, kWideCm = 60.0f;
     float  radarCm = kNearCm;                                       // how far the picture from above reaches; wide while the listener is farther away
     bool   radarWide = false;
+    bool   spatialDemoOn = false;
+    float  spatialDemoAzDeg = 0.0f;
     int    lastFaceCut = 0;                                         // where the picture cut the face when it was last seen (xtc::ht::faceCutAt)
     juce::String drawn;                                             // all that the last picture showed: no new one while nothing changes
 
@@ -206,6 +209,8 @@ private:
     void updateSwitches();
 
     void toggleAudition();
+    void startStereoAudition();
+    void startSpatial71Audition();
     void runLoopbackVerify();
     void stopHelper();
     void tell (const juce::String& text, bool warn = false);    // the line in the header; empty: nothing to say
@@ -245,11 +250,12 @@ private:
 
     MeasurePanel measurePanel;
 
-    // Works for [입체 체감음] and [출력 점검], only ever after a click
-    enum class HelperTask { none, audition, verify };
+    // Works for [입체 체감음], [7.1 헤드트래킹 공간 체험] and [출력 점검], only ever after a click
+    enum class HelperTask { none, audition, spatial71, verify };
     std::thread helperThread;
     std::atomic<bool> helperCancel { false }, helperDone { false };
-    std::atomic<int> auditionPhase { -1 };                      // 0 left, 1 centre, 2 right, 3..5 360-deg binaural orbit
+    std::atomic<int> auditionPhase { -1 };                      // stereo: 0..5 | spatial71: 0..8
+    std::atomic<float> spatialDemoAz { 0.0f };
     HelperTask activeHelper = HelperTask::none;
     std::mutex resultLock;
     juce::String helperResult;                                  // what the thread has to say at its end

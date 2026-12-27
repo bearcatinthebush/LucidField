@@ -60,6 +60,14 @@ bool moveFileOver (const std::string& from, const std::string& to);
 bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* cancel,
                          const std::function<void (int)>& phaseCallback, std::string& error);
 
+// Live 120 Hz head-tracked 7.1 virtual surround audition streamed in real time through WASAPI -> LucidField XTC.
+// Walks a crisp acoustic test stimulus around FL(-30), FC(0), FR(+30), SR(+90), RR(+135), Back(180), RL(-135), SL(-90),
+// and a slow 360-deg room orbit while polling live head pose (roomYawDeg, xCm, zCm) so rear speakers stay pinned in the room!
+// statusCallback receives (phase 0..8, sourceRoomAzDeg).
+bool playSpatial71Audition (const std::string& outPart, const std::atomic<bool>* cancel, float headRadiusM,
+                            const std::function<void (float& outRoomYawDeg, float& outXCm, float& outZCm)>& readHeadPose,
+                            const std::function<void (int, float)>& statusCallback, std::string& error);
+
 // Streams stereo made on the fly: fill (L, R, n, sampleRate) writes the next n samples, called on this thread with about
 // 80 ms queued; it returns false to end. Ends with a short fade, also when cancelled. Other channels stay silent.
 bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,

@@ -14,6 +14,7 @@ constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
+constexpr const char* kSpatial71FileName     = "LucidField-spatial71.flag";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
@@ -61,7 +62,7 @@ bool inAudioEngine()
 
 void clearBadSamples (juce::AudioBuffer<float>& b)
 {
-    for (int c = 0; c < 2; ++c)
+    for (int c = 0; c < b.getNumChannels(); ++c)
     {
         auto* x = b.getWritePointer (c);
         for (int i = 0, n = b.getNumSamples(); i < n; ++i)
@@ -100,8 +101,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout ClearXtcProcessor::createLay
 
 ClearXtcProcessor::ClearXtcProcessor()
     : AudioProcessor (BusesProperties()
-                          .withInput ("Input", juce::AudioChannelSet::stereo(), true)
-                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+                          .withInput ("Input", juce::AudioChannelSet::create7point1(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::create7point1(), true)),
       juce::Thread ("ClearXTC designer"),
       apvts (*this, nullptr, "PARAMS", createLayout()),
       engineStatusWriter (inAudioEngine()),
@@ -129,6 +130,7 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkMeasuringFlag();
     checkCompareFlag();
     checkPhaseGuardFlag();
+    checkSpatial71Flag();
     checkCandidateAbFile();
     if (engineStatusWriter)
         publishTelemetry (false, juce::Time::currentTimeMillis());
@@ -150,8 +152,21 @@ ClearXtcProcessor::~ClearXtcProcessor()
 
 bool ClearXtcProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-        && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    const auto inSet  = layouts.getMainInputChannelSet();
+    const auto outSet = layouts.getMainOutputChannelSet();
+    auto isSupportedIn = [] (const juce::AudioChannelSet& s)
+    {
+        return s == juce::AudioChannelSet::stereo()
+            || s == juce::AudioChannelSet::create5point0()
+            || s == juce::AudioChannelSet::create5point1()
+            || s == juce::AudioChannelSet::create7point0()
+            || s == juce::AudioChannelSet::create7point1()
+            || s == juce::AudioChannelSet::discreteChannels (6)
+            || s == juce::AudioChannelSet::discreteChannels (8);
+    };
+    if (! isSupportedIn (inSet))
+        return false;
+    return outSet == inSet || outSet == juce::AudioChannelSet::stereo();
 }
 
 xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::MeasuredSet* setOverride) const
@@ -380,6 +395,7 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
+juce::File ClearXtcProcessor::getSpatial71File()     { return getSignalFolder().getChildFile (kSpatial71FileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 juce::File ClearXtcProcessor::getEngineStatusFile()  { return getSignalFolder().getChildFile (kEngineStatusFileName); }
 juce::File ClearXtcProcessor::getLiveTelemetryFile() { return getSignalFolder().getChildFile (kLiveTelemetryFileName); }
@@ -1466,6 +1482,8 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
+    if (spatial71Enabled.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagSpatial71On;
+    if (spatial71Active.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagSpatial71Active;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -1525,7 +1543,8 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
             inactive.flags          = xtc::bridge::kFlagEngineNotRunning
                                     | (isCompareOff() ? xtc::bridge::kFlagCompareOff : 0u)
                                     | (measureBypass.load() ? xtc::bridge::kFlagMeasuring : 0u)
-                                    | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u);
+                                    | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u)
+                                    | (spatial71Enabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagSpatial71On : 0u);
             inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
             return inactive;
         }
@@ -1551,6 +1570,8 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
+    if (spatial71Enabled.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagSpatial71On;
+    if (spatial71Active.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagSpatial71Active;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -1688,6 +1709,28 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
 }
 
+void ClearXtcProcessor::checkSpatial71Flag()
+{
+    const auto f = getSpatial71File();
+    if (f == juce::File() || ! f.existsAsFile())
+    {
+        spatial71Enabled.store (true, std::memory_order_relaxed);   // default ON (idle & 0-delta on 2ch stereo)
+        return;
+    }
+    const auto t = f.loadFileAsString().trim();
+    if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
+        spatial71Enabled.store (false, std::memory_order_relaxed);
+    else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
+        spatial71Enabled.store (true, std::memory_order_relaxed);
+}
+
+void ClearXtcProcessor::setSpatial71Enabled (bool enable, bool persist)
+{
+    spatial71Enabled.store (enable, std::memory_order_relaxed);
+    if (persist)
+        writeSignalFile (getSpatial71File(), enable ? "1" : "0");
+}
+
 void ClearXtcProcessor::checkMeasuringFlag()
 {
     const auto f = getMeasuringFlagFile();
@@ -1802,6 +1845,18 @@ void ClearXtcProcessor::checkMyEarsFile()
         myEars = std::move (fresh);
         myEarsCount = (int) myEars.subjects.size();
         mySittings = myEars.sittings;
+        double rSum = 0.0;
+        int rCnt = 0;
+        for (const auto& subj : myEars.subjects)
+        {
+            if (subj.name.rfind (xtc::kEarlierPrefix, 0) == 0) continue;
+            if (subj.radiusM >= 0.070 && subj.radiusM <= 0.120) { rSum += subj.radiusM; ++rCnt; }
+        }
+        if (rCnt == 0)
+            for (const auto& subj : myEars.subjects)
+                if (subj.radiusM >= 0.070 && subj.radiusM <= 0.120) { rSum += subj.radiusM; ++rCnt; }
+        measuredHeadRadiusM.store (rCnt > 0 ? (float) std::clamp (rSum / (double) rCnt, 0.075, 0.115) : 0.092f,
+                                   std::memory_order_relaxed);
     }
     dirty = true;
 }
@@ -1879,6 +1934,7 @@ void ClearXtcProcessor::run()
             checkCompareFlag();
             checkMeasuringFlag();
             checkPhaseGuardFlag();
+            checkSpatial71Flag();
             checkCandidateAbFile();
             checkMyEarsFile();
             if (engineStatusWriter)
@@ -1966,6 +2022,78 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
+
+    // Build virtual 5.1 / 7.1 head-tracked surround channel map from active JUCE input bus layout
+    spatialSurround.prepare (sampleRate);
+    spatialMap = xtc::spatial::ChannelMap {};
+    spatial71Active.store (false, std::memory_order_relaxed);
+    const auto inSet = getBusesLayout().getMainInputChannelSet();
+    if (inSet.size() >= 5)
+    {
+        using CT = juce::AudioChannelSet::ChannelType;
+        if (inSet.isDiscreteLayout())
+        {
+            spatialMap.fc  = 2;
+            spatialMap.lfe = 3;
+            if (inSet.size() >= 8)
+            {
+                spatialMap.numSurrounds = 4;
+                spatialMap.surrCh[0] = 6; spatialMap.surrAz[0] = -90.0;
+                spatialMap.surrCh[1] = 7; spatialMap.surrAz[1] = +90.0;
+                spatialMap.surrCh[2] = 4; spatialMap.surrAz[2] = -135.0;
+                spatialMap.surrCh[3] = 5; spatialMap.surrAz[3] = +135.0;
+            }
+            else if (inSet.size() >= 6)
+            {
+                spatialMap.numSurrounds = 2;
+                spatialMap.surrCh[0] = 4; spatialMap.surrAz[0] = -110.0;
+                spatialMap.surrCh[1] = 5; spatialMap.surrAz[1] = +110.0;
+            }
+        }
+        else
+        {
+            spatialMap.fc  = inSet.getChannelIndexForType (CT::centre);
+            spatialMap.lfe = inSet.getChannelIndexForType (CT::LFE);
+            const int chSL = inSet.getChannelIndexForType (CT::leftSurroundSide);
+            const int chSR = inSet.getChannelIndexForType (CT::rightSurroundSide);
+            const int chBL = inSet.getChannelIndexForType (CT::leftSurroundRear);
+            const int chBR = inSet.getChannelIndexForType (CT::rightSurroundRear);
+            const int chLS = inSet.getChannelIndexForType (CT::leftSurround);
+            const int chRS = inSet.getChannelIndexForType (CT::rightSurround);
+            auto addSurr = [&] (int ch, double az)
+            {
+                if (ch >= 2 && spatialMap.numSurrounds < 4)
+                {
+                    spatialMap.surrCh[spatialMap.numSurrounds] = ch;
+                    spatialMap.surrAz[spatialMap.numSurrounds] = az;
+                    ++spatialMap.numSurrounds;
+                }
+            };
+            if (chSL >= 2 && chSR >= 2 && chBL >= 2 && chBR >= 2)
+            {
+                addSurr (chSL, -90.0);
+                addSurr (chSR, +90.0);
+                addSurr (chBL, -135.0);
+                addSurr (chBR, +135.0);
+            }
+            else
+            {
+                if (chLS >= 2 || chRS >= 2)
+                {
+                    addSurr (chLS, -110.0);
+                    addSurr (chRS, +110.0);
+                }
+                else
+                {
+                    addSurr (chSL, -110.0);
+                    addSurr (chSR, +110.0);
+                }
+                addSurr (chBL, -135.0);
+                addSurr (chBR, +135.0);
+            }
+        }
+    }
+
     redesign (true);
     dynamicConvolver.reset();
     bassConvolver.reset();
@@ -2045,6 +2173,18 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     float blkMinGain = 1.0f;
 
     const bool measuring = measureBypass.load();
+    bool sp71Ran = false;
+    if (! measuring && spatial71Enabled.load (std::memory_order_relaxed)
+        && buffer.getNumChannels() >= 5 && spatialMap.numSurrounds > 0)
+    {
+        sp71Ran = spatialSurround.processMultichannel (
+            buffer.getArrayOfWritePointers(), buffer.getNumChannels(), n, spatialMap,
+            (double) heldRoomYawDeg, (double) heldXCm, (double) heldZCm,
+            (double) measuredHeadRadiusM.load (std::memory_order_relaxed),
+            /*clearNonFrontOutputs=*/true);
+    }
+    spatial71Active.store (sp71Ran, std::memory_order_relaxed);
+
     const float target = measuring || isCompareOff() ? 0.0f : 1.0f;
     dryGain.setTargetValue (measuring ? 1.0f : juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load()));
 
@@ -2218,6 +2358,7 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     clearBadSamples (buffer);
     ++blocksProcessed;
     hostBypassActive.store (true, std::memory_order_relaxed);
+    spatial71Active.store (false, std::memory_order_relaxed);
 
     const int64_t nowMs = juce::Time::currentTimeMillis();
     updateAudioHeadPose (nowMs, buffer.getNumSamples());
