@@ -3922,6 +3922,338 @@ int main (int argc, char** argv)
                                              err25, err168, tgtHouse[0], (houseNoSpikeOk && housePreviewOk) ? 1 : 0);
                                 check (conv48Full && conv48Art && conv96Full && deadbandOk && deskTrackOk && clicklessOk && houseNoSpikeOk && housePreviewOk,
                                        "v1.10.0/v1.10.2 3D Room EQ Engine: exact D=0 overlap-save, >600 Hz unity, AboveArt <105 Hz safety, 3D Kriging, clickless morph/toggle, +9 dB house-curve preservation");
+
+                                // [v1.10.4] Precision Acoustics & Room EQ Accuracy regressions:
+                                //  1. Lundeby tail-compensated LS Schroeder T15 stays monotonic & accurate on 250/450/700 ms rooms inside 150 ms IR
+                                //  2. RoomXRay::analyzeModes sub-bin parabolic frequency (< 0.6 Hz err) & zero false 30 Hz mode on +9 dB ART slope
+                                //  3. Q-aware non-minimum-phase SBIR notch guard (fills broad -2.8 dB sag > +1.5 dB, guards sharp -10 dB null < +0.9 dB)
+                                //  4. 8192-tap zero-latency min-phase FIR achieves < 0.50 dB accuracy even on a sharp 38 Hz modal notch
+                                {
+                                    auto makeDecayRoom = [fs] (double trueRt60Ms)
+                                    {
+                                        MeasuredSet msD;
+                                        msD.ownEars = true; msD.gridFs = fs; msD.sittings = 1;
+                                        const int L = (int) (0.150 * fs), pk = 120;
+                                        const double tauE = (trueRt60Ms * 1.0e-3) / (6.0 * std::log (10.0));
+                                        uint32_t rng = 424242u;
+                                        FrontResponses fr;
+                                        for (int q = 0; q < 4; ++q)
+                                        {
+                                            fr.h[(size_t) q].assign ((size_t) L, 0.0f);
+                                            fr.h[(size_t) q][(size_t) pk] = (q == 0 || q == 3) ? 1.0f : 0.35f;
+                                            for (int i = pk + 24; i < L; ++i)
+                                            {
+                                                rng = rng * 1664525u + 1013904223u;
+                                                const double u1 = ((double) (rng >> 8) + 0.5) / 16777216.0;
+                                                rng = rng * 1664525u + 1013904223u;
+                                                const double u2 = ((double) (rng >> 8) + 0.5) / 16777216.0;
+                                                const double g = std::sqrt (-2.0 * std::log (std::max (u1, 1e-12))) * std::cos (2.0 * kPi * u2);
+                                                const double t = (double) (i - pk) / fs;
+                                                fr.h[(size_t) q][(size_t) i] += (float) (0.12 * g * std::exp (-t / (2.0 * tauE)));
+                                            }
+                                        }
+                                        msD.longFront.push_back (std::move (fr));
+                                        return msD;
+                                    };
+                                    const auto rx250 = xray::analyze (makeDecayRoom (250.0), 25.9f, 200.0f);
+                                    const auto rx450 = xray::analyze (makeDecayRoom (450.0), 25.9f, 200.0f);
+                                    const auto rx700 = xray::analyze (makeDecayRoom (700.0), 25.9f, 200.0f);
+                                    const bool lundebyOk = (rx250.edtMs < rx450.edtMs && rx450.edtMs < rx700.edtMs)
+                                                        && std::abs (rx250.edtMs - 250.0f) < 55.0f
+                                                        && std::abs (rx450.edtMs - 450.0f) < 95.0f
+                                                        && rx700.edtMs > 540.0f;
+
+                                    // Sub-bin modal frequency on +9 dB ART slope + 53.6 Hz mode
+                                    MeasuredSet msMod;
+                                    msMod.ownEars = true; msMod.gridFs = fs; msMod.sittings = 1;
+                                    {
+                                        const int Nm = 16384;
+                                        const double bHz = fs / (double) Nm;
+                                        const double dbToLn = std::log (10.0) / 20.0;
+                                        std::vector<cd> logM ((size_t) Nm, 0.0);
+                                        for (int k = 0; k <= Nm / 2; ++k)
+                                        {
+                                            const double f = k * bHz;
+                                            double dbV = (f < 21.0) ? (-18.0 * (1.0 - f / 21.0) + 9.0 * (f / 21.0))
+                                                       : (f < 220.0) ? (9.0 * std::clamp (std::log (220.0 / f) / std::log (220.0 / 28.0), 0.0, 1.0))
+                                                       : 0.0;
+                                            const double dm = std::log2 (std::max (f, 1.0) / 53.6) / 0.05;
+                                            dbV += 6.5 * std::exp (-0.5 * dm * dm);
+                                            logM[(size_t) k] = dbV * dbToLn;
+                                            if (k > 0 && k < Nm / 2) logM[(size_t) (Nm - k)] = dbV * dbToLn;
+                                        }
+                                        fft (logM, true);
+                                        for (int n = 1; n < Nm / 2; ++n) logM[(size_t) n] *= 2.0;
+                                        for (int n = Nm / 2 + 1; n < Nm; ++n) logM[(size_t) n] = 0.0;
+                                        fft (logM, false);
+                                        for (int k = 0; k < Nm; ++k) logM[(size_t) k] = std::exp (logM[(size_t) k]);
+                                        fft (logM, true);
+                                        FrontResponses frM;
+                                        for (int q = 0; q < 4; ++q)
+                                        {
+                                            frM.h[(size_t) q].assign (7200, 0.0f);
+                                            for (int n = 160; n < 7200; ++n)
+                                                frM.h[(size_t) q][(size_t) n] = (float) logM[(size_t) (n - 160)].real();
+                                        }
+                                        msMod.longFront.push_back (std::move (frM));
+                                    }
+                                    const auto rxMod = xray::analyze (msMod, 25.9f, 200.0f);
+                                    const float detModeHz = rxMod.modes.empty() ? 0.0f : rxMod.modes[0].freqHz;
+                                    bool falseSub35 = false;
+                                    for (const auto& m : rxMod.modes) if (m.freqHz < 36.0f) falseSub35 = true;
+                                    const bool modeSubBinOk = (! rxMod.modes.empty()) && std::abs (detModeHz - 53.6f) < 0.7f && ! falseSub35;
+
+                                    // Q-aware SBIR notch guard + 8192-tap 38 Hz modal accuracy
+                                    RoomEqPoseMap pmNotch {};
+                                    pmNotch.kind = 0u; pmNotch.validLoHz = 25.0f;
+                                    for (int b = 0; b < kRoomEqBins; ++b)
+                                    {
+                                        const double f = roomEqBinFreqHz (b);
+                                        const double dPk   = std::log2 (f / 38.0)  / 0.06;
+                                        const double dSag  = std::log2 (f / 90.0)  / 0.32;   // broad min-phase dip
+                                        const double dNull = std::log2 (f / 215.0) / 0.05;   // sharp non-min-phase SBIR null
+                                        const double e = +7.5 * std::exp (-0.5 * dPk * dPk)
+                                                       -  2.8 * std::exp (-0.5 * dSag * dSag)
+                                                       - 10.0 * std::exp (-0.5 * dNull * dNull);
+                                        pmNotch.midErrDb[(size_t) b]    = (float) e;
+                                        pmNotch.stereoErrDb[(size_t) b] = (float) e;
+                                    }
+                                    const double gSag90   = roomeq::targetGainDbAt (pmNotch, &pmNotch, 90.0,  roomeq::Mode::FullBand);
+                                    const double gNull215 = roomeq::targetGainDbAt (pmNotch, &pmNotch, 215.0, roomeq::Mode::FullBand);
+                                    const double gPk38Tgt = roomeq::targetGainDbAt (pmNotch, &pmNotch, 38.0,  roomeq::Mode::FullBand);
+                                    roomeq::PreviewModel pmN;
+                                    pmN.load ({ pmNotch });
+                                    const auto snN = pmN.evaluate (roomeq::Mode::FullBand, 0.0f, 0.0f, 0.0f, false);
+                                    const auto fir8k = roomeq::synthesizePoseFir (pmNotch, &pmNotch, 48000.0, roomeq::Mode::FullBand);
+                                    const int Nf8 = 32768;
+                                    std::vector<cd> sp8 ((size_t) Nf8, 0.0);
+                                    for (size_t i = 0; i < fir8k.size(); ++i) sp8[i] = fir8k[i];
+                                    fft (sp8, false);
+                                    const int k38 = (int) std::lround (38.0 / (48000.0 / (double) Nf8));
+                                    const double gPk38Fir = 20.0 * std::log10 (std::max (1e-12, std::abs (sp8[(size_t) k38])));
+                                    const double fir38Err = std::abs (gPk38Fir - gPk38Tgt);
+                                    const bool notchAnd8kOk = (fir8k.size() == 8192u)
+                                                           && (gSag90 > 1.5 && gNull215 < 0.9 && snN.notchGuardedBins >= 1)
+                                                           && (fir38Err < 0.50);
+
+                                    std::printf ("  [v1.10.4 Precision] lundeby=(%.0f/%.0f/%.0fms,ok=%d) modeHz=%.2f(exp 53.6,ok=%d) notch=(sag90=%+.2f,null215=%+.2f,bins=%d) fir8k38=(%.2f vs %.2f,err=%.2fdB,ok=%d)\n",
+                                                 rx250.edtMs, rx450.edtMs, rx700.edtMs, lundebyOk ? 1 : 0,
+                                                 detModeHz, modeSubBinOk ? 1 : 0,
+                                                 gSag90, gNull215, snN.notchGuardedBins,
+                                                 gPk38Fir, gPk38Tgt, fir38Err, notchAnd8kOk ? 1 : 0);
+                                    check (lundebyOk && modeSubBinOk && notchAnd8kOk,
+                                           "v1.10.4 Precision: Lundeby LS T15 accuracy, sub-bin modal detection on +9 dB ART slope, SBIR notch guard & 8192-tap 38 Hz FIR fidelity");
+                                }
+
+                                // [Carbon 35th: 35-3, 35-4, 35-5] Off-center delayLowIR alignment, 3-bank coherent pos2==512 swap & room-history bass-toggle preservation
+                                {
+                                    // (35-3) Flat anechoic 2x2 plant at x=+22 cm (dist=195 cm, angle=29.1 deg): delayLowIR eliminates fake 390-435 Hz comb boost (< 0.15 dB)
+                                    meas::Analysis an35;
+                                    an35.protocol = meas::Protocol::tracking7;
+                                    an35.commonTime = true; an35.fs = fs; an35.taps = 1024; an35.longTaps = 7200;
+                                    an35.pos.resize (7);
+                                    auto synthFlatIr = [fs] (double xCm, double distCm, double angDeg) -> std::array<std::vector<float>, 4>
+                                    {
+                                        std::array<std::vector<float>, 4> h;
+                                        for (int q = 0; q < 4; ++q) h[(size_t) q].assign (7200, 0.0f);
+                                        const double dL_cm = std::sqrt (std::pow (xCm + distCm * std::sin (angDeg * kPi / 180.0), 2.0)
+                                                                      + std::pow (distCm * std::cos (angDeg * kPi / 180.0), 2.0));
+                                        const double dR_cm = std::sqrt (std::pow (xCm - distCm * std::sin (angDeg * kPi / 180.0), 2.0)
+                                                                      + std::pow (distCm * std::cos (angDeg * kPi / 180.0), 2.0));
+                                        const double baseS = 240.0;
+                                        const double tofL  = (dL_cm - distCm) / 34.3 * 1e-3 * fs;
+                                        const double tofR  = (dR_cm - distCm) / 34.3 * 1e-3 * fs;
+                                        const double itdS  = 240.0e-6 * fs;
+                                        auto placeImp = [] (std::vector<float>& dst, double posS, float gain)
+                                        {
+                                            const int i0 = std::clamp ((int) std::floor (posS), 16, (int) dst.size() - 17);
+                                            const double frac = posS - (double) i0;
+                                            for (int k = -12; k <= 12; ++k)
+                                            {
+                                                const double t = (double) k - frac;
+                                                const double s = std::abs (t) < 1e-9 ? 1.0 : std::sin (kPi * t) / (kPi * t);
+                                                const double w = 0.5 + 0.5 * std::cos (kPi * t / 13.0);
+                                                dst[(size_t) (i0 + k)] += (float) (gain * s * w);
+                                            }
+                                        };
+                                        placeImp (h[0], baseS + tofL,        1.0f);
+                                        placeImp (h[1], baseS + tofL + itdS, 0.72f);
+                                        placeImp (h[2], baseS + tofR + itdS, 0.72f);
+                                        placeImp (h[3], baseS + tofR,        1.0f);
+                                        return h;
+                                    };
+                                    const auto irFront35 = synthFlatIr (0.0,  195.0, 29.1);
+                                    const auto irRight35 = synthFlatIr (22.0, 195.0, 29.1);
+                                    for (int k : { 0, 4 }) { an35.pos[(size_t) k].ok = true; an35.pos[(size_t) k].longIR = irFront35; }
+                                    an35.pos[6].ok = true; an35.pos[6].hasCamPose = true;
+                                    an35.pos[6].camXCm = 22.0f; an35.pos[6].camYCm = 0.0f; an35.pos[6].camZCm = 0.0f;
+                                    an35.pos[6].longIR = irRight35;
+                                    const auto maps35 = meas::buildRoomEqPoseMaps (an35, 29.1, 195.0);
+                                    // Compare against unaligned extraction (reproducing Carbon 35-3 without delayLowIR)
+                                    std::vector<double> fMidRef35, fStRef35;
+                                    RoomEqPoseMap rmFrontRef35 {}, rmUnaligned35 {};
+                                    extractRoomEqPoseMap ({ { irFront35 } }, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f,
+                                                          rmFrontRef35, nullptr, nullptr, &fMidRef35, &fStRef35);
+                                    extractRoomEqPoseMap ({ { irRight35 } }, fs, 5u, 22.0f, 0.0f, 0.0f, 28.0f,
+                                                          rmUnaligned35, &fMidRef35, &fStRef35);
+                                    double rawErrVsFront35 = 0.0, alnErrVsFront35 = 0.0;
+                                    if (maps35.size() >= 2)
+                                    {
+                                        for (double f = 150.0; f <= 500.0; f += 5.0)
+                                        {
+                                            const double gFront = roomeq::targetGainDbAt (maps35[0], &maps35[0], f, roomeq::Mode::AboveArt);
+                                            const double gAlign = roomeq::targetGainDbAt (maps35[1], &maps35[0], f, roomeq::Mode::AboveArt);
+                                            const double gRaw   = roomeq::targetGainDbAt (rmUnaligned35, &maps35[0], f, roomeq::Mode::AboveArt);
+                                            rawErrVsFront35 = std::max (rawErrVsFront35, std::abs (gRaw   - gFront));
+                                            alnErrVsFront35 = std::max (alnErrVsFront35, std::abs (gAlign - gFront));
+                                        }
+                                    }
+                                    const bool fix35_3Ok = (maps35.size() == 2u) && (rawErrVsFront35 > 1.0)
+                                                        && (alnErrVsFront35 < 0.15) && (alnErrVsFront35 * 10.0 < rawErrVsFront35);
+
+                                    // (35-4) 3-bank DynamicRoomConvolver coherent pos2==512 swap (cachedH1Gen == cachedH2Gen at every block, no +2 dB hybrid spike)
+                                    roomeq::DynamicRoomConvolver conv35;
+                                    conv35.prepare (48000.0);
+                                    conv35.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::FullBand);
+                                    std::vector<float> sL35 (128), sR35 (128);
+                                    double ph35 = 0.0;
+                                    auto genSine62 = [&] (int n)
+                                    {
+                                        sL35.resize ((size_t) n); sR35.resize ((size_t) n);
+                                        for (int i = 0; i < n; ++i)
+                                        {
+                                            const float v = 0.5f * (float) std::sin (ph35);
+                                            ph35 += 2.0 * kPi * 62.0 / 48000.0;
+                                            sL35[(size_t) i] = sR35[(size_t) i] = v;
+                                        }
+                                    };
+                                    // Warm up 8 blocks (1024 smp) so steady-state FullBand is active, then advance 128 smp (pos2 == 128)
+                                    for (int b = 0; b < 9; ++b) { genSine62 (128); conv35.processInPlace (sL35.data(), sR35.data(), 128); }
+                                    const uint64_t genBefore35 = conv35.getCachedH1Gen();
+                                    // Switch to AboveArt at pos2 == 128: must hold old bank coherently until pos2 == 512 (3 more 128-smp blocks)
+                                    conv35.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::AboveArt);
+                                    bool syncOk35 = true;
+                                    float maxSwapPeak35 = 0.0f;
+                                    for (int b = 0; b < 12; ++b)
+                                    {
+                                        genSine62 (128);
+                                        conv35.processInPlace (sL35.data(), sR35.data(), 128);
+                                        if (conv35.getCachedH1Gen() != conv35.getCachedH2Gen())
+                                            syncOk35 = false;
+                                        for (float v : sL35) maxSwapPeak35 = std::max (maxSwapPeak35, std::abs (v));
+                                    }
+                                    const uint64_t genAfter35 = conv35.getCachedH1Gen();
+                                    const bool fix35_4Ok = syncOk35 && (genAfter35 > genBefore35) && (maxSwapPeak35 < 0.58f);
+
+                                    // (35-5) Room-history preservation across temporary Dirac/bass-state toggle (clearFirst = physSetupChanged = false)
+                                    const auto h35File = (dir / "hist_35_5.bin").u8string();
+                                    meas::RawFile rfBase35;
+                                    bool hist35Ok = false;
+                                    int keptOn35 = -1, keptOff35 = -1;
+                                    if (meas::readXtch (fArtPath, rfBase35))
+                                    {
+                                        auto writeScaledSitting = [&] (const std::string& pth, float scale) -> bool
+                                        {
+                                            meas::RawFile rf = rfBase35;
+                                            for (auto& lf : rf.longFront)
+                                                for (auto& ch : lf.h)
+                                                    for (float& v : ch) v *= scale;
+                                            return meas::writeXtch (pth, rf);
+                                        };
+                                        const std::string fOn1 = (dir / "ears_35_on1.xtch").u8string();
+                                        const std::string fOn2 = (dir / "ears_35_on2.xtch").u8string();
+                                        const std::string fOn3 = (dir / "ears_35_on3.xtch").u8string();
+                                        const std::string fOn4 = (dir / "ears_35_on4.xtch").u8string();
+                                        if (writeScaledSitting (fOn1, 1.001f) && writeScaledSitting (fOn2, 1.002f)
+                                            && writeScaledSitting (fOn3, 1.003f) && writeScaledSitting (fOn4, 1.004f))
+                                        {
+                                            const bool a1 = meas::appendRoomHistoryFromXtch (h35File, fOn1,      1000, true);
+                                            const bool a2 = meas::appendRoomHistoryFromXtch (h35File, fOn2,      2000, false);
+                                            const bool a3 = meas::appendRoomHistoryFromXtch (h35File, fOn3,      3000, false);
+                                            // Temporary Dirac OFF measurement with clearFirst = false (physSetupChanged == false)
+                                            const bool a4 = meas::appendRoomHistoryFromXtch (h35File, fQuickOff, 4000, false);
+                                            MeasuredSet msBackOn, msBackOff;
+                                            if (a1 && a2 && a3 && a4 && loadFromPath (fOn4, msBackOn) && loadFromPath (fQuickOff, msBackOff))
+                                            {
+                                                keptOn35  = meas::attachRoomHistoryToMeasuredSet (h35File, msBackOn);
+                                                keptOff35 = meas::attachRoomHistoryToMeasuredSet (h35File, msBackOff);
+                                                hist35Ok  = (keptOn35 == 3) && (keptOff35 == 0);
+                                            }
+                                        }
+                                    }
+                                    // (35-6) Speaker angle & distance auto-estimation:
+                                    //   (a) 45s continuous scan triangulates true 200 cm distance purely acoustically even from wrong 135 cm prior
+                                    //   (b) 7-frame noisy scan (< 10 frames) rejects wild 15-17 deg optical skew & preserves 170 cm prior when no forward frames
+                                    //   (c) 9-pose estimateSpeakerGeometry applies opticalScale=0.7888, accepts LeanFwd dz=9 cm (no Desk), and preserves curDist when !gotDist
+                                    meas::RawFile rawDist35;
+                                    const auto repDist35 = meas::analyzeContinuousScan (recS, fs, sSpec, traj, 25.9, 135.0, rawDist35);
+                                    const bool scanDistOk35 = repDist35.ok && repDist35.hasAutoDist
+                                                           && std::abs (repDist35.autoDistCm - 200.0) < 12.0;
+
+                                    std::vector<meas::ScanPoseSample> traj7Noisy;
+                                    for (int m = 0; m < sSpec.frames; ++m)
+                                    {
+                                        const double w0 = sSpec.scanStartL (m), w1 = sSpec.scanStartR (m) + sSpec.scanSweepSec;
+                                        const bool keep7 = (m < 7);
+                                        for (int s = 0; s <= 12; ++s)
+                                        {
+                                            const double u = (double) s / 12.0;
+                                            meas::ScanPoseSample sp;
+                                            sp.tSec = w0 + u * (w1 - w0);
+                                            // 7 rear/mid frames (z <= 1.3 cm, no forward frames) with 2x bloated x that would falsely yield ~15 deg without <10 guard
+                                            sp.xCm  = keep7 ? (2.0f * (-16.0f + 32.0f * (float) (m % 6) / 5.0f)) : (float) (u * 9.0);
+                                            sp.seen = true;
+                                            traj7Noisy.push_back (sp);
+                                        }
+                                    }
+                                    meas::RawFile raw7Noisy;
+                                    const auto rep7Noisy = meas::analyzeContinuousScan (recS, fs, sSpec, traj7Noisy, 29.0, 170.0, raw7Noisy);
+                                    const bool scan7GuardOk35 = rep7Noisy.ok && ! rep7Noisy.hasAutoDist
+                                                             && std::abs (rep7Noisy.autoDistCm - 170.0) < 0.1
+                                                             && rep7Noisy.autoHalfAngleDeg >= 30.0 && rep7Noisy.autoHalfAngleDeg <= 38.0;
+
+                                    meas::Analysis anG35;
+                                    anG35.protocol = meas::Protocol::tracking7; anG35.commonTime = true;
+                                    anG35.frontIdx0 = 0; anG35.frontIdx1 = 4;
+                                    const double radG = 29.1 * kPi / 180.0;
+                                    const double woodUsG = (8.9 / 34300.0) * 1.0e6;
+                                    anG35.frontMeanItdUs = woodUsG * (radG + std::sin (radG));
+                                    anG35.pos.resize (9);
+                                    for (auto& pr : anG35.pos) pr.ok = true;
+                                    anG35.pos[7].ok = false;   // No Desk pose: force LeanFwd (k=3, dz=9.0 cm) to triangulate 170 cm!
+                                    anG35.pos[5].acDiffCm = -2.0 * 12.0 * std::sin (radG);
+                                    anG35.pos[6].acDiffCm = +2.0 * 12.0 * std::sin (radG);
+                                    anG35.pos[3].acSumCm  =  2.0 * 9.0 * std::cos (radG);
+                                    const double thFwd9 = std::atan2 (170.0 * std::sin (radG), 170.0 * std::cos (radG) - 9.0);
+                                    anG35.pos[3].itdL = anG35.pos[3].itdR = woodUsG * (thFwd9 + std::sin (thFwd9));
+                                    std::vector<meas::OpticalZoneSample> ozG35 (9);
+                                    const double camD35 = 160.0, optScale35 = 0.7888;
+                                    const float fwG35 = (float) (16.4 / (1.498 * camD35));
+                                    for (size_t k : { size_t (0), size_t (4), size_t (5), size_t (6) })
+                                    {
+                                        ozG35[k].camValid = true;
+                                        ozG35[k].rawFaceW = fwG35;
+                                        const double xRaw = (k == 5) ? (-12.0 / optScale35) : (k == 6) ? (+12.0 / optScale35) : 0.0;
+                                        ozG35[k].rawCx = (float) (0.5 + xRaw / (1.498 * camD35));
+                                    }
+                                    double gAng35 = 25.9, gDist35 = 200.0; bool gotDist35 = false;
+                                    const bool estLeanOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 200.0, gAng35, gDist35, optScale35, &gotDist35)
+                                                        && gotDist35 && std::abs (gAng35 - 29.1) < 0.3 && std::abs (gDist35 - 170.0) < 2.5;
+                                    anG35.pos[3].ok = false;   // Neither LeanFwd nor Desk -> must keep curDist=170.0 & gotDist=false!
+                                    double gAngKeep = 25.9, gDistKeep = 170.0; bool gotDistKeep = true;
+                                    const bool estKeepOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 170.0, gAngKeep, gDistKeep, optScale35, &gotDistKeep)
+                                                        && ! gotDistKeep && std::abs (gDistKeep - 170.0) < 0.1;
+                                    const bool fix35_6Ok = scanDistOk35 && scan7GuardOk35 && estLeanOk && estKeepOk;
+
+                                    std::printf ("  [v1.10.4 35th] offComb=(rawErr=%.2fdB->alnErr=%.3fdB,ok=%d) bank3Sync=(gen:%llu->%llu,pk=%.3f,ok=%d) hist=(on=%d,off=%d,ok=%d) geom=(scanD=%.0fcm,7fAng=%.1f/D=%.0f,lean=%.1fdeg/%.0fcm,keep=%d,ok=%d)\n",
+                                                 rawErrVsFront35, alnErrVsFront35, fix35_3Ok ? 1 : 0,
+                                                 (unsigned long long) genBefore35, (unsigned long long) genAfter35,
+                                                 maxSwapPeak35, fix35_4Ok ? 1 : 0, keptOn35, keptOff35, hist35Ok ? 1 : 0,
+                                                 repDist35.autoDistCm, rep7Noisy.autoHalfAngleDeg, rep7Noisy.autoDistCm,
+                                                 gAng35, gDist35, estKeepOk ? 1 : 0, fix35_6Ok ? 1 : 0);
+                                    check (fix35_3Ok && fix35_4Ok && hist35Ok && fix35_6Ok,
+                                           "Carbon 35th (35-3/35-4/35-5/35-6): off-center delayLowIR, 3-bank sync swap, bass-toggle history & speaker angle/dist auto-estimation");
+                                }
                             }
                         }
                     }

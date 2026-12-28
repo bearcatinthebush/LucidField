@@ -4992,6 +4992,72 @@ int main()
                                                              full180 - off180, desk180 - off180, art180 - off180,
                                                              full1k - off1k, lr1, uiBoundsOk ? 1 : 0, clkM2, clkM0, v110Ok ? 1 : 0);
                                                 check (v110Ok, "v1.10.0: Zero-latency 3D Room EQ (default OFF, FullBand/AboveArt, 3D Desk tracking, mono L==R, compareOff bypass, Tab 2 UI)");
+
+                                                // [Carbon 35th: 35-1 & 35-2]
+                                                //  (35-1) RoomEQ placed before Mid/Side XTC keeps LookaheadLimiter bassFirst phase-aligned:
+                                                //         loud out-of-phase 180 Hz bass + 1 kHz center burst never exceeds -0.3 dBFS ceiling!
+                                                //  (35-2) GFC3 v6 caches Front RoomEqPoseMap so Equalizer APO Editor.exe with roomeq=AboveArt
+                                                //         stays on fast path (myEarsFullLoaded == false after 120 ms) while applying RoomEQ immediately!
+                                                {
+                                                    cpEq.setRoomEqMode (1);   // FullBand cuts both 45 Hz & 180 Hz
+                                                    waitRoomEqMode (1);
+                                                    const int Nlim = 9600;
+                                                    juce::AudioBuffer<float> inLim (2, Nlim);
+                                                    for (int i = 0; i < Nlim; ++i)
+                                                    {
+                                                        const double t = (double) i / 48000.0;
+                                                        const float bassAnti = 0.85f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 65.0 * t)
+                                                                             + 0.45f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 180.0 * t);
+                                                        const float midBurst = 0.55f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
+                                                        inLim.setSample (0, i, midBurst + bassAnti);
+                                                        inLim.setSample (1, i, midBurst - bassAnti);
+                                                    }
+                                                    const auto outLim = run (*pEq, inLim, 480);
+                                                    float pkLim = 0.0f;
+                                                    for (int c = 0; c < 2; ++c)
+                                                        for (int i = 0; i < Nlim; ++i)
+                                                            pkLim = std::max (pkLim, std::abs (outLim.getSample (c, i)));
+                                                    const float ceilingLin = std::pow (10.0f, -0.3f / 20.0f);
+                                                    const bool fix35_1Ok = (pkLim <= ceilingLin * 1.015f);
+
+                                                    // (35-2) Persist AboveArt flag and open a fresh GUI-host processor hitting GFC3 v6
+                                                    cpEq.setRoomEqMode (2);
+                                                    waitRoomEqMode (2);
+                                                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                                                    ClearXtcProcessor cpFast35;
+                                                    cpFast35.prepareToPlay (48000.0, 480);
+                                                    SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                                                    juce::Thread::sleep (120);   // well past run() tick 0: must NOT trigger full .xtch load!
+                                                    const bool stayedFast35 = ! cpFast35.isMyEarsFullLoadedForTest();
+                                                    auto fastToneDb = [&] (double freqHz)
+                                                    {
+                                                        const int Nt = 14400;
+                                                        juce::AudioBuffer<float> tb (2, Nt);
+                                                        for (int i = 0; i < Nt; ++i)
+                                                        {
+                                                            const float s = 0.25f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * freqHz * (double) i / 48000.0);
+                                                            tb.setSample (0, i, s); tb.setSample (1, i, s);
+                                                        }
+                                                        const auto ot = run (cpFast35, tb, 480);
+                                                        double e = 0.0;
+                                                        for (int i = Nt / 2; i < Nt; ++i)
+                                                            e += 0.5 * ((double) ot.getSample (0, i) * ot.getSample (0, i)
+                                                                      + (double) ot.getSample (1, i) * ot.getSample (1, i));
+                                                        return 10.0 * std::log10 (std::max (1e-18, e / (double) (Nt - Nt / 2)));
+                                                    };
+                                                    const double fast180 = fastToneDb (180.0);
+                                                    const double fast1k  = fastToneDb (1000.0);
+                                                    const bool fix35_2Ok = stayedFast35 && (fast180 < fast1k - 1.5);
+                                                    cpEq.setRoomEqMode (0);
+                                                    waitRoomEqMode (0);
+                                                    ClearXtcProcessor::getRoomEqFile().deleteFile();
+
+                                                    std::printf ("[v1.10.4 35th proc] limPeak=%.4f(ceil=%.4f,ok=%d) gfc3v6Fast=(noFullLoad=%d,d180=%+.2fdB,ok=%d)\n",
+                                                                 pkLim, ceilingLin, fix35_1Ok ? 1 : 0,
+                                                                 stayedFast35 ? 1 : 0, fast180 - fast1k, fix35_2Ok ? 1 : 0);
+                                                    check (fix35_1Ok && fix35_2Ok,
+                                                           "Carbon 35th (35-1/35-2): RoomEQ-before-XTC limiter true-peak safety & GFC3 v6 Editor fast path with RoomEQ active");
+                                                }
                                             }
                                             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                         }

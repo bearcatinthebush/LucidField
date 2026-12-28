@@ -66,12 +66,8 @@ inline double sampleRoomErrDb (const RoomEqPoseMap& pose, double fHz) noexcept
     return 0.72 * em + 0.28 * es;
 }
 
-inline double targetGainDbAt (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback,
-                              double fHz, Mode mode) noexcept
+inline double effectiveRoomErrDb (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback, double fHz) noexcept
 {
-    const double mask = modeBandMask (fHz, mode);
-    if (mask <= 1.0e-6) return 0.0;
-
     double errDb = sampleRoomErrDb (pose, fHz);
     if (frontFallback != nullptr && pose.kind != 0u && pose.validLoHz > 35.0f)
     {
@@ -80,25 +76,63 @@ inline double targetGainDbAt (const RoomEqPoseMap& pose, const RoomEqPoseMap* fr
         const double frErr = sampleRoomErrDb (*frontFallback, fHz);
         errDb = (1.0 - wPose) * frErr + wPose * errDb;
     }
+    return errDb;
+}
 
-    // Verified conservative asymmetric soft-clip: bold peak cut (<= -10 dB), gentle dip fill (<= +3.5 dB)
+// Returns 0..1 boost preservation factor for dips (1.0 = broad minimum-phase sag, < 0.3 = sharp
+// non-minimum-phase SBIR / wall-bounce cancellation notch where EQ boost wastes headroom and rings).
+inline double dipNotchGuardAt (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback,
+                               double fHz, double errDb) noexcept
+{
+    if (errDb >= 0.0) return 1.0;
+    const double fLoNbr = std::max (kRoomEqF0Hz, fHz * 0.840896415);  // -3 semitones (-1/4 oct)
+    const double fHiNbr = std::min (534.0,       fHz * 1.189207115);  // +3 semitones (+1/4 oct)
+    const double nbrMean = 0.5 * (effectiveRoomErrDb (pose, frontFallback, fLoNbr)
+                                + effectiveRoomErrDb (pose, frontFallback, fHiNbr));
+    const double notchSharp = std::max (0.0, nbrMean - errDb);
+    double guard = 1.0;
+    if (notchSharp > 1.2)
+    {
+        const double d = (notchSharp - 1.2) / 2.2;
+        guard /= (1.0 + d * d);
+    }
+    if (errDb < -4.0)
+    {
+        const double d = (-errDb - 4.0) / 4.5;
+        guard /= (1.0 + d * d);
+    }
+    return std::clamp (guard, 0.08, 1.0);
+}
+
+inline double targetGainDbAt (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback,
+                              double fHz, Mode mode) noexcept
+{
+    const double mask = modeBandMask (fHz, mode);
+    if (mask <= 1.0e-6) return 0.0;
+
+    const double errDb = effectiveRoomErrDb (pose, frontFallback, fHz);
+
+    // Verified conservative asymmetric soft-clip + Q-aware non-minimum-phase cancellation notch guard:
+    // bold peak cut (<= -10 dB, minimum-phase), gentle dip fill (<= +3.5 dB) suppressed on sharp SBIR nulls.
     constexpr double kStrength   = 0.85;
     constexpr double kMaxBoostDb = 3.5;
     constexpr double kMaxCutDb   = 10.0;
     double g = -kStrength * errDb;
-    if (g > 0.0) g =  kMaxBoostDb * std::tanh (g / kMaxBoostDb);
-    else         g = -kMaxCutDb   * std::tanh ((-g) / kMaxCutDb);
+    if (g > 0.0)
+        g = kMaxBoostDb * std::tanh (g / kMaxBoostDb) * dipNotchGuardAt (pose, frontFallback, fHz, errDb);
+    else
+        g = -kMaxCutDb * std::tanh ((-g) / kMaxCutDb);
     return g * mask;
 }
 
-// Synthesizes a zero-latency (D = 0) causal minimum-phase FIR of length 4096*scale (capped at 8192)
-// from a 54-bin 1/12-octave RoomEqPoseMap via real-cepstrum Hilbert transform.
+// Synthesizes a zero-latency (D = 0) causal minimum-phase FIR of length 8192*scale (170.7 ms @ 48/96 kHz,
+// < 0.35 dB error even on sharp 38 Hz Q=10 modal notches) via real-cepstrum Hilbert transform.
 inline std::vector<float> synthesizePoseFir (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback,
                                              double fs, Mode mode)
 {
     int scale = 1;
     while (fs > 48000.0 * scale * 1.5 && scale < 2) scale *= 2;
-    const int taps = 4096 * scale;   // 85.3 ms @ 48 kHz (0.00-0.08 dB vs 8192-tap FFT)
+    const int taps = 8192 * scale;   // 170.7 ms @ 48 kHz & 96 kHz (6.8x lower sub-60 Hz modal error vs 4096 taps)
     if (mode == Mode::Off || fs < 8000.0)
     {
         std::vector<float> unit ((size_t) taps, 0.0f);
@@ -106,7 +140,7 @@ inline std::vector<float> synthesizePoseFir (const RoomEqPoseMap& pose, const Ro
         return unit;
     }
 
-    const int N = 16384 * scale;
+    const int N = 32768 * scale;     // 1.465 Hz/bin cepstral resolution
     const int H = N / 2 + 1;
     const double binHz = fs / (double) N;
     const double dbToLn = std::log (10.0) / 20.0;
@@ -126,7 +160,7 @@ inline std::vector<float> synthesizePoseFir (const RoomEqPoseMap& pose, const Ro
     fft (logM, true);   // strictly causal minimum-phase impulse response (peak at n = 0!)
 
     std::vector<float> out ((size_t) taps, 0.0f);
-    const int fadeLen = 256 * scale;
+    const int fadeLen = 512 * scale;
     for (int n = 0; n < taps && n < N; ++n)
     {
         double w = 1.0;
@@ -301,11 +335,11 @@ class DynamicRoomConvolver
     static constexpr int kK1     = 65;
     static constexpr int kP1     = 7;
     static constexpr int kRing1  = 8;      // power of 2 >= kP1
-    static constexpr int kB2     = 512;    // Stage 2 long partitions (up to 15 x 512 -> taps 512..8191)
+    static constexpr int kB2     = 512;    // Stage 2 long partitions (up to 31 x 512 -> taps 512..16383)
     static constexpr int kN2     = 1024;
     static constexpr int kK2     = 513;
-    static constexpr int kMaxP2  = 15;
-    static constexpr int kRing2  = 16;     // power of 2 >= kMaxP2
+    static constexpr int kMaxP2  = 31;
+    static constexpr int kRing2  = 32;     // power of 2 >= kMaxP2
     using cf        = std::complex<float>;
     using WeightArr = std::array<float, RoomKriging3D::kMaxPoints>;
 
@@ -317,9 +351,16 @@ class DynamicRoomConvolver
         int      tapCount   = 0;
         int      numP2      = 0;
         RoomKriging3D kriging;
-        float    headRev[RoomKriging3D::kMaxPoints][kB0] = {};
+        float headRev[RoomKriging3D::kMaxPoints][kB0] = {};
         std::vector<cf> h1;   // [numPoses * kP1 * kK1]
         std::vector<cf> h2;   // [numPoses * numP2 * kK2]
+        std::atomic<float> targetWeights[RoomKriging3D::kMaxPoints];
+
+        Bank() noexcept
+        {
+            for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
+                targetWeights[(size_t) m].store (m == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
+        }
     };
 
     struct ChannelState
@@ -371,26 +412,27 @@ class DynamicRoomConvolver
         uint64_t cachedH2Gen           = 0;
     };
 
-    struct AudioBankGuard
+    struct ScopedSlotGuard
     {
         std::atomic<int>& slot;
-        explicit AudioBankGuard (std::atomic<int>& s, int idx) noexcept : slot (s)
+        explicit ScopedSlotGuard (std::atomic<int>& s, int idx) noexcept : slot (s)
         {
             slot.store (idx, std::memory_order_release);
         }
-        ~AudioBankGuard() noexcept
+        ~ScopedSlotGuard() noexcept
         {
             slot.store (-1, std::memory_order_release);
         }
     };
 
-    std::vector<Bank>     banks;
+    std::unique_ptr<Bank> banks[3];
     std::atomic<int>      activeBank       { 0 };
-    std::atomic<int>      audioReadingBank { -1 };
+    std::atomic<int>      audioReadingBank { 0 };    // sticky bank owned by audio thread (never -1 while active!)
+    std::atomic<int>      poseReadingBank  { -1 };   // short-lived guard for setTargetPose()
+    int                   curAudioBank     = 0;      // audio-thread-local latched bank (switches coherently at pos2 == kB2)
     std::atomic<uint64_t> nextBankGen      { 1 };
     std::mutex            writeLock;
 
-    std::atomic<float>    targetWeights[RoomKriging3D::kMaxPoints];
     std::atomic<int>      targetModeInt    { 0 };
     std::atomic<float>    lastPoseXCm      { 0.0f };
     std::atomic<float>    lastPoseYCm      { 0.0f };
@@ -430,12 +472,13 @@ class DynamicRoomConvolver
         return d;
     }
 
-    void readTargetWeights (WeightArr& dst, int M) const noexcept
+    static void readTargetWeights (const Bank& b, WeightArr& dst) noexcept
     {
+        const int M = b.numPoses;
         float sum = 0.0f;
         for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
         {
-            const float v = (m < M) ? targetWeights[(size_t) m].load (std::memory_order_relaxed) : 0.0f;
+            const float v = (m < M) ? b.targetWeights[(size_t) m].load (std::memory_order_relaxed) : 0.0f;
             dst[(size_t) m] = v;
             sum += v;
         }
@@ -521,7 +564,7 @@ class DynamicRoomConvolver
 
     void coldStartBank (const Bank& b) noexcept
     {
-        readTargetWeights (curWeights, b.numPoses);
+        readTargetWeights (b, curWeights);
         cachedH1Weights = curWeights;
         cachedH2Weights = curWeights;
         refreshDirectHead (b, curWeights, s1->curHeadRev);
@@ -549,7 +592,7 @@ class DynamicRoomConvolver
         }
 
         WeightArr tgt {};
-        readTargetWeights (tgt, b.numPoses);
+        readTargetWeights (b, tgt);
         if (weightL1Diff (curWeights, tgt, b.numPoses) <= 2.0e-4f)
         {
             curWeights = tgt;
@@ -679,14 +722,13 @@ class DynamicRoomConvolver
 
 public:
     DynamicRoomConvolver()
-        : banks (2)
     {
+        for (int i = 0; i < 3; ++i)
+            banks[i] = std::make_unique<Bank>();
         ch[0] = std::make_unique<ChannelState>();
         ch[1] = std::make_unique<ChannelState>();
         s1    = std::make_unique<Stage1Cache>();
         s2    = std::make_unique<Stage2Cache>();
-        for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
-            targetWeights[(size_t) m].store (m == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
     }
 
     void prepare (double sampleRate) noexcept
@@ -727,13 +769,15 @@ public:
         }
 
         std::lock_guard<std::mutex> lg (writeLock);
-        const int curIdx  = activeBank.load (std::memory_order_acquire);
-        const int nextIdx = 1 - curIdx;
-        // Wait briefly if audio thread is still finishing a block on nextIdx
-        for (int spin = 0; spin < 4000 && audioReadingBank.load (std::memory_order_acquire) == nextIdx; ++spin)
+        const int curIdx     = activeBank.load (std::memory_order_acquire);
+        const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
+        int nextIdx = 0;
+        for (int cand = 0; cand < 3; ++cand)
+            if (cand != curIdx && cand != readingIdx) { nextIdx = cand; break; }
+        for (int spin = 0; spin < 4000 && poseReadingBank.load (std::memory_order_acquire) == nextIdx; ++spin)
             std::this_thread::yield();
 
-        auto& b = banks[(size_t) nextIdx];
+        auto& b = *banks[(size_t) nextIdx];
         b.mode = mode;
 
         // Order Front (kind == 0) at index 0, followed by up to 31 unique off-center 3D poses
@@ -804,7 +848,7 @@ public:
                                lastPoseYCm.load (std::memory_order_relaxed),
                                lastPoseZCm.load (std::memory_order_relaxed), initW);
         for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
-            targetWeights[(size_t) m].store (initW[m], std::memory_order_relaxed);
+            b.targetWeights[(size_t) m].store (initW[m], std::memory_order_relaxed);
 
         b.generation = nextBankGen.fetch_add (1u, std::memory_order_relaxed) + 1u;
         activeBank.store (nextIdx, std::memory_order_release);
@@ -813,13 +857,16 @@ public:
 
     int getNumPoses() const noexcept
     {
-        return banks[(size_t) activeBank.load (std::memory_order_acquire)].numPoses;
+        return banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses;
     }
 
     int getTapCount() const noexcept
     {
-        return banks[(size_t) activeBank.load (std::memory_order_acquire)].tapCount;
+        return banks[(size_t) activeBank.load (std::memory_order_acquire)]->tapCount;
     }
+
+    uint64_t getCachedH1Gen() const noexcept { return s1->cachedH1Gen; }
+    uint64_t getCachedH2Gen() const noexcept { return s2->cachedH2Gen; }
 
     Mode getActiveMode() const noexcept
     {
@@ -828,7 +875,7 @@ public:
 
     float getWetMix() const noexcept { return wetMix; }
 
-    // Lock-free 3D position query (called from updateAudioHeadPose on audio thread; yaw-invariant!)
+    // Lock-free 3D position query (called from updateAudioHeadPose; updates active bank & in-flight audio bank!)
     void setTargetPose (float xCm, float yCm, float zCm, bool trackingLocked) noexcept
     {
         lastPoseXCm.store (xCm, std::memory_order_relaxed);
@@ -837,23 +884,29 @@ public:
         lastPoseLocked.store (trackingLocked, std::memory_order_relaxed);
 
         const int bIdx = activeBank.load (std::memory_order_acquire);
-        AudioBankGuard guard (audioReadingBank, bIdx);
-        const auto& b = banks[(size_t) bIdx];
-
-        float w[RoomKriging3D::kMaxPoints] {};
-        if (! trackingLocked || b.numPoses <= 1)
-            w[0] = 1.0f;
-        else
-            b.kriging.weights (xCm, yCm, zCm, w);
-        for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
-            targetWeights[(size_t) m].store (w[m], std::memory_order_relaxed);
+        ScopedSlotGuard guard (poseReadingBank, bIdx);
+        auto updateBankWeights = [&] (Bank& b) noexcept
+        {
+            float w[RoomKriging3D::kMaxPoints] {};
+            if (! trackingLocked || b.numPoses <= 1)
+                w[0] = 1.0f;
+            else
+                b.kriging.weights (xCm, yCm, zCm, w);
+            for (int m = 0; m < RoomKriging3D::kMaxPoints; ++m)
+                b.targetWeights[(size_t) m].store (w[m], std::memory_order_relaxed);
+        };
+        updateBankWeights (*banks[(size_t) bIdx]);
+        const int audIdx = audioReadingBank.load (std::memory_order_acquire);
+        if (audIdx >= 0 && audIdx < 3 && audIdx != bIdx)
+            updateBankWeights (*banks[(size_t) audIdx]);
     }
 
     void snapWeightsToTarget() noexcept
     {
-        const int bIdx = activeBank.load (std::memory_order_acquire);
-        AudioBankGuard guard (audioReadingBank, bIdx);
-        const auto& b = banks[(size_t) bIdx];
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        curAudioBank = reqIdx;
+        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        const auto& b = *banks[(size_t) curAudioBank];
         if (b.numPoses > 0)
             coldStartBank (b);
     }
@@ -862,12 +915,20 @@ public:
     void processInPlace (float* L, float* R, int n) noexcept
     {
         if (n <= 0) return;
-        const int bIdx = activeBank.load (std::memory_order_acquire);
-        AudioBankGuard guard (audioReadingBank, bIdx);
-        const auto& b = banks[(size_t) bIdx];
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        if (sleeping || s1->cachedH1Gen == 0)
+        {
+            curAudioBank = reqIdx;
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+        }
+        else
+        {
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+        }
 
+        const auto& reqB = *banks[(size_t) reqIdx];
         const bool wantWet = (targetModeInt.load (std::memory_order_acquire) != (int) Mode::Off
-                              && b.numPoses > 0 && b.tapCount > 0);
+                              && reqB.numPoses > 0 && reqB.tapCount > 0);
         float maxAbs = 0.0f;
         for (int i = 0; i < n; ++i)
             maxAbs = std::max (maxAbs, std::max (std::abs (L[i]), std::abs (R[i])));
@@ -876,6 +937,8 @@ public:
         {
             wetMix = 0.0f;
             if (! sleeping) clearSignalHistory();
+            curAudioBank = reqIdx;
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
             wasPlayingWhileOff = (maxAbs > 1.0e-15f);
             return;
         }
@@ -890,7 +953,7 @@ public:
         if (sleeping)
         {
             sleeping = false;
-            coldStartBank (b);
+            coldStartBank (*banks[(size_t) curAudioBank]);
             // If waking from silence (or startup) with Room EQ already enabled, start at full wet immediately
             // (zero transient attenuation on the first note); if toggled ON mid-music, ramp 0 -> 1 over 20 ms!
             if (wantWet && ! wasPlayingWhileOff)
@@ -899,14 +962,23 @@ public:
         }
         else if (s1->cachedH1Gen == 0)
         {
-            coldStartBank (b);
+            coldStartBank (*banks[(size_t) curAudioBank]);
         }
 
         const float tgtWet = wantWet ? 1.0f : 0.0f;
-        const int drainNeed = std::max (1024, b.tapCount) + 512;
+        const int drainNeed = std::max ({ 1024, banks[(size_t) curAudioBank]->tapCount, reqB.tapCount }) + 512;
 
         for (int i = 0; i < n; ++i)
         {
+            // Because kB2 (512) == 8 * kB1 (64), pos2 == kB2 ALWAYS coincides with pos1 == kB1:
+            // latching curAudioBank -> reqIdx here switches direct head (0..63), Stage 1 (64..511),
+            // and Stage 2 (512..8191+) on the EXACT same sample with full dual-stage crossfading!
+            if (pos2 == kB2 && curAudioBank != reqIdx)
+            {
+                curAudioBank = reqIdx;
+                audioReadingBank.store (curAudioBank, std::memory_order_release);
+            }
+            const Bank& b = *banks[(size_t) curAudioBank];
             if (pos1 == kB1) { stepStage1 (b); pos1 = 0; }
             if (pos2 == kB2) { stepStage2 (b); pos2 = 0; }
 
@@ -981,6 +1053,7 @@ struct CurveSnapshot
     float rawStdHiDb   = 0.0f, eqStdHiDb = 0.0f;  // 150-400 Hz std around preserved target curve before -> after
     float maxCutDb     = 0.0f, maxCutHz  = 0.0f;
     float maxBoostDb   = 0.0f, maxBoostHz = 0.0f;
+    int   notchGuardedBins = 0;  // count of non-minimum-phase SBIR cancellation bins whose boost was gently guarded
     std::array<float, kRoomEqBins> freqHz   {};
     std::array<float, kRoomEqBins> targetDb {};   // preserved smooth house curve anchored to 0 dB @ 350-550 Hz
     std::array<float, kRoomEqBins> errDb    {};   // pure deviation from targetDb before EQ
@@ -1054,21 +1127,19 @@ struct PreviewModel
         for (int b = 0; b < kRoomEqBins; ++b)
         {
             const double f = roomEqBinFreqHz (b);
-            double rawAcc = 0.0, eqAcc = 0.0;
+            double rawAcc = 0.0, eqAcc = 0.0, guardAcc = 0.0;
             for (int m = 0; m < M; ++m)
             {
                 const double wm = (double) w[m];
                 if (wm <= 1.0e-6) continue;
                 const auto& pm = ordered[(size_t) m];
-                double errDb = sampleRoomErrDb (pm, f);
-                if (m > 0 && pm.kind != 0u && pm.validLoHz > 35.0f)
-                {
-                    const double wPose = octaveRamp (f, 0.85 * (double) pm.validLoHz, (double) pm.validLoHz);
-                    errDb = (1.0 - wPose) * sampleRoomErrDb (*frontPtr, f) + wPose * errDb;
-                }
-                rawAcc += wm * errDb;
-                eqAcc  += wm * targetGainDbAt (pm, frontPtr, f, mode);
+                const double errDb = effectiveRoomErrDb (pm, frontPtr, f);
+                rawAcc   += wm * errDb;
+                eqAcc    += wm * targetGainDbAt (pm, frontPtr, f, mode);
+                guardAcc += wm * dipNotchGuardAt (pm, frontPtr, f, errDb);
             }
+            if (mode != Mode::Off && modeBandMask (f, mode) > 0.35 && rawAcc < -1.5 && guardAcc < 0.65)
+                ++snap.notchGuardedBins;
             const double tgt = hasTargetRef ? (double) targetRefDb[(size_t) b] : 0.0;
             const double resAft = rawAcc + eqAcc;
             snap.freqHz[(size_t) b]   = (float) f;

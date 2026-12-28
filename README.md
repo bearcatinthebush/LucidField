@@ -20,6 +20,22 @@
 
 ---
 
+## 2026-12-29 주요 업데이트 (`v1.10.4` · 방 진단 ISO 3382 정밀화 · 룸보정 8192탭/SBIR 딥 보호 · 카본 35차 검수 6건 완전 반영)
+- **룸보정 정밀 추출 & `8192`탭(`170.7 ms`) 무지연 최소위상 FIR (`Source/XtcDesign.h`, `Source/RoomEqEngine.h`):**
+  - `32768`-FFT(`1.465 Hz/bin`) + **주파수 적응형 로그-가우시안 스무딩**(`≤ 110 Hz` `1/12`옥타브 → `≥ 220 Hz` `1/6`옥타브) + **3회 반복 로버스트 로컬 선형 타겟(`≥ 22 Hz`)**을 도입해 `+9 dB` Dirac ART 경사 커브의 `25 Hz` 경계 오차를 `0.04 dB` 수준으로 없애고, 강한 룸모드·소거 딥이 타겟 기준선을 끌어당겨 주변 대역이 과보정되던 현상을 제거했습니다.
+  - **Q-감지 비최소위상(SBIR) 소거 딥 보호:** 완만한 최소위상 딥은 부드럽게 복원하되 벽·책상 간섭으로 생긴 날카로운 소거 노치(`−10 dB` 등)에 과도한 부스트를 쏟아 헤드룸 낭비와 잔향 울림을 유발하지 않도록 자동 완화합니다.
+  - **최소위상 FIR `4096 → 8192`탭(`170.7 ms`, `D = 0` 무지연 유지):** `38 Hz` 급경사 룸모드 컷 오차를 `2.44 dB → 0.16 dB`로 대폭 줄이면서 `> 600 Hz` `0.000 dB` 무간섭과 `9.50 ms` 시스템 지연을 그대로 유지합니다.
+- **카본 35차 정밀 검수 6건 전수 수정 (`35-1`~`35-6`, `Source/PluginProcessor.*`, `Source/RoomEqEngine.h`, `Source/Measure.h`, `Source/MeasurePanel.cpp`):**
+  - **`35-1` 리미터 `bassFirst` 위상·진폭 정합:** `roomEqConvolver`를 `processChain` 입력단으로 이동해 XTC 분리도(`0.000 dB` 불변)를 유지하면서 `addL/addR`이 동일한 룸 EQ 위상·이득으로 `LookaheadLimiter`에 전달되어 천장 돌파 오버슈트를 원천 차단하고, 직렬 슬립 드레인(`xtcTailTaps + roomTailTaps`)을 보정했습니다.
+  - **`35-2` `GFC3 v6` 정면 룸보정 캐시:** `roomeq != Off` 활성 상태에서도 Equalizer APO `Editor.exe`가 `.xtch` 풀 로드나 `8192`탭 `redesign()` 없이 즉시 고속 경로를 유지하며 프리뷰 그래프에 룸보정을 반영합니다.
+  - **`35-3` 오프센터 파면 정렬 추출:** `tracking7` 및 `45초 연속 스캔`의 오프센터 룸 맵 추출 시 `delayLowIR` 파면 정렬과 양 스피커 `min/max(pk0, pk3)` 창 보호를 적용해 `x = ±22 cm` 이동 시 생기던 허위 콤필터 왜곡을 `> 10×` 억제(`~0.1 dB`)했습니다.
+  - **`35-4` `DynamicRoomConvolver` 3-뱅크 락프리 & `pos2 == 512` 동기 스왑:** 뱅크별 독립 `targetWeights`를 가진 `banks[3]` 구조와 Stage-1(`64`)/Stage-2(`512`) 동시 전환으로 데이터 레이스와 모드 전환 시 `9.33 ms` 하이브리드 오버슈트를 차단했습니다.
+  - **`35-5` Dirac/저역 토글 시 다중일 이력 보존:** 물리 스피커 배치가 바뀐 경우(`physSetupChanged`)에만 `room-history.bin`을 초기화하고, 일시적 Dirac ON/OFF 토글(`bassChanged`)에서는 누적 다중일 이력을 보존합니다.
+  - **`35-6` 스피커 각도·거리 자동 추정 정밀화:** 9자세 `estimateSpeakerGeometry`에 `opticalScale` 반영·`LeanFwd(≥ 8 cm)` 제곱 가중 삼각측량·`outGotDist` 분리(미추정 시 `200 cm` 덮어쓰기 금지)를 적용하고, 45초 연속 스캔에도 순수 음향 전방 프레임(`dz ≥ 12 cm`) 거리 삼각측량과 10프레임 미만 소수 스캔의 반각 널뛰기 차단을 추가했습니다.
+- **방 진단 ISO 3382 Lundeby `T15` · 서브빈 룸모드 · 기하 반영 반사 분석 (`Source/RoomXRay.h`, `Source/PluginEditor.cpp`):**
+  - `150 ms` 창 절단으로 인해 `RT60 > 350 ms` 거실 잔향이 실제보다 짧게 왜곡되던 슈뢰더 적분에 **Lundeby 꼬리 에너지 보정 + ISO 3382 최소제곱 회귀**를 적용해 잔향 시간 정확도와 스윕 간 일관성을 대폭 개선했습니다.
+  - 룸모드 검출을 `32768`-FFT 코히런트 모노+스테레오(`0.72/0.28`) · 로버스트 로컬 선형 타겟 · **포물선 서브빈 주파수 보간(`< 0.15 Hz`)**으로 통일해 `+9 dB` 하우스 커브에서 허위 `30 Hz` 모드가 뜨지 않게 하고, 초기 반사 지연의 서브샘플 정밀화·반대귀 교차반사 창(`±0.55 ms`)·스피커 거리 기반 반사체 분류 및 중저역/중고역 분리 DRR 툴팁을 추가했습니다.
+
 ## 2026-12-28 주요 업데이트 (`v1.10.3` · 다중 인스턴스 스피커 배치 덮어쓰기 근본 수정 & Windows 공유 잠금 내성 I/O)
 - **다중 인스턴스 `checkMyEarsFile()` 구(舊) 메모리 값 덮어쓰기 근본 수정 (`Source/PluginProcessor.cpp`):** Equalizer APO 편집기·DAW 등에서 플러그인 인스턴스 2개 이상이 같은 신호 폴더를 공유할 때, 수동 보조 인스턴스의 백그라운드 감시가 디스크 최신 설정 대신 자신의 구(舊) 캐시 각도/거리로 `LucidField-headtrack.cfg`를 덮어써 프로필 전환 직후 스피커 배치가 되돌아가던(`dip=0`/`def=0`) 경쟁 조건을 근본 제거했습니다(항상 디스크 최신 설정 기준 판정 + 구형 파일 수동 플래그 정리는 초기 로드·명시적 전환 시에만 기록).
 - **`FILE_SHARE_DELETE` 허용 읽기 & 백신 잠금 폴백 쓰기 (`Source/HeadTrackBridge.h`, `Source/EarProfiles.h`):** Windows Defender 실시간 검사나 MSVC 기본 `std::ifstream`(`FILE_SHARE_DELETE` 미포함)이 설정·프로필 파일을 점유한 순간에도 `MoveFileExW` 충돌로 설정 저장이 누락되지 않도록 `readTextFileResilient`/`writeBytesResilient`/`copyFileAtomic`(동일 내용 중복 쓰기 생략 + 공유 덮어쓰기 폴백)을 도입하고 `setSpeakerGeometry`를 `myEarsCheckLock`까지 직렬화했습니다.

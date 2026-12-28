@@ -57,8 +57,10 @@ struct Report
 
     float  drrLeftDb           = 0.0f;   // 11-band 1/3-oct equalized DRR (400-4000 Hz, dB)
     float  drrRightDb          = 0.0f;
+    float  drrLowMidDb         = 0.0f;   // 400-1000 Hz equalized DRR (warmth / early-wall clarity, dB)
+    float  drrMidHiDb          = 0.0f;   // 1000-4000 Hz equalized DRR (vocal / XTC-core clarity, dB)
     float  drrAsymDb           = 0.0f;   // drrRightDb - drrLeftDb (+ = right more open, left more reflective)
-    float  edtMs               = 0.0f;   // causal 380-4200 Hz Schroeder T15 decay time (ms)
+    float  edtMs               = 0.0f;   // ISO 3382 Lundeby tail-compensated LS Schroeder T15 decay time (ms)
     float  earlyRatioDb        = -20.0f; // 1.5-20 ms ipsilateral early-to-direct energy ratio (dB)
     float  contraEarlyDb       = -20.0f; // 1.2-20 ms contralateral early-to-ipsi-direct ratio (dB)
     float  bassRoughDb         = 0.0f;   // 35-230 Hz octave-weighted continuous modal roughness (dB)
@@ -308,6 +310,8 @@ struct Biquad
 struct BandAcoustics
 {
     double drrEqDb      = 0.0;
+    double drrLowMidDb  = 0.0;
+    double drrMidHiDb   = 0.0;
     double earlyRatioDb = -20.0;
     double edtMs        = 120.0;
     double dirLevelDb   = 0.0;
@@ -390,7 +394,8 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
 
     const double noiseNorm = nLen >= 16 ? (1.0 / (0.375 * (double) nLen)) : 0.0;
     static constexpr double kBands[11] = { 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0 };
-    double sumDrr = 0.0, sumEarly = 0.0, sumDirPwr = 0.0;
+    double sumDrr = 0.0, sumDrrLo = 0.0, sumDrrHi = 0.0, sumEarly = 0.0, sumDirPwr = 0.0;
+    int cntLo = 0, cntHi = 0;
     for (int b = 0; b < 11; ++b)
     {
         const double fc = kBands[b];
@@ -410,16 +415,22 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
         const double dsC = std::max (1e-24, eDs - std::min (0.25 * eDs, eN * (double) dirShEff));
         const double eC  = std::max (1e-24, eE  - std::min (0.50 * eE,  eN * (double) earEff));
         const double rC  = std::max (1e-24, eR  - std::min (0.70 * eR,  eN * (double) revEff));
-        sumDrr   += std::clamp (10.0 * std::log10 (dC / rC), -12.0, 24.0);
+        const double drrB = std::clamp (10.0 * std::log10 (dC / rC), -12.0, 24.0);
+        sumDrr   += drrB;
+        if (fc <= 1000.0) { sumDrrLo += drrB; ++cntLo; }
+        if (fc >= 1000.0) { sumDrrHi += drrB; ++cntHi; }
         sumEarly += std::clamp (10.0 * std::log10 (eC / dsC), -30.0, 12.0);
         if (fc <= 3200.0)
             sumDirPwr += dC / (double) std::max (1, k1 - k0 + 1);
     }
     out.drrEqDb      = sumDrr / 11.0;
+    out.drrLowMidDb  = cntLo > 0 ? (sumDrrLo / (double) cntLo) : out.drrEqDb;
+    out.drrMidHiDb   = cntHi > 0 ? (sumDrrHi / (double) cntHi) : out.drrEqDb;
     out.earlyRatioDb = sumEarly / 11.0;
     out.dirLevelDb   = 10.0 * std::log10 (sumDirPwr + 1e-30);
 
-    // Causal 4th-order Butterworth bandpass (380 - 4200 Hz) + noise-subtracted Schroeder T15 (-5 to -20 dB)
+    // Causal 4th-order Butterworth bandpass (380 - 4200 Hz) + ISO 3382 Lundeby tail-compensated
+    // least-squares Schroeder T15 decay time (eliminates 150 ms truncation bias on >350 ms rooms!).
     Biquad hp1, hp2, lp1, lp2;
     hp1.setHP (380.0, fs); hp2.setHP (380.0, fs);
     lp1.setLP (4200.0, fs); lp2.setLP (4200.0, fs);
@@ -435,32 +446,121 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
         noiseBp /= (double) nLen;
     }
     const int edtLen = std::max (1, revEnd);
-    std::vector<double> edc ((size_t) edtLen, 0.0);
-    double run = 0.0;
-    for (int off = edtLen - 1; off >= 0; --off)
+    std::vector<double> pClean ((size_t) edtLen, 0.0);
+    double totalClean = 0.0, peakClean = 0.0;
+    for (int off = 0; off < edtLen; ++off)
     {
         const double v = bp[(size_t) (pk + off)];
-        run += std::max (0.0, v * v - noiseBp);
+        const double p = std::max (0.0, v * v - noiseBp);
+        pClean[(size_t) off] = p;
+        totalClean += p;
+        if (p > peakClean) peakClean = p;
+    }
+
+    // Estimate late exponential tail decay (20..125 ms in overlapping 10 ms bins) for Lundeby truncation compensation
+    double tailEnergy = 0.0;
+    const int bSmp   = std::max (16, (int) std::lround (0.010 * fs));
+    const int bStep  = std::max (8, bSmp / 2);
+    const int bStart = std::min (edtLen, (int) std::lround (0.020 * fs));
+    const double floorThr = std::max ({ 1.0e-18, noiseBp * 3.0, peakClean * 1.0e-7 });
+    std::vector<double> lx, ly;
+    for (int s0 = bStart; s0 + bSmp <= edtLen; s0 += bStep)
+    {
+        double pm = 0.0;
+        for (int i = 0; i < bSmp; ++i) pm += pClean[(size_t) (s0 + i)];
+        pm /= (double) bSmp;
+        if (pm <= floorThr)
+            break;   // reached noise floor or anechoic silence: stop before plateau biases slope
+        lx.push_back (((double) s0 + 0.5 * (double) bSmp) / fs);
+        ly.push_back (10.0 * std::log10 (pm));
+    }
+    if (lx.size() >= 4)
+    {
+        double mx = 0.0, my = 0.0;
+        for (size_t i = 0; i < lx.size(); ++i) { mx += lx[i]; my += ly[i]; }
+        mx /= (double) lx.size();
+        my /= (double) lx.size();
+        double sxx = 0.0, sxy = 0.0;
+        for (size_t i = 0; i < lx.size(); ++i)
+        {
+            const double dx = lx[i] - mx;
+            sxx += dx * dx;
+            sxy += dx * (ly[i] - my);
+        }
+        if (sxx > 1.0e-12)
+        {
+            const double mDbPerSec = sxy / sxx;
+            const double aDb       = my - mDbPerSec * mx;
+            if (mDbPerSec < -6.0 && mDbPerSec > -600.0)
+            {
+                const double tEnd  = (double) edtLen / fs;
+                const double pEnd  = std::pow (10.0, (aDb + mDbPerSec * tEnd) / 10.0);
+                const double alpha = -mDbPerSec * std::log (10.0) / 10.0;
+                const double rawTail = (pEnd / std::max (alpha, 1.0e-6)) * fs;
+                if (std::isfinite (rawTail) && rawTail > 0.0)
+                    tailEnergy = std::min (rawTail, totalClean * 4.0);
+            }
+        }
+    }
+
+    std::vector<double> edc ((size_t) edtLen, 0.0);
+    double run = tailEnergy;
+    for (int off = edtLen - 1; off >= 0; --off)
+    {
+        run += pClean[(size_t) off];
         edc[(size_t) off] = run;
     }
-    const double e0 = std::max (edc[0], 1e-30);
+    const double e0   = std::max (edc[0], 1e-30);
+    const double dEnd = 10.0 * std::log10 (std::max (edc[(size_t) (edtLen - 1)], 1e-30) / e0);
+    const double hiDb = (dEnd > -7.5) ? -3.0 : -5.0;
+    const double loDb = std::max (-20.0, dEnd + 2.0);
+
+    // ISO 3382 least-squares linear regression over [loDb, hiDb]
+    double sumT = 0.0, sumD = 0.0, sumTT = 0.0, sumTD = 0.0;
+    int fitCnt = 0;
     int iA = -1, iB = -1;
     for (int off = 0; off < edtLen; ++off)
     {
         const double d = 10.0 * std::log10 (std::max (edc[(size_t) off], 1e-30) / e0);
-        if (iA < 0 && d <= -5.0) iA = off;
-        if (iB < 0 && d <= -20.0) { iB = off; break; }
+        if (iA < 0 && d <= -5.0)  iA = off;
+        if (iB < 0 && d <= -20.0) iB = off;
+        if (d <= hiDb && d >= loDb)
+        {
+            const double t = (double) off / fs;
+            sumT  += t;
+            sumD  += d;
+            sumTT += t * t;
+            sumTD += t * d;
+            ++fitCnt;
+        }
     }
-    if (iA >= 0 && iB > iA)
-        out.edtMs = std::clamp (((double) (iB - iA) / fs * 1000.0) * (60.0 / 15.0), 20.0, 2000.0);
-    else if (iA >= 0 && edtLen > iA + 16)
+    bool lsOk = false;
+    if (fitCnt >= 16)
     {
-        const int iEnd2 = std::max (iA + 1, edtLen - tailTap);
-        const double dEnd = 10.0 * std::log10 (std::max (edc[(size_t) iEnd2], 1e-30) / e0);
-        out.edtMs = std::clamp (((double) (iEnd2 - iA) / fs * 1000.0) * (60.0 / std::max (1.0, -5.0 - dEnd)), 20.0, 2000.0);
+        const double denom = (double) fitCnt * sumTT - sumT * sumT;
+        if (denom > 1.0e-12)
+        {
+            const double slopeDbPerSec = ((double) fitCnt * sumTD - sumT * sumD) / denom;
+            if (slopeDbPerSec < -10.0)
+            {
+                out.edtMs = std::clamp (-60.0 / slopeDbPerSec * 1000.0, 20.0, 2000.0);
+                lsOk = true;
+            }
+        }
     }
-    else
-        out.edtMs = 20.0;
+    if (! lsOk)
+    {
+        if (iA >= 0 && iB > iA)
+            out.edtMs = std::clamp (((double) (iB - iA) / fs * 1000.0) * (60.0 / 15.0), 20.0, 2000.0);
+        else if (iA >= 0 && edtLen > iA + 16)
+        {
+            const int iEnd2 = std::max (iA + 1, edtLen - tailTap);
+            const double dEnd2 = 10.0 * std::log10 (std::max (edc[(size_t) iEnd2], 1e-30) / e0);
+            out.edtMs = std::clamp (((double) (iEnd2 - iA) / fs * 1000.0) * (60.0 / std::max (1.0, -5.0 - dEnd2)), 20.0, 2000.0);
+        }
+        else
+            out.edtMs = 20.0;
+    }
     return out;
 }
 
@@ -526,7 +626,9 @@ inline std::vector<RoomMode> analyzeModes (const std::vector<FrontResponses>& lf
     outBassRoughDb  = 0.0;
     if (lf.empty()) return {};
 
-    constexpr int Nm = 16384;
+    int scale = 1;
+    while (fs > 48000.0 * scale * 1.5 && scale < 4) scale *= 2;
+    const int Nm = 32768 * scale;    // 1.465 Hz/bin @ 48 kHz + parabolic sub-bin refinement (< 0.15 Hz!)
     const int Hm = Nm / 2 + 1;
     const double binHz = fs / (double) Nm;
     const int preDir = (int) std::lround (0.5e-3 * fs);
@@ -534,56 +636,84 @@ inline std::vector<RoomMode> analyzeModes (const std::vector<FrontResponses>& lf
     const int endS   = (int) std::lround (142.0e-3 * fs);
     const int tapS   = std::max (16, (int) std::lround (15.0e-3 * fs));
 
-    std::vector<double> pTot ((size_t) Hm, 0.0), pEar ((size_t) Hm, 0.0), pLat ((size_t) Hm, 0.0);
-    std::vector<double> pL ((size_t) Hm, 0.0), pR ((size_t) Hm, 0.0);
+    std::vector<double> pMid ((size_t) Hm, 0.0), pSt ((size_t) Hm, 0.0);
+    std::vector<double> pEar ((size_t) Hm, 0.0), pLat ((size_t) Hm, 0.0);
+    std::vector<double> pL   ((size_t) Hm, 0.0), pR   ((size_t) Hm, 0.0);
     for (const auto& fr : lf)
     {
-        for (int q : { 0, 3 })
+        const int pk0 = findDirectPeak (fr.h[0], fs);
+        const int pk3 = findDirectPeak (fr.h[3], fs);
+        const int stC = std::max (0, std::min (pk0, pk3) - preDir);
+        const int enC = std::min ({ (int) fr.h[0].size(), (int) fr.h[1].size(),
+                                    (int) fr.h[2].size(), (int) fr.h[3].size(),
+                                    std::max (pk0, pk3) + endS });
+        const int spC = std::min (enC, std::max (pk0, pk3) + splitS);
+
+        auto fft4 = [&] (int a, int b) -> std::array<std::vector<cd>, 4>
         {
-            const auto& ir = fr.h[(size_t) q];
-            const int pk = findDirectPeak (ir, fs);
-            const int st = std::max (0, pk - preDir);
-            const int en = std::min ((int) ir.size(), pk + endS);
-            const int sp = std::min (en, pk + splitS);
-            auto addFft = [&] (int a, int b, std::vector<double>& dst, std::vector<double>* side)
+            std::array<std::vector<cd>, 4> S;
+            const int segLen = std::min (Nm, std::max (0, b - a));
+            const int tap = std::min (tapS, segLen / 4);
+            for (int q = 0; q < 4; ++q)
             {
+                const auto& ir = fr.h[(size_t) q];
                 std::vector<cd> X ((size_t) Nm, 0.0);
-                const int segLen = std::min (Nm, std::max (0, b - a));
-                const int tap = std::min (tapS, segLen / 4);
-                for (int i = 0; i < segLen; ++i)
+                const int nUse = std::min (segLen, std::max (0, (int) ir.size() - a));
+                for (int i = 0; i < nUse; ++i)
                 {
                     double w = 1.0;
-                    if (tap > 0 && i >= segLen - tap)
-                        w = 0.5 + 0.5 * std::cos (kPi * (double) (i - (segLen - tap)) / (double) tap);
-                    if (a > st && tap > 0 && i < tap)
+                    if (tap > 0 && i >= nUse - tap)
+                        w = 0.5 + 0.5 * std::cos (kPi * (double) (i - (nUse - tap)) / (double) tap);
+                    if (a > stC && tap > 0 && i < tap)
                         w *= 0.5 - 0.5 * std::cos (kPi * (double) i / (double) tap);
                     X[(size_t) i] = (double) ir[(size_t) (a + i)] * w;
                 }
                 fft (X, false);
-                for (int k = 0; k < Hm; ++k)
-                {
-                    const double pv = std::norm (X[(size_t) k]);
-                    dst[(size_t) k] += pv;
-                    if (side != nullptr)
-                        (*side)[(size_t) k] += pv;
-                }
-            };
-            addFft (st, en, pTot, q == 0 ? &pL : &pR);
-            addFft (st, sp, pEar, nullptr);
-            addFft (sp, en, pLat, nullptr);
+                X.resize ((size_t) Hm);
+                S[(size_t) q] = std::move (X);
+            }
+            return S;
+        };
+
+        const auto sTot = fft4 (stC, enC);
+        const auto sEar = fft4 (stC, spC);
+        const auto sLat = fft4 (spC, enC);
+        for (int k = 0; k < Hm; ++k)
+        {
+            const cd mLT = sTot[0][(size_t) k] + sTot[2][(size_t) k];
+            const cd mRT = sTot[1][(size_t) k] + sTot[3][(size_t) k];
+            const double midT = 0.5 * (std::norm (mLT) + std::norm (mRT));
+            const double lT   = std::norm (sTot[0][(size_t) k]);
+            const double rT   = std::norm (sTot[3][(size_t) k]);
+            pMid[(size_t) k] += midT;
+            pSt[(size_t) k]  += 0.5 * (lT + rT);
+            pL[(size_t) k]   += lT;
+            pR[(size_t) k]   += rT;
+
+            const cd mLE = sEar[0][(size_t) k] + sEar[2][(size_t) k];
+            const cd mRE = sEar[1][(size_t) k] + sEar[3][(size_t) k];
+            const cd mLL = sLat[0][(size_t) k] + sLat[2][(size_t) k];
+            const cd mRL = sLat[1][(size_t) k] + sLat[3][(size_t) k];
+            pEar[(size_t) k] += 0.36 * (std::norm (mLE) + std::norm (mRE))
+                              + 0.14 * (std::norm (sEar[0][(size_t) k]) + std::norm (sEar[3][(size_t) k]));
+            pLat[(size_t) k] += 0.36 * (std::norm (mLL) + std::norm (mRL))
+                              + 0.14 * (std::norm (sLat[0][(size_t) k]) + std::norm (sLat[3][(size_t) k]));
         }
     }
 
-    const double invN = 1.0 / (double) (lf.size() * 2);
+    const double invN = 1.0 / (double) lf.size();
     std::vector<double> magDb ((size_t) Hm, -60.0), ringRatioDb ((size_t) Hm, -20.0);
     for (int k = 0; k < Hm; ++k)
     {
-        magDb[(size_t) k]       = 10.0 * std::log10 (pTot[(size_t) k] * invN + 1e-30);
+        // Match real stereo bass excitation & RoomEqEngine (0.72 coherent Mono L+R + 0.28 Stereo LL/RR)
+        const double pComb = (0.72 * (0.25 * pMid[(size_t) k]) + 0.28 * pSt[(size_t) k]) * invN;
+        magDb[(size_t) k]       = 10.0 * std::log10 (pComb + 1e-30);
         ringRatioDb[(size_t) k] = 10.0 * std::log10 ((pLat[(size_t) k] + 1e-30) / (pEar[(size_t) k] + 1e-30));
     }
-    std::vector<double> trend = magDb, ringTrend = ringRatioDb;
-    octaveMean (trend, 1.0);
-    octaveMean (ringTrend, 1.0);
+    // Unified 3-pass IRLS robust local-linear baseline (>= 22 Hz): zero slope bias on +9 dB Dirac ART
+    // house curves and zero peak/null pull!
+    const auto trend     = robustLogLinearBaseline (magDb,       binHz, 22.0, 520.0, 0.65);
+    const auto ringTrend = robustLogLinearBaseline (ringRatioDb, binHz, 22.0, 520.0, 0.65);
 
     // Continuous octave-weighted (1/k) bass roughness (35-230 Hz) and L/R asymmetry (45-220 Hz, DC-offset removed)
     const int kB0 = std::max (2, (int) std::ceil (35.0 / binHz));
@@ -622,11 +752,21 @@ inline std::vector<RoomMode> analyzeModes (const std::vector<FrontResponses>& lf
     std::vector<RoomMode> mc;
     for (int k = kLo; k <= kHi; ++k)
     {
-        const double ex = magDb[(size_t) k] - trend[(size_t) k];
+        const double y0 = magDb[(size_t) (k - 1)];
+        const double y1 = magDb[(size_t) k];
+        const double y2 = magDb[(size_t) (k + 1)];
+        if (! (y1 >= y0 && y1 >= y2)) continue;
+        // Parabolic sub-bin interpolation for < 0.15 Hz modal frequency accuracy
+        const double den = y0 - 2.0 * y1 + y2;
+        const double frac = std::abs (den) > 1.0e-12 ? std::clamp (0.5 * (y0 - y2) / den, -0.5, 0.5) : 0.0;
+        const double pkDb = y1 - 0.25 * (y0 - y2) * frac;
+        const double trInterp = (frac >= 0.0)
+                              ? (trend[(size_t) k] * (1.0 - frac) + trend[(size_t) (k + 1)] * frac)
+                              : (trend[(size_t) k] * (1.0 + frac) + trend[(size_t) (k - 1)] * (-frac));
+        const double ex = pkDb - trInterp;
         const double rg = ringRatioDb[(size_t) k] - ringTrend[(size_t) k];
         if (ex < 2.8) continue;
-        if (magDb[(size_t) k] >= magDb[(size_t) (k - 1)] && magDb[(size_t) k] >= magDb[(size_t) (k + 1)])
-            mc.push_back ({ (float) ((double) k * binHz), (float) ex, (float) rg });
+        mc.push_back ({ (float) (((double) k + frac) * binHz), (float) ex, (float) rg });
     }
     std::sort (mc.begin(), mc.end(), [] (const RoomMode& a, const RoomMode& b)
     {
@@ -912,7 +1052,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
 
     // 1) GCC-PHAT direct arrival lag, 11-band EQ-invariant DRR/Early/T15, contra early ratio & 4-ch coherent ETC
     double lagUsSum = 0.0, lvlDiffSum = 0.0;
-    double drrLSum = 0.0, drrRSum = 0.0, earLSum = 0.0, earRSum = 0.0;
+    double drrLSum = 0.0, drrRSum = 0.0, drrLoSum = 0.0, drrHiSum = 0.0, earLSum = 0.0, earRSum = 0.0;
     double ctrLSum = 0.0, ctrRSum = 0.0, edtSum = 0.0;
 
     std::vector<double> envLAcc (nTaps, 0.0), envRAcc (nTaps, 0.0);
@@ -931,6 +1071,8 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         const auto bR = detail::analyzeChannelBandAcoustics (fr.h[3], pk3, fs);
         drrLSum    += bL.drrEqDb;
         drrRSum    += bR.drrEqDb;
+        drrLoSum   += 0.5 * (bL.drrLowMidDb + bR.drrLowMidDb);
+        drrHiSum   += 0.5 * (bL.drrMidHiDb  + bR.drrMidHiDb);
         earLSum    += bL.earlyRatioDb;
         earRSum    += bR.earlyRatioDb;
         edtSum     += 0.5 * (bL.edtMs + bR.edtMs);
@@ -992,6 +1134,8 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     rep.lrLevelDiffDb  = (float) (lvlDiffSum * invS);
     rep.drrLeftDb      = (float) (drrLSum * invS);
     rep.drrRightDb     = (float) (drrRSum * invS);
+    rep.drrLowMidDb    = (float) (drrLoSum * invS);
+    rep.drrMidHiDb     = (float) (drrHiSum * invS);
     rep.drrAsymDb      = rep.drrRightDb - rep.drrLeftDb;
     rep.edtMs          = (float) (edtSum * invS);
     rep.earlyRatioDb   = (float) (0.5 * (earLSum + earRSum) * invS);
@@ -1029,14 +1173,16 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         rep.etcRightDb[(size_t) b] = mR;
     }
 
-    // 3) 4-channel coherent discrete early reflector detection (0.80..35.0 ms, coherence-gated)
-    const int iMin      = std::max (1, (int) std::lround (0.80e-3 * fs));
-    const int iMax      = std::min ((int) nTaps - 2, (int) std::lround (35.0e-3 * fs));
-    const int sepSmp    = std::max (4, (int) std::lround (0.70e-3 * fs));
-    const int halfMatch = std::max (2, (int) std::lround (0.32e-3 * fs));
-    const int rad       = std::max (2, (int) std::lround (0.24e-3 * fs));
+    // 3) 4-channel coherent discrete early reflector detection (0.80..35.0 ms, sub-sample peak + cross-wall contra match)
+    const int iMin       = std::max (1, (int) std::lround (0.80e-3 * fs));
+    const int iMax       = std::min ((int) nTaps - 2, (int) std::lround (35.0e-3 * fs));
+    const int iContraMin = std::max (iMin, (int) std::lround (1.50e-3 * fs));   // strictly past direct ITD wave (<= 0.85 ms)
+    const int sepSmp     = std::max (4, (int) std::lround (0.70e-3 * fs));
+    const int halfMatch  = std::max (2, (int) std::lround (0.32e-3 * fs));
+    const int halfContra = std::max (halfMatch, (int) std::lround (0.55e-3 * fs));   // covers +-17 cm head acoustic span
+    const int rad        = std::max (2, (int) std::lround (0.24e-3 * fs));
 
-    struct Cand { int off; float peakDb; float lDb; float rDb; float cDb; float coh; };
+    struct Cand { int off; double subOff; float peakDb; float lDb; float rDb; float cDb; float coh; };
     std::vector<Cand> cands;
     for (int i = iMin; i <= iMax; ++i)
     {
@@ -1048,22 +1194,44 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
             if (j != i && std::max (envLDb[(size_t) j], envRDb[(size_t) j]) > v) { isMax = false; break; }
         if (! isMax) continue;
 
+        // Parabolic sub-sample peak refinement on dominant channel envelope
+        double subOff = (double) i;
+        if (i > 0 && i + 1 < (int) nTaps)
+        {
+            const auto& dom = (envLDb[(size_t) i] >= envRDb[(size_t) i]) ? envLDb : envRDb;
+            const double y0 = (double) dom[(size_t) (i - 1)];
+            const double y1 = (double) dom[(size_t) i];
+            const double y2 = (double) dom[(size_t) (i + 1)];
+            const double den = y0 - 2.0 * y1 + y2;
+            if (std::abs (den) > 1.0e-9)
+                subOff = (double) i + std::clamp (0.5 * (y0 - y2) / den, -0.5, 0.5);
+        }
+
         float lPeak = -60.0f, rPeak = -60.0f, cPeak = -60.0f, cohSum = 0.0f;
         int cohCnt = 0;
         for (int j = std::max (iMin, i - halfMatch); j <= std::min (iMax, i + halfMatch); ++j)
         {
             lPeak = std::max (lPeak, envLDb[(size_t) j]);
             rPeak = std::max (rPeak, envRDb[(size_t) j]);
-            cPeak = std::max ({ cPeak, envCLDb[(size_t) j], envCRDb[(size_t) j] });
             cohSum += cohArr[(size_t) j];
             ++cohCnt;
         }
+        for (int j = std::max (iContraMin, i - halfContra); j <= std::min (iMax, i + halfContra); ++j)
+            cPeak = std::max ({ cPeak, envCLDb[(size_t) j], envCRDb[(size_t) j] });
+
         const float cohMean = cohCnt > 0 ? cohSum / (float) cohCnt : 1.0f;
         if (nSweeps >= 2 && cohMean < 0.25f && v < -12.0f)
             continue;   // reject incoherent transient noise spikes
-        cands.push_back ({ i, v, lPeak, rPeak, cPeak, cohMean });
+        cands.push_back ({ i, subOff, v, lPeak, rPeak, cPeak, cohMean });
     }
     std::sort (cands.begin(), cands.end(), [] (const Cand& a, const Cand& b) { return a.peakDb > b.peakDb; });
+
+    // Geometry-aware reflector category cutoffs (1:1 at default 200 cm, adapts smoothly to desktop 90 cm vs living room 300 cm)
+    const float gScale   = std::clamp (rep.speakerDistCm / 200.0f, 0.55f, 1.50f);
+    const float deskCut  = 1.40f + 0.50f * gScale;   // 1.90 ms @ 200 cm
+    const float nearCut  = 2.00f + 0.60f * gScale;   // 2.60 ms @ 200 cm
+    const float symCut   = 3.20f + 1.60f * gScale;   // 4.80 ms @ 200 cm
+    const float sideCut  = 9.00f + 3.00f * gScale;   // 12.0 ms @ 200 cm
 
     std::vector<int> takenOffs;
     for (const auto& c : cands)
@@ -1076,7 +1244,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         takenOffs.push_back (c.off);
 
         Reflection rf;
-        rf.delayMs   = (float) ((double) c.off / fs * 1.0e3);
+        rf.delayMs   = (float) (c.subOff / fs * 1.0e3);
         rf.pathCm    = rf.delayMs * 34.3f;
         rf.relDb     = c.peakDb;
         rf.leftDb    = c.lDb;
@@ -1084,11 +1252,11 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         rf.contraDb  = c.cDb;
         rf.coherence = c.coh;
         rf.side      = (c.lDb > c.rDb + 3.0f) ? -1 : (c.rDb > c.lDb + 3.0f) ? +1 : 0;
-        if (rf.delayMs < 1.9f && rf.side == 0)       rf.category = 0;   // desk / monitor
-        else if (rf.delayMs < 2.6f && rf.side != 0)  rf.category = 1;   // near-side reflector
-        else if (rf.delayMs < 4.8f && rf.side == 0)  rf.category = 2;   // floor / ceiling 1st reflection
-        else if (rf.delayMs < 12.0f)                 rf.category = 3;   // side wall / furniture
-        else                                         rf.category = 4;   // rear wall / back reflection
+        if (rf.delayMs < deskCut && rf.side == 0)      rf.category = 0;   // desk / monitor
+        else if (rf.delayMs < nearCut && rf.side != 0) rf.category = 1;   // near-side reflector
+        else if (rf.delayMs < symCut && rf.side == 0)  rf.category = 2;   // floor / ceiling 1st reflection
+        else if (rf.delayMs < sideCut)                 rf.category = 3;   // side wall / furniture
+        else                                           rf.category = 4;   // rear wall / back reflection
         rep.reflections.push_back (rf);
     }
 

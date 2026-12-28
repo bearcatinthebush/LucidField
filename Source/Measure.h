@@ -1583,17 +1583,22 @@ inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
 //   2) Distance: pure acoustic triangulation from forward poses (LeanFwd k=3, Desk k=7) via ITD expansion ratio —
 //      completely independent of webcam distance z0New, head radius, mic gain, and first-order head yaw!
 inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<OpticalZoneSample>& zones,
-                                     double curAngle, double curDistCm, double& outAngleDeg, double& outDistCm)
+                                     double curAngle, double curDistCm,
+                                     double& outAngleDeg, double& outDistCm,
+                                     double opticalScale = 1.0, bool* outGotDist = nullptr)
 {
     outAngleDeg = std::clamp (std::abs (curAngle), 8.0, 55.0);
     outDistCm   = std::clamp (curDistCm, 45.0, 500.0);
+    if (outGotDist != nullptr) *outGotDist = false;
     if (a.protocol != Protocol::tracking7 || ! a.commonTime || a.pos.size() < 7 || a.frontMeanItdUs < 90.0)
         return false;
 
     const double thetaItd = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
+    const double effScale = std::clamp (opticalScale > 0.1 ? opticalScale : 1.0, 0.55, 1.80);
     bool gotAngle = false;
 
-    // 1) Half-angle from acoustic-depth-stabilized optical Shift-L/R + Woodworth ITD prior
+    // 1) Half-angle from calibrated acoustic-depth-stabilized optical Shift-L/R + Woodworth ITD prior
+    //    Note: acDiffCm = c*(dMeanL - dMeanR) uses two-ear means (head center), so no ipsilateral ear-parallax offset is added.
     if (zones.size() == a.pos.size() && zones[5].camValid && zones[6].camValid
         && a.pos[5].ok && a.pos[6].ok && zones[5].rawFaceW > 0.02f && zones[6].rawFaceW > 0.02f)
     {
@@ -1616,8 +1621,8 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                 const double zAc6  = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
                 const double z5    = std::clamp (z0New - zAc5, 30.0, 450.0);
                 const double z6    = std::clamp (z0New - zAc6, 30.0, 450.0);
-                const double x5Opt = 1.498 * (((double) zones[5].rawCx - 0.5) * z5 - (zeroCx - 0.5) * z0New);
-                const double x6Opt = 1.498 * (((double) zones[6].rawCx - 0.5) * z6 - (zeroCx - 0.5) * z0New);
+                const double x5Opt = 1.498 * (((double) zones[5].rawCx - 0.5) * z5 - (zeroCx - 0.5) * z0New) * effScale;
+                const double x6Opt = 1.498 * (((double) zones[6].rawCx - 0.5) * z6 - (zeroCx - 0.5) * z0New) * effScale;
                 const double optSpanCm = std::abs (x6Opt - x5Opt);
                 shiftValid = false;
                 if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
@@ -1631,20 +1636,20 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                     }
                 }
             }
-            if (shiftValid && ((thetaShift >= 0.58 * thetaItd && thetaShift <= 1.58 * thetaItd) || std::abs (thetaShift - thetaItd) <= 14.0))
+            if (shiftValid && std::abs (thetaShift - thetaItd) <= 10.0)
             {
-                outAngleDeg = std::clamp (0.65 * thetaShift + 0.35 * thetaItd, 10.0, 50.0);
+                outAngleDeg = std::clamp (0.50 * thetaShift + 0.50 * thetaItd, 10.0, 50.0);
                 gotAngle    = true;
             }
         }
     }
-    if (! gotAngle && zones.empty() && thetaItd >= 10.0 && thetaItd <= 50.0 && std::abs (thetaItd - outAngleDeg) > 6.0)
+    if (! gotAngle && thetaItd >= 10.0 && thetaItd <= 50.0)
     {
         outAngleDeg = std::clamp (thetaItd, 10.0, 50.0);
         gotAngle    = true;
     }
 
-    // 2) Purely acoustic speaker distance triangulation from forward poses (LeanFwd k=3, Desk k=7)
+    // 2) Purely acoustic speaker distance triangulation from forward poses (LeanFwd k=3 >= 8 cm, Desk k=7 >= 14 cm)
     const double angRad = outAngleDeg * kPi / 180.0;
     const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
     double wDistSum = 0.0, wSum = 0.0;
@@ -1654,9 +1659,10 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         const double dzCm = a.pos[k].acSumCm  / (2.0 * std::max (0.5, cosA));
         const double dxCm = a.pos[k].acDiffCm / (2.0 * std::max (0.15, sinA));
         const double meanItdK = 0.5 * (a.pos[k].itdL + a.pos[k].itdR);
-        if (dzCm < 14.0 || dzCm > 65.0 || std::abs (dxCm) > 10.0 || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
+        const double minDz = (k == 3) ? 8.0 : 14.0;
+        if (dzCm < minDz || dzCm > 65.0 || std::abs (dxCm) > 10.0 || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
             continue;
-        if (meanItdK <= a.frontMeanItdUs * 1.03 || meanItdK > a.frontMeanItdUs * 1.85)
+        if (meanItdK <= a.frontMeanItdUs * 1.02 || meanItdK > a.frontMeanItdUs * 1.85)
             continue;
         const double targetF = f0 * (meanItdK / a.frontMeanItdUs);
         double lo = outAngleDeg, hi = 75.0;
@@ -1672,14 +1678,16 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             const double dEst = (tanFwd * dzCm) / denom;
             if (dEst >= 50.0 && dEst <= 400.0)
             {
-                wDistSum += dzCm * dEst;
-                wSum     += dzCm;
+                const double w = dzCm * dzCm;   // quadratic leverage (Desk ~27 cm >> LeanFwd ~9 cm)
+                wDistSum += w * dEst;
+                wSum     += w;
             }
         }
     }
     const bool gotDist = (wSum > 0.0);
     if (gotDist)
         outDistCm = std::clamp (wDistSum / wSum, 55.0, 360.0);
+    if (outGotDist != nullptr) *outGotDist = gotDist;
 
     return gotAngle || gotDist;
 }
@@ -2401,7 +2409,7 @@ inline void appendRoomEqTrailer (std::ostream& o, const std::vector<RoomEqPoseMa
 }
 
 // Extracts Front + all measured off-center 3D spatial room-acoustics maps (25-534 Hz, 1/12-oct) from an Analysis.
-inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double angle)
+inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double angle, double speakerDistCm = 200.0)
 {
     std::vector<RoomEqPoseMap> out;
     if (! a.commonTime || a.longTaps <= 0 || angle == 0.0)
@@ -2432,6 +2440,8 @@ inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double
 
     if (a.protocol == Protocol::tracking7 && a.pos.size() >= 7)
     {
+        const double useDist  = std::clamp (speakerDistCm, 45.0, 500.0);
+        const double useAngle = std::abs (angle);
         struct ZoneMap { size_t posIdx; uint32_t kind; };
         const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u },
                                   { (size_t) Sequence::kDeskPose, 7u }, { (size_t) Sequence::kReclinePose, 8u } };
@@ -2447,7 +2457,16 @@ inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double
             const float dist3d = std::sqrt (xCm * xCm + yCm * yCm + zCm * zCm);
             if (dist3d < 4.0f)
                 continue;
-            std::vector<FrontResponses> one { orientIR (pr.longIR) };
+            FrontResponses aligned = orientIR (pr.longIR);
+            // Match live SpeakerWavefrontTracker (<1.1 kHz near-speaker delay) so coherent pMid (S0+S2, S1+S3)
+            // reflects the actual wavefront-aligned bass/low-mid summed at the listener's ears!
+            const double lag = std::clamp (headDelaySeconds (xCm, zCm, useDist, useAngle),
+                                           -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+            const bool rightIsNear = lag > 0.0;
+            delayLowIR (aligned.h[rightIsNear ? 2 : 0], std::abs (lag), a.fs);
+            delayLowIR (aligned.h[rightIsNear ? 3 : 1], std::abs (lag), a.fs);
+
+            std::vector<FrontResponses> one { std::move (aligned) };
             RoomEqPoseMap rm;
             if (extractRoomEqPoseMap (one, a.fs, zm.kind, xCm, yCm, zCm, 28.0f, rm, &frontMidRef, &frontStRef))
                 out.push_back (std::move (rm));
@@ -2512,7 +2531,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         f32 (aAng);
         f32 (aDist);
         u32 (aFlg);
-        const auto roomEqMaps = buildRoomEqPoseMaps (a, angle);
+        const auto roomEqMaps = buildRoomEqPoseMaps (a, angle, speakerDistCm);
         appendRoomEqTrailer (o, roomEqMaps);
     }
     return (bool) o;
@@ -3841,6 +3860,7 @@ struct ContinuousScanReport
     int    framesSnrRejected    = 0;
     int    anchorsSaved         = 0;
     bool   hasAutoGeometry      = false;
+    bool   hasAutoDist          = false;
     double autoHalfAngleDeg     = 25.9;
     double autoDistCm           = 200.0;
     std::vector<ScanFrameStat> frames;
@@ -4194,8 +4214,10 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         frontCaps[f].spkLagUs = lagSamples (frontCaps[f].f6.h[0], frontCaps[f].f6.h[3], maxLag) / fs * 1.0e6;
     }
     const double frontLagUs   = 0.5 * (frontCaps[0].spkLagUs + frontCaps[1].spkLagUs);
-    const double frontMeanItd = std::clamp (0.25 * (frontCaps[0].itdL + frontCaps[0].itdR + frontCaps[1].itdL + frontCaps[1].itdR), 100.0, 460.0);
-    const double frontItdDiff = 0.5 * ((frontCaps[0].itdL - frontCaps[0].itdR) + (frontCaps[1].itdL - frontCaps[1].itdR));
+    const double frontItdL    = 0.5 * (frontCaps[0].itdL + frontCaps[1].itdL);
+    const double frontItdR    = 0.5 * (frontCaps[0].itdR + frontCaps[1].itdR);
+    const double frontMeanItd = std::clamp (0.5 * (frontItdL + frontItdR), 100.0, 460.0);
+    const double frontItdDiff = frontItdL - frontItdR;
 
     // 3) Process the 24 continuous 90 Hz-16 kHz micro-sweeps with Doppler motion & SNR gating
     const auto scanSw = makeBandSweep (fs, 1.0, s.scanSweepSec, s.scanF1Hz, s.scanF2Hz);
@@ -4209,6 +4231,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         int   frameIdx = 0;
         float xCm = 0.0f, yCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f;
         double snrDb = 0.0, spkLagUs = 0.0;
+        double itdL = 0.0, itdR = 0.0, acDiffCm = 0.0, acSumCm = 0.0;
         FrontResponses f6, lf;
     };
     std::vector<ScanCand> cands;
@@ -4371,16 +4394,23 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         delayIR (cand.f6.h[2], d); delayIR (cand.f6.h[3], d);
         delayIR (cand.lf.h[2], d); delayIR (cand.lf.h[3], d);
         cand.spkLagUs = lagSamples (cand.f6.h[0], cand.f6.h[3], maxLag) / fs * 1.0e6;
+        cand.itdL     = itdUs (cand.f6.h[0], cand.f6.h[1], fs);
+        cand.itdR     = itdUs (cand.f6.h[3], cand.f6.h[2], fs);
+        const double expectedWinLm = frontCaps[0].winL + (tL - t0) * fs * clkRatio;
+        const double dLLSec = (winLm - expectedWinLm + lagSamples (frontCaps[0].f6.h[0], cand.f6.h[0], maxLag)) / fs;
+        const double dRRSec = dLLSec + (cand.spkLagUs - frontLagUs) * 1.0e-6;
+        const double dMeanLSec = dLLSec + 0.5 * (cand.itdL - frontItdL) * 1.0e-6;
+        const double dMeanRSec = dRRSec + 0.5 * (cand.itdR - frontItdR) * 1.0e-6;
+        cand.acDiffCm = 34300.0 * (dMeanLSec - dMeanRSec);
+        cand.acSumCm  = -34300.0 * (dMeanLSec + dMeanRSec);
 
         if (! haveTraj)
         {
             // Acoustic fallback when external WAV has no webcam trajectory file
-            const double itdLm = itdUs (cand.f6.h[0], cand.f6.h[1], fs);
-            const double itdRm = itdUs (cand.f6.h[3], cand.f6.h[2], fs);
             const double dLagUs = cand.spkLagUs - frontLagUs;
             mxX   = (float) std::clamp (-dLagUs * 1.0e-6 * kSpeedOfSound * 100.0 / std::max (0.15, 2.0 * sinHalf), -40.0, 40.0);
-            mxYaw = (float) std::clamp (((itdLm - itdRm) - frontItdDiff) / std::max (4.0, 2.0 * usPerDeg), -35.0, 35.0);
-            mxZ   = 0.0f;
+            mxYaw = (float) std::clamp (((cand.itdL - cand.itdR) - frontItdDiff) / std::max (4.0, 2.0 * usPerDeg), -35.0, 35.0);
+            mxZ   = (float) std::clamp (cand.acSumCm / std::max (0.5, 2.0 * std::cos (safeAngle * kPi / 180.0)), -40.0, 65.0);
             mxY   = 0.0f;
             st.xCm = mxX; st.yCm = mxY; st.zCm = mxZ; st.yawDeg = mxYaw;
         }
@@ -4391,7 +4421,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         cands.push_back (std::move (cand));
     }
 
-    // 4) Automatic speaker half-angle refinement from mean-centered lateral covariance + mirror polarity recovery + Woodworth ITD prior:
+    // 4) Automatic speaker half-angle refinement from mean-centered lateral covariance + mirror polarity recovery + Woodworth ITD prior
+    //    followed by pure-acoustic forward-pose ITD expansion triangulation for speaker distance:
     double useAngle = safeAngle;
     double useDist  = safeDistCm;
     const double angItd = woodworthAngleDegFromItdUs (frontMeanItd);
@@ -4403,7 +4434,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         rep.autoHalfAngleDeg = useAngle;
         rep.autoDistCm       = useDist;
     }
-    if (! traj.empty() && cands.size() >= 7)
+    if (! traj.empty() && cands.size() >= 10)
     {
         double meanX = 0.0, meanY = 0.0, minX = 1e9, maxX = -1e9;
         std::vector<double> yVals (cands.size(), 0.0);
@@ -4441,15 +4472,58 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             const double sinEst = std::clamp (covXY / (2.0 * varX) + 8.9 / std::max (45.0, useDist),
                                               std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
             const double angLat = std::asin (sinEst) * (180.0 / kPi);
-            const bool wideHighCorr = ((maxX - minX) >= 18.0 && corrR >= 0.90);
-            const double maxItdDiff = wideHighCorr ? 18.0 : 12.0;
-            if (corrR >= 0.75 && (! haveItdPrior || std::abs (angLat - angItd) <= maxItdDiff))
+            const bool rockSolid = ((maxX - minX) >= 18.0 && corrR >= 0.94);
+            const double maxItdDiff = rockSolid ? 16.0 : 8.0;
+            if ((maxX - minX) >= 18.0 && corrR >= 0.85 && (! haveItdPrior || std::abs (angLat - angItd) <= maxItdDiff))
             {
-                useAngle             = std::clamp ((wideHighCorr || ! haveItdPrior) ? angLat : (0.75 * angLat + 0.25 * angItd), 10.0, 52.0);
+                useAngle             = std::clamp ((rockSolid || ! haveItdPrior) ? angLat : (0.50 * angLat + 0.50 * angItd), 10.0, 52.0);
                 rep.hasAutoGeometry  = true;
                 rep.autoHalfAngleDeg = useAngle;
                 rep.autoDistCm       = useDist;
             }
+        }
+    }
+    // Purely acoustic forward-pose ITD expansion distance triangulation across accepted scan frames (dz >= 12 cm, |dx| <= 10 cm)
+    if (haveItdPrior && frontMeanItd >= 100.0)
+    {
+        const double angRad = useAngle * kPi / 180.0;
+        const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
+        double wDistSum = 0.0, wSum = 0.0;
+        for (const auto& c : cands)
+        {
+            const double dzCm = c.acSumCm  / (2.0 * std::max (0.5, cosA));
+            const double dxCm = c.acDiffCm / (2.0 * std::max (0.15, sinA));
+            const double meanI = 0.5 * (c.itdL + c.itdR);
+            if (dzCm < 12.0 || dzCm > 65.0 || std::abs (dxCm) > 10.0 || std::abs (c.yawDeg) > 12.0)
+                continue;
+            if (c.itdL < 60.0 || c.itdR < 60.0 || meanI <= frontMeanItd * 1.03 || meanI > frontMeanItd * 1.85)
+                continue;
+            const double targetF = f0 * (meanI / frontMeanItd);
+            double lo = useAngle, hi = 75.0;
+            for (int it = 0; it < 24; ++it)
+            {
+                const double m = 0.5 * (lo + hi), mr = m * kPi / 180.0;
+                (mr + std::sin (mr) < targetF ? lo : hi) = m;
+            }
+            const double tanFwd = std::tan (0.5 * (lo + hi) * kPi / 180.0);
+            const double denom  = tanFwd * cosA - sinA;
+            if (denom > 1.0e-3)
+            {
+                const double dEst = (tanFwd * dzCm) / denom;
+                if (dEst >= 55.0 && dEst <= 360.0)
+                {
+                    const double w = dzCm * dzCm;
+                    wDistSum += w * dEst;
+                    wSum     += w;
+                }
+            }
+        }
+        if (wSum > 0.0)
+        {
+            useDist             = std::clamp (wDistSum / wSum, 55.0, 360.0);
+            rep.autoDistCm      = useDist;
+            rep.hasAutoDist     = true;
+            rep.hasAutoGeometry = true;
         }
     }
 
@@ -4592,15 +4666,22 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     {
         if (cancel != nullptr && cancel->load()) return;
         DistilledAnchor da = anchors[idx];
-        // Capture raw 130-534 Hz 3D room response BEFORE spliceBassFromFront overwrites 110-185 Hz!
+        // 1) Apply SpeakerWavefrontTracker near-speaker low-band alignment FIRST so coherent pMid matches live playback!
+        const double lag = std::clamp (headDelaySeconds (da.xCm, da.zCm, useDist, useAngle),
+                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
+        const bool rightIsNear = lag > 0.0;
+        for (auto* h : { rightIsNear ? &da.f6.h[2] : &da.f6.h[0], rightIsNear ? &da.f6.h[3] : &da.f6.h[1],
+                         rightIsNear ? &da.lf.h[2] : &da.lf.h[0], rightIsNear ? &da.lf.h[3] : &da.lf.h[1] })
+            delayLowIR (*h, std::abs (lag), fs);
+        // 2) Capture wavefront-aligned 130-534 Hz 3D room response BEFORE spliceBassFromFront overwrites 110-185 Hz!
         if (hasScanFrontRoom)
         {
             const float d3 = std::sqrt (da.xCm * da.xCm + da.yCm * da.yCm + da.zCm * da.zCm);
             if (d3 >= 4.0f)
             {
-                std::vector<FrontResponses> rawLf { da.lf };
+                std::vector<FrontResponses> alignedLf { da.lf };
                 RoomEqPoseMap rm;
-                if (extractRoomEqPoseMap (rawLf, fs, 16u + (uint32_t) idx, da.xCm, da.yCm, da.zCm, 130.0f,
+                if (extractRoomEqPoseMap (alignedLf, fs, 16u + (uint32_t) idx, da.xCm, da.yCm, da.zCm, 130.0f,
                                           rm, &scanFrontMidRef, &scanFrontStRef))
                 {
                     scanRoomMaps[idx] = std::move (rm);
@@ -4608,12 +4689,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                 }
             }
         }
-        const double lag = std::clamp (headDelaySeconds (da.xCm, da.zCm, useDist, useAngle),
-                                       -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
-        const bool rightIsNear = lag > 0.0;
-        for (auto* h : { rightIsNear ? &da.f6.h[2] : &da.f6.h[0], rightIsNear ? &da.f6.h[3] : &da.f6.h[1],
-                         rightIsNear ? &da.lf.h[2] : &da.lf.h[0], rightIsNear ? &da.lf.h[3] : &da.lf.h[1] })
-            delayLowIR (*h, std::abs (lag), fs);
+        // 3) Splice full-band Front bass (<110-185 Hz) for 8192-tap XTC solver
         spliceBassFromFront (da.f6, frontMeanF6);
         spliceBassFromFront (da.lf, frontMeanLf);
         std::vector<FrontResponses> f6v { da.f6 }, lfv { da.lf };
@@ -4696,7 +4772,12 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     txt += format ("  3D 필터 맵      정면 2회 + 고밀도 4D 앵커 %d개 (총 %d개 공간 자세)\n",
                    rep.anchorsSaved, 1 + rep.anchorsSaved);
     if (rep.hasAutoGeometry)
-        txt += format ("  스피커 자동 추정 반각 %.1f° · 거리 %.0f cm\n", rep.autoHalfAngleDeg, rep.autoDistCm);
+    {
+        if (rep.hasAutoDist)
+            txt += format ("  스피커 자동 추정 반각 %.1f° · 거리 %.0f cm\n", rep.autoHalfAngleDeg, rep.autoDistCm);
+        else
+            txt += format ("  스피커 자동 추정 반각 %.1f° (거리 %.0f cm 유지)\n", rep.autoHalfAngleDeg, rep.autoDistCm);
+    }
     if (rep.anchorsSaved >= 8)
         txt += "판정: 좋음 · 고밀도 3D 공간 맵이 완성되었어요. 아래에서 미리 들어보거나 바로 적용해 보세요.\n";
     else if (rep.anchorsSaved >= 3)

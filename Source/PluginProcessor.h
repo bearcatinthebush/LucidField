@@ -127,6 +127,7 @@ public:
     bool restoreSeatZero();                           // puts the zero back to the measured seat, wherever the head is now
     void setHeadTrackMirrorX (bool mirror);
     void setHeadTrackAcousticScale (float scale);
+    float getHeadTrackAcousticScale() const noexcept { return cfgScale.load (std::memory_order_relaxed); }
     void triggerHeadTrackPendingTemplateSnapshot();
     void cancelHeadTrackPendingTemplateSnapshot();
     // Twin probe for the ear-aimed webcam zero, through the filter used while tracking (invalid without own-ear data)
@@ -146,6 +147,7 @@ public:
     float getSpeakerHalfAngleDeg() const noexcept { return cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed); }
     float getSpeakerDistCm() const noexcept       { return cfgSpeakerDistCm.load (std::memory_order_relaxed); }
     bool  isSpeakerGeometryManual() const noexcept{ return cfgSpeakerGeomManual.load (std::memory_order_relaxed); }
+    bool  isMyEarsFullLoadedForTest() const noexcept { return myEarsFullLoaded.load (std::memory_order_acquire); }
     void  setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual = true, bool syncActiveProfileNow = true);
     void  setSpeakerGeometryAuto();
 
@@ -207,7 +209,8 @@ private:
     void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
                              const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
                              const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
-                             const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR) const;
+                             const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR,
+                             const std::vector<xtc::RoomEqPoseMap>& roomEqPoses) const;
     static juce::File getFitCacheFile();
     static juce::File getGuiCurvesCacheFile();
 
@@ -523,6 +526,9 @@ private:
     bool audioChainPrepared = false;
     double cachedGuiCenterRate = 0.0;
     std::vector<float> cachedGuiCenterHd, cachedGuiCenterHdR, cachedGuiCenterHdBass, cachedGuiCenterHdBassR;
+    bool cachedGuiHasFrontRoomEq = false;
+    int  cachedGuiRoomEqPoseCount = 0;
+    xtc::RoomEqPoseMap cachedGuiFrontRoomEq {};
     int  fullSilentSamples = 0, sideSilentSamples = 0;
     bool engineSleeping = false, convolverSleeping = false;
     std::atomic<double> tailSeconds { 0.1 };

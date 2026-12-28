@@ -410,10 +410,15 @@ juce::String ResponseView::getTooltip()
             if (roomSubView == 1 && roomEqSnap.valid)
             {
                 if (b == 0)
-                    return K ("현재 위치에서 적용 중인 룸보정 필터: 최대 컷 ") + ui::number (roomEqSnap.maxCutDb, 1)
-                         + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxCutHz)) + " Hz) · "
-                         + K ("최대 보강 ") + ui::number (roomEqSnap.maxBoostDb, 1, true)
-                         + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxBoostHz)) + K (" Hz) · 지연 0 ms · 600 Hz 이상 0.0 dB 무간섭");
+                {
+                    juce::String tip = K ("현재 위치에서 적용 중인 룸보정 필터: 최대 컷 ") + ui::number (roomEqSnap.maxCutDb, 1)
+                                     + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxCutHz)) + " Hz) · "
+                                     + K ("최대 보강 ") + ui::number (roomEqSnap.maxBoostDb, 1, true)
+                                     + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxBoostHz)) + K (" Hz) · 지연 0 ms · 600 Hz 이상 0.0 dB 무간섭");
+                    if (roomEqSnap.notchGuardedBins > 0)
+                        tip += K (" · 소거 딥 보호 ") + juce::String (roomEqSnap.notchGuardedBins) + K ("구간");
+                    return tip;
+                }
                 if (b == 1)
                     return K ("35–150 Hz 타겟 곡선 대비 편차(표준편차): 보정 전 ") + ui::number (roomEqSnap.rawStdLoDb, 2)
                          + K (" dB → 보정 후 ") + ui::number (roomEqSnap.eqStdLoDb, 2) + K (" dB (Dirac ART·하우스 커브 보존)");
@@ -435,9 +440,11 @@ juce::String ResponseView::getTooltip()
                 return tip;
             }
             if (b == 1)
-                return K ("1/3옥타브 보정 DRR(400–4000 Hz): 왼쪽 ") + ui::number (roomReport.drrLeftDb, 1, true)
+                return K ("1/3옥타브 보정 DRR: 왼쪽 ") + ui::number (roomReport.drrLeftDb, 1, true)
                      + K (" · 오른쪽 ") + ui::number (roomReport.drrRightDb, 1, true)
-                     + K (" dB · 잔향 T15 ") + juce::String ((int) std::lround (roomReport.edtMs))
+                     + K (" dB (중저역 ") + ui::number (roomReport.drrLowMidDb, 1, true)
+                     + K (" / 중고역 ") + ui::number (roomReport.drrMidHiDb, 1, true)
+                     + K (" dB) · 잔향 T15 ") + juce::String ((int) std::lround (roomReport.edtMs))
                      + K (" ms · 반대귀 반사 ") + ui::number (roomReport.contraEarlyDb, 1) + " dB";
             if (b == 2)
                 return K ("GCC-PHAT 도착 시간차 ") + ui::number (roomReport.lrArrivalLagUs, 0, true)

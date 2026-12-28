@@ -371,6 +371,126 @@ struct RoomEqPoseMap
     std::array<float, kRoomEqBins> stereoErrDb {};   // 1/6-oct smoothed Stereo ipsi (LL/RR) deviation vs Front 1-oct smooth ref (dB)
 };
 
+// 3-pass Huber/Cauchy IRLS local-linear regression in log2(f) space (clamped >= minHz):
+//   - Zero slope/edge bias at 25 Hz on sloping house curves (e.g. +9 dB Dirac ART / Harman shelf)
+//   - Robustly downweights narrow room mode peaks (> +1.8 dB) and SBIR cancellation nulls (< -2.0 dB)
+//     so peaks/nulls never drag the baseline target curve and create halo errors.
+inline std::vector<double> robustLogLinearBaseline (const std::vector<double>& v, double binHz,
+                                                    double minHz = 22.0, double maxHz = 1600.0,
+                                                    double halfOct = 0.65)
+{
+    const int sz = (int) v.size();
+    std::vector<double> ref = v;
+    if (sz < 8 || binHz <= 0.0) return ref;
+    const int minK = std::clamp ((int) std::ceil (minHz / binHz), 1, sz - 1);
+    const int maxK = std::clamp ((int) std::ceil (maxHz / binHz), minK, sz - 1);
+
+    std::vector<double> u ((size_t) sz, 0.0);
+    for (int k = 1; k < sz; ++k) u[(size_t) k] = std::log2 ((double) k * binHz);
+    const double rBase = std::pow (2.0, halfOct);
+    const double rEdge = std::pow (2.0, 1.35 * halfOct);
+
+    std::vector<double> rob ((size_t) sz, 1.0);
+    for (int it = 0; it < 3; ++it)
+    {
+        std::vector<double> out = ref;
+        for (int k = minK; k <= maxK; ++k)
+        {
+            const double uk = u[(size_t) k];
+            const int lo = std::max (minK, (int) std::floor ((double) k / rBase));
+            int hi = std::min (sz - 1, (int) std::ceil ((double) k * rBase));
+            if (uk - u[(size_t) lo] < 0.45 * halfOct)
+                hi = std::min (sz - 1, (int) std::ceil ((double) k * rEdge));
+            const double span = std::max ({ halfOct, uk - u[(size_t) lo], u[(size_t) hi] - uk, 1.0e-6 });
+            const double invSpan = 1.0 / (span * 1.05);
+            const int stride = std::max (1, (hi - lo) / 160);
+
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, sy0 = 0.0, sy1 = 0.0;
+            for (int j = lo; j <= hi; j += stride)
+            {
+                const double du = u[(size_t) j] - uk;
+                const double t  = std::min (1.0, std::abs (du) * invSpan);
+                const double omt = 1.0 - t * t * t;
+                const double wk = (omt * omt * omt) * ((double) stride / (double) j) * rob[(size_t) j];
+                const double yj = v[(size_t) j];
+                s0  += wk;
+                s1  += wk * du;
+                s2  += wk * du * du;
+                sy0 += wk * yj;
+                sy1 += wk * du * yj;
+            }
+            const double det = s0 * s2 - s1 * s1;
+            if (det > 1.0e-18)      out[(size_t) k] = (s2 * sy0 - s1 * sy1) / det;
+            else if (s0 > 1.0e-18)  out[(size_t) k] = sy0 / s0;
+            else                    out[(size_t) k] = v[(size_t) k];
+        }
+        for (int k = 0; k < minK; ++k) out[(size_t) k] = out[(size_t) minK];
+        ref = std::move (out);
+        if (it < 2)
+        {
+            for (int k = minK; k <= maxK; ++k)
+            {
+                const double e = v[(size_t) k] - ref[(size_t) k];
+                if (e > 1.8)
+                {
+                    const double d = (e - 1.8) / 1.2;
+                    rob[(size_t) k] = 1.0 / (1.0 + d * d);
+                }
+                else if (e < -2.0)
+                {
+                    const double d = (-e - 2.0) / 1.2;
+                    rob[(size_t) k] = 1.0 / (1.0 + d * d);
+                }
+                else
+                {
+                    rob[(size_t) k] = 1.0;
+                }
+            }
+        }
+    }
+    return ref;
+}
+
+// Frequency-adaptive log-Gaussian smoothing (clamped >= minHz):
+// 1/12-octave FWHM below 110 Hz (preserves sharp Q=8..15 low-frequency room modes),
+// transitioning smoothly to 1/6-octave FWHM above 220 Hz (smooth & stable against head movement).
+inline std::vector<double> adaptiveGaussianSmooth (const std::vector<double>& v, double binHz,
+                                                   double minHz = 22.0, double maxHz = 1600.0)
+{
+    const int sz = (int) v.size();
+    std::vector<double> out = v;
+    if (sz < 8 || binHz <= 0.0) return out;
+    const int minK = std::clamp ((int) std::ceil (minHz / binHz), 1, sz - 1);
+    const int maxK = std::clamp ((int) std::ceil (maxHz / binHz), minK, sz - 1);
+
+    std::vector<double> u ((size_t) sz, 0.0);
+    for (int k = 1; k < sz; ++k) u[(size_t) k] = std::log2 ((double) k * binHz);
+
+    for (int k = minK; k <= maxK; ++k)
+    {
+        const double f = (double) k * binHz;
+        const double t = std::clamp (std::log2 (std::max (f, 1.0) / 110.0) / std::log2 (220.0 / 110.0), 0.0, 1.0);
+        const double fwhm  = (1.0 / 12.0) * (1.0 - t) + (1.0 / 6.0) * t;
+        const double sigma = fwhm / 2.354820045;
+        const double r     = std::pow (2.0, 2.6 * sigma);
+        const int lo = std::max (minK, (int) std::floor ((double) k / r));
+        const int hi = std::min (sz - 1, (int) std::ceil ((double) k * r));
+        const int stride = std::max (1, (hi - lo) / 128);
+        const double uk = u[(size_t) k];
+        double num = 0.0, den = 0.0;
+        for (int j = lo; j <= hi; j += stride)
+        {
+            const double z  = (u[(size_t) j] - uk) / sigma;
+            const double wk = std::exp (-0.5 * z * z) * ((double) stride / (double) j);
+            num += wk * v[(size_t) j];
+            den += wk;
+        }
+        out[(size_t) k] = den > 1.0e-18 ? (num / den) : v[(size_t) k];
+    }
+    for (int k = 0; k < minK; ++k) out[(size_t) k] = out[(size_t) minK];
+    return out;
+}
+
 // Forward helper for extracting 54-bin 1/12-octave room deviation maps from 150 ms 4-channel IRs
 inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, double fs,
                                   uint32_t kind, float xCm, float yCm, float zCm, float validLoHz,
@@ -388,7 +508,7 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
 
     int scale = 1;
     while (fs > 48000.0 * scale * 1.5) scale *= 2;
-    const int N = 16384 * scale;
+    const int N = 32768 * scale;    // 1.465 Hz/bin @ 48 kHz for sharp low-frequency room-mode precision
     const int H = N / 2 + 1;
     const double binHz = fs / (double) N;
     const int preDir = (int) std::lround (2.0e-3 * fs);
@@ -407,9 +527,10 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
     std::vector<double> pMid ((size_t) H, 0.0), pSt ((size_t) H, 0.0);
     for (const auto& fr : irSet)
     {
-        const int pk0 = findPk (fr.h[0]);
-        const int pk3 = findPk (fr.h[3]);
-        const int st  = std::max (0, pk0 - preDir);
+        const int pk0    = findPk (fr.h[0]);
+        const int pk3    = findPk (fr.h[3]);
+        const int st     = std::max (0, std::min (pk0, pk3) - preDir);
+        const int endRef = std::max (pk0, pk3) + endS;
 
         // Yaw-invariant 4-path 450-1600 Hz direct-sound RMS reference (cancels recording gain & head-shadow rotation)
         double dirPwr = 0.0;
@@ -442,7 +563,7 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
         for (int q = 0; q < 4; ++q)
         {
             const auto& ir = fr.h[(size_t) q];
-            const int en  = std::min ((int) ir.size(), pk0 + endS);
+            const int en  = std::min ((int) ir.size(), endRef);
             const int len = std::max (0, en - st);
             const int tap = std::min (tapS, std::max (4, len / 4));
             std::vector<cd> X ((size_t) N, 0.0);
@@ -472,85 +593,72 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
         stDb[(size_t) k]  = 10.0 * std::log10 (pSt[(size_t) k]  * invN + 1e-30);
     }
 
-    // Log-frequency (1/k) weighted fractional-octave smoothing clamped at >= 22 Hz so sub-20 Hz sweep
-    // rolloff never drags down 25-35 Hz AND sloping house curves (e.g. +9 dB Dirac ART) have zero slope bias.
-    const int minK = std::clamp ((int) std::ceil (22.0 / binHz), 1, H - 1);
-    auto octaveSmooth = [minK] (const std::vector<double>& v, double oct)
-    {
-        const int sz = (int) v.size();
-        std::vector<double> cumV ((size_t) sz + 1, 0.0), cumW ((size_t) sz + 1, 0.0), o ((size_t) sz, 0.0);
-        for (int k = 0; k < sz; ++k)
-        {
-            const double wk = (k >= minK) ? (1.0 / (double) k) : 0.0;
-            cumV[(size_t) k + 1] = cumV[(size_t) k] + wk * v[(size_t) k];
-            cumW[(size_t) k + 1] = cumW[(size_t) k] + wk;
-        }
-        const double r = std::pow (2.0, 0.5 * oct);
-        for (int k = 0; k < sz; ++k)
-        {
-            const int lo = std::max (minK, (int) std::floor ((double) k / r));
-            const int hi = std::max (lo, std::min (sz - 1, (int) std::ceil ((double) k * r)));
-            const double wSum = cumW[(size_t) hi + 1] - cumW[(size_t) lo];
-            o[(size_t) k] = wSum > 1.0e-18 ? ((cumV[(size_t) hi + 1] - cumV[(size_t) lo]) / wSum) : v[(size_t) k];
-        }
-        return o;
-    };
-
-    const auto midSm = octaveSmooth (midDb, 1.0 / 6.0);
-    const auto stSm  = octaveSmooth (stDb,  1.0 / 6.0);
+    // Frequency-adaptive log-Gaussian smoothing (1/12-oct <= 110 Hz, 1/6-oct >= 220 Hz)
+    // paired with 3-pass robust local-linear house-curve target (>= 22 Hz, zero slope bias & peak/null immunity).
+    const auto midSm = adaptiveGaussianSmooth (midDb, binHz, 22.0, 1400.0);
+    const auto stSm  = adaptiveGaussianSmooth (stDb,  binHz, 22.0, 1400.0);
     std::vector<double> localMidRef, localStRef;
     const std::vector<double>* useMidRef = frontMidRefDb;
     const std::vector<double>* useStRef  = frontStRefDb;
     if (useMidRef == nullptr || useMidRef->size() != (size_t) H)
     {
-        localMidRef = octaveSmooth (midDb, 1.0);
+        localMidRef = robustLogLinearBaseline (midDb, binHz, 22.0, 1400.0, 0.65);
         useMidRef   = &localMidRef;
     }
     if (useStRef == nullptr || useStRef->size() != (size_t) H)
     {
-        localStRef = octaveSmooth (stDb, 1.0);
+        localStRef = robustLogLinearBaseline (stDb, binHz, 22.0, 1400.0, 0.65);
         useStRef   = &localStRef;
     }
     if (outFrontMidRefDb != nullptr) *outFrontMidRefDb = *useMidRef;
     if (outFrontStRefDb  != nullptr) *outFrontStRefDb  = *useStRef;
 
+    auto sampleLin = [H, binHz] (const std::vector<double>& arr, double fHz) noexcept -> double
+    {
+        const double kf = std::clamp (fHz / binHz, 1.0, (double) (H - 1));
+        const int k0 = std::clamp ((int) std::floor (kf), 1, H - 2);
+        const double t = kf - (double) k0;
+        return arr[(size_t) k0] * (1.0 - t) + arr[(size_t) (k0 + 1)] * t;
+    };
+
     if (outTargetCurveDb != nullptr)
     {
-        double ancM = 0.0, ancS = 0.0; int ancCnt = 0;
+        double ancM = 0.0, ancS = 0.0, ancW = 0.0;
         for (int k = 1; k < H; ++k)
         {
             const double f = (double) k * binHz;
             if (f >= 350.0 && f <= 550.0)
             {
-                ancM += (*useMidRef)[(size_t) k];
-                ancS += (*useStRef)[(size_t) k];
-                ++ancCnt;
+                const double wk = 1.0 / (double) k;
+                ancM += wk * (*useMidRef)[(size_t) k];
+                ancS += wk * (*useStRef)[(size_t) k];
+                ancW += wk;
             }
         }
-        if (ancCnt > 0) { ancM /= (double) ancCnt; ancS /= (double) ancCnt; }
+        if (ancW > 1.0e-12) { ancM /= ancW; ancS /= ancW; }
         for (int b = 0; b < kRoomEqBins; ++b)
         {
             const double fb = roomEqBinFreqHz (b);
-            const int k = std::clamp ((int) std::lround (fb / binHz), 1, H - 1);
-            const double tgt = 0.72 * ((*useMidRef)[(size_t) k] - ancM)
-                             + 0.28 * ((*useStRef)[(size_t) k]  - ancS);
+            const double tgt = 0.72 * (sampleLin (*useMidRef, fb) - ancM)
+                             + 0.28 * (sampleLin (*useStRef,  fb) - ancS);
             (*outTargetCurveDb)[(size_t) b] = (float) std::clamp (std::isfinite (tgt) ? tgt : 0.0, -24.0, 24.0);
         }
     }
 
-    // Align broadband 450-1200 Hz offset to reference (cancels residual head-shadow tilt across poses)
-    double offM = 0.0, offS = 0.0; int offCnt = 0;
+    // Log-frequency (1/k) weighted 400-1000 Hz offset alignment on smoothed curves (immune to off-center comb notches)
+    double offM = 0.0, offS = 0.0, offW = 0.0;
     for (int k = 1; k < H; ++k)
     {
         const double f = (double) k * binHz;
-        if (f >= 450.0 && f <= 1200.0)
+        if (f >= 400.0 && f <= 1000.0)
         {
-            offM += midDb[(size_t) k] - (*useMidRef)[(size_t) k];
-            offS += stDb[(size_t) k]  - (*useStRef)[(size_t) k];
-            ++offCnt;
+            const double wk = 1.0 / (double) k;
+            offM += wk * (midSm[(size_t) k] - (*useMidRef)[(size_t) k]);
+            offS += wk * (stSm[(size_t) k]  - (*useStRef)[(size_t) k]);
+            offW += wk;
         }
     }
-    if (offCnt > 0) { offM /= (double) offCnt; offS /= (double) offCnt; }
+    if (offW > 1.0e-12) { offM /= offW; offS /= offW; }
 
     outMap           = RoomEqPoseMap {};
     outMap.kind      = kind;
@@ -561,9 +669,8 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
     for (int b = 0; b < kRoomEqBins; ++b)
     {
         const double fb = roomEqBinFreqHz (b);
-        const int k = std::clamp ((int) std::lround (fb / binHz), 1, H - 1);
-        const double em = (midSm[(size_t) k] - offM) - (*useMidRef)[(size_t) k];
-        const double es = (stSm[(size_t) k]  - offS) - (*useStRef)[(size_t) k];
+        const double em = (sampleLin (midSm, fb) - offM) - sampleLin (*useMidRef, fb);
+        const double es = (sampleLin (stSm,  fb) - offS) - sampleLin (*useStRef,  fb);
         outMap.midErrDb[(size_t) b]    = (float) std::clamp (std::isfinite (em) ? em : 0.0, -24.0, 24.0);
         outMap.stereoErrDb[(size_t) b] = (float) std::clamp (std::isfinite (es) ? es : 0.0, -24.0, 24.0);
     }

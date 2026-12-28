@@ -81,26 +81,33 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
     const auto histFile = target.getSiblingFile ("room-history.bin");
     const auto tmp = target.getSiblingFile (target.getFileName() + ".new");
     how = xtc::meas::adoptMeasurement (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
-    bool setupChanged = how.otherSetup || how.bassChanged;
-    if (how.ok && target.existsAsFile() && ! setupChanged)
+    bool physSetupChanged   = how.otherSetup;
+    bool bassOrSetupChanged = how.otherSetup || how.bassChanged;
+    if (how.ok && target.existsAsFile() && ! bassOrSetupChanged)
     {
         xtc::meas::RawFile rNew, rOld;
         if (xtc::meas::readXtch (U (tmp.getFullPathName()), rNew) && xtc::meas::readXtch (U (target.getFullPathName()), rOld)
             && ! rNew.longFront.empty() && ! rOld.longFront.empty() && rNew.fs == rOld.fs)
         {
             const auto sm = xtc::meas::matchSetups (rNew.longFront, rOld.longFront, (double) rNew.fs);
-            if (sm.similarity < xtc::meas::kSameSetupSimilarity || sm.bassStateChanged)
-                setupChanged = true;
+            if (sm.similarity < xtc::meas::kSameSetupSimilarity)
+                physSetupChanged = true;
+            if (physSetupChanged || sm.bassStateChanged)
+            {
+                bassOrSetupChanged = true;
+                if (sm.bassStateChanged && ! physSetupChanged)
+                    how.bassChanged = true;
+            }
         }
     }
-    if (how.ok && target.existsAsFile() && ! setupChanged)
+    if (how.ok && target.existsAsFile() && ! physSetupChanged)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
                                               target.getLastModificationTime().toMilliseconds(), false);
     const bool ok = how.ok && xtc::meas::moveFileOver (U (tmp.getFullPathName()), U (target.getFullPathName()));
     tmp.deleteFile();
     if (ok)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
-                                              juce::Time::currentTimeMillis(), setupChanged);
+                                              juce::Time::currentTimeMillis(), physSetupChanged);
     return ok;
 }
 
@@ -2675,8 +2682,10 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
     // Always auto-estimate speaker geometry directly from the in-ear measurement (9-pose triangulation or Quick Front ITD)
     {
-        double estAng = xtc::ht::kDefaultSpeakerHalfAngleDeg, estDist = xtc::ht::kDefaultSpeakerDistCm;
-        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist))
+        double estAng = spkAngle, estDist = spkDistCm;
+        const double capScale = sessionMatches ? (double) liveSession.scaleAtCapture : (double) proc.getHeadTrackAcousticScale();
+        bool gotDist = false;
+        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist))
         {
             out.autoGeomValid = true;
             out.autoSpkAngle  = (float) estAng;
@@ -2684,13 +2693,19 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             effectiveSpkAngle  = estAng;
             effectiveSpkDistCm = estDist;
             recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            if (gotDist)
+                text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            else
+                text << S (format ("스피커 반각 자동 인식: %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
         }
         else if (out.frontItdAngleValid)
         {
-            effectiveSpkAngle = (double) out.frontItdAngle;
+            effectiveSpkAngle  = (double) out.frontItdAngle;
+            out.autoGeomValid  = true;
+            out.autoSpkAngle   = (float) effectiveSpkAngle;
+            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
             recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-            text << S (format ("스피커 반각 자동 인식(정면 ITD): %.1f°\n", effectiveSpkAngle));
+            text << S (format ("스피커 반각 자동 인식(정면 ITD): %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
         }
     }
     if (sessionMatches)
