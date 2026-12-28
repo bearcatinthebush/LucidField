@@ -5,6 +5,7 @@
 #include "Measure.h"
 #include "ClosedLoop.h"
 #include "DynamicConvolver.h"
+#include "RoomEqEngine.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -3740,6 +3741,131 @@ int main (int argc, char** argv)
                                          xr194.spatialRoomPoses, xr194.aboveArtRoughDb, xr194.spatialDriftHiDb, xray194Ok ? 1 : 0);
                             check (bassDetOk && rArtOk && loadArtOk && adoptGuardOk && histGuardOk && zClampOk && xray194Ok && scanXtceOk,
                                    "v1.9.4 Room-EQ Foundation: XTCE 3D room map, bass/Dirac state-change guard, adaptive z clamp, and RoomXRay v2.1");
+
+                            // [v1.10.0 3D Room EQ Engine] Zero-latency common-mode causal min-phase FIR + 3D Kriging + clickless morph/toggle
+                            {
+                                auto mkMap = [] (uint32_t kind, float x, float y, float z, double p1Hz, double p1Db, double p2Hz, double p2Db, float vlo)
+                                {
+                                    RoomEqPoseMap pm {};
+                                    pm.kind = kind; pm.xCm = x; pm.yCm = y; pm.zCm = z; pm.validLoHz = vlo;
+                                    for (int b = 0; b < kRoomEqBins; ++b)
+                                    {
+                                        const double f = roomEqBinFreqHz (b);
+                                        const double d1 = std::log2 (f / p1Hz) / 0.14;
+                                        const double d2 = std::log2 (f / p2Hz) / 0.16;
+                                        const double e = p1Db * std::exp (-0.5 * d1 * d1) + p2Db * std::exp (-0.5 * d2 * d2);
+                                        pm.midErrDb[(size_t) b]    = (float) e;
+                                        pm.stereoErrDb[(size_t) b] = (float) (0.85 * e);
+                                    }
+                                    return pm;
+                                };
+                                std::vector<RoomEqPoseMap> eqMaps {
+                                    mkMap (0u,  0.0f,  0.0f,  0.0f, 41.0, +6.5, 164.0, +5.8,  25.0f),
+                                    mkMap (7u,  0.0f, -6.0f, 24.0f, 41.0, +3.5, 230.0, +7.2, 130.0f),
+                                    mkMap (4u, -16.0f, 0.0f,  0.0f, 41.0, +5.0, 155.0, +4.5, 130.0f),
+                                    mkMap (5u, +16.0f, 0.0f,  0.0f, 41.0, +5.0, 190.0, +5.0, 130.0f)
+                                };
+
+                                auto checkConv = [&] (double testFs, roomeq::Mode mode) -> bool
+                                {
+                                    const auto ref = roomeq::synthesizePoseFir (eqMaps[0], &eqMaps[0], testFs, mode);
+                                    const int taps = (int) ref.size();
+                                    roomeq::DynamicRoomConvolver conv;
+                                    conv.prepare (testFs);
+                                    conv.loadFromMaps (eqMaps, testFs, mode);
+                                    conv.setTargetPose (0.0f, 0.0f, 0.0f, true);
+                                    const int tot = taps + 512;
+                                    std::vector<float> l ((size_t) tot, 0.0f), r ((size_t) tot, 0.0f);
+                                    l[0] = r[0] = 1.0f;
+                                    const int bs[] = { 137, 480, 63, 512, 255, 71 };
+                                    for (int pos = 0, bi = 0; pos < tot; ++bi)
+                                    {
+                                        const int m = std::min (bs[bi % 6], tot - pos);
+                                        conv.processInPlace (l.data() + pos, r.data() + pos, m);
+                                        pos += m;
+                                    }
+                                    float maxErr = 0.0f, maxLR = 0.0f;
+                                    int pkIdx = 0; float pkV = -1.0f;
+                                    for (int i = 0; i < tot; ++i)
+                                    {
+                                        const float want = (i < taps) ? ref[(size_t) i] : 0.0f;
+                                        maxErr = std::max (maxErr, std::abs (l[(size_t) i] - want));
+                                        maxLR  = std::max (maxLR,  std::abs (l[(size_t) i] - r[(size_t) i]));
+                                        if (std::abs (l[(size_t) i]) > pkV) { pkV = std::abs (l[(size_t) i]); pkIdx = i; }
+                                    }
+                                    const int Nf = (testFs > 60000.0) ? 32768 : 16384;
+                                    std::vector<cd> sp ((size_t) Nf, 0.0);
+                                    for (int i = 0; i < taps && i < Nf; ++i) sp[(size_t) i] = l[(size_t) i];
+                                    fft (sp, false);
+                                    double maxHi = 0.0, maxLoArt = 0.0, g41 = 0.0, g164 = 0.0;
+                                    const double bHz = testFs / (double) Nf;
+                                    for (int k = 1; k <= Nf / 2; ++k)
+                                    {
+                                        const double f = k * bHz;
+                                        const double mDb = 20.0 * std::log10 (std::max (1e-12, std::abs (sp[(size_t) k])));
+                                        if (f >= 600.0 && f <= 20000.0) maxHi = std::max (maxHi, std::abs (mDb));
+                                        if (f >= 25.0 && f <= 105.0)    maxLoArt = std::max (maxLoArt, std::abs (mDb));
+                                        if (std::abs (f - 41.0) < bHz)  g41 = mDb;
+                                        if (std::abs (f - 164.0) < bHz) g164 = mDb;
+                                    }
+                                    const bool bandOk = (mode == roomeq::Mode::FullBand)
+                                                      ? (g41 < -3.5 && g164 < -3.0)
+                                                      : (maxLoArt < 0.06 && g164 < -3.0);
+                                    return maxErr < 1.5e-5f && maxLR == 0.0f && pkIdx == 0 && maxHi < 0.05 && bandOk;
+                                };
+                                const bool conv48Full = checkConv (48000.0, roomeq::Mode::FullBand);
+                                const bool conv48Art  = checkConv (48000.0, roomeq::Mode::AboveArt);
+                                const bool conv96Full = checkConv (96000.0, roomeq::Mode::FullBand);
+
+                                // 3D Kriging deadband + clickless pose sweep & Off/Full/AboveArt mid-signal toggles
+                                roomeq::RoomKriging3D kr3;
+                                kr3.prepare (eqMaps.data(), (int) eqMaps.size());
+                                float kw[roomeq::RoomKriging3D::kMaxPoints] {};
+                                kr3.weights (1.8f, -1.0f, 2.0f, kw);
+                                const bool deadbandOk = std::abs (kw[0] - 1.0f) < 1e-5f;
+                                kr3.weights (0.0f, -6.0f, 24.0f, kw);
+                                const bool deskTrackOk = (kw[1] > 0.85f);
+
+                                roomeq::DynamicRoomConvolver liveConv;
+                                liveConv.prepare (48000.0);
+                                liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::Off);
+                                double dryStep = 0.0, maxStep = 0.0;
+                                float prevDry = 0.0f, prevOut = 0.0f, offErr = 0.0f;
+                                for (int blk = 0; blk < 140; ++blk)
+                                {
+                                    if (blk == 15) liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::FullBand);
+                                    if (blk == 55) liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::AboveArt);
+                                    if (blk == 95) liveConv.setModeOff();
+                                    if (blk >= 20 && blk < 90)
+                                    {
+                                        const float u = (float) (blk - 20) / 70.0f;
+                                        liveConv.setTargetPose (15.0f * std::sin (u * 6.28f), -5.0f * std::sin (u * 3.14f), 22.0f * std::sin (u * 3.14f), true);
+                                    }
+                                    std::vector<float> bL (480), bR (480), dL (480);
+                                    for (int i = 0; i < 480; ++i)
+                                    {
+                                        const double t = (double) (blk * 480 + i) / 48000.0;
+                                        const float s = (float) (0.25 * std::sin (2.0 * kPi * 120.0 * t) + 0.20 * std::sin (2.0 * kPi * 1000.0 * t));
+                                        bL[(size_t) i] = dL[(size_t) i] = s;
+                                        bR[(size_t) i] = s;
+                                        if (blk == 0 && i > 0) dryStep = std::max (dryStep, (double) std::abs (s - prevDry));
+                                        prevDry = s;
+                                    }
+                                    liveConv.processInPlace (bL.data(), bR.data(), 480);
+                                    for (int i = 0; i < 480; ++i)
+                                    {
+                                        if (blk > 0 || i > 0) maxStep = std::max (maxStep, (double) std::abs (bL[(size_t) i] - prevOut));
+                                        prevOut = bL[(size_t) i];
+                                        if (blk >= 110) offErr = std::max (offErr, std::abs (bL[(size_t) i] - dL[(size_t) i]));
+                                    }
+                                }
+                                const bool clicklessOk = (maxStep < dryStep * 1.8) && (offErr == 0.0f);
+                                std::printf ("  [v1.10.0 RoomEqEngine] conv=(48F:%d,48A:%d,96F:%d) krig=(db:%d,dsk:%d) clickless=(step:%.4f/%.4f,offErr:%.1e,ok:%d)\n",
+                                             conv48Full ? 1 : 0, conv48Art ? 1 : 0, conv96Full ? 1 : 0,
+                                             deadbandOk ? 1 : 0, deskTrackOk ? 1 : 0, maxStep, dryStep, offErr, clicklessOk ? 1 : 0);
+                                check (conv48Full && conv48Art && conv96Full && deadbandOk && deskTrackOk && clicklessOk,
+                                       "v1.10.0 3D Room EQ Engine: exact D=0 overlap-save, >600 Hz unity, AboveArt <105 Hz safety, 3D Kriging, clickless morph/toggle");
+                            }
                         }
                     }
                 }

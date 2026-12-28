@@ -47,6 +47,21 @@ ResponseView::ResponseView()
         addChildComponent (simButtons[i]);
     }
 
+    const char* roomEqNames[3] = { "끔", "전체 저역", "ART 공존" };
+    for (int i = 0; i < 3; ++i)
+    {
+        roomEqButtons[i].setButtonText (K (roomEqNames[i]));
+        roomEqButtons[i].getProperties().set ("px", 11.5);
+        ui::style (roomEqButtons[i], Kind::tab);
+        roomEqButtons[i].onClick = [this, i]
+        {
+            setRoomEqMode (i);
+            if (onRoomEqModeChanged) onRoomEqModeChanged (i);
+        };
+        addChildComponent (roomEqButtons[i]);
+    }
+    roomEqButtons[0].setToggleState (true, juce::dontSendNotification);
+
     measureButton.setButtonText (K ("귀 재기 시작"));
     ui::style (measureButton, Kind::filled);
     measureButton.onClick = [this] { if (onMeasure) onMeasure(); };
@@ -62,6 +77,16 @@ void ResponseView::setRoomSimMask (int mask)
     roomSimMask = mask & 7;
     for (int i = 0; i < 3; ++i)
         simButtons[i].setToggleState ((roomSimMask & (1 << i)) != 0, juce::dontSendNotification);
+    repaint();
+}
+
+void ResponseView::setRoomEqMode (int mode)
+{
+    const int clean = juce::jlimit (0, 2, mode);
+    if (clean == roomEqMode) return;
+    roomEqMode = clean;
+    for (int i = 0; i < 3; ++i)
+        roomEqButtons[i].setToggleState (i == roomEqMode, juce::dontSendNotification);
     repaint();
 }
 
@@ -92,7 +117,10 @@ void ResponseView::setTab (int t)
     if (tab == 2)
         refreshRoomXRay (false);
     for (int i = 0; i < 3; ++i)
+    {
         simButtons[i].setVisible (hasFile && tab == 2 && roomReport.valid);
+        roomEqButtons[i].setVisible (hasFile && tab == 2 && roomReport.valid);
+    }
     fitRange();
     resized();
     repaint();
@@ -125,7 +153,10 @@ void ResponseView::setCurves (ClearXtcProcessor::Curves c)
     {
         refreshRoomXRay (true);
         for (int i = 0; i < 3; ++i)
+        {
             simButtons[i].setVisible (hasFile && roomReport.valid);
+            roomEqButtons[i].setVisible (hasFile && roomReport.valid);
+        }
         resized();
     }
     const float edges[] = { 125.0f, 400.0f, 1600.0f, 3500.0f };
@@ -197,7 +228,7 @@ juce::Rectangle<float> ResponseView::plotArea() const
 juce::Rectangle<float> ResponseView::etcArea() const
 {
     const float w = (float) getWidth() - 2.0f * (float) ui::kReach - 26.0f;
-    const float h = juce::jlimit (68.0f, 170.0f, ((float) getHeight() - 224.0f) * 0.72f);
+    const float h = juce::jlimit (58.0f, 152.0f, ((float) getHeight() - 252.0f) * 0.72f);
     return { (float) ui::kReach + 26.0f, 98.0f, w, h };
 }
 
@@ -227,10 +258,15 @@ void ResponseView::resized()
     const float x0 = (float) ui::kReach;
     const float totalW = (float) (right - ui::kReach);
     const int simX = (int) std::lround (x0 + totalW * 0.53f) + 12;
-    const int simStartY = (int) std::lround (ea.getBottom() + 44.0f);
-    const int simStep = juce::jlimit (20, 25, (getHeight() - simStartY - 36) / 3);
+    const int simStartY = (int) std::lround (ea.getBottom() + 36.0f);
+    const int simStep = juce::jlimit (18, 23, (getHeight() - 34 - simStartY - 30) / 3);
     for (int i = 0; i < 3; ++i)
-        ui::placeWords (simButtons[i], simX, simStartY + i * simStep + 10, false);
+        ui::placeWords (simButtons[i], simX, simStartY + i * simStep + 9, false);
+
+    const int reqMidY = getHeight() - 14;
+    int rx = right;
+    for (int i = 2; i >= 0; --i)
+        rx = ui::placeWords (roomEqButtons[i], rx, reqMidY, true) - 18;
 }
 
 void ResponseView::mouseMove (const juce::MouseEvent& e)
@@ -293,6 +329,8 @@ juce::String ResponseView::getTooltip()
                      + K (" μs · 직접음 음량차 ") + ui::number (roomReport.lrLevelDiffDb, 2, true)
                      + K (" dB · 저역 좌우차 ") + ui::number (roomReport.bassLrAsymDb, 1) + " dB";
         }
+        if (at.y >= getHeight() - 30)
+            return K ("지연 0 ms 최소위상 3D 룸보정이에요. 전체 저역은 32–380 Hz를, ART 공존은 150 Hz 미만을 Dirac ART에 맡기고 150–420 Hz만 보정해요.");
         return {};
     }
     if (at.y > 94) return {};
@@ -413,7 +451,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     }
 
     // Lower 2-column detail: Left = detected reflections + room modes, Right = interactive 8-state What-If simulator
-    const float lowY = ea.getBottom() + 30.0f;
+    const float lowY = ea.getBottom() + 26.0f;
     const float splitX = x0 + (x1 - x0) * 0.53f;
     const float leftEnd = splitX - 14.0f;
     const float rightStart = splitX + 2.0f;
@@ -432,12 +470,13 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         if (rf.category == 3) return rf.side < 0 ? K ("좌측 벽") : rf.side > 0 ? K ("우측 벽") : K ("측벽 반사");
         return K ("뒷벽 반사");
     };
-    const float rowStep = juce::jlimit (16.5f, 21.0f, ((float) getHeight() - (lowY + 26.0f) - 48.0f) / 3.0f);
+    const float barY = (float) getHeight() - 28.0f;
+    const float rowStep = juce::jlimit (15.5f, 19.5f, (barY - (lowY + 24.0f) - 36.0f) / 3.0f);
     const int nShow = (int) juce::jmin<size_t> (rep.reflections.size(), 3);
     for (int i = 0; i < nShow; ++i)
     {
         const auto& rf = rep.reflections[(size_t) i];
-        const float by = lowY + 23.0f + (float) i * rowStep;
+        const float by = lowY + 22.0f + (float) i * rowStep;
         if (rf.relDb > -11.0f)
             ui::warnDot (g, x0 + 3.0f, by, 9.0f);
         const float tx = rf.relDb > -11.0f ? x0 + 11.0f : x0;
@@ -447,11 +486,11 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         ui::sayIn (g, tiny, ui::ink(), desc, tx, by, leftEnd - tx - vw - 6.0f);
     }
     if (nShow == 0)
-        ui::sayIn (g, tiny, ui::sub(), K ("뚜렷한 초기 반사가 없어요"), x0, lowY + 23.0f, leftEnd - x0);
+        ui::sayIn (g, tiny, ui::sub(), K ("뚜렷한 초기 반사가 없어요"), x0, lowY + 22.0f, leftEnd - x0);
 
-    const float modeY = lowY + 26.0f + (float) juce::jmax (1, nShow) * rowStep;
+    const float modeY = lowY + 24.0f + (float) juce::jmax (1, nShow) * rowStep;
     g.setColour (ui::line());
-    g.fillRect (x0, modeY - 12.0f, leftEnd - x0, 1.0f);
+    g.fillRect (x0, modeY - 11.0f, leftEnd - x0, 1.0f);
     juce::String modeStr;
     if (rep.modes.empty())
         modeStr = K ("룸모드: 뚜렷한 저역 공진 없음");
@@ -469,17 +508,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
                                : rep.drrAsymDb > 0.0f
                                  ? K ("오른쪽이 더 트임 · 좌측 반사 ") + ui::number (rep.drrAsymDb, 1, true) + " dB"
                                  : K ("왼쪽이 더 트임 · 우측 반사 ") + ui::number (-rep.drrAsymDb, 1, true) + " dB";
-    ui::sayIn (g, ui::font (11.0f), ui::mute(), symNote, x0, modeY + 17.5f, leftEnd - x0);
-
-    // Compact 3D room-acoustics readiness line (XTCE spatial pose count + 150-400 Hz above-ART / Desk shift)
-    if (rep.spatialRoomPoses > 0)
-    {
-        const juce::String mapNote = rep.spatialRoomPoses >= 2
-            ? (K ("3D 룸맵 ") + juce::String (rep.spatialRoomPoses) + K ("자세 · 이동 편차 ")
-               + ui::number (rep.spatialDriftHiDb, 1) + " dB (150-400 Hz)")
-            : (K ("정면 룸맵 · 150-400 Hz 기복 ") + ui::number (rep.aboveArtRoughDb, 1) + " dB");
-        ui::sayIn (g, ui::font (10.5f), ui::mute(), mapNote, x0, modeY + 32.5f, leftEnd - x0);
-    }
+    ui::sayIn (g, ui::font (11.0f), ui::mute(), symNote, x0, modeY + 16.5f, leftEnd - x0);
 
     // Draw crisp vector check circles beside the 3 simulator toggle buttons
     for (int i = 0; i < 3; ++i)
@@ -500,15 +529,15 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         }
     }
 
-    const float resY = (float) simButtons[2].getBottom() + 14.0f;
+    const float resY = (float) simButtons[2].getBottom() + 12.0f;
     g.setColour (ui::line());
-    g.fillRect (rightStart, resY - 12.0f, x1 - rightStart, 1.0f);
+    g.fillRect (rightStart, resY - 11.0f, x1 - rightStart, 1.0f);
     if (roomSimMask == 0)
     {
         ui::sayIn (g, ui::font (11.0f), ui::mute(), K ("위 항목을 눌러 개선 폭을 예측해 보세요"), rightStart, resY + 2.0f, x1 - rightStart);
         const juce::String diagMeta = K ("잔향 T15 ") + juce::String ((int) std::lround (rep.edtMs))
                                     + K (" ms · 반대귀 ") + ui::number (rep.contraEarlyDb, 1) + " dB";
-        ui::sayIn (g, ui::font (10.5f), ui::mute(), diagMeta, rightStart, resY + 18.0f, x1 - rightStart);
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), diagMeta, rightStart, resY + 16.5f, x1 - rightStart);
     }
     else
     {
@@ -518,8 +547,20 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         const juce::String pred = K ("예상 개선: 핵심 ") + ui::number (dCore, 2, true)
                                 + K (" · 고역 ") + ui::number (dHi, 2, true) + " dB";
         ui::sayIn (g, ui::font (11.5f, Weight::medium), better ? ui::accent() : ui::ink(), pred, rightStart, resY + 2.0f, x1 - rightStart);
-        ui::sayIn (g, ui::font (10.5f), ui::mute(), K ("실측 150 ms 교차검증 예측치"), rightStart, resY + 18.0f, x1 - rightStart);
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), K ("실측 150 ms 교차검증 예측치"), rightStart, resY + 16.5f, x1 - rightStart);
     }
+
+    // Dedicated bottom 3D Room EQ control strip (0 ms minimum-phase; buttons on right, live readiness on left)
+    g.setColour (ui::line());
+    g.fillRect (x0, barY, x1 - x0, 1.0f);
+    const float barBase = barY + 18.0f;
+    const float maxLblW = juce::jmax (60.0f, (float) roomEqButtons[0].getX() - x0 - 6.0f);
+    const float titleW  = ui::say (g, ui::font (11.5f, Weight::medium), roomEqMode > 0 ? ui::accent() : ui::ink(), K ("3D 룸보정"), x0, barBase);
+    const juce::String reqSub = rep.spatialRoomPoses >= 2
+        ? (K (" · ") + juce::String (rep.spatialRoomPoses) + K ("자세 · 이동 ") + ui::number (rep.spatialDriftHiDb, 1) + " dB")
+        : (K (" · 정면 · 0 ms"));
+    if (maxLblW > titleW + 24.0f)
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), reqSub, x0 + titleW, barBase, maxLblW - titleW);
 }
 
 void ResponseView::paint (juce::Graphics& g)
@@ -1245,9 +1286,13 @@ juce::String SidePanel::getTooltip()
         const bool liveFromEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
         const bool apOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagAllPassHighOn) != 0 : proc.isAllPassHighEnabled();
         const bool dbOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagDeepBass12msOn) != 0 : proc.isDeepBassEnabled();
+        const int  rqMd = liveFromEng ? ((tel.flags & xtc::bridge::kFlagRoomEqFullOn) != 0 ? 1
+                                         : (tel.flags & xtc::bridge::kFlagRoomEqAboveArtOn) != 0 ? 2 : 0)
+                                      : proc.getRoomEqMode();
+        const char* rqStr = rqMd == 1 ? "전체 저역" : rqMd == 2 ? "ART 공존" : "꺼짐";
         return K ("고역 위상 확장 (1.25–5.2 kHz): ") + K (apOn ? "켜짐" : "꺼짐")
              + K (" · 초정밀 저역 (13.5 ms): ") + K (dbOn ? "켜짐" : "꺼짐")
-             + K (" (프로필 메뉴나 트레이에서 바꿀 수 있어요)");
+             + K (" · 3D 룸보정: ") + K (rqStr);
     }
     const float gy = rowTop + (float) rows.size() * rowHeight;
     if (at.y >= gy && at.y <= gy + rowHeight)
@@ -1924,6 +1969,18 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     addAndMakeVisible (side);
     view.onMeasure = [this] { showMeasurement (true); };
     view.onNeedRoomXRay = [this] { return proc.getRoomXRayReport(); };
+    view.setRoomEqMode (proc.getRoomEqMode());
+    view.onRoomEqModeChanged = [this] (int mode)
+    {
+        roomEqSwitchedAt = juce::Time::currentTimeMillis();
+        proc.setRoomEqMode (mode);
+        if (mode == 1)
+            tell (K ("3D 룸보정(전체 저역 32–380 Hz)을 켰어요. 지연 0 ms로 룸모드와 위치 편차를 보정해요."));
+        else if (mode == 2)
+            tell (K ("3D 룸보정(ART 공존 150–420 Hz)을 켰어요. 150 Hz 미만은 Dirac ART에 맡기고 위 대역만 보정해요."));
+        else
+            tell (K ("3D 룸보정을 껐어요."));
+    };
 
     auditionButton.setButtonText (K ("입체 체감음"));
     auditionButton.onClick = [this] { toggleAudition(); };
@@ -2060,6 +2117,11 @@ void ClearXtcEditor::openProfileMenu()
     menu.addSeparator();
     menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
     menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
+    const int curRoomEq = proc.getRoomEqMode();
+    menu.addSeparator();
+    menu.addItem (2022, K ("3D 룸보정: 끔 (기본)"), true, curRoomEq == 0);
+    menu.addItem (2023, K ("3D 룸보정: 전체 저역 (32–380 Hz)"), true, curRoomEq == 1);
+    menu.addItem (2024, K ("3D 룸보정: ART 공존 (150–420 Hz)"), true, curRoomEq == 2);
     menu.addSeparator();
     menu.addItem (1001, K ("새 이름으로 복제 저장..."));
     menu.addItem (1002, K ("이름 바꾸기..."));
@@ -2096,6 +2158,19 @@ void ClearXtcEditor::openProfileMenu()
                                 safe->proc.setDeepBassEnabled (next);
                                 safe->tell (next ? K ("초정밀 저역 모드(지연 13.5 ms)를 켰어요. 100–500 Hz 분리도가 깊어져요.")
                                                  : K ("표준 저지연 모드(지연 9.5 ms)로 되돌렸어요."));
+                            }
+                            else if (choice == 2022 || choice == 2023 || choice == 2024)
+                            {
+                                const int nextMode = choice - 2022;
+                                safe->roomEqSwitchedAt = juce::Time::currentTimeMillis();
+                                safe->proc.setRoomEqMode (nextMode);
+                                safe->view.setRoomEqMode (nextMode);
+                                if (nextMode == 1)
+                                    safe->tell (K ("3D 룸보정(전체 저역 32–380 Hz)을 켰어요. 지연 0 ms로 룸모드와 위치 편차를 보정해요."));
+                                else if (nextMode == 2)
+                                    safe->tell (K ("3D 룸보정(ART 공존 150–420 Hz)을 켰어요. 150 Hz 미만은 Dirac ART에 맡기고 위 대역만 보정해요."));
+                                else
+                                    safe->tell (K ("3D 룸보정을 껐어요."));
                             }
                             else if (choice == 1001)
                             {
@@ -2425,6 +2500,14 @@ void ClearXtcEditor::timerCallback()
         }
     }
     side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr, compareOwnedByEditor);
+    if (nowMs - roomEqSwitchedAt > 1200)
+    {
+        const bool liveEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
+        const int liveMode = liveEng ? ((tel.flags & xtc::bridge::kFlagRoomEqFullOn) != 0 ? 1
+                                        : (tel.flags & xtc::bridge::kFlagRoomEqAboveArtOn) != 0 ? 2 : 0)
+                                     : proc.getRoomEqMode();
+        view.setRoomEqMode (liveMode);
+    }
 
     bool trouble = false;
     const auto state = side.trackingState (trouble);

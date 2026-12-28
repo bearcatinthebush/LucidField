@@ -26,9 +26,12 @@ public:
     int  columnWidth() const { return column; }   // from one number to the next; the switches below stand in the same columns
     int  getRoomSimMask() const noexcept { return roomSimMask; }
     void setRoomSimMask (int mask);
+    int  getRoomEqMode() const noexcept { return roomEqMode; }
+    void setRoomEqMode (int mode);
     const xtc::xray::Report& getRoomReport() const noexcept { return roomReport; }
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
     std::function<xtc::xray::Report()> onNeedRoomXRay;   // lazily computes Room Acoustic X-Ray on tab 2
+    std::function<void(int)> onRoomEqModeChanged;        // 0=Off, 1=FullBand, 2=AboveArt
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -54,8 +57,10 @@ private:
     bool hasFile = false, detail = false;
     xtc::xray::Report roomReport;
     int  roomSimMask = 0;                      // bit 0=side absorb, 1=ceiling/desk, 2=seat center
+    int  roomEqMode  = 0;                      // 0=Off, 1=FullBand (32-380 Hz), 2=AboveArt (150-420 Hz)
     juce::TextButton separationTab, filterTab, roomTab, detailButton, measureButton;
     juce::TextButton simButtons[3];
+    juce::TextButton roomEqButtons[3];
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
@@ -261,7 +266,7 @@ private:
     bool compareOffState = false, compareOwnedByEditor = false;
     bool trackingShown = false, trackingTrouble = false;
     juce::String trackingText;
-    juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0;
+    juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0, roomEqSwitchedAt = 0;
     juce::Point<int> sizeAtStart;
 
     MeasurePanel measurePanel;

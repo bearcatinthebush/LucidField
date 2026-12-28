@@ -8,6 +8,7 @@
 #include "HeadTrackBridge.h"
 #include "EarAim.h"
 #include "DynamicConvolver.h"
+#include "RoomEqEngine.h"
 #include "ContentPhaseGuard.h"
 #include "ListeningHabits.h"
 #include "EarProfiles.h"
@@ -72,6 +73,13 @@ public:
     bool isDeepBassEnabled() const { return deepBassEnabled.load (std::memory_order_relaxed); }
     void setDeepBassEnabled (bool enable, bool persist = true);
     static juce::File getDeepBassFile();
+
+    // v1.10.0 Zero-Latency 3D Head-Tracked Dynamic Room Correction (default OFF; 1=FullBand 32-380 Hz, 2=AboveArt 150-420 Hz)
+    int  getRoomEqMode() const noexcept { return roomEqMode.load (std::memory_order_relaxed); }
+    void setRoomEqMode (int mode, bool persist = true);
+    int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
+    static juce::File getRoomEqFile();
+
     int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }
     float getRoomInvariantMix() const { return roomInvariantMixVal.load (std::memory_order_relaxed); }
 
@@ -181,6 +189,8 @@ private:
     void checkPhaseGuardFlag();
     void checkAllPassHighFlag();
     void checkDeepBassFlag();
+    void checkRoomEqFlag();
+    void reloadRoomEqBankLocked (const xtc::MeasuredSet& activeSet, double fs);
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -215,6 +225,10 @@ private:
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<bool> allPassHighEnabled { true };
     std::atomic<bool> deepBassEnabled { false };
+    std::atomic<int>  roomEqMode { 0 };
+    std::atomic<int>  roomEqPoseCount { 0 };
+    std::atomic<bool> roomEqDirty { false };
+    juce::CriticalSection roomEqFlagLock;
     std::atomic<int>  roomHistoryCount { 0 };
     std::atomic<float> roomInvariantMixVal { 0.0f };
     std::atomic<bool> closedLoopActive { false };
@@ -482,6 +496,7 @@ private:
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
     xtc::dyn::DynamicSideConvolver bassConvolver;       // the bass XTC adds, alone: the limiter takes it back first (Limiter.h)
     xtc::dyn::SpeakerWavefrontTracker bassTracker;
+    xtc::roomeq::DynamicRoomConvolver roomEqConvolver;  // v1.10.0 zero-latency common-mode 3D dynamic room EQ (W_L == W_R, D = 0)
     juce::AudioBuffer<float> bassBuf;
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment

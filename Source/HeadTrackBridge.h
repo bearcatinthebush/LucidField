@@ -966,7 +966,22 @@ inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::st
 inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())
 {
     PersistedConfig cfg;
-    std::ifstream in (std::filesystem::u8path (configFilePathUtf8 (folder)));
+    const auto primaryPath = std::filesystem::u8path (configFilePathUtf8 (folder));
+    std::ifstream in (primaryPath);
+   #ifdef _WIN32
+    if (! in)
+    {
+        std::error_code ec;
+        for (int attempt = 0; attempt < 12 && ! in; ++attempt)
+        {
+            if (! std::filesystem::exists (primaryPath, ec) || ec)
+                break;
+            Sleep (2);
+            in.clear();
+            in.open (primaryPath);
+        }
+    }
+   #endif
     if (! in)
     {
         // Seamless one-time fallback from legacy ClearXTC config if upgrading in place

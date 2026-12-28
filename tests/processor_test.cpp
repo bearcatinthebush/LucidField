@@ -4753,6 +4753,157 @@ int main()
                                                              taps19, lat18, healedAng, v19ProcOk ? 1 : 0);
                                                 check (v19ProcOk, "v1.9.0: 8192-tap live engine activeTaps & Woodworth self-heal of corrupted 17.1 deg auto-angle");
                                             }
+
+                                            // [v1.10.0] Zero-Latency 3D Head-Tracked Dynamic Room EQ end-to-end processor + UI + telemetry verification
+                                            {
+                                                xtc::meas::RawFile rfEq = rf18;
+                                                rfEq.roomEqPoses.clear();
+                                                auto mkEqPose = [] (uint32_t kind, float x, float y, float z, double p45Db, double p180Db)
+                                                {
+                                                    xtc::RoomEqPoseMap pm {};
+                                                    pm.kind = kind; pm.xCm = x; pm.yCm = y; pm.zCm = z; pm.validLoHz = 25.0f;
+                                                    for (int b = 0; b < xtc::kRoomEqBins; ++b)
+                                                    {
+                                                        const double f = xtc::roomEqBinFreqHz (b);
+                                                        const double d1 = std::log2 (f / 45.0)  / 0.14;
+                                                        const double d2 = std::log2 (f / 180.0) / 0.15;
+                                                        const double e  = p45Db * std::exp (-0.5 * d1 * d1) + p180Db * std::exp (-0.5 * d2 * d2);
+                                                        pm.midErrDb[(size_t) b]    = (float) e;
+                                                        pm.stereoErrDb[(size_t) b] = (float) (0.9 * e);
+                                                    }
+                                                    return pm;
+                                                };
+                                                // Front: +6.5 dB @ 45 Hz, +3.0 dB @ 180 Hz; Desk (0,-6,+26): +3.0 dB @ 45 Hz, +8.5 dB @ 180 Hz!
+                                                rfEq.roomEqPoses.push_back (mkEqPose (0u, 0.0f,  0.0f,  0.0f, +6.5, +3.0));
+                                                rfEq.roomEqPoses.push_back (mkEqPose (7u, 0.0f, -6.0f, 26.0f, +3.0, +8.5));
+                                                const auto fEq = profRoot.getChildFile ("v110_roomeq.xtch");
+                                                const bool wEq = xtc::meas::writeXtch (fEq.getFullPathName().toStdString(), rfEq);
+                                                ClearXtcProcessor::getRoomEqFile().deleteFile();
+                                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", fEq.getFullPathName().toRawUTF8());
+
+                                                auto pEq = make (48000.0, 480, [] (juce::AudioProcessor& a) { setParam (a, "output", 0.0f); });
+                                                auto& cpEq = dynamic_cast<ClearXtcProcessor&> (*pEq);
+                                                settle (*pEq, 480);
+                                                const int defMode = cpEq.getRoomEqMode();
+                                                const int latOff  = cpEq.getLatencySamples();
+
+                                                auto toneRmsDb = [&] (double freqHz, float& outMaxLRDiff)
+                                                {
+                                                    const int N = 14400;   // 300 ms steady-state mono sine (L == R)
+                                                    juce::AudioBuffer<float> in (2, N);
+                                                    for (int i = 0; i < N; ++i)
+                                                    {
+                                                        const float s = 0.25f * std::sin (2.0f * juce::MathConstants<float>::pi * (float) freqHz * (float) i / 48000.0f);
+                                                        in.setSample (0, i, s);
+                                                        in.setSample (1, i, s);
+                                                    }
+                                                    const auto out = run (*pEq, in, 480);
+                                                    double e = 0.0;
+                                                    float lr = 0.0f;
+                                                    for (int i = N / 2; i < N; ++i)
+                                                    {
+                                                        const float l = out.getSample (0, i), r = out.getSample (1, i);
+                                                        e += 0.5 * ((double) l * l + (double) r * r);
+                                                        lr = std::max (lr, std::abs (l - r));
+                                                    }
+                                                    outMaxLRDiff = lr;
+                                                    return 10.0 * std::log10 (std::max (1e-18, e / (double) (N - N / 2)));
+                                                };
+
+                                                float lr0 = 0.0f, lr1 = 0.0f, lr2 = 0.0f;
+                                                const double off45  = toneRmsDb (45.0,   lr0);
+                                                const double off180 = toneRmsDb (180.0,  lr0);
+                                                const double off1k  = toneRmsDb (1000.0, lr0);
+
+                                                // Switch to FullBand (1): cuts 45 Hz & 180 Hz, keeps 1 kHz unity, zero extra latency, L == R exact!
+                                                cpEq.setRoomEqMode (1);
+                                                juce::Thread::sleep (80);
+                                                const int latFull = cpEq.getLatencySamples();
+                                                bool extEq = false;
+                                                const auto telFull = cpEq.getLiveTelemetry (extEq);
+                                                const double full45  = toneRmsDb (45.0,   lr1);
+                                                const double full180 = toneRmsDb (180.0,  lr1);
+                                                const double full1k  = toneRmsDb (1000.0, lr1);
+
+                                                // Move simulated 3D head pose to Desk (0, -6, +26): dynamic deeper cut at 180 Hz!
+                                                cpEq.setSimulatedHeadPose (true, 0.0f, 26.0f, 0.0f, -6.0f);
+                                                const double desk180 = toneRmsDb (180.0, lr1);
+                                                cpEq.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f, 0.0f);
+
+                                                // Switch to AboveArt (2): leaves 45 Hz untouched for Dirac ART while cutting 180 Hz!
+                                                cpEq.setRoomEqMode (2);
+                                                juce::Thread::sleep (80);
+                                                const auto telArt = cpEq.getLiveTelemetry (extEq);
+                                                const double art45  = toneRmsDb (45.0,   lr2);
+                                                const double art180 = toneRmsDb (180.0,  lr2);
+
+                                                // Compare OFF bypasses Room EQ cleanly (45 Hz back to dry level)
+                                                cpEq.setRoomEqMode (1);
+                                                juce::Thread::sleep (80);
+                                                cpEq.setCompareOff (true);
+                                                const double cmp45 = toneRmsDb (45.0, lr2);
+                                                cpEq.setCompareOff (false);
+
+                                                // Switch back to Off (0): returns to bit-exact dry
+                                                cpEq.setRoomEqMode (0);
+                                                juce::Thread::sleep (40);
+                                                const double back45 = toneRmsDb (45.0, lr2);
+
+                                                // Verify Tab 2 (방 진단) 3D Room EQ UI strip fits cleanly at 820x510 and 980x610 in Light & Dark themes
+                                                int clkM2 = -1, clkM0 = -1;
+                                                bool uiBoundsOk = false;
+                                                bool uiEqOk = false;
+                                                if (std::unique_ptr<juce::AudioProcessorEditor> edEq (pEq->createEditor());
+                                                    auto* ceEq = dynamic_cast<ClearXtcEditor*> (edEq.get()))
+                                                {
+                                                    ceEq->refreshUiNow();
+                                                    ceEq->getResponseView().setTab (2);
+                                                    uiBoundsOk = true;
+                                                    for (const auto sz : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+                                                    {
+                                                        ceEq->setSize (sz.x, sz.y);
+                                                        auto& rv = ceEq->getResponseView();
+                                                        auto* b0 = findButton (rv, juce::String::fromUTF8 ("끔"));
+                                                        auto* b1 = findButton (rv, juce::String::fromUTF8 ("전체 저역"));
+                                                        auto* b2 = findButton (rv, juce::String::fromUTF8 ("ART 공존"));
+                                                        if (b0 == nullptr || b1 == nullptr || b2 == nullptr
+                                                            || ! b0->isVisible() || ! b1->isVisible() || ! b2->isVisible()
+                                                            || b2->getRight() > rv.getWidth() || b2->getBottom() > rv.getHeight()
+                                                            || b0->getRight() > b1->getX() || b1->getRight() > b2->getX())
+                                                            uiBoundsOk = false;
+                                                        for (bool dark : { false, true })
+                                                        {
+                                                            ceEq->setDarkTheme (dark, false);
+                                                            juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
+                                                            juce::Graphics g (img);
+                                                            ceEq->paintEntireComponent (g, true);
+                                                        }
+                                                    }
+                                                    if (auto* b2 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("ART 공존")))
+                                                        if (b2->onClick) b2->onClick();
+                                                    clkM2 = cpEq.getRoomEqMode();
+                                                    if (auto* b0 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("끔")))
+                                                        if (b0->onClick) b0->onClick();
+                                                    clkM0 = cpEq.getRoomEqMode();
+                                                    uiEqOk = uiBoundsOk && (clkM2 == 2) && (clkM0 == 0);
+                                                }
+                                                ClearXtcProcessor::getRoomEqFile().deleteFile();
+
+                                                const bool v110Ok = wEq && defMode == 0 && latOff == 456 && latFull == 456
+                                                                 && (telFull.flags & xtc::bridge::kFlagRoomEqFullOn) != 0
+                                                                 && (telArt.flags  & xtc::bridge::kFlagRoomEqAboveArtOn) != 0
+                                                                 && (full45 < off45 - 3.0) && (full180 < off180 - 1.5) && (std::abs (full1k - off1k) < 0.10)
+                                                                 && (lr1 < 1.0e-5f) && (desk180 < full180 - 2.0)
+                                                                 && (std::abs (art45 - off45) < 0.15) && (art180 < off180 - 1.5)
+                                                                 && (std::abs (cmp45 - off45) < 0.15) && (std::abs (back45 - off45) < 0.10)
+                                                                 && uiEqOk;
+                                                std::printf ("[v1.10.0 RoomEQ] def=%d lat=%d/%d d45=(F:%+.2f,A:%+.2f,cmp:%+.2f,back:%+.2f) d180=(F:%+.2f,Desk:%+.2f,A:%+.2f) d1k=%+.3f lr=%.1e ui=(b:%d,c:%d->%d) ok=%d\n",
+                                                             defMode, latOff, latFull,
+                                                             full45 - off45, art45 - off45, cmp45 - off45, back45 - off45,
+                                                             full180 - off180, desk180 - off180, art180 - off180,
+                                                             full1k - off1k, lr1, uiBoundsOk ? 1 : 0, clkM2, clkM0, v110Ok ? 1 : 0);
+                                                check (v110Ok, "v1.10.0: Zero-latency 3D Room EQ (default OFF, FullBand/AboveArt, 3D Desk tracking, mono L==R, compareOff bypass, Tab 2 UI)");
+                                            }
                                             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                         }
                                     }
