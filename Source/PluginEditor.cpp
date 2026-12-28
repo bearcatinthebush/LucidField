@@ -47,6 +47,18 @@ ResponseView::ResponseView()
         addChildComponent (simButtons[i]);
     }
 
+    etcSubTab.setButtonText (K ("반사 ETC"));
+    eqSubTab.setButtonText  (K ("룸보정 곡선"));
+    etcSubTab.getProperties().set ("px", 11.5);
+    eqSubTab.getProperties().set  ("px", 11.5);
+    ui::style (etcSubTab, Kind::tab);
+    ui::style (eqSubTab,  Kind::tab);
+    etcSubTab.onClick = [this] { setRoomSubView (0); };
+    eqSubTab.onClick  = [this] { setRoomSubView (1); };
+    etcSubTab.setToggleState (true, juce::dontSendNotification);
+    addChildComponent (etcSubTab);
+    addChildComponent (eqSubTab);
+
     const char* roomEqNames[3] = { "끔", "전체 저역", "ART 공존" };
     for (int i = 0; i < 3; ++i)
     {
@@ -56,6 +68,7 @@ ResponseView::ResponseView()
         roomEqButtons[i].onClick = [this, i]
         {
             setRoomEqMode (i);
+            if (i > 0 && roomSubView != 1) setRoomSubView (1);
             if (onRoomEqModeChanged) onRoomEqModeChanged (i);
         };
         addChildComponent (roomEqButtons[i]);
@@ -87,14 +100,64 @@ void ResponseView::setRoomEqMode (int mode)
     roomEqMode = clean;
     for (int i = 0; i < 3; ++i)
         roomEqButtons[i].setToggleState (i == roomEqMode, juce::dontSendNotification);
+    refreshRoomEqSnapshot();
     repaint();
+}
+
+void ResponseView::setRoomSubView (int sub)
+{
+    const int clean = juce::jlimit (0, 1, sub);
+    if (clean == roomSubView && tab == 2)
+    {
+        etcSubTab.setToggleState (roomSubView == 0, juce::dontSendNotification);
+        eqSubTab.setToggleState  (roomSubView == 1, juce::dontSendNotification);
+        return;
+    }
+    roomSubView = clean;
+    pointed = -1;
+    etcSubTab.setToggleState (roomSubView == 0, juce::dontSendNotification);
+    eqSubTab.setToggleState  (roomSubView == 1, juce::dontSendNotification);
+    const bool showRoom = (hasFile && tab == 2 && roomReport.valid);
+    for (int i = 0; i < 3; ++i)
+        simButtons[i].setVisible (showRoom && roomSubView == 0);
+    if (showRoom && roomSubView == 1)
+        refreshRoomEqSnapshot();
+    resized();
+    repaint();
+}
+
+void ResponseView::refreshRoomEqSnapshot()
+{
+    if (roomEqPreview.empty() && hasFile && onNeedRoomEqMaps)
+        roomEqPreview.load (onNeedRoomEqMaps());
+    roomEqSnap = roomEqPreview.evaluate (xtc::roomeq::sanitizeMode (roomEqMode),
+                                         livePoseXCm, livePoseYCm, livePoseZCm, livePoseLocked);
+}
+
+void ResponseView::updateRoomEqPose (float xCm, float yCm, float zCm, bool trackingLocked)
+{
+    const bool changed = (trackingLocked != livePoseLocked)
+                      || (trackingLocked && (std::abs (xCm - livePoseXCm) > 0.25f
+                                             || std::abs (yCm - livePoseYCm) > 0.25f
+                                             || std::abs (zCm - livePoseZCm) > 0.25f));
+    livePoseXCm = xCm; livePoseYCm = yCm; livePoseZCm = zCm; livePoseLocked = trackingLocked;
+    if (changed && hasFile && tab == 2 && roomSubView == 1 && ! roomEqPreview.empty())
+    {
+        refreshRoomEqSnapshot();
+        repaint();
+    }
 }
 
 void ResponseView::refreshRoomXRay (bool force)
 {
     if (! hasFile || ! onNeedRoomXRay) return;
     if (force || ! roomReport.valid)
+    {
         roomReport = onNeedRoomXRay();
+        if (onNeedRoomEqMaps)
+            roomEqPreview.load (onNeedRoomEqMaps());
+        refreshRoomEqSnapshot();
+    }
     simButtons[0].setEnabled (roomReport.valid && roomReport.hasSideReflector);
     simButtons[1].setEnabled (roomReport.valid && roomReport.hasSymReflector);
     simButtons[2].setEnabled (roomReport.valid && roomReport.hasSeatOffset);
@@ -116,10 +179,15 @@ void ResponseView::setTab (int t)
     detailButton.setButtonText (detail ? K ("간단히") : K ("상세"));
     if (tab == 2)
         refreshRoomXRay (false);
+    const bool showRoom = (hasFile && tab == 2 && roomReport.valid);
+    etcSubTab.setVisible (showRoom);
+    eqSubTab.setVisible  (showRoom);
+    etcSubTab.setToggleState (roomSubView == 0, juce::dontSendNotification);
+    eqSubTab.setToggleState  (roomSubView == 1, juce::dontSendNotification);
     for (int i = 0; i < 3; ++i)
     {
-        simButtons[i].setVisible (hasFile && tab == 2 && roomReport.valid);
-        roomEqButtons[i].setVisible (hasFile && tab == 2 && roomReport.valid);
+        simButtons[i].setVisible (showRoom && roomSubView == 0);
+        roomEqButtons[i].setVisible (showRoom);
     }
     fitRange();
     resized();
@@ -140,7 +208,7 @@ void ResponseView::setHasFile (bool b)
     filterTab.setVisible (b);
     roomTab.setVisible (b);
     measureButton.setVisible (! b);
-    if (! b) { roomReport = {}; roomSimMask = 0; }
+    if (! b) { roomReport = {}; roomEqPreview.load ({}); roomEqSnap = {}; roomSimMask = 0; }
     setTab (tab);
 }
 
@@ -149,13 +217,18 @@ void ResponseView::setCurves (ClearXtcProcessor::Curves c)
     curves = std::move (c);
     pointed = -1;
     roomReport.valid = false;
+    roomEqPreview.load ({});
+    roomEqSnap = {};
     if (tab == 2)
     {
         refreshRoomXRay (true);
+        const bool showRoom = (hasFile && roomReport.valid);
+        etcSubTab.setVisible (showRoom);
+        eqSubTab.setVisible  (showRoom);
         for (int i = 0; i < 3; ++i)
         {
-            simButtons[i].setVisible (hasFile && roomReport.valid);
-            roomEqButtons[i].setVisible (hasFile && roomReport.valid);
+            simButtons[i].setVisible (showRoom && roomSubView == 0);
+            roomEqButtons[i].setVisible (showRoom);
         }
         resized();
     }
@@ -232,6 +305,14 @@ juce::Rectangle<float> ResponseView::etcArea() const
     return { (float) ui::kReach + 26.0f, 98.0f, w, h };
 }
 
+juce::Rectangle<float> ResponseView::roomEqPlotArea() const
+{
+    const float w = (float) getWidth() - 2.0f * (float) ui::kReach - 26.0f;
+    const float barY = (float) getHeight() - 28.0f;
+    const float h = juce::jmax (72.0f, barY - 36.0f - 102.0f);
+    return { (float) ui::kReach + 26.0f, 102.0f, w, h };
+}
+
 float ResponseView::xOf (float hz) const
 {
     const auto p = plotArea();
@@ -252,6 +333,8 @@ void ResponseView::resized()
     const int left  = ui::placeWords (separationTab, xSep, 19, true);
     column = juce::jlimit (76, 132, (left - 18 - ui::kReach) / 3);
     ui::placeWords (detailButton, right, 82, true);
+    const int xEtc = ui::placeWords (eqSubTab, right, 82, true) - 18;
+    ui::placeWords (etcSubTab, xEtc, 82, true);
     measureButton.setBounds (ui::kReach, 152, 132, 36);
 
     const auto ea = etcArea();
@@ -272,11 +355,19 @@ void ResponseView::resized()
 void ResponseView::mouseMove (const juce::MouseEvent& e)
 {
     int now = -1;
-    if (hasFile && tab == 2 && roomReport.valid && etcArea().expanded (4.0f).contains (e.position))
+    if (hasFile && tab == 2 && roomReport.valid && roomSubView == 0 && etcArea().expanded (4.0f).contains (e.position))
     {
         const auto ea = etcArea();
         const float frac = juce::jlimit (0.0f, 1.0f, (e.position.x - ea.getX()) / juce::jmax (1.0f, ea.getWidth()));
         now = juce::jlimit (0, xtc::xray::Report::kEtcBins - 1, (int) std::lround (frac * (float) (xtc::xray::Report::kEtcBins - 1)));
+    }
+    else if (hasFile && tab == 2 && roomReport.valid && roomSubView == 1 && roomEqSnap.valid && roomEqPlotArea().expanded (4.0f).contains (e.position))
+    {
+        const auto pa = roomEqPlotArea();
+        const float frac = juce::jlimit (0.0f, 1.0f, (e.position.x - pa.getX()) / juce::jmax (1.0f, pa.getWidth()));
+        const double fHz = 25.0 * std::pow (600.0 / 25.0, (double) frac);
+        const double binF = 12.0 * std::log2 (std::max (fHz, 25.0) / xtc::kRoomEqF0Hz);
+        now = juce::jlimit (0, xtc::kRoomEqBins - 1, (int) std::lround (binF));
     }
     else if (hasFile && tab != 2 && curves.f.size() > 1 && plotArea().expanded (4.0f).contains (e.position))
     {
@@ -306,6 +397,20 @@ juce::String ResponseView::getTooltip()
         if (at.y <= 68)
         {
             const int b = (at.x - ui::kReach) / juce::jmax (1, column);
+            if (roomSubView == 1 && roomEqSnap.valid)
+            {
+                if (b == 0)
+                    return K ("현재 위치에서 적용 중인 룸보정 필터: 최대 컷 ") + ui::number (roomEqSnap.maxCutDb, 1)
+                         + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxCutHz)) + " Hz) · "
+                         + K ("최대 보강 ") + ui::number (roomEqSnap.maxBoostDb, 1, true)
+                         + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxBoostHz)) + K (" Hz) · 지연 0 ms · 600 Hz 이상 0.0 dB 무간섭");
+                if (b == 1)
+                    return K ("35–150 Hz 저역 응답 표준편차: 보정 전 ") + ui::number (roomEqSnap.rawStdLoDb, 2)
+                         + K (" dB → 보정 후 ") + ui::number (roomEqSnap.eqStdLoDb, 2) + " dB";
+                if (b == 2)
+                    return K ("150–400 Hz 중저역 응답 표준편차: 보정 전 ") + ui::number (roomEqSnap.rawStdHiDb, 2)
+                         + K (" dB → 보정 후 ") + ui::number (roomEqSnap.eqStdHiDb, 2) + " dB";
+            }
             if (b == 0)
             {
                 juce::String tip = K ("5대 항목 점수: 직접 ") + juce::String (roomReport.scoreDrr) + "/26 · "
@@ -373,6 +478,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
 
     const auto ea = etcArea();
     const auto tiny = ui::font (11.5f);
+    const float capRight = juce::jmax (x0 + 80.0f, (float) etcSubTab.getX() - 6.0f);
     const bool hovering = pointed >= 0 && pointed < xtc::xray::Report::kEtcBins;
     if (hovering)
     {
@@ -380,7 +486,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         const juce::String cap = juce::String (msVal, 1) + " ms (" + juce::String ((int) std::lround (msVal * 34.3f))
                                + " cm) · L " + ui::number (rep.etcLeftDb[(size_t) pointed], 1)
                                + " / R " + ui::number (rep.etcRightDb[(size_t) pointed], 1) + " dB";
-        ui::sayIn (g, tiny, ui::ink(), cap, x0, 84.0f, x1 - x0);
+        ui::sayIn (g, tiny, ui::ink(), cap, x0, 84.0f, capRight - x0);
     }
     else
     {
@@ -391,7 +497,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
                          + juce::String (rep.scoreXtc) + "/16";
         if (rep.historySittings > 0)
             cap += K (" · 일관성 ") + juce::String ((int) std::lround (rep.historySimPct)) + "%";
-        ui::sayIn (g, tiny, ui::sub(), cap, x0, 84.0f, x1 - x0);
+        ui::sayIn (g, tiny, ui::sub(), cap, x0, 84.0f, capRight - x0);
     }
 
     const auto axis = ui::font (10.5f);
@@ -550,17 +656,235 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         ui::sayIn (g, ui::font (10.5f), ui::mute(), K ("실측 150 ms 교차검증 예측치"), rightStart, resY + 16.5f, x1 - rightStart);
     }
 
-    // Dedicated bottom 3D Room EQ control strip (0 ms minimum-phase; buttons on right, live readiness on left)
+    paintRoomEqBar (g);
+}
+
+void ResponseView::paintRoomEqBar (juce::Graphics& g)
+{
+    const float x0 = (float) ui::kReach, x1 = (float) (getWidth() - ui::kReach);
+    const float barY = (float) getHeight() - 28.0f;
     g.setColour (ui::line());
     g.fillRect (x0, barY, x1 - x0, 1.0f);
     const float barBase = barY + 18.0f;
     const float maxLblW = juce::jmax (60.0f, (float) roomEqButtons[0].getX() - x0 - 6.0f);
     const float titleW  = ui::say (g, ui::font (11.5f, Weight::medium), roomEqMode > 0 ? ui::accent() : ui::ink(), K ("3D 룸보정"), x0, barBase);
-    const juce::String reqSub = rep.spatialRoomPoses >= 2
-        ? (K (" · ") + juce::String (rep.spatialRoomPoses) + K ("자세 · 이동 ") + ui::number (rep.spatialDriftHiDb, 1) + " dB")
+    const juce::String reqSub = roomReport.spatialRoomPoses >= 2
+        ? (K (" · ") + juce::String (roomReport.spatialRoomPoses) + K ("자세 · 이동 ") + ui::number (roomReport.spatialDriftHiDb, 1) + " dB")
         : (K (" · 정면 · 0 ms"));
     if (maxLblW > titleW + 24.0f)
         ui::sayIn (g, ui::font (10.5f), ui::mute(), reqSub, x0 + titleW, barBase, maxLblW - titleW);
+}
+
+void ResponseView::paintRoomEqView (juce::Graphics& g)
+{
+    const float x0 = (float) ui::kReach, x1 = (float) (getWidth() - ui::kReach);
+    if (! roomReport.valid || ! roomEqSnap.valid)
+    {
+        ui::say (g, ui::font (13.0f), ui::sub(), K ("150 ms 방 응답이 있는 귀 측정 파일에서 룸보정 곡선을 볼 수 있어요."), x0, 120.0f);
+        if (roomReport.valid) paintRoomEqBar (g);
+        return;
+    }
+
+    const auto& snap = roomEqSnap;
+    const float numPx = column < 98 ? 24.0f : 30.0f;
+    struct Kpi { const char* name; juce::String val; const char* unit; bool warn; };
+    const Kpi kpis[3] = {
+        { "최대 컷",     roomEqMode == 0 ? juce::String ("0.0") : ui::number (snap.maxCutDb, 1), "dB", false },
+        { "저역 기복",   ui::number (snap.eqStdLoDb, 1),                                          "dB", snap.eqStdLoDb > 3.5f },
+        { "중저역 기복", ui::number (snap.eqStdHiDb, 1),                                          "dB", snap.eqStdHiDb > 3.0f }
+    };
+    for (int b = 0; b < 3; ++b)
+    {
+        const float x = x0 + (float) (b * column);
+        if (kpis[b].warn)
+            ui::warnDot (g, x - 9.0f, 23.0f, 10.0f);
+        ui::say (g, ui::font (12.0f), ui::sub(), K (kpis[b].name), x, 23.0f);
+        const float w = ui::say (g, ui::font (numPx, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), kpis[b].val, x, 58.0f);
+        ui::say (g, ui::font (12.0f), ui::sub(), K (kpis[b].unit), x + w + 4.0f, 58.0f);
+    }
+
+    // Caption line left of [반사 ETC] [룸보정 곡선]
+    const auto tiny = ui::font (11.5f);
+    const float capRight = juce::jmax (x0 + 80.0f, (float) etcSubTab.getX() - 8.0f);
+    const bool hovering = pointed >= 0 && pointed < xtc::kRoomEqBins;
+    if (hovering)
+    {
+        const int hz = (int) std::lround (snap.freqHz[(size_t) pointed]);
+        const juce::String cap = juce::String (hz) + " Hz · "
+                               + K ("측정 ") + ui::number (snap.rawDb[(size_t) pointed], 1, true)
+                               + K (" · 필터 ") + ui::number (snap.eqDb[(size_t) pointed], 1, true)
+                               + K (" · 후 ") + ui::number (snap.afterDb[(size_t) pointed], 1, true) + " dB";
+        ui::sayIn (g, tiny, ui::ink(), cap, x0, 84.0f, capRight - x0);
+    }
+    else
+    {
+        struct Leg { const char* name; juce::Colour col; bool dashed; };
+        const Leg legs[3] = {
+            { "측정",    ui::off(),    true  },
+            { "필터",    ui::accent(), false },
+            { "보정 후", ui::ink(),    false }
+        };
+        float lx = x0;
+        for (int i = 0; i < 3; ++i)
+        {
+            const float mark = 12.0f;
+            if (lx + mark + 40.0f > capRight) break;
+            g.setColour (legs[i].col);
+            if (legs[i].dashed)
+                for (float d = 0.0f; d < mark; d += 5.0f) g.fillRect (lx + d, 80.0f, juce::jmin (3.0f, mark - d), 1.5f);
+            else
+                g.fillRect (lx, 79.5f, mark, 2.0f);
+            lx += mark + 5.0f;
+            lx += ui::say (g, tiny, ui::sub(), K (legs[i].name), lx, 84.0f) + 12.0f;
+        }
+    }
+
+    const auto pa = roomEqPlotArea();
+    float maxAbsDb = 10.5f;
+    for (int b = 0; b < xtc::kRoomEqBins; ++b)
+        maxAbsDb = juce::jmax (maxAbsDb, std::abs (snap.rawDb[(size_t) b]), std::abs (snap.eqDb[(size_t) b]), std::abs (snap.afterDb[(size_t) b]));
+    const float limDb = maxAbsDb > 12.0f ? 18.0f : 12.0f;
+    const float stepDb = 6.0f;
+
+    auto xEq = [&] (float fHz) -> float
+    {
+        const float u = std::log (juce::jlimit (25.0f, 600.0f, fHz) / 25.0f) / std::log (600.0f / 25.0f);
+        return pa.getX() + pa.getWidth() * u;
+    };
+    auto yEq = [&] (float dbVal) -> float
+    {
+        return pa.getY() + (limDb - juce::jlimit (-limDb - 1.5f, limDb + 1.5f, dbVal)) / (2.0f * limDb) * pa.getHeight();
+    };
+
+    const auto axis = ui::font (10.5f);
+    for (float d = limDb; d >= -limDb - 0.1f; d -= stepDb)
+    {
+        const float ly = std::round (yEq (d));
+        g.setColour (std::abs (d) < 0.1f ? ui::off() : ui::grid());
+        g.fillRect (pa.getX(), ly, pa.getWidth(), 1.0f);
+        ui::say (g, axis, ui::mute(), ui::number (d, 0, d > 0.5f), pa.getX() - 8.0f, ly + 4.0f, 1.0f);
+    }
+
+    const float fTicks[] = { 25.0f, 40.0f, 63.0f, 100.0f, 150.0f, 250.0f, 400.0f, 600.0f };
+    const char* fLbls[]  = { "25", "40", "63", "100", "150", "250", "400", "600 Hz" };
+    for (int i = 0; i < 8; ++i)
+    {
+        const float lx = xEq (fTicks[i]);
+        const float anc = (i == 0) ? 0.0f : (i == 7) ? 1.0f : 0.5f;
+        if (i > 0 && i < 7)
+        {
+            g.setColour (ui::grid());
+            g.fillRect (std::round (lx), pa.getY(), 1.0f, pa.getHeight());
+        }
+        ui::say (g, axis, ui::mute(), fLbls[i], lx, pa.getBottom() + 13.0f, anc);
+    }
+
+    {
+        juce::Graphics::ScopedSaveState st (g);
+        g.reduceClipRegion (pa.expanded (1.0f, 2.0f).getSmallestIntegerContainer());
+
+        // Highlight protected < 150 Hz Dirac ART band when AboveArt mode is selected
+        if (roomEqMode == 2)
+        {
+            const float x150 = xEq (150.0f);
+            g.setColour (ui::wash().withMultipliedAlpha (0.65f));
+            g.fillRect (pa.getX(), pa.getY(), x150 - pa.getX(), pa.getHeight());
+            g.setColour (ui::mute());
+            for (float yy = pa.getY(); yy < pa.getBottom(); yy += 7.0f)
+                g.fillRect (std::round (x150), yy, 1.0f, juce::jmin (4.0f, pa.getBottom() - yy));
+            ui::sayIn (g, ui::font (10.0f), ui::mute(), K ("ART 보호 (<150 Hz)"), pa.getX() + 6.0f, pa.getY() + 13.0f, x150 - pa.getX() - 10.0f);
+        }
+
+        // Build smooth paths for Measured (raw), Filter (eq + wash fill to 0 dB), and Corrected (after)
+        juce::Path pRaw, pEq, pEqFill, pAfter;
+        const float yZero = yEq (0.0f);
+        for (int b = 0; b < xtc::kRoomEqBins; ++b)
+        {
+            const float px = xEq (snap.freqHz[(size_t) b]);
+            const float yr = yEq (snap.rawDb[(size_t) b]);
+            const float ye = yEq (snap.eqDb[(size_t) b]);
+            const float ya = yEq (snap.afterDb[(size_t) b]);
+            if (b == 0)
+            {
+                pRaw.startNewSubPath (px, yr);
+                pEq.startNewSubPath (px, ye);
+                pEqFill.startNewSubPath (px, yZero);
+                pEqFill.lineTo (px, ye);
+                pAfter.startNewSubPath (px, ya);
+            }
+            else
+            {
+                pRaw.lineTo (px, yr);
+                pEq.lineTo (px, ye);
+                pEqFill.lineTo (px, ye);
+                pAfter.lineTo (px, ya);
+            }
+        }
+        // Extend filter visibly to 0.0 dB @ 600 Hz so > 540 Hz unity safety is immediately clear
+        const float x600 = xEq (600.0f);
+        pEq.lineTo (x600, yZero);
+        pEqFill.lineTo (x600, yZero);
+        pEqFill.closeSubPath();
+
+        if (roomEqMode > 0)
+        {
+            g.setColour (ui::accent().withAlpha (ui::isDark() ? 0.16f : 0.13f));
+            g.fillPath (pEqFill);
+        }
+
+        // 1) Measured room response (Before, dashed muted)
+        {
+            juce::Path dashed;
+            const float dashLen[2] = { 4.0f, 3.0f };
+            juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createDashedStroke (dashed, pRaw, dashLen, 2);
+            g.setColour (ui::off());
+            g.fillPath (dashed);
+        }
+        // 2) Applied EQ filter (accent blue)
+        g.setColour (roomEqMode > 0 ? ui::accent() : ui::mute());
+        g.strokePath (pEq, juce::PathStrokeType (roomEqMode > 0 ? 2.0f : 1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        // 3) Predicted corrected room response (After, high-contrast ink)
+        g.setColour (ui::ink());
+        g.strokePath (pAfter, juce::PathStrokeType (1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        if (hovering)
+        {
+            const float px = xEq (snap.freqHz[(size_t) pointed]);
+            g.setColour (ui::mute());
+            g.fillRect (px - 0.5f, pa.getY(), 1.0f, pa.getHeight());
+            auto dot = [&] (float yy, juce::Colour col)
+            {
+                g.setColour (ui::bg());  g.fillEllipse (px - 3.6f, yy - 3.6f, 7.2f, 7.2f);
+                g.setColour (col);       g.fillEllipse (px - 2.3f, yy - 2.3f, 4.6f, 4.6f);
+            };
+            dot (yEq (snap.rawDb[(size_t) pointed]),   ui::off());
+            dot (yEq (snap.eqDb[(size_t) pointed]),    roomEqMode > 0 ? ui::accent() : ui::mute());
+            dot (yEq (snap.afterDb[(size_t) pointed]), ui::ink());
+        }
+    }
+
+    // Live quantitative summary line right above the bottom 3D Room EQ control bar
+    const float sumY = (float) getHeight() - 36.0f;
+    juce::String sumLine;
+    if (roomEqMode == 0)
+    {
+        sumLine = K ("꺼짐 (방 응답 미리보기) · 35–150 Hz ") + ui::number (snap.rawStdLoDb, 1)
+                + K (" · 150–400 Hz ") + ui::number (snap.rawStdHiDb, 1) + " dB";
+    }
+    else
+    {
+        sumLine = K ("저역 ") + ui::number (snap.rawStdLoDb, 1) + K ("→") + ui::number (snap.eqStdLoDb, 1)
+                + K (" · 중저역 ") + ui::number (snap.rawStdHiDb, 1) + K ("→") + ui::number (snap.eqStdHiDb, 1) + " dB";
+        if (snap.tracking3D && snap.frontWeight < 0.98f)
+            sumLine += K (" · 3D 추적 (") + ui::number (snap.poseXCm, 0, true) + ", " + ui::number (snap.poseZCm, 0, true) + " cm)";
+        else if (snap.numPoses >= 2)
+            sumLine += K (" · 3D 위치: 정면");
+        else
+            sumLine += K (" · 정면 기준 · 지연 0 ms");
+    }
+    ui::sayIn (g, ui::font (11.0f), ui::sub(), sumLine, x0, sumY, x1 - x0);
+
+    paintRoomEqBar (g);
 }
 
 void ResponseView::paint (juce::Graphics& g)
@@ -574,7 +898,8 @@ void ResponseView::paint (juce::Graphics& g)
     }
     if (tab == 2)
     {
-        paintRoomXRay (g);
+        if (roomSubView == 1) paintRoomEqView (g);
+        else                  paintRoomXRay (g);
         return;
     }
 
@@ -1969,6 +2294,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     addAndMakeVisible (side);
     view.onMeasure = [this] { showMeasurement (true); };
     view.onNeedRoomXRay = [this] { return proc.getRoomXRayReport(); };
+    view.onNeedRoomEqMaps = [this] { return proc.getRoomEqPoseMaps(); };
     view.setRoomEqMode (proc.getRoomEqMode());
     view.onRoomEqModeChanged = [this] (int mode)
     {
@@ -2165,6 +2491,11 @@ void ClearXtcEditor::openProfileMenu()
                                 safe->roomEqSwitchedAt = juce::Time::currentTimeMillis();
                                 safe->proc.setRoomEqMode (nextMode);
                                 safe->view.setRoomEqMode (nextMode);
+                                if (nextMode > 0)
+                                {
+                                    safe->view.setTab (2);
+                                    safe->view.setRoomSubView (1);
+                                }
                                 if (nextMode == 1)
                                     safe->tell (K ("3D 룸보정(전체 저역 32–380 Hz)을 켰어요. 지연 0 ms로 룸모드와 위치 편차를 보정해요."));
                                 else if (nextMode == 2)
@@ -2508,6 +2839,7 @@ void ClearXtcEditor::timerCallback()
                                      : proc.getRoomEqMode();
         view.setRoomEqMode (liveMode);
     }
+    view.updateRoomEqPose (side.getDisplayedXCm(), side.getDisplayedYCm(), side.getDisplayedZCm(), side.isHeadTrackedLive());
 
     bool trouble = false;
     const auto state = side.trackingState (trouble);

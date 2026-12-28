@@ -4866,26 +4866,42 @@ int main()
                                                         auto* b0 = findButton (rv, juce::String::fromUTF8 ("끔"));
                                                         auto* b1 = findButton (rv, juce::String::fromUTF8 ("전체 저역"));
                                                         auto* b2 = findButton (rv, juce::String::fromUTF8 ("ART 공존"));
+                                                        auto* s0 = findButton (rv, juce::String::fromUTF8 ("반사 ETC"));
+                                                        auto* s1 = findButton (rv, juce::String::fromUTF8 ("룸보정 곡선"));
                                                         if (b0 == nullptr || b1 == nullptr || b2 == nullptr
+                                                            || s0 == nullptr || s1 == nullptr
                                                             || ! b0->isVisible() || ! b1->isVisible() || ! b2->isVisible()
+                                                            || ! s0->isVisible() || ! s1->isVisible()
                                                             || b2->getRight() > rv.getWidth() || b2->getBottom() > rv.getHeight()
-                                                            || b0->getRight() > b1->getX() || b1->getRight() > b2->getX())
+                                                            || b0->getRight() > b1->getX() || b1->getRight() > b2->getX()
+                                                            || s0->getRight() > s1->getX() || s1->getRight() > rv.getWidth())
                                                             uiBoundsOk = false;
-                                                        for (bool dark : { false, true })
+                                                        for (int sub : { 0, 1 })
                                                         {
-                                                            ceEq->setDarkTheme (dark, false);
-                                                            juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
-                                                            juce::Graphics g (img);
-                                                            ceEq->paintEntireComponent (g, true);
+                                                            rv.setRoomSubView (sub);
+                                                            for (bool dark : { false, true })
+                                                            {
+                                                                ceEq->setDarkTheme (dark, false);
+                                                                juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
+                                                                juce::Graphics g (img);
+                                                                ceEq->paintEntireComponent (g, true);
+                                                            }
                                                         }
                                                     }
+                                                    ceEq->getResponseView().setRoomSubView (0);
                                                     if (auto* b2 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("ART 공존")))
                                                         if (b2->onClick) b2->onClick();
                                                     clkM2 = cpEq.getRoomEqMode();
+                                                    const bool autoSubOk = (ceEq->getResponseView().getRoomSubView() == 1);
+                                                    const auto snapFr = ceEq->getResponseView().getRoomEqSnapshot();
+                                                    ceEq->getResponseView().updateRoomEqPose (0.0f, -6.0f, 26.0f, true);
+                                                    const auto snapDsk = ceEq->getResponseView().getRoomEqSnapshot();
+                                                    const bool curveLiveOk = autoSubOk && snapFr.valid && snapDsk.valid
+                                                                          && snapFr.maxCutDb < -1.5f && snapDsk.maxCutDb < snapFr.maxCutDb - 2.0f;
                                                     if (auto* b0 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("끔")))
                                                         if (b0->onClick) b0->onClick();
                                                     clkM0 = cpEq.getRoomEqMode();
-                                                    uiEqOk = uiBoundsOk && (clkM2 == 2) && (clkM0 == 0);
+                                                    uiEqOk = uiBoundsOk && curveLiveOk && (clkM2 == 2) && (clkM0 == 0);
                                                 }
                                                 ClearXtcProcessor::getRoomEqFile().deleteFile();
 

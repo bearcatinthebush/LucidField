@@ -78,6 +78,7 @@ public:
     int  getRoomEqMode() const noexcept { return roomEqMode.load (std::memory_order_relaxed); }
     void setRoomEqMode (int mode, bool persist = true);
     int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
+    std::vector<xtc::RoomEqPoseMap> getRoomEqPoseMaps();
     static juce::File getRoomEqFile();
 
     int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }

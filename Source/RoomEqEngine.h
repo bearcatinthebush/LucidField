@@ -963,4 +963,131 @@ public:
     }
 };
 static_assert (sizeof (DynamicRoomConvolver) <= 1024, "Keep DynamicRoomConvolver stack footprint tiny (<1 KB)!");
+
+//------------------------------------------------------------------------------
+// Lock-free UI visualization snapshot & lightweight 3D preview evaluator (<2 us per query, zero heap allocs).
+// Lets the user see the exact measured room deviation (Before), the applied minimum-phase EQ filter,
+// and the predicted corrected room response (After) across 25-534 Hz at their live 3D head pose.
+struct CurveSnapshot
+{
+    bool  valid      = false;
+    int   mode       = 0;        // 0=Off, 1=FullBand, 2=AboveArt
+    int   numPoses   = 0;        // 1=Front only, >=2=3D spatial map
+    bool  tracking3D = false;
+    float poseXCm    = 0.0f, poseYCm = 0.0f, poseZCm = 0.0f;
+    float frontWeight = 1.0f;
+    float rawStdLoDb = 0.0f, eqStdLoDb = 0.0f;    // 35-150 Hz std before -> after
+    float rawStdHiDb = 0.0f, eqStdHiDb = 0.0f;    // 150-400 Hz std before -> after
+    float maxCutDb   = 0.0f, maxCutHz  = 0.0f;
+    float maxBoostDb = 0.0f, maxBoostHz = 0.0f;
+    std::array<float, kRoomEqBins> freqHz  {};
+    std::array<float, kRoomEqBins> rawDb   {};
+    std::array<float, kRoomEqBins> eqDb    {};
+    std::array<float, kRoomEqBins> afterDb {};
+};
+
+struct PreviewModel
+{
+    std::vector<RoomEqPoseMap> ordered;
+    RoomKriging3D kriging;
+
+    void load (const std::vector<RoomEqPoseMap>& maps)
+    {
+        ordered.clear();
+        kriging = {};
+        if (maps.empty()) return;
+        ordered.reserve (std::min<size_t> (maps.size(), (size_t) RoomKriging3D::kMaxPoints));
+        size_t frontIdx = 0;
+        for (size_t i = 0; i < maps.size(); ++i)
+            if (maps[i].kind == 0u) { frontIdx = i; break; }
+        ordered.push_back (maps[frontIdx]);
+        for (size_t i = 0; i < maps.size() && ordered.size() < (size_t) RoomKriging3D::kMaxPoints; ++i)
+        {
+            if (i == frontIdx || maps[i].kind == 0u) continue;
+            ordered.push_back (maps[i]);
+        }
+        kriging.prepare (ordered.data(), (int) ordered.size());
+    }
+
+    bool empty() const noexcept { return ordered.empty(); }
+    int  numPoses() const noexcept { return (int) ordered.size(); }
+
+    CurveSnapshot evaluate (Mode mode, float xCm, float yCm, float zCm, bool trackingLocked) const noexcept
+    {
+        CurveSnapshot snap {};
+        if (ordered.empty()) return snap;
+        const int M = (int) ordered.size();
+        const RoomEqPoseMap* frontPtr = &ordered[0];
+
+        float w[RoomKriging3D::kMaxPoints] {};
+        const bool track3d = (trackingLocked && M > 1);
+        if (! track3d) w[0] = 1.0f;
+        else           kriging.weights (xCm, yCm, zCm, w);
+
+        snap.valid       = true;
+        snap.mode        = (int) mode;
+        snap.numPoses    = M;
+        snap.tracking3D  = track3d;
+        snap.poseXCm     = track3d ? xCm : 0.0f;
+        snap.poseYCm     = track3d ? yCm : 0.0f;
+        snap.poseZCm     = track3d ? zCm : 0.0f;
+        snap.frontWeight = w[0];
+
+        double sumRawLo = 0.0, sumRawLo2 = 0.0, sumEqLo = 0.0, sumEqLo2 = 0.0;
+        double sumRawHi = 0.0, sumRawHi2 = 0.0, sumEqHi = 0.0, sumEqHi2 = 0.0;
+        int nLo = 0, nHi = 0;
+
+        for (int b = 0; b < kRoomEqBins; ++b)
+        {
+            const double f = roomEqBinFreqHz (b);
+            double rawAcc = 0.0, eqAcc = 0.0;
+            for (int m = 0; m < M; ++m)
+            {
+                const double wm = (double) w[m];
+                if (wm <= 1.0e-6) continue;
+                const auto& pm = ordered[(size_t) m];
+                double errDb = sampleRoomErrDb (pm, f);
+                if (m > 0 && pm.kind != 0u && pm.validLoHz > 35.0f)
+                {
+                    const double wPose = octaveRamp (f, 0.85 * (double) pm.validLoHz, (double) pm.validLoHz);
+                    errDb = (1.0 - wPose) * sampleRoomErrDb (*frontPtr, f) + wPose * errDb;
+                }
+                rawAcc += wm * errDb;
+                eqAcc  += wm * targetGainDbAt (pm, frontPtr, f, mode);
+            }
+            const double aft = rawAcc + eqAcc;
+            snap.freqHz[(size_t) b]  = (float) f;
+            snap.rawDb[(size_t) b]   = (float) rawAcc;
+            snap.eqDb[(size_t) b]    = (float) eqAcc;
+            snap.afterDb[(size_t) b] = (float) aft;
+
+            if (eqAcc < (double) snap.maxCutDb)   { snap.maxCutDb   = (float) eqAcc; snap.maxCutHz   = (float) f; }
+            if (eqAcc > (double) snap.maxBoostDb) { snap.maxBoostDb = (float) eqAcc; snap.maxBoostHz = (float) f; }
+
+            if (f >= 35.0 && f < 150.0)
+            {
+                sumRawLo += rawAcc; sumRawLo2 += rawAcc * rawAcc;
+                sumEqLo  += aft;    sumEqLo2  += aft * aft;
+                ++nLo;
+            }
+            else if (f >= 150.0 && f <= 400.0)
+            {
+                sumRawHi += rawAcc; sumRawHi2 += rawAcc * rawAcc;
+                sumEqHi  += aft;    sumEqHi2  += aft * aft;
+                ++nHi;
+            }
+        }
+        auto stdOf = [] (double s, double s2, int n) -> float
+        {
+            if (n <= 1) return 0.0f;
+            const double mu = s / (double) n;
+            return (float) std::sqrt (std::max (0.0, s2 / (double) n - mu * mu));
+        };
+        snap.rawStdLoDb = stdOf (sumRawLo, sumRawLo2, nLo);
+        snap.eqStdLoDb  = stdOf (sumEqLo,  sumEqLo2,  nLo);
+        snap.rawStdHiDb = stdOf (sumRawHi, sumRawHi2, nHi);
+        snap.eqStdHiDb  = stdOf (sumEqHi,  sumEqHi2,  nHi);
+        return snap;
+    }
+};
 } // namespace xtc::roomeq

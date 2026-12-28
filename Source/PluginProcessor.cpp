@@ -580,6 +580,14 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
     return rep;
 }
 
+std::vector<xtc::RoomEqPoseMap> ClearXtcProcessor::getRoomEqPoseMaps()
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+    const juce::ScopedLock slDes (designLock);
+    return myEars.roomEqPoses;
+}
+
 std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePoseAnchors() const
 {
     const juce::SpinLock::ScopedLockType lock (curveLock);

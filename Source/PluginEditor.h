@@ -28,10 +28,15 @@ public:
     void setRoomSimMask (int mask);
     int  getRoomEqMode() const noexcept { return roomEqMode; }
     void setRoomEqMode (int mode);
+    int  getRoomSubView() const noexcept { return roomSubView; }
+    void setRoomSubView (int sub);             // 0 = 반사 ETC, 1 = 룸보정 곡선
+    void updateRoomEqPose (float xCm, float yCm, float zCm, bool trackingLocked);
+    const xtc::roomeq::CurveSnapshot& getRoomEqSnapshot() const noexcept { return roomEqSnap; }
     const xtc::xray::Report& getRoomReport() const noexcept { return roomReport; }
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
-    std::function<xtc::xray::Report()> onNeedRoomXRay;   // lazily computes Room Acoustic X-Ray on tab 2
-    std::function<void(int)> onRoomEqModeChanged;        // 0=Off, 1=FullBand, 2=AboveArt
+    std::function<xtc::xray::Report()> onNeedRoomXRay;                  // lazily computes Room Acoustic X-Ray on tab 2
+    std::function<std::vector<xtc::RoomEqPoseMap>()> onNeedRoomEqMaps;  // lazily loads XTCE 3D room maps for live curve preview
+    std::function<void(int)> onRoomEqModeChanged;                       // 0=Off, 1=FullBand, 2=AboveArt
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -44,8 +49,12 @@ private:
     std::vector<Line> linesShown() const;
     juce::Rectangle<float> plotArea() const;
     juce::Rectangle<float> etcArea() const;
+    juce::Rectangle<float> roomEqPlotArea() const;
     void refreshRoomXRay (bool force = false);
+    void refreshRoomEqSnapshot();
     void paintRoomXRay (juce::Graphics&);
+    void paintRoomEqView (juce::Graphics&);
+    void paintRoomEqBar (juce::Graphics&);
     void fitRange();                           // tall enough for the curves shown
     float xOf (float hz) const;
     float yOf (float db) const;
@@ -56,9 +65,15 @@ private:
     int  tab = 0, column = 132, pointed = -1;  // pointed: frequency index (tab 0/1) or ETC bin (tab 2)
     bool hasFile = false, detail = false;
     xtc::xray::Report roomReport;
+    xtc::roomeq::PreviewModel roomEqPreview;
+    xtc::roomeq::CurveSnapshot roomEqSnap;
     int  roomSimMask = 0;                      // bit 0=side absorb, 1=ceiling/desk, 2=seat center
     int  roomEqMode  = 0;                      // 0=Off, 1=FullBand (32-380 Hz), 2=AboveArt (150-420 Hz)
+    int  roomSubView = 0;                      // 0=반사 ETC, 1=룸보정 곡선
+    float livePoseXCm = 0.0f, livePoseYCm = 0.0f, livePoseZCm = 0.0f;
+    bool  livePoseLocked = false;
     juce::TextButton separationTab, filterTab, roomTab, detailButton, measureButton;
+    juce::TextButton etcSubTab, eqSubTab;
     juce::TextButton simButtons[3];
     juce::TextButton roomEqButtons[3];
 
@@ -103,6 +118,8 @@ public:
     std::function<void()> onCheckOutput;
     void setCheckEnabled (bool on) { checkButton.setEnabled (on); }
     float getDisplayedXCm() const noexcept { return xCm; }
+    float getDisplayedYCm() const noexcept { return upCm; }
+    bool  isHeadTrackedLive() const noexcept { return trackingOn && headSeen; }
     juce::Rectangle<int> getGuardSwitchBounds() const noexcept { return guardSwitch.getBounds(); }
     juce::Rectangle<int> getCheckButtonBounds() const noexcept { return checkButton.getBounds(); }
 
