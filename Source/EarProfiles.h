@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -224,68 +225,81 @@ inline bool fileExistsNonEmpty (const std::filesystem::path& p)
 
 inline bool atomicWriteText (const std::filesystem::path& target, const std::string& text)
 {
-    std::error_code ec;
-    if (target.has_parent_path())
-        std::filesystem::create_directories (target.parent_path(), ec);
-    static std::atomic<uint32_t> sTmpSeq { 1u };
-    const auto tmp = std::filesystem::u8path (target.u8string() + "."
-                                              + std::to_string ((unsigned) xtc::ht::nowEpochMs()) + "."
-                                              + std::to_string (sTmpSeq.fetch_add (1u, std::memory_order_relaxed)) + ".tmp");
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        o.write (text.data(), (std::streamsize) text.size());
-        o.flush();
-        if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
-    }
+    return xtc::ht::writeBytesResilient (target, text.data(), text.size());
+}
+
+inline bool readBinaryResilient (const std::filesystem::path& path, std::vector<char>& outBytes)
+{
+    outBytes.clear();
    #ifdef _WIN32
+    const auto pw = path.wstring();
     for (int attempt = 0; attempt < 40; ++attempt)
     {
-        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-            return true;
-        Sleep (3);
+        HANDLE h = CreateFileW (pw.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            LARGE_INTEGER sz {};
+            if (GetFileSizeEx (h, &sz) && sz.QuadPart >= 0 && sz.QuadPart < (1LL << 27))
+            {
+                std::vector<char> buf ((size_t) sz.QuadPart);
+                size_t done = 0;
+                bool rdOk = true;
+                while (done < buf.size())
+                {
+                    const DWORD chunk = (DWORD) std::min<size_t> (buf.size() - done, 1u << 20);
+                    DWORD got = 0;
+                    if (! ReadFile (h, buf.data() + done, chunk, &got, nullptr) || got == 0) { rdOk = false; break; }
+                    done += (size_t) got;
+                }
+                CloseHandle (h);
+                if (rdOk) { outBytes = std::move (buf); return true; }
+            }
+            else
+            {
+                CloseHandle (h);
+                return false;
+            }
+        }
+        else
+        {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                return false;
+        }
+        Sleep (attempt < 15 ? 2 : 5);
     }
-    DeleteFileW (tmp.wstring().c_str());
     return false;
    #else
-    std::filesystem::rename (tmp, target, ec);
-    if (! ec) return true;
-    std::filesystem::remove (tmp, ec);
-    return false;
+    std::ifstream in (path, std::ios::binary);
+    if (! in) return false;
+    outBytes.assign ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    return true;
    #endif
 }
 
 inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesystem::path& dst, bool enforceAcl = false)
 {
-    std::error_code ec;
-    if (! std::filesystem::is_regular_file (src, ec) || ec)
+    std::vector<char> bytes;
+    if (! readBinaryResilient (src, bytes) || bytes.empty())
         return false;
-    if (dst.has_parent_path())
-        std::filesystem::create_directories (dst.parent_path(), ec);
 
-    static std::atomic<uint32_t> sTmpSeq { 1u };
-    const auto tmp = std::filesystem::u8path (dst.u8string() + "."
-                                              + std::to_string ((unsigned) xtc::ht::nowEpochMs()) + "."
-                                              + std::to_string (sTmpSeq.fetch_add (1u, std::memory_order_relaxed)) + ".tmp");
+    // Skip redundant write when destination already has byte-identical contents (avoids AV scan churn!)
     {
-        std::ifstream in (src, std::ios::binary);
-        std::ofstream out (tmp, std::ios::binary | std::ios::trunc);
-        if (! in || ! out) { out.close(); std::filesystem::remove (tmp, ec); return false; }
-        out << in.rdbuf();
-        out.flush();
-        if (! out.good()) { out.close(); std::filesystem::remove (tmp, ec); return false; }
+        std::vector<char> existing;
+        if (readBinaryResilient (dst, existing) && existing.size() == bytes.size()
+            && std::memcmp (existing.data(), bytes.data(), bytes.size()) == 0)
+            return true;
     }
+
+    if (! xtc::ht::writeBytesResilient (dst, bytes.data(), bytes.size()))
+        return false;
+
     if (enforceAcl)
     {
        #ifdef _WIN32
-        bool moved = false;
-        const auto tw = tmp.wstring(), dw = dst.wstring();
-        for (int attempt = 0; attempt < 40; ++attempt)
-        {
-            if (MoveFileExW (tw.c_str(), dw.c_str(), MOVEFILE_REPLACE_EXISTING)) { moved = true; break; }
-            Sleep (5);
-        }
-        if (! moved) { std::filesystem::remove (tmp, ec); return false; }
+        const auto dw = dst.wstring();
         // Ensure parent directory DACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access
         PACL dacl = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
@@ -303,29 +317,9 @@ inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesys
             }
             if (sd != nullptr) LocalFree (sd);
         }
-        return true;
-       #else
-        std::filesystem::rename (tmp, dst, ec);
-        if (! ec) return true;
-        std::filesystem::remove (tmp, ec);
-        return false;
        #endif
     }
-   #ifdef _WIN32
-    for (int attempt = 0; attempt < 40; ++attempt)
-    {
-        if (MoveFileExW (tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-            return true;
-        Sleep (3);
-    }
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, dst, ec);
-    if (! ec) return true;
-    std::filesystem::remove (tmp, ec);
-    return false;
-   #endif
+    return true;
 }
 
 inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st)
@@ -344,27 +338,10 @@ inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st
 inline ProfileStoreState loadIndex (const std::string& sigFolder)
 {
     ProfileStoreState st;
-    const auto idxPath = indexFilePath (sigFolder);
-    std::ifstream in (idxPath, std::ios::binary);
-   #ifdef _WIN32
-    if (! in)
-    {
-        const auto pw = idxPath.wstring();
-        for (int attempt = 0; attempt < 25 && ! in; ++attempt)
-        {
-            const DWORD attr = GetFileAttributesW (pw.c_str());
-            if (attr == INVALID_FILE_ATTRIBUTES)
-            {
-                const DWORD err = GetLastError();
-                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
-            }
-            Sleep (2);
-            in.clear();
-            in.open (idxPath, std::ios::binary);
-        }
-    }
-   #endif
-    if (! in) return st;
+    std::string content;
+    if (! xtc::ht::readTextFileResilient (indexFilePath (sigFolder), content))
+        return st;
+    std::istringstream in (content);
 
     std::string line;
     int version = 0;
@@ -433,27 +410,10 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
 inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHeadTrack& out)
 {
     out = ProfileHeadTrack {};
-    const auto cfgPath = pDir / "headtrack-profile.cfg";
-    std::ifstream in (cfgPath, std::ios::binary);
-   #ifdef _WIN32
-    if (! in)
-    {
-        const auto pw = cfgPath.wstring();
-        for (int attempt = 0; attempt < 25 && ! in; ++attempt)
-        {
-            const DWORD attr = GetFileAttributesW (pw.c_str());
-            if (attr == INVALID_FILE_ATTRIBUTES)
-            {
-                const DWORD err = GetLastError();
-                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
-            }
-            Sleep (2);
-            in.clear();
-            in.open (cfgPath, std::ios::binary);
-        }
-    }
-   #endif
-    if (! in) return false;
+    std::string content;
+    if (! xtc::ht::readTextFileResilient (pDir / "headtrack-profile.cfg", content))
+        return false;
+    std::istringstream in (content);
     std::string line;
     int mCount = 0;
     bool sawGeomManual = false;

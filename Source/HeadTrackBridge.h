@@ -963,50 +963,158 @@ inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::st
     return all;
 }
 
+// Replaces `target` with `data[0..size)` atomically via MoveFileExW (retrying across transient Windows
+// Defender / indexer locks), falling back to a shared in-place write + FlushFileBuffers when an external
+// scanner holds `target` without FILE_SHARE_DELETE.
+inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size)
+{
+    std::error_code ec;
+    if (target.has_parent_path())
+        std::filesystem::create_directories (target.parent_path(), ec);
+    static std::atomic<uint32_t> sSeq { 1u };
+    const uint32_t seq = sSeq.fetch_add (1u, std::memory_order_relaxed);
+   #ifdef _WIN32
+    const auto tmp = std::filesystem::u8path (target.u8string() + "."
+                                              + std::to_string ((unsigned) nowEpochMs()) + "."
+                                              + std::to_string ((unsigned) GetCurrentThreadId()) + "."
+                                              + std::to_string (seq) + ".tmp");
+   #else
+    const auto tmp = std::filesystem::u8path (target.u8string() + "."
+                                              + std::to_string ((unsigned) nowEpochMs()) + "."
+                                              + std::to_string (seq) + ".tmp");
+   #endif
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        if (size > 0) o.write (static_cast<const char*> (data), (std::streamsize) size);
+        o.flush();
+        if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
+    }
+   #ifdef _WIN32
+    const auto tw = tmp.wstring(), dw = target.wstring();
+    const int maxMoveAttempts = (size <= 65536u) ? 12 : 60;
+    for (int attempt = 0; attempt < maxMoveAttempts; ++attempt)
+    {
+        if (MoveFileExW (tw.c_str(), dw.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        Sleep (attempt < 12 ? 2 : 5);
+    }
+    DeleteFileW (tw.c_str());
+    // Fallback when an AV scanner holds `target` with FILE_SHARE_READ|FILE_SHARE_WRITE (no DELETE):
+    // overwrite in place with full sharing so a config/profile update is never silently lost.
+    for (int attempt = 0; attempt < 30; ++attempt)
+    {
+        HANDLE h = CreateFileW (dw.c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            const auto* srcBytes = static_cast<const char*> (data);
+            size_t done = 0;
+            bool wrOk = true;
+            while (done < size)
+            {
+                const DWORD chunk = (DWORD) std::min<size_t> (size - done, 1u << 20);
+                DWORD written = 0;
+                if (! WriteFile (h, srcBytes + done, chunk, &written, nullptr) || written == 0) { wrOk = false; break; }
+                done += (size_t) written;
+            }
+            const bool trOk = wrOk && (SetEndOfFile (h) != 0);
+            FlushFileBuffers (h);
+            CloseHandle (h);
+            if (trOk) return true;
+        }
+        Sleep (5);
+    }
+    return false;
+   #else
+    std::filesystem::rename (tmp, target, ec);
+    if (! ec) return true;
+    std::filesystem::remove (tmp, ec);
+    return false;
+   #endif
+}
+
+// Reads a small text config file with FILE_SHARE_DELETE enabled (so concurrent MoveFileExW never hits
+// ERROR_SHARING_VIOLATION) and retries across transient AV locks or 0-byte fallback truncations.
+inline bool readTextFileResilient (const std::filesystem::path& path, std::string& outText)
+{
+    outText.clear();
+   #ifdef _WIN32
+    const auto pw = path.wstring();
+    for (int attempt = 0; attempt < 50; ++attempt)
+    {
+        HANDLE h = CreateFileW (pw.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            LARGE_INTEGER sz {};
+            const bool szOk = (GetFileSizeEx (h, &sz) != 0);
+            if (szOk && sz.QuadPart > 0 && sz.QuadPart < (1LL << 22))
+            {
+                std::string buf ((size_t) sz.QuadPart, '\0');
+                DWORD got = 0;
+                const bool rdOk = (ReadFile (h, buf.data(), (DWORD) sz.QuadPart, &got, nullptr) != 0) && got > 0;
+                CloseHandle (h);
+                if (rdOk)
+                {
+                    buf.resize ((size_t) got);
+                    outText = std::move (buf);
+                    return true;
+                }
+            }
+            else
+            {
+                CloseHandle (h);
+                if (attempt >= 12) return false;
+            }
+        }
+        else
+        {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                return false;
+        }
+        Sleep (attempt < 15 ? 2 : 5);
+    }
+    return false;
+   #else
+    std::ifstream in (path, std::ios::binary);
+    if (! in) return false;
+    std::ostringstream ss; ss << in.rdbuf();
+    outText = ss.str();
+    return ! outText.empty();
+   #endif
+}
+
 inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8(), bool* outLoaded = nullptr)
 {
     if (outLoaded != nullptr) *outLoaded = false;
     PersistedConfig cfg;
     const auto primaryPath = std::filesystem::u8path (configFilePathUtf8 (folder));
-    std::ifstream in (primaryPath);
-   #ifdef _WIN32
-    if (! in)
-    {
-        const auto pw = primaryPath.wstring();
-        for (int attempt = 0; attempt < 30 && ! in; ++attempt)
-        {
-            const DWORD attr = GetFileAttributesW (pw.c_str());
-            if (attr == INVALID_FILE_ATTRIBUTES)
-            {
-                const DWORD err = GetLastError();
-                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-                    break;
-            }
-            Sleep (2);
-            in.clear();
-            in.open (primaryPath);
-        }
-    }
-   #endif
-    if (! in)
+    std::string content;
+    bool ok = readTextFileResilient (primaryPath, content);
+    if (! ok)
     {
         // Seamless one-time fallback from legacy ClearXTC config if upgrading in place
-        in.open (std::filesystem::u8path (folder) / "ClearXTC-headtrack.cfg");
+        ok = readTextFileResilient (std::filesystem::u8path (folder) / "ClearXTC-headtrack.cfg", content);
        #ifdef _WIN32
-        if (! in)
+        if (! ok)
         {
             char envBuf[32] = {};
             if (GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) == 0
                 && GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) == 0)
             {
-                in.open (std::filesystem::u8path ("C:\\ProgramData\\ClearXTC\\ClearXTC-headtrack.cfg"));
+                ok = readTextFileResilient (std::filesystem::u8path ("C:\\ProgramData\\ClearXTC\\ClearXTC-headtrack.cfg"), content);
             }
         }
        #endif
     }
-    if (! in)
+    if (! ok)
         return cfg;
     if (outLoaded != nullptr) *outLoaded = true;
+    std::istringstream in (content);
     std::string line;
     bool sawGeomManual = false;
     while (std::getline (in, line))
@@ -1040,52 +1148,25 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
 
 inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& folder = defaultSignalFolderUtf8())
 {
-    std::error_code ec;
-    const auto dir = std::filesystem::u8path (folder);
-    std::filesystem::create_directories (dir, ec);
-    const auto target = dir / "LucidField-headtrack.cfg";
-    static std::atomic<uint32_t> sCfgSeq { 1u };
-    const uint32_t seq = sCfgSeq.fetch_add (1u, std::memory_order_relaxed);
-   #ifdef _WIN32
-    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs())
-                            + "." + std::to_string ((unsigned) GetCurrentThreadId())
-                            + "." + std::to_string (seq) + ".tmp");
-   #else
-    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs())
-                            + "." + std::to_string (seq) + ".tmp");
-   #endif
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        o << "enabled=" << (cfg.enabled ? 1 : 0) << "\n"
-          << "mirror_x=" << (cfg.mirrorX ? 1 : 0) << "\n"
-          << "camera_dist_cm=" << cfg.cameraDistCm << "\n"
-          << "acoustic_scale=" << cfg.acousticScaleFactor << "\n"
-          << "preferred_camera=" << cfg.preferredCamera << "\n"
-          << "has_zero=" << (cfg.hasZero ? 1 : 0) << "\n"
-          << "zero_cx=" << cfg.zeroCx << "\n"
-          << "zero_cy=" << cfg.zeroCy << "\n"
-          << "zero_face_w=" << cfg.zeroFaceW << "\n"
-          << "zero_yaw_deg=" << cfg.zeroYawDeg << "\n"
-          << "recenter_token=" << cfg.recenterToken << "\n"
-          << "zero_followed=" << cfg.zeroFollowed << "\n"
-          << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
-          << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n"
-          << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n";
-    }
-   #ifdef _WIN32
-    for (int attempt = 0; attempt < 40; ++attempt)
-    {
-        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-            return true;
-        Sleep (3);
-    }
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
+    std::ostringstream o;
+    o << "enabled=" << (cfg.enabled ? 1 : 0) << "\n"
+      << "mirror_x=" << (cfg.mirrorX ? 1 : 0) << "\n"
+      << "camera_dist_cm=" << cfg.cameraDistCm << "\n"
+      << "acoustic_scale=" << cfg.acousticScaleFactor << "\n"
+      << "preferred_camera=" << cfg.preferredCamera << "\n"
+      << "has_zero=" << (cfg.hasZero ? 1 : 0) << "\n"
+      << "zero_cx=" << cfg.zeroCx << "\n"
+      << "zero_cy=" << cfg.zeroCy << "\n"
+      << "zero_face_w=" << cfg.zeroFaceW << "\n"
+      << "zero_yaw_deg=" << cfg.zeroYawDeg << "\n"
+      << "recenter_token=" << cfg.recenterToken << "\n"
+      << "zero_followed=" << cfg.zeroFollowed << "\n"
+      << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
+      << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n"
+      << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n";
+    const auto text = o.str();
+    const auto target = std::filesystem::u8path (folder) / "LucidField-headtrack.cfg";
+    return writeBytesResilient (target, text.data(), text.size());
 }
 
 // FNV-1a 64-bit lowercase hex digest of an ear measurement file (matches ClearXtcProcessor::earsFileId() & seat-zero.txt)
@@ -1140,32 +1221,11 @@ inline std::string seatTemplateFilePathUtf8 (const std::string& folder = default
 
 inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defaultSignalFolderUtf8())
 {
-    std::error_code ec;
-    const auto target = std::filesystem::u8path (seatZeroFilePathUtf8 (folder));
-    std::filesystem::create_directories (target.parent_path(), ec);
-   #ifdef _WIN32
-    const auto tmp = std::filesystem::u8path (seatZeroFilePathUtf8 (folder) + "." + std::to_string ((unsigned) nowEpochMs()) + "." + std::to_string ((unsigned) GetCurrentThreadId()) + ".tmp");
-   #else
-    const auto tmp = std::filesystem::u8path (seatZeroFilePathUtf8 (folder) + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
-   #endif
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        o << "ears=" << seat.earsId << "\ncamera=" << seat.camera << "\ncx=" << seat.cx << "\ncy=" << seat.cy
-          << "\nface_w=" << seat.faceW << "\nyaw=" << seat.yawDeg << "\ncam_dist=" << seat.camDistCm << "\nsaved_ms=" << seat.savedMs << "\n";
-    }
-   #ifdef _WIN32
-    for (int attempt = 0; attempt < 8; ++attempt)
-    {
-        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-        Sleep (2);
-    }
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
+    std::ostringstream o;
+    o << "ears=" << seat.earsId << "\ncamera=" << seat.camera << "\ncx=" << seat.cx << "\ncy=" << seat.cy
+      << "\nface_w=" << seat.faceW << "\nyaw=" << seat.yawDeg << "\ncam_dist=" << seat.camDistCm << "\nsaved_ms=" << seat.savedMs << "\n";
+    const auto text = o.str();
+    return writeBytesResilient (std::filesystem::u8path (seatZeroFilePathUtf8 (folder)), text.data(), text.size());
 }
 
 inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf8())

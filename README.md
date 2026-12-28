@@ -20,6 +20,10 @@
 
 ---
 
+## 2026-12-28 주요 업데이트 (`v1.10.3` · 다중 인스턴스 스피커 배치 덮어쓰기 근본 수정 & Windows 공유 잠금 내성 I/O)
+- **다중 인스턴스 `checkMyEarsFile()` 구(舊) 메모리 값 덮어쓰기 근본 수정 (`Source/PluginProcessor.cpp`):** Equalizer APO 편집기·DAW 등에서 플러그인 인스턴스 2개 이상이 같은 신호 폴더를 공유할 때, 수동 보조 인스턴스의 백그라운드 감시가 디스크 최신 설정 대신 자신의 구(舊) 캐시 각도/거리로 `LucidField-headtrack.cfg`를 덮어써 프로필 전환 직후 스피커 배치가 되돌아가던(`dip=0`/`def=0`) 경쟁 조건을 근본 제거했습니다(항상 디스크 최신 설정 기준 판정 + 구형 파일 수동 플래그 정리는 초기 로드·명시적 전환 시에만 기록).
+- **`FILE_SHARE_DELETE` 허용 읽기 & 백신 잠금 폴백 쓰기 (`Source/HeadTrackBridge.h`, `Source/EarProfiles.h`):** Windows Defender 실시간 검사나 MSVC 기본 `std::ifstream`(`FILE_SHARE_DELETE` 미포함)이 설정·프로필 파일을 점유한 순간에도 `MoveFileExW` 충돌로 설정 저장이 누락되지 않도록 `readTextFileResilient`/`writeBytesResilient`/`copyFileAtomic`(동일 내용 중복 쓰기 생략 + 공유 덮어쓰기 폴백)을 도입하고 `setSpeakerGeometry`를 `myEarsCheckLock`까지 직렬화했습니다.
+
 ## 2026-12-28 주요 업데이트 (`v1.10.2` · 실측 하우스 커브(`Dirac ART` 등) 보존 표시 & `25 Hz` 경계 스무딩 정밀화)
 - **로그 주파수(`1/k`) 가중 `≥ 22 Hz` 옥타브 스무딩 (`Source/XtcDesign.h`):** 기존 `extractRoomEqPoseMap()`의 1옥타브 스무딩이 `20 Hz` 미만 스윕 롤오프 구간까지 평균하고 선형 FFT 빈 가중치를 사용해 `+9 dB` Dirac ART 등 우하향 하우스 커브의 `25–32 Hz`에 허위 `+3 dB` 경계 피크가 생기던 현상을 제거했습니다(`minK = ceil(22 Hz / binHz)` + `1/k` 로그 대칭 가중치 적용 → `25 Hz` 허위 편차 `+3.05 → +0.53 dB`).
 - **실측 방 응답(하우스 커브 포함) · 보존 타겟 곡선 표시 (`Source/RoomEqEngine.h`, `Source/PluginProcessor.*`, `Source/PluginEditor.*`):** `[룸보정 곡선]`이 편차(`0 dB` 기준)만 표시해 Dirac ART `+9 dB` 저역 상승이 평평해 보이던 UX를 개선해, **`타겟(보존 하우스 커브 점선) · 측정(실측 응답) · 필터(0 dB 기준 파란선) · 보정 후(타겟 추종 실선)`** 4개 곡선과 자동 비대칭 Y축(`−6 ~ +18 dB` 등 `6 dB` 격자)으로 하우스 커브 보존 상태와 룸모드 교정 폭을 직관적으로 확인할 수 있게 했습니다.

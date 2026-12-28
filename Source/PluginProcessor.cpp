@@ -1549,6 +1549,7 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
 {
     halfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
     distCm       = xtc::ht::clampSpeakerDistCm (distCm);
+    const juce::ScopedLock slEars (myEarsCheckLock);
     speakerGeomSetInSession.store (true, std::memory_order_relaxed);
     {
         const juce::ScopedLock slProf (profileLock);
@@ -2600,42 +2601,60 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
             loadedAutoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
         }
     }
+    const bool initialLoad = ! myEarsFullLoaded.load (std::memory_order_acquire);
     if (loadedNonEmpty)
     {
-        // Hold htCtrlLock across read-modify-write so setSpeakerGeometry / applyProfileHeadTrackState never race
+        // Hold htCtrlLock across read-modify-write so setSpeakerGeometry / applyProfileHeadTrackState never race.
+        // Read the current on-disk headtrack.cfg rather than trusting stale in-RAM atomics so a passive secondary
+        // instance sharing the same signal folder never clobbers another instance's freshly switched/edited geometry.
         const juce::ScopedLock slHt (htCtrlLock);
         if (! speakerGeomSetInSession.load (std::memory_order_relaxed))
         {
-            const bool stuckLegacyManual = cfgSpeakerGeomManual.load (std::memory_order_relaxed);
-            const float curAng  = cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
-            const float curDist = cfgSpeakerDistCm.load       (std::memory_order_relaxed);
+            const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+            bool diskLoaded = false;
+            auto pcfg = xtc::ht::loadPersistedConfig (sigFolder, &diskLoaded);
+            const bool  curManual = diskLoaded ? pcfg.speakerGeometryManual : cfgSpeakerGeomManual.load (std::memory_order_relaxed);
+            const float curAng    = diskLoaded ? pcfg.speakerHalfAngleDeg   : cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
+            const float curDist   = diskLoaded ? pcfg.speakerDistCm         : cfgSpeakerDistCm.load       (std::memory_order_relaxed);
+            if (diskLoaded)
+            {
+                cfgSpeakerHalfAngleDeg.store (curAng,    std::memory_order_relaxed);
+                cfgSpeakerDistCm.store       (curDist,   std::memory_order_relaxed);
+                cfgSpeakerGeomManual.store   (curManual, std::memory_order_relaxed);
+            }
             float syncAng = curAng, syncDist = curDist;
             bool needAutoGeomSync = false;
+            bool allowDiskWrite   = false;
             if (loadedHasAuto)
             {
                 syncAng  = loadedAutoAng;
                 syncDist = loadedAutoDist;
-                needAutoGeomSync = stuckLegacyManual
+                needAutoGeomSync = curManual
                                 || std::abs (syncAng  - curAng)  > 0.05f
                                 || std::abs (syncDist - curDist) > 0.5f;
+                allowDiskWrite   = ! engineStatusWriter;
             }
-            else if (stuckLegacyManual)
+            else if (curManual)
             {
                 // Pre-v1.3 file without 9-pose auto geometry: clear the stuck legacy manual flag
-                // while preserving the profile's existing angle/distance until the next measurement.
+                // while preserving the profile's existing on-disk angle/distance until the next measurement.
+                // Only write disk on initial load or explicit reload (switchEarProfile / notifyEarsFileReplaced),
+                // never from a passive background poll of a secondary instance.
                 needAutoGeomSync = true;
+                allowDiskWrite   = ! engineStatusWriter && (forceReload || initialLoad) && diskLoaded;
             }
             if (needAutoGeomSync)
             {
                 cfgSpeakerHalfAngleDeg.store (syncAng,  std::memory_order_relaxed);
                 cfgSpeakerDistCm.store       (syncDist, std::memory_order_relaxed);
                 cfgSpeakerGeomManual.store   (false,    std::memory_order_relaxed);
-                if (! engineStatusWriter)
+                if (allowDiskWrite)
                 {
-                    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
-                    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-                    pcfg.speakerHalfAngleDeg   = syncAng;
-                    pcfg.speakerDistCm         = syncDist;
+                    if (loadedHasAuto)
+                    {
+                        pcfg.speakerHalfAngleDeg = syncAng;
+                        pcfg.speakerDistCm       = syncDist;
+                    }
                     pcfg.speakerGeometryManual = false;
                     xtc::ht::savePersistedConfig (pcfg, sigFolder);
                 }

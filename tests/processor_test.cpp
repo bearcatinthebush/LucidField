@@ -3109,9 +3109,10 @@ int main()
                "real-time 3D head-tracking sweep is click-free, <1.5 ms/block zero-overrun, 16 kHz centre timbre-flat (<=0.03 dB), mono-meter-clean, and writable");
     }
 
-    auto withFolder = [] (const char* name, auto&& test)       // a processor with a signal folder of its own
+    const auto pidTag = "_" + juce::String ((int64_t) GetCurrentProcessId());
+    auto withFolder = [&pidTag] (const char* name, auto&& test)       // a processor with a signal folder of its own
     {
-        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (name);
+        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (juce::String (name) + pidTag);
         folder.deleteRecursively();
         folder.createDirectory();
         SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.getFullPathName().toRawUTF8());
@@ -3125,6 +3126,7 @@ int main()
     if (mine())
         withFolder ("clearxtc_aim_test", [] (ClearXtcProcessor& p, const std::string& folder) { earAimPanelTest (p, folder); cameraViewTest (folder); });
     if (mine())
+    {
         withFolder ("clearxtc_seat_test", [] (ClearXtcProcessor& p, const std::string& folder)
         {
             seatZeroTest (p, folder);
@@ -3200,12 +3202,13 @@ int main()
                              xOffAxisDisp, xOffAxisExp, signalFit820 ? 1 : 0, signalFit980 ? 1 : 0);
             }
             check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and Signal tab fits 7 rows cleanly at 820x510 & 980x610");
+        });
 
             // 21-2: AUDIODG closed-UI height-zero sync (when UI is closed and RoomKeeper updates LucidField-headtrack.cfg,
             // AUDIODG must use the persisted zeroCy even while ControlBlock in SHM still holds the old zeroCy).
             bool closedUiYOk = false;
             {
-                const auto engDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_audiodg_ysync_test");
+                const auto engDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_audiodg_ysync_test" + pidTag);
                 engDir.deleteRecursively();
                 engDir.createDirectory();
                 const std::string engDirStr = engDir.getFullPathName().toStdString();
@@ -3252,7 +3255,7 @@ int main()
                     shm.close();
                 }
                 SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 engDir.deleteRecursively();
             }
             check (closedUiYOk, "AUDIODG syncs persisted zeroCy when UI is closed (eliminates -7.38 cm stuck tilt offset)");
@@ -3312,7 +3315,7 @@ int main()
             bool dawClosedUiYOk = false;
             {
                 const auto dawDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                                        .getChildFile ("ClearXTC_daw_ysync_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                                        .getChildFile ("ClearXTC_daw_ysync_" + juce::String::toHexString (juce::Time::currentTimeMillis()) + pidTag);
                 dawDir.createDirectory();
                 const std::string dawDirStr = dawDir.getFullPathName().toStdString();
                 xtc::ht::PersistedConfig cfg;
@@ -3370,7 +3373,7 @@ int main()
                     pDaw.reset();
                     shm.close();
                 }
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 dawDir.deleteRecursively();
             }
             check (dawClosedUiYOk, "DAW/Standalone syncs persisted zeroCy when plugin editor window is closed");
@@ -3386,7 +3389,7 @@ int main()
                 bool precShmOk = false;
                 float leadDeltaUs = 0.0f, fineWaveDeltaUs = 0.0f;
                 const auto pDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                                      .getChildFile ("ClearXTC_prec_v102_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                                      .getChildFile ("ClearXTC_prec_v102_" + juce::String::toHexString (juce::Time::currentTimeMillis()) + pidTag);
                 pDir.createDirectory();
                 const std::string pDirStr = pDir.getFullPathName().toStdString();
                 xtc::ht::PersistedConfig pcfg;
@@ -3482,7 +3485,7 @@ int main()
                     shm.close();
                 }
                 SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 pDir.deleteRecursively();
 
                 std::printf ("[precision v1.0.2] zChair=%.2f cm (base=%.2f) zDrift=%.2f cm | precShm=%d fineWave0.08cm=%+.2f us lead20=%+.2f us\n",
@@ -3618,7 +3621,7 @@ int main()
             // v1.1.0 regression: Multi-listener ear profiles (auto-migration, atomic swap, shared room/camera, zero-leak no-zero switch, UI fit)
             {
                 const auto profRoot = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                                          .getChildFile ("ClearXTC_profiles_v110_" + juce::String::toHexString (juce::Time::currentTimeMillis()));
+                                          .getChildFile ("ClearXTC_profiles_v110_" + juce::String::toHexString (juce::Time::currentTimeMillis()) + pidTag);
                 profRoot.createDirectory();
                 const auto profSig = profRoot.getChildFile ("sig");
                 const auto profCfg = profRoot.getChildFile ("eqapo");
@@ -3952,50 +3955,109 @@ int main()
                                                && delay15 < 0.70f * delay25;
 
                         // Per-profile geometry isolation: save "다이폴" at (15.0, 180), set "default" to (30.0, 90), switch back & forth (10x race stress)
+                        // Keep a live secondary ClearXtcProcessor (`pBystander`) open in the same signal folder during the rapid
+                        // switches to prove a passive second instance's background checkMyEarsFile() never clobbers geometry on disk!
                         const bool dupDipole = cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("다이폴"), err);
                         const std::string idDipole = cp.getEarProfiles().activeId;
                         const bool swBack2 = cp.switchEarProfile ("default", err);
+                        Proc pBystander (createPluginFilter());
                         cp.setSpeakerGeometry (30.0f, 90.0f);
                         bool swToDip = true, dipRestored = true, swBack3 = true, defRestored = true;
+                        int badDipRep = -1, badDefRep = -1;
+                        float badDipAng = 0.0f, badDipDist = 0.0f, badDefAng = 0.0f, badDefDist = 0.0f;
+                        juce::String lastSwErr;
                         for (int repSw = 0; repSw < 10; ++repSw)
                         {
-                            swToDip     = swToDip && cp.switchEarProfile (idDipole, err);
-                            dipRestored = dipRestored && std::abs (cp.getSpeakerHalfAngleDeg() - 15.0f) < 0.05f
-                                       && std::abs (cp.getSpeakerDistCm() - 180.0f) < 0.5f;
-                            swBack3     = swBack3 && cp.switchEarProfile ("default", err);
-                            defRestored = defRestored && std::abs (cp.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
-                                       && std::abs (cp.getSpeakerDistCm() - 90.0f) < 0.5f;
+                            const bool okD = cp.switchEarProfile (idDipole, err);
+                            if (! okD) { swToDip = false; lastSwErr = err; }
+                            const float aD = cp.getSpeakerHalfAngleDeg(), dD = cp.getSpeakerDistCm();
+                            if (std::abs (aD - 15.0f) >= 0.05f || std::abs (dD - 180.0f) >= 0.5f)
+                            {
+                                dipRestored = false;
+                                if (badDipRep < 0) { badDipRep = repSw; badDipAng = aD; badDipDist = dD; }
+                            }
+                            const bool okF = cp.switchEarProfile ("default", err);
+                            if (! okF) { swBack3 = false; lastSwErr = err; }
+                            const float aF = cp.getSpeakerHalfAngleDeg(), dF = cp.getSpeakerDistCm();
+                            if (std::abs (aF - 30.0f) >= 0.05f || std::abs (dF - 90.0f) >= 0.5f)
+                            {
+                                defRestored = false;
+                                if (badDefRep < 0) { badDefRep = repSw; badDefAng = aF; badDefDist = dF; }
+                            }
                         }
+                        pBystander.reset();
 
                         // AUDIODG hot-reload of speaker geometry from headtrack.cfg without altering SHM ABI
                         SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
                         bool audiodgReloadOk = false;
+                        float engInitAng = 0.0f, engInitDist = 0.0f, engFinAng = 0.0f, engFinDist = 0.0f;
                         {
                             auto pEng = make (48000.0, 256);
                             auto& cpEng = dynamic_cast<ClearXtcProcessor&> (*pEng);
-                            const bool init30 = std::abs (cpEng.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
-                                             && std::abs (cpEng.getSpeakerDistCm() - 90.0f) < 0.5f;
+                            engInitAng = cpEng.getSpeakerHalfAngleDeg();
+                            engInitDist = cpEng.getSpeakerDistCm();
+                            const bool init30 = std::abs (engInitAng - 30.0f) < 0.05f
+                                             && std::abs (engInitDist - 90.0f) < 0.5f;
                             auto cfgDisk = xtc::ht::loadPersistedConfig (profSigStr);
                             cfgDisk.speakerHalfAngleDeg = 18.0f;
                             cfgDisk.speakerDistCm       = 160.0f;
                             xtc::ht::savePersistedConfig (cfgDisk, profSigStr);
                             for (int w = 0; w < 150 && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) > 0.05f; ++w)
                                 juce::Thread::sleep (20);
+                            engFinAng = cpEng.getSpeakerHalfAngleDeg();
+                            engFinDist = cpEng.getSpeakerDistCm();
                             audiodgReloadOk = init30
-                                           && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) < 0.05f
-                                           && std::abs (cpEng.getSpeakerDistCm() - 160.0f) < 0.5f;
+                                           && std::abs (engFinAng - 18.0f) < 0.05f
+                                           && std::abs (engFinDist - 160.0f) < 0.5f;
                         }
                         SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+
+                        // Hostile Windows-Defender-style AV lock proof: hold FILE_SHARE_READ|FILE_SHARE_WRITE (no DELETE)
+                        // on LucidField-headtrack.cfg while writing & reading back — must NEVER drop the update!
+                        bool avLockSafe = false;
+                        {
+                            const auto cfgPath = std::filesystem::u8path (xtc::ht::configFilePathUtf8 (profSigStr));
+                            HANDLE hAv = CreateFileW (cfgPath.wstring().c_str(), GENERIC_READ,
+                                                      FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            auto cfgAv = xtc::ht::loadPersistedConfig (profSigStr);
+                            const float origAng = cfgAv.speakerHalfAngleDeg, origDist = cfgAv.speakerDistCm;
+                            cfgAv.speakerHalfAngleDeg = 22.5f;
+                            cfgAv.speakerDistCm       = 175.0f;
+                            const bool wrUnderLock = xtc::ht::savePersistedConfig (cfgAv, profSigStr);
+                            bool rdOk = false;
+                            const auto cfgRd = xtc::ht::loadPersistedConfig (profSigStr, &rdOk);
+                            if (hAv != INVALID_HANDLE_VALUE) CloseHandle (hAv);
+                            cfgAv.speakerHalfAngleDeg = origAng;
+                            cfgAv.speakerDistCm       = origDist;
+                            xtc::ht::savePersistedConfig (cfgAv, profSigStr);
+                            avLockSafe = (hAv != INVALID_HANDLE_VALUE) && wrUnderLock && rdOk
+                                      && std::abs (cfgRd.speakerHalfAngleDeg - 22.5f) < 0.05f
+                                      && std::abs (cfgRd.speakerDistCm - 175.0f) < 0.5f;
+                        }
 
                         const double aimDelay15 = xtc::aim::delayUsAt (10.0, 0.0, 15.0, 180.0);
                         const bool aimGeomOk = std::abs (aimDelay15 - (double) exp15) < 1.0;
 
-                        std::printf ("[v1.2.0 speaker geom] apvts1=%d d25=%.1f(exp %.1f) d15=%.1f(exp %.1f) dip=%d def=%d engReload=%d aim=%d\n",
+                        std::printf ("[v1.2.0 speaker geom] apvts1=%d d25=%.1f(exp %.1f) d15=%.1f(exp %.1f) dip=%d def=%d engReload=%d avLock=%d aim=%d\n",
                                      apvtsOne ? 1 : 0, delay25, exp25, delay15, exp15,
-                                     dipRestored ? 1 : 0, defRestored ? 1 : 0, audiodgReloadOk ? 1 : 0, aimGeomOk ? 1 : 0);
+                                     dipRestored ? 1 : 0, defRestored ? 1 : 0, audiodgReloadOk ? 1 : 0, avLockSafe ? 1 : 0, aimGeomOk ? 1 : 0);
+                        if (! (swDef2 && dupDipole && swBack2 && swToDip && dipRestored && swBack3 && defRestored && audiodgReloadOk && avLockSafe))
+                        {
+                            xtc::profiles::ProfileHeadTrack htDef {}, htDip {};
+                            xtc::profiles::loadProfileHeadTrack (xtc::profiles::profileDirPath (profSigStr, "default"), htDef);
+                            xtc::profiles::loadProfileHeadTrack (xtc::profiles::profileDirPath (profSigStr, idDipole), htDip);
+                            std::printf ("  [v1.2.0 diag] sw=(def2:%d,dup:%d,b2:%d,toDip:%d,b3:%d) badDip=(%d:%.1f,%.0f) badDef=(%d:%.1f,%.0f) eng=(%.1f,%.0f->%.1f,%.0f) profDef=(%.1f,%.0f,m=%d) profDip=(%.1f,%.0f,m=%d) err='%s'\n",
+                                         swDef2 ? 1 : 0, dupDipole ? 1 : 0, swBack2 ? 1 : 0, swToDip ? 1 : 0, swBack3 ? 1 : 0,
+                                         badDipRep, badDipAng, badDipDist, badDefRep, badDefAng, badDefDist,
+                                         engInitAng, engInitDist, engFinAng, engFinDist,
+                                         htDef.speakerHalfAngleDeg, htDef.speakerDistCm, htDef.speakerGeometryManual ? 1 : 0,
+                                         htDip.speakerHalfAngleDeg, htDip.speakerDistCm, htDip.speakerGeometryManual ? 1 : 0,
+                                         lastSwErr.toRawUTF8());
+                        }
                         check (apvtsOne && swDef2 && waveScaledOk && dupDipole && swBack2 && swToDip && dipRestored
-                               && swBack3 && defRestored && audiodgReloadOk && aimGeomOk,
-                               "v1.2.0: per-profile variable speaker geometry scales wavefront delay, isolates profiles, reloads in AUDIODG, and preserves APVTS=1");
+                               && swBack3 && defRestored && audiodgReloadOk && avLockSafe && aimGeomOk,
+                               "v1.2.0: per-profile variable speaker geometry scales wavefront delay, isolates profiles, reloads in AUDIODG, survives AV locks, and preserves APVTS=1");
 
                         // v1.2.1 Carbon 27th + Auto Speaker Geometry regressions:
                         //   (27-1) XTPG trailer round-trip + XtcDesign::design() 2x2 Mobius phase warp when playback geometry changes
@@ -4940,11 +5002,11 @@ int main()
                         }
                     }
                 }
-                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", folder.c_str());
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
                 profRoot.deleteRecursively();
             }
-        });
+    }
 
     mine (true);
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
