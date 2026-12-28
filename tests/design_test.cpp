@@ -4463,6 +4463,50 @@ int main (int argc, char** argv)
                                                  qfAdopted.cachedPoses.size(), qfAdopted.roomEqPoses.size(),
                                                  qfAdopted.autoDistCm, qfAdoptOk ? 1 : 0);
                                     check (qfAdoptOk, "QuickFrontWithInlineClosedLoop_AdoptPreservesOffCenterAndXtcr");
+
+                                    // [v1.12.0 36th] 36-5 compareFrontFilters XTCR parity & 36-6 USB Phase-2 mirror + trustedZCm drift gate
+                                    {
+                                        // 36-5: compareFrontFilters must apply closedLoop residual on BOTH newest (a) and current (b)
+                                        const auto cmpOpen = meas::compareFrontFilters (fQf1, fBase8);
+                                        const auto cmpCl   = meas::compareFrontFilters (fQfXtcr, fBase8);
+                                        const auto cmpVsCl = meas::compareFrontFilters (fQf1, fQfXtcr);
+                                        const auto cmpVsOp = meas::compareFrontFilters (fQf1, fQf1);
+                                        const bool fix36_5Ok = cmpOpen.ok && cmpCl.ok && cmpVsCl.ok && cmpVsOp.ok
+                                                            && std::abs (cmpCl.now - cmpOpen.now) > 0.05
+                                                            && std::abs (cmpVsCl.before - cmpVsOp.before) > 0.05;
+
+                                        // 36-6: Stage-2 front-return gate respects mirrorFlipped (-1) & trustedZCm lighting drift immunity
+                                        meas::PoseAutoTriggerState p2;
+                                        p2.resetSession();
+                                        p2.holdRequiredSec = 0.65;
+                                        p2.maxWaitSec      = 8.0;
+                                        p2.maxFrontZ       = 6.5f;
+                                        p2.inferredSign    = -1.0f;
+                                        p2.signLocked      = true;
+                                        const float baseX = 0.0f, baseRawZ = 0.0f, baseTz = 0.0f;
+                                        p2.setFrontBaseline (baseX, baseRawZ, 0.0f, 0.0f);
+                                        p2.beginZone (4, 0.0);
+                                        // Raw p.zCm drifts +7.2 cm from desk lighting while concordant trustedZCm is +1.1 cm (on backrest!)
+                                        const float rawZDrift = 7.2f, tzSeated = 1.1f;
+                                        const float p2Z = (std::abs (tzSeated - baseTz) < std::abs (rawZDrift - baseRawZ))
+                                                        ? (baseRawZ + (tzSeated - baseTz)) : rawZDrift;
+                                        // Verify mirrored sign flips raw +5 cm to relX = -5 cm
+                                        const auto evMir = p2.update (meas::Protocol::tracking7, 4, 0.05, true, +5.0f, p2Z, 0.0f, 0.0f);
+                                        bool firedFast = false;
+                                        for (int k = 1; k <= 40; ++k)
+                                        {
+                                            const double ts = 0.10 + 0.04 * (double) k;
+                                            const auto ev = p2.update (meas::Protocol::tracking7, 4, ts, true, 0.3f, p2Z, 0.5f, 0.0f);
+                                            if (ev.readyToFire) { firedFast = (ts < 1.5); break; }
+                                        }
+                                        const bool fix36_6Ok = (evMir.relXCm < -4.5f) && firedFast;
+
+                                        std::printf ("  [v1.12.0 36th] cmpXtcr=(open=%.2f,cl=%.2f,bOpen=%.2f,bCl=%.2f,ok=%d) p2Gate=(mirX=%+.1f,fast=%d,ok=%d)\n",
+                                                     cmpOpen.now, cmpCl.now, cmpVsOp.before, cmpVsCl.before, fix36_5Ok ? 1 : 0,
+                                                     evMir.relXCm, firedFast ? 1 : 0, fix36_6Ok ? 1 : 0);
+                                        check (fix36_5Ok && fix36_6Ok,
+                                               "Carbon 36th (36-5/36-6): compareFrontFilters XTCR parity & USB Phase-2 mirror + trustedZCm drift gate");
+                                    }
                                 }
                             }
                         }

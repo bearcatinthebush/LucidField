@@ -36,6 +36,7 @@
 #include "HeadFit.h"
 #include "DrawnHead.h"
 #include "RoomKeeper.h"
+#include "AppUpdater.h"
 
 #include <algorithm>
 #include <array>
@@ -3462,6 +3463,16 @@ struct TrayActions
         return writeBoolFlag (sigFolder, "LucidField-deepbass.flag", enabled);
     }
 
+    static bool isPhaseGuardEnabled (const std::string& sigFolder)
+    {
+        return readBoolFlag (sigFolder, "LucidField-guard.txt", false);
+    }
+
+    static bool setPhaseGuardEnabled (const std::string& sigFolder, bool enabled)
+    {
+        return writeBoolFlag (sigFolder, "LucidField-guard.txt", enabled);
+    }
+
     // Computes exact editor-parity seating-coach offset (listener relative to measured seat, in cm)
     // using the same trustedDepthConcordantCm + trustedLateralCm + SeatZero math as AUDIODG and SidePanel.
     static void computeCoachOffset (const xtc::ht::PoseBlock& pose, const xtc::ht::PosePrecisionBlock& prec,
@@ -4805,6 +4816,11 @@ int runSelfTest()
             TrayActions::setDeepBassEnabled (sig, false);
             const bool lf05FlagsOk = apDef && ! dbDef && apOff && dbOn
                                   && TrayActions::isAllPassHighEnabled (sig) && ! TrayActions::isDeepBassEnabled (sig);
+            const bool pgDef = TrayActions::isPhaseGuardEnabled (sig);
+            TrayActions::setPhaseGuardEnabled (sig, true);
+            const bool pgOn = TrayActions::isPhaseGuardEnabled (sig);
+            TrayActions::setPhaseGuardEnabled (sig, false);
+            const bool pgFlagOk = ! pgDef && pgOn && ! TrayActions::isPhaseGuardEnabled (sig);
 
             // 29-4: 6 deg nod false depth jump (+11.23 cm raw at 192.3 cm cam) gated to sweet spot, and 8 cm off-seat SeatZero nudges back
             xtc::ht::PersistedConfig c29 {};
@@ -4843,11 +4859,174 @@ int runSelfTest()
 
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
-            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05 flags, 29-4 coach & clean disable",
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05+guard flags, 29-4 coach & clean disable",
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && coach29_4Ok);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && coach29_4Ok);
+        }
+
+        // 6. v1.12.0 Native AppUpdater offline verification (SemVer, JSON/SHA256SUMS, BCrypt tamper reject, atomic config.txt hot-swap, idle daemon heartbeat)
+        {
+            const bool semverOk = xtc::ver::isNewerStable ("v1.12.1", "1.12.0")
+                               && xtc::ver::isNewerStable ("v1.13.0", "1.12.0")
+                               && ! xtc::ver::isNewerStable ("v1.12.0", "1.12.0")
+                               && ! xtc::ver::isNewerStable ("v1.11.9", "1.12.0")
+                               && ! xtc::ver::isNewerStable ("v1.13.0-beta1", "1.12.0")
+                               && xtc::ver::compare ("1.12.0", "v1.12.0") == 0;
+
+            const std::string fakeHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            const std::string sampleJson =
+                "{\"tag_name\":\"v1.12.5\",\"draft\":false,\"prerelease\":false,\"assets\":["
+                "{\"name\":\"LucidField-v1.12.5-win64.zip\",\"browser_download_url\":\"https://github.com/bearcatinthebush/LucidField/releases/download/v1.12.5/LucidField-v1.12.5-win64.zip\","
+                "\"digest\":\"sha256:" + fakeHash + "\"},"
+                "{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://github.com/bearcatinthebush/LucidField/releases/download/v1.12.5/SHA256SUMS.txt\"}"
+                "]}";
+            xtc::updater::ReleaseInfo ri;
+            const bool jsonOk = xtc::updater::parseLatestReleaseJson (sampleJson, ri)
+                             && ri.normalizedVer == "1.12.5" && ri.zipName == "LucidField-v1.12.5-win64.zip"
+                             && ri.zipSha256 == fakeHash && ! ri.sumsUrl.empty()
+                             && xtc::updater::parseSha256Sums (fakeHash + "  LucidField-v1.12.5-win64.zip\r\n", "LucidField-v1.12.5-win64.zip") == fakeHash
+                             && xtc::updater::isAllowedGitHubHost (L"objects.githubusercontent.com")
+                             && ! xtc::updater::isAllowedGitHubHost (L"evil-github.com");
+
+            // 36-2: Short 40-WCHAR GitHub redirect URL must NOT be half-truncated (infoLen is WCHAR count, not bytes!)
+            const wchar_t shortGoodUrl[] = L"https://objects.githubusercontent.com/a";
+            const wchar_t badHostUrl[]   = L"https://evil.example.com/LucidField.zip";
+            const wchar_t badHttpUrl[]   = L"http://objects.githubusercontent.com/a";
+            const bool redir36Ok = xtc::updater::detail::validateRedirectTargetW (shortGoodUrl, (DWORD) (sizeof (shortGoodUrl) / sizeof (wchar_t)))
+                                && ! xtc::updater::detail::validateRedirectTargetW (badHostUrl, (DWORD) (sizeof (badHostUrl) / sizeof (wchar_t)))
+                                && ! xtc::updater::detail::validateRedirectTargetW (badHttpUrl, (DWORD) (sizeof (badHttpUrl) / sizeof (wchar_t)));
+
+            // 36-3: PID-isolated staging path prevents concurrent panel + daemon collision
+            const std::wstring pidStr = std::to_wstring (GetCurrentProcessId());
+            const bool pidStage36Ok = xtc::updater::defaultStageDirForVersion ("9.9.9").filename().wstring().find (L"-" + pidStr) != std::wstring::npos;
+
+            // Create local synthetic ZIP containing LucidField.vst3 bundle + verify BCrypt SHA-256 + 1-byte tamper rejection + atomic config.txt hot-swap
+            const auto updTmp = std::filesystem::temp_directory_path() / ("lucidfield_upd_selftest_" + std::to_string (GetCurrentProcessId()));
+            std::error_code ec;
+            std::filesystem::remove_all (updTmp, ec);
+            const auto srcTree  = updTmp / L"src_pkg";
+            const auto srcBin   = srcTree / L"LucidField.vst3" / L"Contents" / L"x86_64-win";
+            const auto zipFile  = updTmp / L"LucidField-v9.9.9-win64.zip";
+            const auto stgGood  = updTmp / L"stage_good";
+            const auto stgBad   = updTmp / L"stage_bad";
+            std::filesystem::create_directories (srcBin, ec);
+            {
+                std::ofstream (srcBin / L"LucidField.vst3", std::ios::binary) << "FAKE_VST3_V999_PAYLOAD";
+                std::ofstream (srcBin / L"LucidFieldTracker.exe", std::ios::binary) << "FAKE_TRACKER_V999_PAYLOAD";
+            }
+            DWORD zipExit = 1;
+            const bool madeZip = xtc::updater::runHiddenProcessWait (
+                L"\"C:\\Windows\\System32\\tar.exe\" -a -cf \"" + zipFile.wstring() + L"\" -C \"" + srcTree.wstring() + L"\" LucidField.vst3",
+                30000, zipExit);
+            const std::string realHash = madeZip ? xtc::updater::computeFileSha256Hex (zipFile) : std::string();
+            std::string stgErr;
+            const bool goodStageOk = madeZip && xtc::updater::isHex64 (realHash)
+                                  && xtc::updater::verifyAndStageLocalZip (zipFile, realHash, stgGood, stgErr);
+
+            // Flip 1 byte of the ZIP -> MUST reject & delete staging folder immediately!
+            const auto badZip = updTmp / L"LucidField-v9.9.9-tampered.zip";
+            std::filesystem::copy_file (zipFile, badZip, std::filesystem::copy_options::overwrite_existing, ec);
+            {
+                std::fstream bf (badZip, std::ios::in | std::ios::out | std::ios::binary);
+                bf.seekg (0); char b0 = 0; bf.read (&b0, 1);
+                b0 = (char) (b0 ^ 0xFF);
+                bf.seekp (0); bf.write (&b0, 1);
+            }
+            std::string badErr;
+            const bool tamperRejected = ! xtc::updater::verifyAndStageLocalZip (badZip, realHash, stgBad, badErr)
+                                     && ! std::filesystem::exists (stgBad, ec);
+
+            // 36-1: Rename-aside succeeds even while target file is open without FILE_SHARE_WRITE (simulates mapped .exe/.vst3)
+            bool renameAside36Ok = false;
+            {
+                const auto raDir = updTmp / L"rename_aside";
+                std::filesystem::create_directories (raDir, ec);
+                const auto srcF = raDir / L"new.bin";
+                const auto dstF = raDir / L"locked.bin";
+                { std::ofstream (srcF, std::ios::binary) << "NEW_V112_BYTES"; }
+                { std::ofstream (dstF, std::ios::binary) << "OLD_LOCKED_BYTES"; }
+                HANDLE hLock = CreateFileW (dstF.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hLock != INVALID_HANDLE_VALUE)
+                {
+                    const bool cpOk = xtc::updater::copyFileRenameAside (srcF, dstF);
+                    std::string got;
+                    xtc::ht::readTextFileResilient (xtc::updater::utf8FromWide (dstF.wstring()), got);
+                    CloseHandle (hLock);
+                    xtc::updater::purgeStaleOldFiles (raDir);
+                    renameAside36Ok = cpOk && got == "NEW_V112_BYTES"
+                                   && ! std::filesystem::exists (std::filesystem::path (dstF.wstring() + L".old"), ec);
+                }
+            }
+
+            // Atomic Equalizer APO-XT config.txt hot-swap + 36-4 locked-bundle non-half-deletion & backup pruning
+            const auto eqDir = updTmp / L"eqapo_cfg";
+            const auto oldBundle = eqDir / L"VST3" / L"LucidField-20261229-010000.vst3" / L"Contents" / L"x86_64-win";
+            const auto lockedBundle = eqDir / L"VST3" / L"LucidField-20261228-010000.vst3" / L"Contents" / L"x86_64-win";
+            std::filesystem::create_directories (oldBundle, ec);
+            std::filesystem::create_directories (lockedBundle, ec);
+            {
+                std::ofstream (oldBundle / L"LucidField.vst3", std::ios::binary) << "OLD_VST3";
+                std::ofstream (lockedBundle / L"LucidField.vst3", std::ios::binary) << "LOCKED_AUDIODG_VST3";
+                std::ofstream (lockedBundle / L"LucidFieldTracker.exe", std::ios::binary) << "LOCKED_TRACKER_KEEP";
+                // Pre-create 4 older backups to verify pruning keeps 3 newest (including the fresh one -> 3 total)
+                for (const wchar_t* bn : { L"config.txt.bak-20261225-010000", L"config.txt.bak-20261226-010000",
+                                           L"config.txt.bak-20261227-010000", L"config.txt.bak-20261228-010000" })
+                    std::ofstream (eqDir / bn, std::ios::binary) << "BAK";
+                const std::string oldDllUtf8 = xtc::updater::utf8FromWide ((oldBundle / L"LucidField.vst3").wstring());
+                std::ofstream (eqDir / L"config.txt", std::ios::binary)
+                    << "Preamp: -5.0 dB\r\n"
+                    << "Filter: ON PK Fc 42 Hz Gain -4.5 dB Q 6.0\r\n"
+                    << "VSTPlugin: Library " << oldDllUtf8 << " ChunkData \"TEST_GAIN_MINUS5\"\r\n";
+            }
+            // Hold non-delete-shared handle on lockedBundle's LucidField.vst3 -> simulates AUDIODG.EXE mapping!
+            HANDLE hLockedDll = CreateFileW ((lockedBundle / L"LucidField.vst3").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            std::filesystem::path newBundleDir;
+            std::string appErr;
+            const bool swapOk = goodStageOk && xtc::updater::applyStagedUpdateToEqApoXt (
+                stgGood, "9.9.9", eqDir, {}, {}, "20261229-040000", newBundleDir, appErr);
+            const bool lockedBundleIntact = std::filesystem::is_regular_file (lockedBundle / L"LucidField.vst3", ec)
+                                         && std::filesystem::is_regular_file (lockedBundle / L"LucidFieldTracker.exe", ec);
+            if (hLockedDll != INVALID_HANDLE_VALUE) CloseHandle (hLockedDll);
+            int bakCount = 0;
+            for (const auto& e : std::filesystem::directory_iterator (eqDir, ec))
+                if (e.is_regular_file (ec) && xtc::updater::toLowerWide (e.path().filename().wstring()).rfind (L"config.txt.bak-", 0) == 0)
+                    ++bakCount;
+            std::string afterCfg;
+            const bool cfgReadOk = swapOk && xtc::ht::readTextFileResilient (xtc::updater::utf8FromWide ((eqDir / L"config.txt").wstring()), afterCfg);
+            const bool hotSwapVerified = cfgReadOk
+                && afterCfg.find ("Preamp: -5.0 dB") != std::string::npos
+                && afterCfg.find ("Filter: ON PK Fc 42 Hz Gain -4.5 dB Q 6.0") != std::string::npos
+                && afterCfg.find ("ChunkData \"TEST_GAIN_MINUS5\"") != std::string::npos
+                && afterCfg.find ("LucidField-v9.9.9-20261229-040000.vst3") != std::string::npos
+                && std::filesystem::is_regular_file (eqDir / L"config.txt.bak-20261229-040000", ec)
+                && lockedBundleIntact && bakCount == 3;
+
+            // Idle daemon heartbeat recognition when htEnabled == false && autoUpdate == true (status == kStatusOff)
+            const auto sigUpd = updTmp / L"sig";
+            std::filesystem::create_directories (sigUpd, ec);
+            xtc::ht::HeadTrackSharedMap shmUpd;
+            bool idleAliveOk = false;
+            if (shmUpd.open (xtc::ht::sharedMapFilePathUtf8 (xtc::updater::utf8FromWide (sigUpd.wstring())), true))
+            {
+                xtc::ht::PoseBlock offP {};
+                offP.heartbeatMs = xtc::ht::nowEpochMs();
+                offP.trackerPid  = GetCurrentProcessId();
+                offP.status      = xtc::ht::kStatusOff;
+                shmUpd.writePose (offP);
+                idleAliveOk = ! xtc::ht::isTrackerAliveInShm (shmUpd, false)
+                           &&   xtc::ht::isTrackerAliveInShm (shmUpd, true)
+                           &&   xtc::updater::isAutoUpdateEnabled (xtc::updater::utf8FromWide (sigUpd.wstring()));
+                shmUpd.close();
+            }
+
+            std::filesystem::remove_all (updTmp, ec);
+            check ("v1.12.0 appUpdater + 36th: semver, JSON/SHA256, WCHAR redirect, PID stage, rename-aside, locked bundle intact, backup prune & idle kStatusOff",
+                   semverOk && jsonOk && redir36Ok && pidStage36Ok && renameAside36Ok
+                   && goodStageOk && tamperRejected && hotSwapVerified && idleAliveOk);
         }
     }
 
@@ -4899,17 +5078,28 @@ public:
         liveZCm.store (zCm, std::memory_order_relaxed);
     }
 
+    void setUpdateCallback (std::function<void (bool installNow)> cb) { onUpdateAction = std::move (cb); }
+    void requestExternalQuit()
+    {
+        quitFlag.store (true, std::memory_order_release);
+        const HWND h = hwnd.load (std::memory_order_acquire);
+        if (h != nullptr) PostMessageW (h, WM_CLOSE, 0, 0);
+    }
+
 private:
-    static constexpr UINT     kWmTrayIcon        = WM_APP + 101;
-    static constexpr UINT_PTR kTimerId           = 1;
-    static constexpr UINT     kTrayUid           = 0x4C465452u;
-    static constexpr UINT     kCmdToggleXtc      = 100;
-    static constexpr UINT     kCmdToggleHt       = 101;
-    static constexpr UINT     kCmdRecenter       = 102;
-    static constexpr UINT     kCmdToggleAllPass  = 103;
-    static constexpr UINT     kCmdToggleDeepBass = 104;
-    static constexpr UINT     kCmdExit           = 109;
-    static constexpr UINT     kCmdProfBase       = 200;
+    static constexpr UINT     kWmTrayIcon          = WM_APP + 101;
+    static constexpr UINT_PTR kTimerId             = 1;
+    static constexpr UINT     kTrayUid             = 0x4C465452u;
+    static constexpr UINT     kCmdToggleXtc        = 100;
+    static constexpr UINT     kCmdToggleHt         = 101;
+    static constexpr UINT     kCmdRecenter         = 102;
+    static constexpr UINT     kCmdToggleAllPass    = 103;
+    static constexpr UINT     kCmdToggleDeepBass   = 104;
+    static constexpr UINT     kCmdTogglePhaseGuard = 105;
+    static constexpr UINT     kCmdUpdateAction     = 106;
+    static constexpr UINT     kCmdToggleAutoUpdate = 107;
+    static constexpr UINT     kCmdExit             = 109;
+    static constexpr UINT     kCmdProfBase         = 200;
 
     std::string resolveEarsPath()
     {
@@ -5154,7 +5344,7 @@ private:
         if (menu == nullptr) return;
 
         // Status header
-        std::string hdr = "LucidField · ";
+        std::string hdr = std::string ("LucidField v") + LUCIDFIELD_VERSION_STR + " · ";
         if (measuring)        hdr += "귀 측정 중";
         else if (! hasEars)   hdr += "귀 측정 필요";
         else if (cmpOff)      hdr += "XTC 꺼짐 (일시 정지)";
@@ -5175,15 +5365,18 @@ private:
         AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
-        // v1.5.0 LF05 acoustic engine toggles
+        // v1.5.0 LF05 + v1.12.0 phase guard acoustic engine toggles
         const bool apOn = TrayActions::isAllPassHighEnabled (sigFolder);
         const bool dbOn = TrayActions::isDeepBassEnabled (sigFolder);
+        const bool pgOn = TrayActions::isPhaseGuardEnabled (sigFolder);
         const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW (menu, MF_STRING | lf05Dis | (apOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleAllPass, utf8W ("고역 위상 확장 (1.25–5.2 kHz)").c_str());
         AppendMenuW (menu, MF_STRING | lf05Dis | (dbOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
+        AppendMenuW (menu, MF_STRING | lf05Dis | (pgOn ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdTogglePhaseGuard, utf8W ("역위상 보호 (인공 역위상 완화)").c_str());
 
         // Listener profile submenu
         HMENU profMenu = nullptr;
@@ -5203,6 +5396,35 @@ private:
             const std::string label = "청취자 프로필 (" + (act != nullptr ? act->name : xtc::profiles::defaultProfileNameUtf8()) + ")";
             AppendMenuW (menu, MF_POPUP, reinterpret_cast<UINT_PTR> (profMenu), utf8W (label).c_str());
         }
+
+        // Native Auto-Update section
+        const auto updSt = xtc::updater::loadUpdateState (sigFolder);
+        const bool autoUpdOn = xtc::updater::isAutoUpdateEnabled (sigFolder);
+        const bool hasNewer = ! updSt.latestVersion.empty()
+                           && xtc::ver::isNewerStable (updSt.latestVersion, LUCIDFIELD_VERSION_STR);
+        AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
+        if (updSt.status == "downloading")
+        {
+            const std::string s = "v" + updSt.latestVersion + " 업데이트 다운로드 중... (" + std::to_string (updSt.progressPct) + "%)";
+            AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdUpdateAction, utf8W (s).c_str());
+        }
+        else if (hasNewer && updSt.status == "waiting_editor_close")
+        {
+            const std::string s = "v" + updSt.latestVersion + " 준비 완료 (편집기 닫으면 자동 적용)";
+            AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdUpdateAction, utf8W (s).c_str());
+        }
+        else if (hasNewer && (updSt.status == "available" || updSt.status == "ready_admin" || updSt.status == "error"))
+        {
+            const std::string s = "v" + updSt.latestVersion + " 지금 업데이트";
+            AppendMenuW (menu, MF_STRING, kCmdUpdateAction, utf8W (s).c_str());
+        }
+        else
+        {
+            const std::string s = std::string ("현재 최신 버전 (v") + LUCIDFIELD_VERSION_STR + ") · 업데이트 확인";
+            AppendMenuW (menu, MF_STRING, kCmdUpdateAction, utf8W (s).c_str());
+        }
+        AppendMenuW (menu, MF_STRING | (autoUpdOn ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdToggleAutoUpdate, utf8W ("자동 업데이트").c_str());
 
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW (menu, MF_STRING, kCmdExit, utf8W ("종료").c_str());
@@ -5231,6 +5453,7 @@ private:
         else if (cmd == kCmdToggleHt)
         {
             if (htOn) recenterDueMs = 0;
+            else      xtc::updater::clearTrackerUserExited (sigFolder);
             TrayActions::setHeadTrackingEnabled (sigFolder, shm, ! htOn);
             refreshTrayVisuals (h);
         }
@@ -5252,6 +5475,24 @@ private:
             TrayActions::setDeepBassEnabled (sigFolder, ! dbOn);
             refreshTrayVisuals (h);
         }
+        else if (cmd == kCmdTogglePhaseGuard && hasEars && ! measuring)
+        {
+            TrayActions::setPhaseGuardEnabled (sigFolder, ! pgOn);
+            refreshTrayVisuals (h);
+        }
+        else if (cmd == kCmdUpdateAction)
+        {
+            const bool wantInstall = hasNewer && (updSt.status == "available" || updSt.status == "ready_admin" || updSt.status == "error");
+            if (onUpdateAction) onUpdateAction (wantInstall);
+        }
+        else if (cmd == kCmdToggleAutoUpdate)
+        {
+            const bool next = ! autoUpdOn;
+            xtc::updater::setAutoUpdateEnabled (sigFolder, next);
+            if (next) xtc::updater::clearTrackerUserExited (sigFolder);
+            const auto exe = xtc::ht::findTrackerExePath();
+            xtc::ht::syncTrackerAutostartRegistry (htOn || next, exe);
+        }
         else if (cmd >= kCmdProfBase && cmd < kCmdProfBase + 90)
         {
             const size_t idx = (size_t) (cmd - kCmdProfBase);
@@ -5272,8 +5513,9 @@ private:
             recenterDueMs = 0;
             pendingRecenterTok = 0;
             pendingRecenterAdoptsSeat = false;
-            // Explicit user Exit disables head-tracking so open VST3 Editor/DAW does not respawn the tracker in 1.8 s
-            // (WM_ENDSESSION during Windows shutdown/reboot preserves enabled=1 so it resumes after restart).
+            // Explicit user Exit disables head-tracking and marks current boot session exited so open Editor/DAW does not respawn
+            // (WM_ENDSESSION during Windows shutdown/reboot preserves enabled=1 and does not set this marker).
+            xtc::updater::markTrackerUserExited (sigFolder);
             TrayActions::setHeadTrackingEnabled (sigFolder, shm, false);
             quitFlag.store (true, std::memory_order_release);
             DestroyWindow (h);
@@ -5282,6 +5524,8 @@ private:
 
     void onTimer (HWND h)
     {
+        if (! iconAdded)
+            registerIcon (h);
         const int64_t nowMs = xtc::ht::nowEpochMs();
         if (trayOwnsCompareOff && nowMs - lastCompareRenewMs >= 2000)
         {
@@ -5404,17 +5648,11 @@ private:
         if (h != nullptr)
         {
             hwnd.store (h, std::memory_order_release);
-            if (registerIcon (h))
-            {
-                SetTimer (h, kTimerId, 500, nullptr);
-                running.store (true, std::memory_order_release);
-            }
-            else
-            {
-                DestroyWindow (h);
-                h = nullptr;
-                hwnd.store (nullptr, std::memory_order_release);
-            }
+            // Even if Explorer taskbar isn't ready yet during early boot, keep the message window alive so
+            // WM_TASKBARCREATED and onTimer() retry automatically register the icon without triggering respawn loops!
+            registerIcon (h);
+            SetTimer (h, kTimerId, 500, nullptr);
+            running.store (true, std::memory_order_release);
         }
         {
             std::lock_guard<std::mutex> lk (readyMtx);
@@ -5467,6 +5705,232 @@ private:
     float       coachDispXCm = 0.0f, coachDispZCm = 0.0f;
     bool        coachHasDisp = false;
     bool        pendingRecenterAdoptsSeat = false;
+    std::function<void (bool installNow)> onUpdateAction;
+};
+
+// Dedicated background auto-updater thread inside Session-1 LucidFieldTracker.exe.
+// Checks GitHub Releases 15 s after startup (6-hour throttle), watches waiting_editor_close every 2 s,
+// downloads + BCrypt-verifies ZIPs, and triggers detached hot-swap cleanly without touching AUDIODG.EXE.
+class BackgroundUpdater
+{
+public:
+    BackgroundUpdater (std::string folder, std::function<void()> quitCb)
+        : sigFolder (std::move (folder)), requestQuit (std::move (quitCb)) {}
+
+    ~BackgroundUpdater() { stop(); }
+
+    void start()
+    {
+        if (xtc::updater::isNetworkUpdateDisabled()) return;
+        stopFlag.store (false, std::memory_order_release);
+        worker = std::thread ([this] { runLoop(); });
+    }
+
+    void stop()
+    {
+        stopFlag.store (true, std::memory_order_release);
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void trigger (bool installNow)
+    {
+        {
+            std::lock_guard<std::mutex> lk (mtx);
+            if (installNow) manualInstallReq = true;
+            else            manualCheckReq   = true;
+        }
+        cv.notify_all();
+    }
+
+private:
+    void tryApplyStaged (xtc::updater::UpdateState& st, bool allowAdminUac)
+    {
+        std::error_code ec;
+        const auto stageDir = std::filesystem::u8path (st.stagedDir);
+        if (st.stagedDir.empty() || ! std::filesystem::is_regular_file (stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec))
+        {
+            // Staged folder was cleared (reboot / temp cleanup): unlock waiting_editor_close immediately so
+            // BackgroundUpdater stops 2 s spinning and menus re-enable "지금 업데이트"!
+            if (! st.stagedDir.empty() || st.status == "waiting_editor_close")
+            {
+                st.stagedDir.clear();
+                st.status = "available";
+                st.errorMsg.clear();
+                xtc::updater::saveUpdateState (sigFolder, st);
+            }
+            return;
+        }
+
+        const auto topo = xtc::updater::detectInstallTopology();
+        if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
+        {
+            st.status = "ready_admin";
+            xtc::updater::saveUpdateState (sigFolder, st);
+            if (allowAdminUac && ! xtc::updater::isEqualizerApoEditorRunning() && ! xtc::updater::isMeasuringActive (sigFolder))
+            {
+                std::string err;
+                if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sigFolder, GetCurrentProcessId(), 0, {}, true, err))
+                {
+                    if (requestQuit) requestQuit();
+                }
+            }
+            return;
+        }
+        if (topo.kind == xtc::updater::InstallKind::eqApoXt)
+        {
+            if (xtc::updater::isEqualizerApoEditorRunning() || xtc::updater::isMeasuringActive (sigFolder))
+            {
+                if (st.status != "waiting_editor_close")
+                {
+                    st.status = "waiting_editor_close";
+                    xtc::updater::saveUpdateState (sigFolder, st);
+                }
+                return;
+            }
+            std::string err;
+            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sigFolder, GetCurrentProcessId(), 0, {}, false, err))
+            {
+                if (requestQuit) requestQuit();
+            }
+            else
+            {
+                st.status   = "error";
+                st.errorMsg = err;
+                xtc::updater::saveUpdateState (sigFolder, st);
+            }
+        }
+    }
+
+    void runLoop()
+    {
+        // Brief startup grace (15 s) so login/camera initialization is never slowed
+        {
+            std::unique_lock<std::mutex> lk (mtx);
+            cv.wait_for (lk, std::chrono::seconds (15), [this] { return stopFlag.load() || manualCheckReq || manualInstallReq; });
+        }
+        while (! stopFlag.load())
+        {
+            bool doCheck = false, doInstall = false;
+            {
+                std::lock_guard<std::mutex> lk (mtx);
+                doCheck   = manualCheckReq;   manualCheckReq   = false;
+                doInstall = manualInstallReq; manualInstallReq = false;
+            }
+
+            auto st = xtc::updater::loadUpdateState (sigFolder);
+            const int64_t nowMs = xtc::ht::nowEpochMs();
+
+            // 1) Watch waiting_editor_close -> apply immediately once Editor.exe closes (or recover if stageDir was cleaned)
+            if (st.status == "waiting_editor_close"
+                && ! st.latestVersion.empty() && xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
+            {
+                tryApplyStaged (st, false);
+                if (stopFlag.load()) break;
+            }
+
+            // 2) Manual install of an already-discovered release
+            if (doInstall && ! st.latestVersion.empty() && xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
+            {
+                std::error_code ec;
+                const bool stagedOk = ! st.stagedDir.empty()
+                                   && std::filesystem::is_regular_file (std::filesystem::u8path (st.stagedDir) / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec);
+                if (! stagedOk)
+                {
+                    xtc::updater::ReleaseInfo info;
+                    info.valid         = ! st.zipUrl.empty() && ! st.zipName.empty();
+                    info.tagName       = "v" + st.latestVersion;
+                    info.normalizedVer = st.latestVersion;
+                    info.zipName       = st.zipName;
+                    info.zipUrl        = st.zipUrl;
+                    info.zipSha256     = st.zipSha256;
+                    st.status = "downloading"; st.progressPct = 0;
+                    xtc::updater::saveUpdateState (sigFolder, st);
+                    std::filesystem::path stgDir; std::string dlErr;
+                    if (xtc::updater::downloadAndStageRelease (info, stgDir,
+                            [&] (int pct) { st.progressPct = pct; xtc::updater::saveUpdateState (sigFolder, st); },
+                            &stopFlag, dlErr))
+                    {
+                        st.stagedDir   = xtc::updater::utf8FromWide (stgDir.wstring());
+                        st.progressPct = 100;
+                        xtc::updater::saveUpdateState (sigFolder, st);
+                    }
+                    else
+                    {
+                        st.status = "error"; st.errorMsg = dlErr;
+                        xtc::updater::saveUpdateState (sigFolder, st);
+                    }
+                }
+                if (st.status != "error")
+                    tryApplyStaged (st, true);
+                if (stopFlag.load()) break;
+            }
+            else if (doCheck || (nowMs - st.lastCheckMs >= xtc::updater::kCheckThrottleMs))
+            {
+                xtc::updater::ReleaseInfo info;
+                bool hasUpd = false;
+                std::string err;
+                const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &stopFlag);
+                st.lastCheckMs = xtc::ht::nowEpochMs();
+                if (ok)
+                {
+                    st.latestVersion = info.normalizedVer;
+                    st.zipName       = info.zipName;
+                    st.zipUrl        = info.zipUrl;
+                    st.zipSha256     = info.zipSha256;
+                    if (! hasUpd)
+                    {
+                        st.status = "up_to_date";
+                        st.errorMsg.clear();
+                        xtc::updater::saveUpdateState (sigFolder, st);
+                    }
+                    else
+                    {
+                        st.status = "available";
+                        st.errorMsg.clear();
+                        xtc::updater::saveUpdateState (sigFolder, st);
+                        if (xtc::updater::isAutoUpdateEnabled (sigFolder))
+                        {
+                            st.status = "downloading"; st.progressPct = 0;
+                            xtc::updater::saveUpdateState (sigFolder, st);
+                            std::filesystem::path stgDir; std::string dlErr;
+                            if (xtc::updater::downloadAndStageRelease (info, stgDir,
+                                    [&] (int pct) { st.progressPct = pct; xtc::updater::saveUpdateState (sigFolder, st); },
+                                    &stopFlag, dlErr))
+                            {
+                                st.stagedDir   = xtc::updater::utf8FromWide (stgDir.wstring());
+                                st.progressPct = 100;
+                                xtc::updater::saveUpdateState (sigFolder, st);
+                                tryApplyStaged (st, false);
+                            }
+                            else
+                            {
+                                st.status = "error"; st.errorMsg = dlErr;
+                                xtc::updater::saveUpdateState (sigFolder, st);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    xtc::updater::saveUpdateState (sigFolder, st);
+                }
+                if (stopFlag.load()) break;
+            }
+
+            const int waitSec = (st.status == "waiting_editor_close") ? 2 : 300;
+            std::unique_lock<std::mutex> lk (mtx);
+            cv.wait_for (lk, std::chrono::seconds (waitSec), [this] { return stopFlag.load() || manualCheckReq || manualInstallReq; });
+        }
+    }
+
+    std::string             sigFolder;
+    std::function<void()>   requestQuit;
+    std::thread             worker;
+    std::atomic<bool>       stopFlag { false };
+    std::mutex              mtx;
+    std::condition_variable cv;
+    bool                    manualCheckReq = false, manualInstallReq = false;
 };
 
 static bool envEqualsOne (const char* key)
@@ -5494,8 +5958,24 @@ static bool shouldStartTray (bool noTrayArg)
 
 //------------------------------------------------------------------------------
 // Main Tracker Loop
-int runTrackerDaemon (bool noTrayArg = false)
+int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
 {
+    if (waitPid != 0 && waitPid != GetCurrentProcessId())
+    {
+        HANDLE hWait = OpenProcess (SYNCHRONIZE, FALSE, waitPid);
+        if (hWait != nullptr)
+        {
+            WaitForSingleObject (hWait, 8000);
+            CloseHandle (hWait);
+        }
+    }
+    xtc::updater::purgeStaleTempUpdaters();
+    {
+        wchar_t mod[MAX_PATH * 2] = {};
+        if (GetModuleFileNameW (nullptr, mod, (DWORD) (sizeof (mod) / sizeof (mod[0]))) > 0)
+            xtc::updater::purgeStaleOldFiles (std::filesystem::path (mod).parent_path());
+    }
+
     HANDLE singleton = CreateMutexW (nullptr, TRUE, L"Local\\ClearXTC_Tracker_Singleton_v1");
     if (singleton == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
     {
@@ -5521,8 +6001,11 @@ int runTrackerDaemon (bool noTrayArg = false)
     }
 
     TrayController tray (sigFolder, activeEarsPath, shm);
+    BackgroundUpdater bgUpdater (sigFolder, [&tray] { tray.requestExternalQuit(); });
+    tray.setUpdateCallback ([&bgUpdater] (bool installNow) { bgUpdater.trigger (installNow); });
     if (shouldStartTray (noTrayArg))
         tray.start();
+    bgUpdater.start();
 
     xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     auto saveDaemonConfig = [&] ()
@@ -5792,7 +6275,9 @@ int runTrackerDaemon (bool noTrayArg = false)
 
             if (! tray.isRunning())
             {
-                if (++idleOffTicks > 15)   // 1.5 s after disable (headless mode) -> exit cleanly unless re-enabled!
+                const bool keepHeadlessForUpdater = xtc::updater::isAutoUpdateEnabled (sigFolder)
+                                                 && ! xtc::updater::isNetworkUpdateDisabled();
+                if (! keepHeadlessForUpdater && ++idleOffTicks > 15)   // 1.5 s after disable (headless, no updater) -> exit cleanly
                 {
                     shm.readControl (ctrl);
                     if (ctrl.enabled != 0)
@@ -5802,7 +6287,7 @@ int runTrackerDaemon (bool noTrayArg = false)
                     }
                     break;
                 }
-                std::this_thread::sleep_for (std::chrono::milliseconds (100));
+                std::this_thread::sleep_for (std::chrono::milliseconds (keepHeadlessForUpdater ? 200 : 100));
             }
             else
             {
@@ -6113,6 +6598,7 @@ int runTrackerDaemon (bool noTrayArg = false)
         cam.done();
     }
 
+    bgUpdater.stop();
     tray.stop();
     cam.close();
     {
@@ -6132,23 +6618,46 @@ int runTrackerDaemon (bool noTrayArg = false)
 }
 } // namespace
 
-int main (int argc, char** argv)
+static void parseTrackerStartupArgs (bool& isApply, std::vector<std::wstring>& args,
+                                     bool& isSelftest, bool& noTray, DWORD& waitPid)
 {
-    bool noTray = false;
-    for (int i = 1; i < argc; ++i)
+    isApply = isSelftest = noTray = false;
+    waitPid = 0;
+    args.clear();
+    int wArgc = 0;
+    LPWSTR* wArgv = CommandLineToArgvW (GetCommandLineW(), &wArgc);
+    if (wArgv == nullptr) return;
+    for (int i = 0; i < wArgc; ++i)
+        args.emplace_back (wArgv[i]);
+    LocalFree (wArgv);
+    for (size_t i = 1; i < args.size(); ++i)
     {
-        if (std::strcmp (argv[i], "--selftest") == 0)
-            return runSelfTest();
-        if (std::strcmp (argv[i], "--no-tray") == 0)
-            noTray = true;
+        if      (args[i] == L"--apply-update") isApply = true;
+        else if (args[i] == L"--selftest")     isSelftest = true;
+        else if (args[i] == L"--no-tray")      noTray = true;
+        else if (args[i] == L"--wait-pid" && i + 1 < args.size())
+            waitPid = (DWORD) std::wcstoul (args[++i].c_str(), nullptr, 10);
     }
-    return runTrackerDaemon (noTray);
 }
 
-int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR cmdLine, int)
+int main (int, char**)
 {
-    if (cmdLine != nullptr && std::strstr (cmdLine, "--selftest") != nullptr)
-        return runSelfTest();
-    const bool noTray = (cmdLine != nullptr && std::strstr (cmdLine, "--no-tray") != nullptr);
-    return runTrackerDaemon (noTray);
+    bool isApply = false, isSelftest = false, noTray = false;
+    DWORD waitPid = 0;
+    std::vector<std::wstring> args;
+    parseTrackerStartupArgs (isApply, args, isSelftest, noTray, waitPid);
+    if (isApply)    return xtc::updater::runApplyUpdateCli ((int) args.size(), args);
+    if (isSelftest) return runSelfTest();
+    return runTrackerDaemon (noTray, waitPid);
+}
+
+int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
+{
+    bool isApply = false, isSelftest = false, noTray = false;
+    DWORD waitPid = 0;
+    std::vector<std::wstring> args;
+    parseTrackerStartupArgs (isApply, args, isSelftest, noTray, waitPid);
+    if (isApply)    return xtc::updater::runApplyUpdateCli ((int) args.size(), args);
+    if (isSelftest) return runSelfTest();
+    return runTrackerDaemon (noTray, waitPid);
 }

@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "AppUpdater.h"
 #include "MeasureAudio.h"
 
 namespace
@@ -1015,8 +1016,13 @@ void ClearXtcProcessor::checkHeadTrackBridge()
                 }
             }
            #if JUCE_WINDOWS
-            if (ctrl.enabled != 0)
-                xtc::ht::ensureTrackerProcessState (true, headTrackCtrlShm);
+            const bool htOn = (ctrl.enabled != 0);
+            const bool wantDaemon = htOn || xtc::updater::isAutoUpdateEnabled (sigFolder);
+            if (wantDaemon)
+            {
+                const bool suppress = ! htOn && xtc::updater::wasTrackerUserExitedThisBoot (sigFolder);
+                xtc::ht::ensureTrackerProcessState (true, headTrackCtrlShm, ! htOn, suppress);
+            }
            #endif
         }
     }
@@ -1079,7 +1085,11 @@ void ClearXtcProcessor::setHeadTrackingEnabled (bool enable)
     headTrackCtrlShm.writeControl (ctrl);
 
    #if JUCE_WINDOWS
-    xtc::ht::ensureTrackerProcessState (enable, headTrackCtrlShm);
+    if (enable)
+        xtc::updater::clearTrackerUserExited (sigFolder);
+    const bool wantDaemon = enable || xtc::updater::isAutoUpdateEnabled (sigFolder);
+    const bool suppress   = ! enable && xtc::updater::wasTrackerUserExitedThisBoot (sigFolder);
+    xtc::ht::ensureTrackerProcessState (wantDaemon, headTrackCtrlShm, ! enable, suppress);
    #endif
 }
 
@@ -1373,7 +1383,11 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
         headTrackCtrlShm.writeControl (ctrl);
 
        #if JUCE_WINDOWS
-        xtc::ht::ensureTrackerProcessState (enableTracking, headTrackCtrlShm);
+        if (enableTracking)
+            xtc::updater::clearTrackerUserExited (sigFolder);
+        const bool wantDaemon = enableTracking || xtc::updater::isAutoUpdateEnabled (sigFolder);
+        const bool suppress   = ! enableTracking && xtc::updater::wasTrackerUserExitedThisBoot (sigFolder);
+        xtc::ht::ensureTrackerProcessState (wantDaemon, headTrackCtrlShm, ! enableTracking, suppress);
        #endif
     }
     if (shouldSyncProfile)
@@ -2283,10 +2297,14 @@ void ClearXtcProcessor::checkCompareFlag()
 
 void ClearXtcProcessor::checkPhaseGuardFlag()
 {
+    const juce::ScopedLock sl (roomEqFlagLock);
     const auto f = getPhaseGuardFile();
-    if (f == juce::File() || ! f.existsAsFile())
+    if (f == juce::File())
         return;
-    const auto t = f.loadFileAsString().trim();
+    std::string raw;
+    if (! xtc::ht::readTextFileResilient (f.getFullPathName().toStdString(), raw))
+        return;
+    const auto t = juce::String::fromUTF8 (raw.c_str()).trim();
     if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
         phaseGuardEnabled.store (false, std::memory_order_relaxed);
     else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
@@ -2295,9 +2313,10 @@ void ClearXtcProcessor::checkPhaseGuardFlag()
 
 void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
 {
-    phaseGuardEnabled.store (enable, std::memory_order_relaxed);
+    const juce::ScopedLock sl (roomEqFlagLock);
     if (persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
+    phaseGuardEnabled.store (enable, std::memory_order_relaxed);
 }
 
 void ClearXtcProcessor::checkAllPassHighFlag()

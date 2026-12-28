@@ -8,6 +8,7 @@
 #include "Look.h"
 #include "CameraView.h"
 #include "ListeningHabits.h"
+#include "AppUpdater.h"
 
 #include <atomic>
 #include <mutex>
@@ -81,11 +82,11 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
 
-// Right column, one of four: where the head is (opens here), live soundstage HUD, signal monitor, webcam picture and settings
+// Right column, one of three: where the head is (opens here), live soundstage HUD, webcam picture and settings
 class SidePanel : public juce::Component, public juce::TooltipClient
 {
 public:
-    enum class Tab { position, stage, signal, camera };
+    enum class Tab { position, stage, camera };
     explicit SidePanel (ClearXtcProcessor& processor);
 
     void update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
@@ -111,18 +112,13 @@ public:
     juce::String trackingState (bool& trouble) const;
     // To be known on every tab: the engine cannot do its work. Empty while all is well
     juce::String engineTrouble() const;
-    juce::StringPairArray monitorRows() const;                      // 엔진, 측정, 필터, 보정, 형식
 
     void stopAim();                                                 // ends [귀로 맞추기] if it is running
     EarAimPanel& getAimPanel() noexcept { return aimPanel; }
     std::function<juce::String()> beforeAim;                        // makes room for the probe sound, returns the output device
-    std::function<void()> onCheckOutput;
-    void setCheckEnabled (bool on) { checkButton.setEnabled (on); }
     float getDisplayedXCm() const noexcept { return xCm; }
     float getDisplayedYCm() const noexcept { return upCm; }
     bool  isHeadTrackedLive() const noexcept { return trackingOn && headSeen; }
-    juce::Rectangle<int> getGuardSwitchBounds() const noexcept { return guardSwitch.getBounds(); }
-    juce::Rectangle<int> getCheckButtonBounds() const noexcept { return checkButton.getBounds(); }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -133,12 +129,10 @@ private:
     enum class Engine { working, waiting, idle, switchedOff, fileError, noEars, measuring, compareOff, candidate };
     Engine  engineState() const;
     Message positionMessage() const;                                // empty while the head is followed and the zero is right
-    juce::String monitorNote() const;
     void syncCameraList();
     void updateChildren();
     void startAim();
     bool cameraRuns() const noexcept;
-    void paintSignal (juce::Graphics&);
     void paintStage (juce::Graphics&);
     void paintPosition (juce::Graphics&);
     void paintCamera (juce::Graphics&);
@@ -147,14 +141,13 @@ private:
 
     ClearXtcProcessor& proc;
     Tab tab = Tab::position;
-    juce::TextButton tabs[4];
-    juce::TextButton checkButton, zeroButton, aimButton;
+    juce::TextButton tabs[3];
+    juce::TextButton zeroButton, aimButton;
     juce::ComboBox   cameraCombo;
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
-    ui::Switch       guardSwitch  { juce::String::fromUTF8 ("역위상 보호"), false };
     EarAimPanel      aimPanel;
     int left = 0, right = 0, bottom = 0;                            // of what is drawn; the panel itself is a little larger
-    float rowTop = 0.0f, rowHeight = 0.0f, meterHeight = 0.0f;
+    float rowTop = 0.0f, rowHeight = 0.0f;
     juce::Rectangle<float> pictureArea;
 
     xtc::bridge::EngineTelemetry tel {};
@@ -169,9 +162,7 @@ private:
     bool   zeroMissing = false;                                     // this profile has no calibrated webcam zero yet
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, compareOwnedByEd = true, trackingOn = false, headSeen = false, trackerAlive = false;
-    bool   guardOn = false;
-    int64_t guardSwitchedAt = 0;
-    float  midDb = -96.0f, sideDb = -96.0f, cancelDb = -96.0f, limiterDb = 0.0f, guardShare = 1.0f;
+    float  midDb = -96.0f, sideDb = -96.0f;
     float  hudBandDb[3]    = { -96.0f, -96.0f, -96.0f };
     float  hudBandPan[3]   = { 0.0f, 0.0f, 0.0f };
     float  hudBandWidth[3] = { 0.0f, 0.0f, 0.0f };
@@ -235,6 +226,7 @@ public:
     SidePanel& getSidePanel() noexcept { return side; }
     juce::Rectangle<int> getProfileButtonBounds() const noexcept { return profileButton.getBounds(); }
     juce::String getDisplayedProfileName() const { return profileButton.getButtonText(); }
+    juce::String getProfileTooltip() { return profileButton.getTooltip(); }
     void refreshUiNow() { timerCallback(); }
     void showNotice (const juce::String& text, bool warn);      // for a picture of it
 
@@ -250,15 +242,19 @@ private:
     void updateSwitches();
 
     void toggleAudition();
-    void runLoopbackVerify();
     void stopHelper();
     void tell (const juce::String& text, bool warn = false);    // the line in the header; empty: nothing to say
     void updateNotice();
     void syncProfileUi();
+    void updateProfileTooltip (const xtc::bridge::EngineTelemetry& tel);
     void openProfileMenu();
     void beginProfilePrompt (int mode, const juce::String& initial = {});
     void commitProfilePrompt();
     void cancelProfilePrompt();
+    void stopUpdateWorker();
+    void startUpdateCheck (bool manual);
+    void startUpdateInstall (bool allowAdminPrompt);
+    void pollUpdateState (bool trackerAlive);
 
     ui::StudioLook look;
     juce::TooltipWindow tooltips { this, 600 };
@@ -273,7 +269,7 @@ private:
     int profilePromptMode = 0;                                  // 0=none, 1=duplicate, 2=rename, 3=confirmDelete
     int profilePollTick = 0;
     std::string profilePromptTargetId;
-    juce::String profilePromptLabel, lastProfileLabel;
+    juce::String profilePromptLabel, lastProfileLabel, lastProfileTooltip;
 
     juce::TextButton auditionButton, measureButton;             // [입체 체감음], [귀 측정] or [닫기]
     ui::ThemeButton  themeButton;
@@ -289,8 +285,8 @@ private:
 
     MeasurePanel measurePanel;
 
-    // Works for [입체 체감음] and [출력 점검], only ever after a click
-    enum class HelperTask { none, audition, verify };
+    // Works for [입체 체감음], only ever after a click
+    enum class HelperTask { none, audition };
     std::thread helperThread;
     std::atomic<bool> helperCancel { false }, helperDone { false };
     std::atomic<int> auditionPhase { -1 };                      // 0 left, 1 centre, 2 right, 3..5 360-deg binaural orbit
@@ -298,6 +294,16 @@ private:
     std::mutex resultLock;
     juce::String helperResult;                                  // what the thread has to say at its end
     bool helperResultWarns = false;
+
+    // Non-blocking background updater (0 ms UI thread blocking; syncs via LucidField-update-state.txt)
+    std::thread updateThread;
+    std::atomic<bool> updateCancel { false }, updateBusy { false };
+    std::mutex updateNoticeLock;
+    juce::String pendingUpdateNotice;
+    bool pendingUpdateWarns = false, hasPendingUpdateNotice = false;
+    bool startupUpdateCheckDone = false, notifiedAvailableVersion = false, showedJustUpdatedNotice = false;
+    int64_t lastUpdateStatePollMs = 0;
+    xtc::updater::UpdateState cachedUpdateState {};
 
     juce::String helperText, noticeText;                        // from the buttons above; what the header shows
     bool helperWarns = false, noticeWarns = false;

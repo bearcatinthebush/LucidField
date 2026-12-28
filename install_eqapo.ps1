@@ -29,14 +29,72 @@ function Sync-LucidFieldTracker([string]$BundleDir) {
         }
     }
 
+    $autoUpdateEnabled = $true
+    $autoUpdateCfg = Join-Path $env:ProgramData 'LucidField\LucidField-autoupdate.txt'
+    if (Test-Path $autoUpdateCfg) {
+        $auText = ([IO.File]::ReadAllText($autoUpdateCfg)).Trim()
+        if ($auText.StartsWith('0')) { $autoUpdateEnabled = $false }
+    }
+
     $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     if ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'ClearXTC Tracker') {
         Remove-ItemProperty $run -Name 'ClearXTC Tracker' -ErrorAction SilentlyContinue
     }
-    if ($htEnabled -and (Test-Path $trackerExe)) {
+    if (($htEnabled -or $autoUpdateEnabled) -and (Test-Path $trackerExe)) {
         Set-ItemProperty -Path $run -Name 'LucidField Tracker' -Value "`"$trackerExe`" --background"
         if (-not (Get-Process LucidFieldTracker -ErrorAction SilentlyContinue)) {
-            Start-Process -FilePath $trackerExe -ArgumentList '--background' -WindowStyle Hidden
+            $workDir = Split-Path -Parent $trackerExe
+            try {
+                if (-not ('LucidFieldExplorerLauncher' -as [type])) {
+                    Add-Type -TypeDefinition @'
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+public static class LucidFieldExplorerLauncher {
+    [ComImport, Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    interface IShellWindows {
+        [return: MarshalAs(UnmanagedType.IDispatch)]
+        object FindWindowSW(ref object pvarLoc, ref object pvarLocRoot, int swClass, out int pHWND, int swfwOptions);
+    }
+    [ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IServiceProvider {
+        void QueryService(ref Guid guidService, ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppvObject);
+    }
+    [ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellBrowser {
+        void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11(); void _12();
+        void QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object ppshv);
+    }
+    [ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellView {
+        void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); void _10(); void _11(); void _12();
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object GetItemObject(uint uItem, ref Guid riid);
+    }
+    public static void Launch(string file, string args, string dir) {
+        var sw = (IShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
+        object loc = 0, root = 0; int hwnd;
+        object disp = sw.FindWindowSW(ref loc, ref root, 8 /* SWC_DESKTOP */, out hwnd, 1 /* SWFO_NEEDDISPATCH */);
+        object sbObj;
+        Guid sidTop = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
+        Guid iidSb  = new Guid("000214E2-0000-0000-C000-000000000046");
+        ((IServiceProvider)disp).QueryService(ref sidTop, ref iidSb, out sbObj);
+        object svObj;
+        ((IShellBrowser)sbObj).QueryActiveShellView(out svObj);
+        Guid iidDisp = new Guid("00020400-0000-0000-C000-000000000046");
+        object viewDisp = ((IShellView)svObj).GetItemObject(0 /* SVGIO_BACKGROUND */, ref iidDisp);
+        object app = viewDisp.GetType().InvokeMember("Application", BindingFlags.GetProperty, null, viewDisp, null);
+        app.GetType().InvokeMember("ShellExecute", BindingFlags.InvokeMethod, null, app, new object[] { file, args, dir, "open", 0 });
+    }
+}
+'@ -ErrorAction Stop
+                }
+                [LucidFieldExplorerLauncher]::Launch($trackerExe, '--background', $workDir)
+                Start-Sleep -Milliseconds 500
+            } catch {}
+            if (-not (Get-Process LucidFieldTracker -ErrorAction SilentlyContinue)) {
+                Start-Process -FilePath $trackerExe -ArgumentList '--background' -WindowStyle Hidden
+            }
             Write-Host "Started LucidFieldTracker: $trackerExe"
         }
     } elseif ((Get-ItemProperty $run -ErrorAction SilentlyContinue).'LucidField Tracker') {

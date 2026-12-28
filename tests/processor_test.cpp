@@ -1842,15 +1842,14 @@ int main()
                         for (int i = 0; i < 60 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
                         juce::Thread::sleep (600);
 
-                        juce::String engineSpec, tapSpec;
+                        juce::String profileTip;
                         {
                             std::unique_ptr<juce::AudioProcessorEditor> ed4 (p->createEditor());
                             if (auto* e4 = dynamic_cast<ClearXtcEditor*> (ed4.get()))
                             {
                                 e4->refreshUiNow();
-                                engineSpec = e4->getSidePanel().monitorRows()[juce::String::fromUTF8 ("측정")];
-                                tapSpec    = e4->getSidePanel().monitorRows()[juce::String::fromUTF8 ("필터")];
-                                e4->getSidePanel().setTab (SidePanel::Tab::signal);
+                                profileTip = e4->getProfileTooltip();
+                                e4->getSidePanel().setTab (SidePanel::Tab::stage);
                             }
                             auto shot = [&] (const char* name)
                             {
@@ -1876,11 +1875,12 @@ int main()
                                 st->onClick();
                             shot ("small_closed.png");
                         }
-                        std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); shown \"%s\", \"%s\"\n",
-                                     sittingsBefore, cp.getMyEarsSittings(), engineSpec.toRawUTF8(), tapSpec.toRawUTF8());
+                        std::printf ("[panel] sittings in the file: %d after applying one recording twice (want 1), then %d (want 3); tooltip \"%s\"\n",
+                                     sittingsBefore, cp.getMyEarsSittings(), profileTip.toRawUTF8());
                         check (sittingsBefore == 1 && cp.getMyEarsSittings() == 3 && cp.getMyEarsPositions() == 5
-                               && engineSpec == juce::String::fromUTF8 ("3회, 5자세") && tapSpec == juce::String::fromUTF8 ("8192탭, 171 ms"),
-                               "panel: the three sittings of an old file are shown");
+                               && profileTip.contains (juce::String::fromUTF8 ("3회, 5자세"))
+                               && profileTip.contains (juce::String::fromUTF8 ("8192탭")),
+                               "panel: the three sittings of an old file are shown in profile tooltip");
                     }
                 }
                 else
@@ -2130,9 +2130,9 @@ int main()
                 snapTheme (*edReload, "theme_dark_headtrack_radar.png");
                 if (auto* bL3 = findButton (*edReload, juce::String::fromUTF8 ("밝게")))
                     if (bL3->onClick) bL3->onClick();
-                ce2->getSidePanel().setTab (SidePanel::Tab::signal);
+                ce2->getSidePanel().setTab (SidePanel::Tab::stage);
                 ce2->refreshUiNow();
-                snapTheme (*edReload, "theme_light_signal.png");
+                snapTheme (*edReload, "theme_light_stage.png");
 
                 // a long message, and the smallest window with each tab
                 const auto longText = juce::String::fromUTF8 ("다른 소리가 나고 있어서 점검하지 못했어요. 재생을 멈추고 다시 눌러 주세요.");
@@ -3179,29 +3179,37 @@ int main()
                 const float zOffAxisTr   = xtc::ht::trustedDepthCm (+15.0f, 178.25f, (float) xtc::lookingAtCameraDeg (rawXOffAxis, +15.0f, 178.25f));
                 const float xOffAxisExp  = xtc::ht::trustedLateralCm (rawXOffAxis, +15.0f, zOffAxisTr, 0.60f, false, 0.95f);
 
-                // Signal tab 6-row zero-overlap at BOTH 820x510 min and 980x610 default window
-                ce->getSidePanel().setTab (SidePanel::Tab::signal);
+                // v1.12.0 3-tab SidePanel symmetry at BOTH 820x510 min and 980x610 default window
+                ce->getSidePanel().setTab (SidePanel::Tab::stage);
                 auto checkUiFit = [&] (int w, int h)
                 {
                     ed->setSize (w, h);
-                    const auto gb = ce->getSidePanel().getGuardSwitchBounds();
-                    const auto cb = ce->getSidePanel().getCheckButtonBounds();
-                    return gb.getHeight() >= 18 && gb.getBottom() + 18 <= cb.getY();
+                    auto* tPos = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("위치"));
+                    auto* tStg = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("음장"));
+                    auto* tCam = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("카메라"));
+                    auto* tSig = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("신호 모니터"));
+                    auto* bChk = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("출력 점검"));
+                    if (tPos == nullptr || tStg == nullptr || tCam == nullptr || tSig != nullptr || bChk != nullptr)
+                        return false;
+                    return tPos->getWidth() > 20 && tStg->getWidth() > 20 && tCam->getWidth() > 20
+                        && (tPos->getRight() - ui::kReach + 10) <= (tStg->getX() + ui::kReach)
+                        && (tStg->getRight() - ui::kReach + 10) <= (tCam->getX() + ui::kReach)
+                        && tCam->getRight() <= ce->getSidePanel().getWidth();
                 };
-                const bool signalFit820 = checkUiFit (820, 510);
-                const bool signalFit980 = checkUiFit (980, 610);
+                const bool tabsFit820 = checkUiFit (820, 510);
+                const bool tabsFit980 = checkUiFit (980, 610);
 
                 radarOk = zSeatDrift < 2.0f && std::abs (zSeatDrift - expSeat) < 0.05f
                        && std::abs (zYawDrift - expYaw) < 0.05f && zYawDrift < 14.0f
                        && zDeskLean > 34.5f
                        && std::abs (xOffAxisDisp - xOffAxisExp) < 0.05f && std::abs (xOffAxisDisp) < 1.2f
-                       && signalFit820 && signalFit980;
+                       && tabsFit820 && tabsFit980;
                 std::printf ("[radar & ui parity] seat(+10.3 raw)->%+.2f (exp %+.2f) | yaw(+25.5 raw,-18.7d)->%+.2f (exp %+.2f) | desk(+35.0)->%+.2f cm | "
-                             "offAxisX(+2.25 raw)->%+.2f (exp %+.2f) | sigFit(820=%d, 980=%d)\n",
+                             "offAxisX(+2.25 raw)->%+.2f (exp %+.2f) | tabs3Fit(820=%d, 980=%d)\n",
                              zSeatDrift, expSeat, zYawDrift, expYaw, zDeskLean,
-                             xOffAxisDisp, xOffAxisExp, signalFit820 ? 1 : 0, signalFit980 ? 1 : 0);
+                             xOffAxisDisp, xOffAxisExp, tabsFit820 ? 1 : 0, tabsFit980 ? 1 : 0);
             }
-            check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and Signal tab fits 7 rows cleanly at 820x510 & 980x610");
+            check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and 3-tab SidePanel fits cleanly at 820x510 & 980x610");
         });
 
             // 21-2: AUDIODG closed-UI height-zero sync (when UI is closed and RoomKeeper updates LucidField-headtrack.cfg,
@@ -5029,11 +5037,11 @@ int main()
                                                     cpEq.setRoomEqMode (2);
                                                     waitRoomEqMode (2);
                                                     SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
-                                                    ClearXtcProcessor cpFast35;
-                                                    cpFast35.prepareToPlay (48000.0, 480);
+                                                    auto cpFast35 = std::make_unique<ClearXtcProcessor>();
+                                                    cpFast35->prepareToPlay (48000.0, 480);
                                                     SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
                                                     juce::Thread::sleep (120);   // well past run() tick 0: must NOT trigger full .xtch load!
-                                                    const bool stayedFast35 = ! cpFast35.isMyEarsFullLoadedForTest();
+                                                    const bool stayedFast35 = ! cpFast35->isMyEarsFullLoadedForTest();
                                                     auto fastToneDb = [&] (double freqHz)
                                                     {
                                                         const int Nt = 14400;
@@ -5043,7 +5051,7 @@ int main()
                                                             const float s = 0.25f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * freqHz * (double) i / 48000.0);
                                                             tb.setSample (0, i, s); tb.setSample (1, i, s);
                                                         }
-                                                        const auto ot = run (cpFast35, tb, 480);
+                                                        const auto ot = run (*cpFast35, tb, 480);
                                                         double e = 0.0;
                                                         for (int i = Nt / 2; i < Nt; ++i)
                                                             e += 0.5 * ((double) ot.getSample (0, i) * ot.getSample (0, i)
@@ -5076,6 +5084,185 @@ int main()
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
                 profRoot.deleteRecursively();
+            }
+
+            // v1.12.0: 3x3 UI symmetry (Signal Monitor & Output Check removed), Phase Guard file sync,
+            //          profile tooltip engine summary, and zero-DLL offline Auto-Updater verification.
+            {
+                const auto v12Root = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                         .getChildFile ("lucidfield_v112_test_" + juce::String ((int) GetCurrentProcessId()));
+                v12Root.deleteRecursively();
+                v12Root.createDirectory();
+                const auto sigDir  = v12Root.getChildFile ("sig");
+                sigDir.createDirectory();
+                const std::string sigStr = sigDir.getFullPathName().toStdString();
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sigStr.c_str());
+
+                // 1) Network update disabled automatically under test env vars
+                const bool netDisabledOk = xtc::updater::isNetworkUpdateDisabled();
+
+                // 2) Auto-update default ON, toggle persistence, boot-session user exit marker
+                const bool autoDefOn = xtc::updater::isAutoUpdateEnabled (sigStr);
+                xtc::updater::setAutoUpdateEnabled (sigStr, false);
+                const bool autoSetOff = ! xtc::updater::isAutoUpdateEnabled (sigStr);
+                xtc::updater::setAutoUpdateEnabled (sigStr, true);
+                const bool autoSetOn = xtc::updater::isAutoUpdateEnabled (sigStr);
+                const bool exitBefore = ! xtc::updater::wasTrackerUserExitedThisBoot (sigStr);
+                xtc::updater::markTrackerUserExited (sigStr);
+                const bool exitMarked = xtc::updater::wasTrackerUserExitedThisBoot (sigStr);
+                xtc::updater::clearTrackerUserExited (sigStr);
+                const bool exitCleared = ! xtc::updater::wasTrackerUserExitedThisBoot (sigStr);
+                const bool flagsOk = autoDefOn && autoSetOff && autoSetOn && exitBefore && exitMarked && exitCleared;
+
+                // 3) SemVer, GitHub JSON, SHA256SUMS, host allowlist, BCrypt SHA-256 + 1-byte tamper reject
+                const bool semverOk = xtc::ver::isNewerStable ("v1.12.1", "1.12.0")
+                                   && ! xtc::ver::isNewerStable ("v1.12.0", "1.12.0")
+                                   && ! xtc::ver::isNewerStable ("v1.13.0-beta.1", "1.12.0")
+                                   && xtc::ver::normalize ("v1.12.0") == "1.12.0";
+                const bool hostOk = xtc::updater::isAllowedGitHubHost (L"api.github.com")
+                                 && xtc::updater::isAllowedGitHubHost (L"github.com")
+                                 && xtc::updater::isAllowedGitHubHost (L"objects.githubusercontent.com")
+                                 && xtc::updater::isAllowedGitHubHost (L"release-assets.githubusercontent.com")
+                                 && ! xtc::updater::isAllowedGitHubHost (L"evil.example.com")
+                                 && ! xtc::updater::isAllowedGitHubHost (L"evilgithub.com");
+
+                const auto payloadFile = v12Root.getChildFile ("LucidField-v1.13.0-win64.zip");
+                payloadFile.replaceWithText ("PK\x03\x04test-zip-bytes-for-v1.12.0-sha256");
+                const std::string sha1 = xtc::updater::computeFileSha256Hex (std::filesystem::u8path (payloadFile.getFullPathName().toStdString()));
+                payloadFile.appendText ("X");
+                const std::string shaTamper = xtc::updater::computeFileSha256Hex (std::filesystem::u8path (payloadFile.getFullPathName().toStdString()));
+                const std::string sumsTxt = sha1 + " *LucidField-v1.13.0-win64.zip\r\n";
+                const std::string parsedHash = xtc::updater::parseSha256Sums (sumsTxt, "LucidField-v1.13.0-win64.zip");
+                const std::string relJson = "{\"tag_name\":\"v1.13.0\",\"draft\":false,\"prerelease\":false,"
+                    "\"assets\":[{\"name\":\"LucidField-v1.13.0-win64.zip\",\"browser_download_url\":\"https://github.com/bearcatinthebush/LucidField/releases/download/v1.13.0/LucidField-v1.13.0-win64.zip\",\"digest\":\"sha256:"
+                    + sha1 + "\"}]}";
+                xtc::updater::ReleaseInfo rel {};
+                const bool jsonOk = xtc::updater::parseLatestReleaseJson (relJson, rel)
+                                 && rel.normalizedVer == "1.13.0" && rel.zipSha256 == sha1
+                                 && parsedHash == sha1 && sha1.size() == 64 && sha1 != shaTamper;
+
+                // 4) Offline Equalizer APO-XT atomic config.txt hot-swap + backup + old bundle cleanup
+                const auto stageDir = v12Root.getChildFile ("stage");
+                const auto cfgDir   = v12Root.getChildFile ("eqapo_cfg");
+                const auto oldVst   = cfgDir.getChildFile ("VST3").getChildFile ("LucidField-v1.11.0-old.vst3");
+                stageDir.getChildFile ("LucidField.vst3").getChildFile ("Contents").getChildFile ("x86_64-win").createDirectory();
+                stageDir.getChildFile ("LucidField.vst3").getChildFile ("Contents").getChildFile ("x86_64-win").getChildFile ("LucidField.vst3")
+                        .replaceWithText ("NEW_VST3_BINARY_V1130");
+                oldVst.createDirectory();
+                const std::string origCfg = "Preamp: -6 dB\r\nInclude: dirac_art.txt\r\nVSTPlugin: Library \""
+                    + oldVst.getChildFile ("Contents").getChildFile ("x86_64-win").getChildFile ("LucidField.vst3").getFullPathName().toStdString()
+                    + "\" ChunkData \"AAAA_KEEP_MINUS_3DB\"\r\n";
+                cfgDir.getChildFile ("config.txt").replaceWithText (origCfg);
+
+                std::filesystem::path newBundle;
+                std::string applyErr;
+                const bool hotSwapOk = xtc::updater::applyStagedUpdateToEqApoXt (
+                    std::filesystem::u8path (stageDir.getFullPathName().toStdString()),
+                    "1.13.0",
+                    std::filesystem::u8path (cfgDir.getFullPathName().toStdString()),
+                    {}, {}, "20261229-000001", newBundle, applyErr);
+                const juce::String newCfgTxt = cfgDir.getChildFile ("config.txt").loadFileAsString();
+                const bool cfgSwapValid = hotSwapOk
+                                       && newCfgTxt.contains ("Preamp: -6 dB")
+                                       && newCfgTxt.contains ("Include: dirac_art.txt")
+                                       && newCfgTxt.contains ("ChunkData \"AAAA_KEEP_MINUS_3DB\"")
+                                       && newCfgTxt.contains ("LucidField-v1.13.0-20261229-000001.vst3")
+                                       && cfgDir.getChildFile ("config.txt.bak-20261229-000001").existsAsFile()
+                                       && ! oldVst.exists();
+
+                // 5) Shared-memory idle kStatusOff heartbeat recognition when autoUpdate keeps tracker alive
+                bool shmIdleOk = false;
+                {
+                    xtc::ht::HeadTrackSharedMap mockShm;
+                    if (mockShm.open (v12Root.getChildFile ("test_ht_idle.shm").getFullPathName().toStdString(), true))
+                    {
+                        xtc::ht::PoseBlock idlePose {};
+                        idlePose.heartbeatMs = xtc::ht::nowEpochMs();
+                        idlePose.trackerPid  = (uint32_t) GetCurrentProcessId();
+                        idlePose.status      = xtc::ht::kStatusOff;
+                        mockShm.writePose (idlePose);
+                        shmIdleOk = ! xtc::ht::isTrackerAliveInShm (mockShm, false)
+                                 && xtc::ht::isTrackerAliveInShm (mockShm, true);
+                        mockShm.close();
+                    }
+                }
+
+                // 6) UI 3x3 symmetry + Phase Guard file sync + always-visible profileButton (even without ears)
+                bool uiSymOk = false, pgSyncOk = false;
+                {
+                    auto cp12 = std::make_unique<ClearXtcProcessor>();
+                    cp12->prepareToPlay (48000.0, 480);
+                    const bool pgDefOff = ! cp12->isPhaseGuardEnabled();
+                    cp12->setPhaseGuardEnabled (true);
+                    const bool pgTurnedOn = cp12->isPhaseGuardEnabled()
+                                         && sigDir.getChildFile ("LucidField-guard.txt").loadFileAsString().trim() == "1";
+                    cp12->setPhaseGuardEnabled (false);
+                    const bool pgTurnedOff = ! cp12->isPhaseGuardEnabled()
+                                          && sigDir.getChildFile ("LucidField-guard.txt").loadFileAsString().trim() == "0";
+                    pgSyncOk = pgDefOff && pgTurnedOn && pgTurnedOff;
+
+                    std::unique_ptr<juce::AudioProcessorEditor> ed12 (cp12->createEditor());
+                    if (auto* ce12 = dynamic_cast<ClearXtcEditor*> (ed12.get()))
+                    {
+                        ce12->refreshUiNow();
+                        const bool has3Tabs = findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("위치")) != nullptr
+                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("음장")) != nullptr
+                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("카메라")) != nullptr;
+                        const bool noRemoved = findButton (*ed12, juce::String::fromUTF8 ("신호 모니터")) == nullptr
+                                            && findButton (*ed12, juce::String::fromUTF8 ("출력 점검")) == nullptr;
+                        const bool profVisible = ce12->getProfileButtonBounds().getWidth() >= 44
+                                              && ce12->getProfileButtonBounds().getHeight() >= 20;
+                        const bool tipHasVer = ce12->getProfileTooltip().contains ("LucidField v");
+
+                        // Paint cleanly at both 820x510 and 980x610 in Light and Dark themes
+                        bool paintOk = true;
+                        for (int dark = 0; dark < 2; ++dark)
+                        {
+                            ce12->setDarkTheme (dark != 0, false);
+                            for (const auto& sz : std::array<std::pair<int, int>, 2> { { { 820, 510 }, { 980, 610 } } })
+                            {
+                                ed12->setSize (sz.first, sz.second);
+                                for (const auto tab : { SidePanel::Tab::position, SidePanel::Tab::stage, SidePanel::Tab::camera })
+                                {
+                                    ce12->getSidePanel().setTab (tab);
+                                    ce12->refreshUiNow();
+                                    const auto img = ed12->createComponentSnapshot (ed12->getLocalBounds(), true, 1.0f);
+                                    if (! img.isValid() || img.getWidth() != sz.first || img.getHeight() != sz.second)
+                                        paintOk = false;
+                                }
+                            }
+                        }
+                        ce12->setDarkTheme (false, false);
+                        uiSymOk = has3Tabs && noRemoved && profVisible && tipHasVer && paintOk;
+                    }
+                }
+
+                // Also verify profileButton stays visible showing "v1.12.0" even with NO ear file (first-time user)
+                bool firstTimeMenuBtnOk = false;
+                {
+                    const auto emptyEars = v12Root.getChildFile ("missing_ears.xtch");
+                    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", emptyEars.getFullPathName().toRawUTF8());
+                    auto cpEmpty = std::make_unique<ClearXtcProcessor>();
+                    cpEmpty->prepareToPlay (48000.0, 480);
+                    std::unique_ptr<juce::AudioProcessorEditor> edEmpty (cpEmpty->createEditor());
+                    if (auto* ceEmpty = dynamic_cast<ClearXtcEditor*> (edEmpty.get()))
+                    {
+                        ceEmpty->refreshUiNow();
+                        firstTimeMenuBtnOk = ceEmpty->getProfileButtonBounds().getWidth() >= 60
+                                          && ceEmpty->getDisplayedProfileName().startsWith ("v");
+                    }
+                    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
+                }
+
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                v12Root.deleteRecursively();
+
+                std::printf ("[v1.12.0] netDis=%d flags=%d semver=%d host=%d jsonSha=%d hotSwap=%d shmIdle=%d pgSync=%d ui3x3=%d firstRunBtn=%d\n",
+                             netDisabledOk ? 1 : 0, flagsOk ? 1 : 0, semverOk ? 1 : 0, hostOk ? 1 : 0, jsonOk ? 1 : 0,
+                             cfgSwapValid ? 1 : 0, shmIdleOk ? 1 : 0, pgSyncOk ? 1 : 0, uiSymOk ? 1 : 0, firstTimeMenuBtnOk ? 1 : 0);
+                check (netDisabledOk && flagsOk && semverOk && hostOk && jsonOk && cfgSwapValid && shmIdleOk
+                       && pgSyncOk && uiSymOk && firstTimeMenuBtnOk,
+                       "v1.12.0: 3x3 UI cleanup, Phase Guard sync, first-run menu button, and offline Zero-DLL Auto-Updater");
             }
     }
 

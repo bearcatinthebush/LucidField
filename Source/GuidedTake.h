@@ -50,12 +50,13 @@ struct GuidedProgress
 
 struct GuidedPoseSample
 {
-    bool  camLocked = false;
-    float xCm       = 0.0f;
-    float yCm       = 0.0f;
-    float zCm       = 0.0f;
-    float yawDeg    = 0.0f;
-    bool  nearSeat  = true;                  // false: far from the zero, a brisk session waits until the listener is back
+    bool  camLocked  = false;
+    float xCm        = 0.0f;
+    float yCm        = 0.0f;
+    float zCm        = 0.0f;
+    float trustedZCm = 0.0f;                 // concordant trusted depth (filters raw monocular lighting drift)
+    float yawDeg     = 0.0f;
+    bool  nearSeat   = true;                 // false: far from the zero, a brisk session waits until the listener is back
 };
 
 struct GuidedScheduleOut

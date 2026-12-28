@@ -1708,12 +1708,13 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
             const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
 
-            sOut.camLocked = true;
-            sOut.xCm       = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
-            sOut.yCm       = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
-            sOut.zCm       = p.zCm;
-            sOut.yawDeg    = p.yawDeg;
-            sOut.nearSeat  = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
+            sOut.camLocked  = true;
+            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+            sOut.yCm        = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
+            sOut.zCm        = p.zCm;
+            sOut.trustedZCm = tz;
+            sOut.yawDeg     = p.yawDeg;
+            sOut.nearSeat   = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
         }
         return sOut;
     };
@@ -2672,7 +2673,12 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     p2Trig.resetSession();
                     p2Trig.holdRequiredSec = 0.65;
                     p2Trig.maxWaitSec      = 8.0;
-                    p2Trig.maxFrontZ       = 5.5f;
+                    p2Trig.maxFrontZ       = 6.5f;
+                    if (out.calibration.mirrorFlipped)
+                    {
+                        p2Trig.inferredSign = -1.0f;
+                        p2Trig.signLocked   = true;
+                    }
                     p2Trig.setFrontBaseline (stage1FrontBase.xCm, stage1FrontBase.zCm, stage1FrontBase.yawDeg, stage1FrontBase.yCm);
                     p2Trig.beginZone (4, 0.0);
                     const int64_t p2StartMs = xtc::ht::nowEpochMs();
@@ -2680,8 +2686,11 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     {
                         const double nowS = 0.001 * (double) (xtc::ht::nowEpochMs() - p2StartMs);
                         const auto fp = readGuidedPose();
+                        const float dzRaw = fp.zCm - stage1FrontBase.zCm;
+                        const float dzTz  = fp.trustedZCm - stage1FrontBase.trustedZCm;
+                        const float p2Z   = (std::abs (dzTz) < std::abs (dzRaw)) ? (stage1FrontBase.zCm + dzTz) : fp.zCm;
                         const auto ev = p2Trig.update (Protocol::tracking7, 4, nowS,
-                                                       fp.camLocked, fp.xCm, fp.zCm, fp.yawDeg, fp.yCm);
+                                                       fp.camLocked, fp.xCm, p2Z, fp.yawDeg, fp.yCm);
                         guidedSeen     = fp.camLocked;
                         guidedOnTarget = ev.inTarget;
                         guidedHeld     = ev.holdProgress;

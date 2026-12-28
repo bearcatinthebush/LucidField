@@ -3282,6 +3282,23 @@ inline double leftAtFarEar (const CachedPoseSpectrum& filter, const std::vector<
 // it was made from: the new one comes from one of the two fronts and is scored on the other, both ways round (from both of them
 // it gets a few tenths of a dB deeper than said here). The earlier one has the delay between the loudspeakers that the head
 // tracking would give it in this place: its best.
+inline void applyClosedLoopToCachedSpectrum (CachedPoseSpectrum& sp, const ClosedLoopResidual& cl)
+{
+    if (! cl.valid || sp.binHz <= 0.0 || cl.binHz <= 0.0 || sp.hL.size() != sp.hR.size()
+        || cl.deltaL.empty() || cl.deltaL.size() != cl.deltaR.size())
+        return;
+    for (size_t k = 0; k < sp.hL.size(); ++k)
+    {
+        const double f   = (double) k * sp.binHz;
+        const double pos = f / cl.binHz;
+        const size_t i0  = std::min ((size_t) pos, cl.deltaL.size() - 1);
+        const size_t i1  = std::min (i0 + 1, cl.deltaL.size() - 1);
+        const double fr  = std::clamp (pos - (double) i0, 0.0, 1.0);
+        sp.hL[k] *= cl.deltaL[i0] * (1.0 - fr) + cl.deltaL[i1] * fr;
+        sp.hR[k] *= cl.deltaR[i0] * (1.0 - fr) + cl.deltaR[i1] * fr;
+    }
+}
+
 struct BeforeAfter { bool ok = false; double before = 0.0, now = 0.0; };
 inline BeforeAfter compareFrontFilters (const std::string& newest, const std::string& current)
 {
@@ -3299,12 +3316,14 @@ inline BeforeAfter compareFrontFilters (const std::string& newest, const std::st
         const auto fit = precomputeDefaultFine ({ close[one] }, { here[one] }, fs);
         CachedPoseSpectrum is;
         is.binHz = fit.binHz; is.hL = fit.hL; is.hR = fit.hR;
+        applyClosedLoopToCachedSpectrum (is, a.closedLoop);
         return fit.hL.empty() ? 1.0 : leftAtFarEar (is, { here[1 - one] }, fs);
     };
     auto back = std::async (std::launch::async, [&] { return fromOneToOther (1); });
     const double there1 = fromOneToOther (0), there0 = back.get();
     CachedPoseSpectrum was;
     was.binHz = b.cachedBinHz; was.hL = b.cachedHL; was.hR = b.cachedHR;
+    applyClosedLoopToCachedSpectrum (was, b.closedLoop);
     shiftSpeakerLag (was, matchSetups (here, there, fs).speakerLagUs);
     r.now    = 0.5 * (there1 + there0);
     r.before = leftAtFarEar (was, here, fs);

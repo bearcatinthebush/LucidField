@@ -1696,14 +1696,21 @@ inline void syncTrackerAutostartRegistry (bool enable, const std::wstring& exePa
     RegCloseKey (hk);
 }
 
-inline bool ensureTrackerProcessState (bool shouldRun, const HeadTrackSharedMap& shm)
+inline bool isTrackerAliveInShm (const HeadTrackSharedMap& shm, bool acceptIdleOffStatus = false) noexcept
 {
-    const auto exe = findTrackerExePath();
-    syncTrackerAutostartRegistry (shouldRun, exe);
-    if (! shouldRun)
-        return true;   // tracker observes control.enabled == 0 in shared memory, releases camera, and exits cleanly
+    PoseBlock pose {};
+    const int64_t now = nowEpochMs();
+    if (! shm.readPose (pose) || pose.heartbeatMs <= 0 || (now - pose.heartbeatMs) >= 1800)
+        return false;
+    if (acceptIdleOffStatus)
+        return pose.trackerPid != 0;
+    return pose.status != kStatusOff;
+}
 
-    // Never spawn live background webcam tracker processes during isolated unit tests
+inline bool ensureTrackerProcessState (bool shouldRun, const HeadTrackSharedMap& shm,
+                                       bool acceptIdleOffStatus = false, bool suppressSpawn = false)
+{
+    // Never touch HKCU\Run or spawn live background tracker processes during unit tests or build-time VST3 scanners
     char envBuf[64] = {};
     if (GetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", envBuf, sizeof (envBuf)) > 0
         || GetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0
@@ -1711,10 +1718,25 @@ inline bool ensureTrackerProcessState (bool shouldRun, const HeadTrackSharedMap&
         || GetEnvironmentVariableA ("LUCIDFIELD_SIGNAL_DIR", envBuf, sizeof (envBuf)) > 0)
         return true;
 
-    PoseBlock pose {};
-    const int64_t now = nowEpochMs();
-    if (shm.readPose (pose) && pose.heartbeatMs > 0 && (now - pose.heartbeatMs) < 1800 && pose.status != kStatusOff)
-        return true;   // already alive
+    {
+        wchar_t hostMod[MAX_PATH * 2] = {};
+        if (GetModuleFileNameW (nullptr, hostMod, (DWORD) (sizeof (hostMod) / sizeof (hostMod[0]))) > 0)
+        {
+            std::wstring fn = std::filesystem::path (hostMod).filename().wstring();
+            for (wchar_t& c : fn)
+                if (c >= L'A' && c <= L'Z') c = (wchar_t) (c - L'A' + L'a');
+            if (fn == L"juce_vst3_helper.exe" || fn == L"vst3validator.exe" || fn == L"pluginval.exe")
+                return true;
+        }
+    }
+
+    const auto exe = findTrackerExePath();
+    syncTrackerAutostartRegistry (shouldRun, exe);
+    if (! shouldRun || suppressSpawn)
+        return true;   // tracker observes control.enabled == 0 in shared memory, releases camera, and stays resident or exits cleanly
+
+    if (isTrackerAliveInShm (shm, acceptIdleOffStatus))
+        return true;   // already alive (including camera-off idle tray/updater daemon when acceptIdleOffStatus == true)
 
     if (exe.empty())
         return false;

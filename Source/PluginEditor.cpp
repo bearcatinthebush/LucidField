@@ -1087,17 +1087,14 @@ void ResponseView::paint (juce::Graphics& g)
 SidePanel::SidePanel (ClearXtcProcessor& processor)
     : proc (processor), aimPanel (processor)
 {
-    const char* names[] = { "위치", "음장", "신호 모니터", "카메라" };
-    for (int i = 0; i < 4; ++i)
+    const char* names[] = { "위치", "음장", "카메라" };
+    for (int i = 0; i < 3; ++i)
     {
         tabs[i].setButtonText (K (names[i]));
         ui::style (tabs[i], Kind::tab);
         tabs[i].onClick = [this, i] { setTab ((Tab) i); };
         addAndMakeVisible (tabs[i]);
     }
-
-    checkButton.setButtonText (K ("출력 점검"));
-    checkButton.onClick = [this] { if (onCheckOutput) onCheckOutput(); };
 
     // While the zero lies away from the measured seat the two buttons offer the two ways out (updateChildren)
     zeroButton.onClick = [this]
@@ -1124,18 +1121,9 @@ SidePanel::SidePanel (ClearXtcProcessor& processor)
             proc.setHeadTrackPreferredCamera (cameras[id - 2]);
     };
     mirrorSwitch.onClick = [this] { proc.setHeadTrackMirrorX (ctrl.mirrorX == 0); };
-    guardOn = proc.isPhaseGuardEnabled();
-    guardSwitch.onClick = [this]
-    {
-        guardOn = ! guardOn;
-        guardSwitchedAt = juce::Time::currentTimeMillis();
-        proc.setPhaseGuardEnabled (guardOn, true);
-        updateChildren();
-        repaint();
-    };
 
-    for (juce::Component* c : { (juce::Component*) &checkButton, (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
-                                (juce::Component*) &mirrorSwitch, (juce::Component*) &guardSwitch, (juce::Component*) &aimPanel })
+    for (juce::Component* c : { (juce::Component*) &zeroButton, (juce::Component*) &aimButton, (juce::Component*) &cameraCombo,
+                                (juce::Component*) &mirrorSwitch, (juce::Component*) &aimPanel })
         addChildComponent (c);
     setTab (Tab::position);
 }
@@ -1146,7 +1134,7 @@ void SidePanel::setTab (Tab t)
     if (tab != Tab::camera)
         cameraView.clear();                                    // not the old picture when it is opened again
     stopAim();
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
         tabs[i].setToggleState (i == (int) tab, juce::dontSendNotification);
     resized();
     drawn.clear();
@@ -1223,19 +1211,9 @@ void SidePanel::updateChildren()
 {
     const bool aiming = aimPanel.isVisible();
     for (auto& b : tabs) b.setVisible (! aiming);
-    checkButton.setVisible (tab == Tab::signal);
-    guardSwitch.setVisible (tab == Tab::signal);
     for (auto* b : { &zeroButton, &aimButton }) b->setVisible (tab == Tab::position && ! aiming);
     for (juce::Component* c : { (juce::Component*) &cameraCombo, (juce::Component*) &mirrorSwitch })
         c->setVisible (tab == Tab::camera);
-    if (tab == Tab::signal)
-    {
-        const int gRow = monitorRows().size();
-        const int swH  = juce::jlimit (18, 22, (int) std::floor (rowHeight) - 1);
-        const int midY = (int) std::lround (rowTop + ((float) gRow + 0.5f) * rowHeight);
-        guardSwitch.setBounds (right - 34, midY - swH / 2, 34, swH);
-        guardSwitch.setOn (guardOn);
-    }
 
     const int count = zeroCountdown();
     const auto counting = K ("정면을 봐 주세요 ") + juce::String (count);
@@ -1258,14 +1236,9 @@ void SidePanel::resized()
     for (auto& b : tabs) x = ui::placeWords (b, x, 19) + 15;
 
     const juce::Rectangle<int> buttons (left, bottom - 32, width, 32);
-    checkButton.setBounds (buttons);
     zeroButton.setBounds (buttons.withWidth ((width - 8) / 2));
     aimButton.setBounds (buttons.withTrimmedLeft ((width - 8) / 2 + 8));
     aimPanel.setBounds (getLocalBounds());
-
-    // Signal monitor: four meters, a gap, five lines + anti-phase switch, a note — fits cleanly at 820x510 min window
-    const float scale = juce::jmin (1.1f, (float) (bottom - 88) / 360.0f);
-    meterHeight = juce::jmax (25.0f, 35.0f * scale);
 
     // Webcam: the picture in the shape of the webcam's own, and two lines
     if (tab == Tab::camera)
@@ -1277,11 +1250,6 @@ void SidePanel::resized()
         auto middle = [&] (int row) { return (int) std::lround (rowTop + ((float) row + 0.5f) * rowHeight); };
         cameraCombo.setBounds (left + 56, middle (0) - 13, width - 56, 26);
         mirrorSwitch.setBounds (right - 34, middle (1) - 12, 34, 24);
-    }
-    else
-    {
-        rowTop = 40.0f + 4.0f * meterHeight + juce::jmax (7.0f, 9.0f * scale);
-        rowHeight = juce::jmax (20.0f, 25.0f * scale);
     }
     updateChildren();
 }
@@ -1343,10 +1311,8 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     syncCameraList();
 
     auto glide = [] (float& now, float target) { now += (target > now ? 0.55f : 0.28f) * (target - now); };
-    glide (midDb,     t.midRmsDb);
-    glide (sideDb,    t.sideInRmsDb);
-    glide (cancelDb,  t.xtcDeltaRmsDb);
-    glide (limiterDb, t.limiterGrDb);
+    glide (midDb,  t.midRmsDb);
+    glide (sideDb, t.sideInRmsDb);
     for (int b = 0; b < 3; ++b)
     {
         glide (hudBandDb[b], t.bandDb[b]);
@@ -1444,11 +1410,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         up = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, seat.zeroCy, z0, ctrl.acousticScaleFactor);
     }
     upCm += 0.45f * (up - upCm);
-    if (juce::Time::currentTimeMillis() - guardSwitchedAt > 1200)
-        guardOn = fromEngine && (tel.flags & kFlagEngineNotRunning) == 0 ? (tel.flags & kFlagPhaseGuardOn) != 0 : proc.isPhaseGuardEnabled();
-    const float gTarget = guardOn ? juce::jlimit (0.0f, 1.0f, tel.phaseGuardShare) : 1.0f;
-    guardShare += (gTarget < guardShare ? 0.55f : 0.25f) * (gTarget - guardShare);
-    if ((tab == Tab::position || tab == Tab::signal) && (lastHabitsReadMs == 0 || juce::Time::currentTimeMillis() - lastHabitsReadMs > 4000))
+    if (tab == Tab::position && (lastHabitsReadMs == 0 || juce::Time::currentTimeMillis() - lastHabitsReadMs > 4000))
     {
         lastHabitsReadMs = juce::Time::currentTimeMillis();
         const auto hf = ClearXtcProcessor::getHabitsFile();
@@ -1472,14 +1434,8 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     // A new picture only when something in it is different
     juce::String look;
     auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
-    look << (int) trackingOn << (int) headSeen << (int) seat.off << (int) guardOn << ' ';
-    if (tab == Tab::signal)
-    {
-        for (const float v : { midDb, sideDb, cancelDb, limiterDb }) add (v, 0.1f);
-        add (guardShare, 0.02f);
-        look << monitorRows().getAllValues().joinIntoString ("|") << monitorNote();
-    }
-    else if (tab == Tab::stage)
+    look << (int) trackingOn << (int) headSeen << (int) seat.off << ' ';
+    if (tab == Tab::stage)
     {
         for (int b = 0; b < 3; ++b)
         {
@@ -1530,44 +1486,6 @@ juce::String SidePanel::engineTrouble() const
         case Engine::switchedOff: return K ("Equalizer APO에서 LucidField가 꺼져 있어요.");
         default:                  return {};
     }
-}
-
-juce::String SidePanel::monitorNote() const
-{
-    switch (engineState())
-    {
-        case Engine::idle:       return K ("소리가 멈췄거나 Equalizer APO에서 꺼져 있어요");
-        case Engine::noEars:     return K ("귀를 재기 전이라 소리를 그대로 내보내요");
-        case Engine::measuring:  return K ("측정이 끝나면 저절로 다시 켜져요");
-        case Engine::compareOff: return compareOwnedByEd ? K ("창을 닫으면 XTC가 다시 켜져요")
-                                                         : K ("아래 스위치나 트레이에서 다시 켤 수 있어요");
-        case Engine::working:    return midDb > -52.0f && midDb - sideDb > 18.0f && midDb - cancelDb > 18.0f ? K ("거의 모노인 소리라 켜고 꺼도 차이가 작아요") : juce::String();
-        default:                 return {};
-    }
-}
-
-juce::StringPairArray SidePanel::monitorRows() const
-{
-    juce::StringPairArray rows;
-    const auto state = engineState();
-    const char* engine = state == Engine::working ? "작동 중" : state == Engine::waiting ? "소리 기다리는 중" : state == Engine::idle ? "쉬는 중"
-                       : state == Engine::switchedOff ? "꺼져 있음" : state == Engine::fileError ? "파일을 못 읽음" : state == Engine::noEars ? "귀 측정 필요"
-                       : state == Engine::measuring ? "측정하느라 멈춤" : state == Engine::candidate ? "새 측정 미리 듣는 중"
-                       : fromEngine && (tel.flags & xtc::bridge::kFlagCompareOff) == 0 && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0 ? "끄는 중" : "XTC 꺼짐";
-    rows.set (K ("엔진"), K (engine));
-
-    const int poses = (int) tel.earsPositions, sittings = (int) tel.sittingsMerged, taps = (int) tel.activeTaps;
-    const double fs = tel.sampleRate >= 8000 ? (double) tel.sampleRate : 48000.0;
-    juce::String measStr = poses <= 0 ? K ("없음") : (sittings > 1 ? juce::String (sittings) + K ("회, ") : juce::String()) + juce::String (poses) + K ("자세");
-    if (poses > 0 && proc.getRoomHistoryCount() > 1 && proc.getRoomInvariantMix() > 0.05f)
-        measStr += K (" · 다중일");
-    rows.set (K ("측정"), measStr);
-    rows.set (K ("필터"), poses <= 0 || taps <= 0 ? K ("없음") : juce::String (taps) + K ("탭, ") + juce::String ((int) std::lround (1000.0 * taps / fs)) + " ms");
-    if (trackingOn)
-        rows.set (K ("보정"), headSeen ? ui::number (tel.trackDelayUs, 0, true) + K (" μs") : K ("기다리는 중"));
-    const double khz = 0.001 * fs, delay = 1000.0 * (tel.latencySamples > 0 ? (double) tel.latencySamples : (double) proc.getLatencySamples()) / fs;
-    rows.set (K ("형식"), juce::String (khz, std::abs (khz - std::round (khz)) < 0.001 ? 0 : 1) + K (" kHz, 지연 ") + juce::String (delay, 1) + " ms");
-    return rows;
 }
 
 juce::String SidePanel::trackingState (bool& trouble) const
@@ -1654,38 +1572,6 @@ juce::String SidePanel::getTooltip()
             return K ("실시간 음장 레이더예요. 점선 안쪽이 실제 스피커 각도이며, XTC가 켜지면 음상이 좌우 끝(±90°)까지 넓어져요.");
         return K ("현재 음악과 머리 위치(헤드트래킹 보정 포함)를 반영한 대역별 실효 분리도예요.");
     }
-    if (tab != Tab::signal) return {};
-    switch ((int) (((float) at.y - 40.0f) / meterHeight))
-    {
-        case 0:  return K ("두 스피커에서 똑같이 나는 소리예요. XTC가 건드리지 않아요.");
-        case 1:  return K ("왼쪽과 오른쪽이 서로 다른 소리예요. 이 소리만 XTC를 거쳐요.");
-        case 2:  return K ("반대쪽 귀로 새는 소리를 지우려고 XTC가 더하는 소리예요.");
-        case 3:  return K ("소리가 넘칠 때만 잠깐 줄여요. 0이면 쉬고 있는 거예요.");
-        default: break;
-    }
-    const auto rows = monitorRows();
-    const float filtY = rowTop + 2.0f * rowHeight;
-    if (at.y >= filtY && at.y < filtY + rowHeight && tel.earsPositions > 0)
-    {
-        const bool liveFromEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
-        const bool apOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagAllPassHighOn) != 0 : proc.isAllPassHighEnabled();
-        const bool dbOn = liveFromEng ? (tel.flags & xtc::bridge::kFlagDeepBass12msOn) != 0 : proc.isDeepBassEnabled();
-        const int  rqMd = liveFromEng ? ((tel.flags & xtc::bridge::kFlagRoomEqFullOn) != 0 ? 1
-                                         : (tel.flags & xtc::bridge::kFlagRoomEqAboveArtOn) != 0 ? 2 : 0)
-                                      : proc.getRoomEqMode();
-        const char* rqStr = rqMd == 1 ? "전체 저역" : rqMd == 2 ? "ART 공존" : "꺼짐";
-        return K ("고역 위상 확장 (1.25–5.2 kHz): ") + K (apOn ? "켜짐" : "꺼짐")
-             + K (" · 초정밀 저역 (13.5 ms): ") + K (dbOn ? "켜짐" : "꺼짐")
-             + K (" · 3D 룸보정: ") + K (rqStr);
-    }
-    const float gy = rowTop + (float) rows.size() * rowHeight;
-    if (at.y >= gy && at.y <= gy + rowHeight)
-    {
-        juce::String tip = K ("인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요. 일반 스테레오는 건드리지 않아요.");
-        if (habits.guardActiveSec > 0)
-            tip << K (" (누적 작동 ") << juce::String ((int) habits.guardActiveSec) << K ("초)");
-        return tip;
-    }
     return {};
 }
 
@@ -1694,8 +1580,7 @@ void SidePanel::paint (juce::Graphics& g)
 {
     if (aimPanel.isVisible())
         return;
-    if (tab == Tab::signal)        paintSignal (g);
-    else if (tab == Tab::stage)    paintStage (g);
+    if (tab == Tab::stage)         paintStage (g);
     else if (tab == Tab::position) paintPosition (g);
     else                           paintCamera (g);
 }
@@ -1934,60 +1819,6 @@ void SidePanel::paintMessage (juce::Graphics& g, const Message& m, float baselin
         ui::warnDot (g, (float) left - 13.0f, baseline, 12.5f);
     ui::sayIn (g, ui::font (12.5f), ui::ink(), m.text, (float) left, baseline, (float) (right - left));
     ui::sayIn (g, ui::font (12.5f), ui::sub(), m.more, (float) left, baseline + 21.0f, (float) (right - left));
-}
-
-void SidePanel::paintSignal (juce::Graphics& g)
-{
-    const float x0 = (float) left, x1 = (float) right;
-    const auto f = ui::font (12.5f);
-    auto meter = [&] (int i, const char* name, const juce::String& value, const char* unit, float share, juce::Colour c)
-    {
-        const float y = 40.0f + (float) i * meterHeight, base = y + 11.5f, bar = y + juce::jmin (20.0f, meterHeight - 8.0f);
-        ui::say (g, f, ui::sub(), K (name), x0, base);
-        ui::say (g, f, ui::ink(), value, x1 - (*unit != 0 ? ui::say (g, f, ui::sub(), unit, x1, base, 1.0f) + 4.0f : 0.0f), base, 1.0f);
-        g.setColour (ui::line());
-        g.fillRect (x0, bar, x1 - x0, 3.0f);
-        g.setColour (c);
-        g.fillRect (x0, bar, (x1 - x0) * juce::jlimit (0.0f, 1.0f, share), 3.0f);
-    };
-    auto level = [&] (int i, const char* name, float db, juce::Colour c)
-    {
-        const bool silent = db <= -72.0f;
-        meter (i, name, silent ? K ("무음") : ui::number (db, 1), silent ? "" : "dB", (db + 60.0f) / 60.0f, c);
-    };
-    level (0, "센터", midDb, ui::ink());
-    level (1, "사이드", sideDb, ui::ink());
-    const auto state = engineState();
-    if (tel.activeTaps > 0 && (state == Engine::working || state == Engine::waiting || state == Engine::candidate))
-        level (2, "상쇄음", cancelDb, ui::accent());
-    else
-        meter (2, "상쇄음", K ("꺼짐"), "", 0.0f, ui::accent());
-    meter (3, "리미터", ui::number (juce::jmin (0.0f, limiterDb), 1), "dB", -limiterDb / 9.0f, ui::ink());
-
-    const auto rows = monitorRows();
-    for (int i = 0; i < rows.size(); ++i)
-    {
-        const float y = rowTop + (float) i * rowHeight, base = y + 0.5f * rowHeight + 4.75f;
-        if (i > 0)
-        {
-            g.setColour (ui::line());
-            g.fillRect (x0, y, x1 - x0, 1.0f);
-        }
-        ui::say (g, f, ui::sub(), rows.getAllKeys()[i], x0, base);
-        ui::say (g, f, ui::ink(), rows.getAllValues()[i], x1, base, 1.0f);
-    }
-    {
-        const float gy = rowTop + (float) rows.size() * rowHeight, base = gy + 0.5f * rowHeight + 4.75f;
-        g.setColour (ui::line());
-        g.fillRect (x0, gy, x1 - x0, 1.0f);
-        ui::say (g, f, ui::sub(), K ("역위상 보호"), x0, base);
-        if (guardOn && guardShare < 0.96f)
-        {
-            const int pct = juce::jlimit (1, 99, (int) std::lround (100.0f * (1.0f - guardShare)));
-            ui::say (g, ui::font (11.5f), ui::accent(), K ("완화 ") + juce::String (pct) + "%", x1 - 44.0f, base, 1.0f);
-        }
-    }
-    ui::sayIn (g, ui::font (11.5f), ui::sub(), monitorNote(), x0, (float) bottom - 41.0f, x1 - x0);
 }
 
 void SidePanel::paintPosition (juce::Graphics& g)
@@ -2398,10 +2229,24 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     addChildComponent (profileConfirmButton);
     addChildComponent (profileCancelButton);
 
-    noticeCloseButton.onClick = [this] { stopHelper(); tell ({}); };
+    noticeCloseButton.onClick = [this]
+    {
+        stopHelper();
+        if (showedJustUpdatedNotice && ! cachedUpdateState.justUpdatedTo.empty())
+        {
+            const auto sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+            auto st = xtc::updater::loadUpdateState (sig);
+            if (! st.justUpdatedTo.empty())
+            {
+                st.justUpdatedTo.clear();
+                xtc::updater::saveUpdateState (sig, st);
+            }
+            cachedUpdateState.justUpdatedTo.clear();
+        }
+        tell ({});
+    };
     addChildComponent (noticeCloseButton);
 
-    side.onCheckOutput = [this] { runLoopbackVerify(); };
     side.beforeAim = [this]
     {
         stopHelper();
@@ -2454,6 +2299,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
 ClearXtcEditor::~ClearXtcEditor()
 {
     stopTimer();
+    stopUpdateWorker();
     stopHelper();
     if (compareOwnedByEditor) setCompareOff (false);
     if (sizeAtStart != juce::Point<int> (getWidth(), getHeight()))
@@ -2478,7 +2324,7 @@ void ClearXtcEditor::showMeasurement (bool open)
 
 void ClearXtcEditor::syncProfileUi()
 {
-    const auto name = hasFileNow ? proc.getActiveEarProfileName() : juce::String();
+    const auto name = hasFileNow ? proc.getActiveEarProfileName() : juce::String ("v" LUCIDFIELD_VERSION_STR);
     if (name != lastProfileLabel)
     {
         lastProfileLabel = name;
@@ -2488,34 +2334,84 @@ void ClearXtcEditor::syncProfileUi()
     }
 }
 
+void ClearXtcEditor::updateProfileTooltip (const xtc::bridge::EngineTelemetry& tel)
+{
+    const int poses    = tel.earsPositions > 0 ? (int) tel.earsPositions : proc.getMyEarsPositions();
+    const int sittings = tel.sittingsMerged > 0 ? (int) tel.sittingsMerged : proc.getMyEarsSittings();
+    const int taps     = tel.activeTaps > 0 ? (int) tel.activeTaps : proc.getActiveTaps();
+    const double fs    = tel.sampleRate >= 8000 ? (double) tel.sampleRate : 48000.0;
+    const double khz   = 0.001 * fs;
+    const double delay = 1000.0 * (tel.latencySamples > 0 ? (double) tel.latencySamples : (double) proc.getLatencySamples()) / fs;
+
+    juce::String tip;
+    if (poses > 0)
+    {
+        tip = K ("LucidField v") + juce::String (LUCIDFIELD_VERSION_STR) + K (" · ");
+        if (sittings > 1) tip += juce::String (sittings) + K ("회, ");
+        tip += juce::String (poses) + K ("자세");
+        if (taps > 0) tip += K (" · ") + juce::String (taps) + K ("탭");
+        tip += K (" · ") + juce::String (khz, std::abs (khz - std::round (khz)) < 0.001 ? 0 : 1) + K (" kHz · 지연 ")
+             + juce::String (delay, 1) + " ms";
+    }
+    else
+    {
+        tip = K ("LucidField v") + juce::String (LUCIDFIELD_VERSION_STR) + K (" · 업데이트 및 설정 메뉴");
+    }
+    if (tip != lastProfileTooltip)
+    {
+        lastProfileTooltip = tip;
+        profileButton.setTooltip (tip);
+    }
+}
+
 void ClearXtcEditor::openProfileMenu()
 {
     if (measurePanel.isBusy()) return;
     const auto st = proc.getEarProfiles();
-    if (st.list.empty()) return;
+    const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    cachedUpdateState = xtc::updater::loadUpdateState (sig);
+    const bool autoUpdOn = xtc::updater::isAutoUpdateEnabled (sig);
 
     juce::PopupMenu menu;
-    for (int i = 0; i < (int) st.list.size(); ++i)
+    if (! st.list.empty())
     {
-        const auto& p = st.list[(size_t) i];
-        menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
+        for (int i = 0; i < (int) st.list.size(); ++i)
+        {
+            const auto& p = st.list[(size_t) i];
+            menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
+        }
+        menu.addSeparator();
+        menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
+        menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
+        menu.addItem (2025, K ("역위상 보호 (인공 역위상 완화)"), true, proc.isPhaseGuardEnabled());
+        const int curRoomEq = proc.getRoomEqMode();
+        menu.addSeparator();
+        menu.addItem (2022, K ("3D 룸보정: 끔 (기본)"), true, curRoomEq == 0);
+        menu.addItem (2023, K ("3D 룸보정: 전체 저역 (32–380 Hz)"), true, curRoomEq == 1);
+        menu.addItem (2024, K ("3D 룸보정: ART 공존 (150–420 Hz)"), true, curRoomEq == 2);
+        menu.addSeparator();
+        menu.addItem (1001, K ("새 이름으로 복제 저장..."));
+        menu.addItem (1002, K ("이름 바꾸기..."));
+        menu.addItem (1003, K ("현재 프로필 삭제"), st.list.size() > 1);
+        menu.addSeparator();
     }
-    menu.addSeparator();
-    menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
-    menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
-    const int curRoomEq = proc.getRoomEqMode();
-    menu.addSeparator();
-    menu.addItem (2022, K ("3D 룸보정: 끔 (기본)"), true, curRoomEq == 0);
-    menu.addItem (2023, K ("3D 룸보정: 전체 저역 (32–380 Hz)"), true, curRoomEq == 1);
-    menu.addItem (2024, K ("3D 룸보정: ART 공존 (150–420 Hz)"), true, curRoomEq == 2);
-    menu.addSeparator();
-    menu.addItem (1001, K ("새 이름으로 복제 저장..."));
-    menu.addItem (1002, K ("이름 바꾸기..."));
-    menu.addItem (1003, K ("현재 프로필 삭제"), st.list.size() > 1);
+
+    const bool hasNewer = ! cachedUpdateState.latestVersion.empty()
+                       && xtc::ver::isNewerStable (cachedUpdateState.latestVersion, LUCIDFIELD_VERSION_STR);
+    const juce::String latestLabel = "v" + juce::String::fromUTF8 (cachedUpdateState.latestVersion.c_str());
+    if (updateBusy.load() || cachedUpdateState.status == "downloading")
+        menu.addItem (2030, latestLabel + K (" 업데이트 다운로드 중... (") + juce::String (cachedUpdateState.progressPct) + "%)", false, false);
+    else if (hasNewer && cachedUpdateState.status == "waiting_editor_close")
+        menu.addItem (2030, latestLabel + K (" 준비 완료 (편집기 닫으면 자동 적용)"), false, false);
+    else if (hasNewer && (cachedUpdateState.status == "available" || cachedUpdateState.status == "ready_admin" || cachedUpdateState.status == "error"))
+        menu.addItem (2030, latestLabel + K (" 지금 업데이트"), true, false);
+    else
+        menu.addItem (2030, K ("현재 최신 버전 (v") + juce::String (LUCIDFIELD_VERSION_STR) + K (") · 업데이트 확인"), true, false);
+    menu.addItem (2031, K ("자동 업데이트"), true, autoUpdOn);
 
     juce::Component::SafePointer<ClearXtcEditor> safe (this);
-    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (180),
-                        [safe, st] (int choice)
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&profileButton).withMinimumWidth (210),
+                        [safe, st, hasNewer] (int choice)
                         {
                             if (safe == nullptr || choice == 0) return;
                             if (choice >= 1 && choice <= (int) st.list.size())
@@ -2545,6 +2441,13 @@ void ClearXtcEditor::openProfileMenu()
                                 safe->tell (next ? K ("초정밀 저역 모드(지연 13.5 ms)를 켰어요. 100–500 Hz 분리도가 깊어져요.")
                                                  : K ("표준 저지연 모드(지연 9.5 ms)로 되돌렸어요."));
                             }
+                            else if (choice == 2025)
+                            {
+                                const bool next = ! safe->proc.isPhaseGuardEnabled();
+                                safe->proc.setPhaseGuardEnabled (next, true);
+                                safe->tell (next ? K ("역위상 보호를 켰어요. 인공 역위상 소리의 저음 뭉침과 귀 압박만 줄여요.")
+                                                 : K ("역위상 보호를 껐어요."));
+                            }
                             else if (choice == 2022 || choice == 2023 || choice == 2024)
                             {
                                 const int nextMode = choice - 2022;
@@ -2562,6 +2465,25 @@ void ClearXtcEditor::openProfileMenu()
                                     safe->tell (K ("3D 룸보정(ART 공존 150–420 Hz)을 켰어요. 150 Hz 미만은 Dirac ART에 맡기고 위 대역만 보정해요."));
                                 else
                                     safe->tell (K ("3D 룸보정을 껐어요."));
+                            }
+                            else if (choice == 2030)
+                            {
+                                if (hasNewer && (safe->cachedUpdateState.status == "available"
+                                                 || safe->cachedUpdateState.status == "ready_admin"
+                                                 || safe->cachedUpdateState.status == "error"))
+                                    safe->startUpdateInstall (true);
+                                else
+                                    safe->startUpdateCheck (true);
+                            }
+                            else if (choice == 2031)
+                            {
+                                const std::string sigDir = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+                                const bool next = ! xtc::updater::isAutoUpdateEnabled (sigDir);
+                                xtc::updater::setAutoUpdateEnabled (sigDir, next);
+                                if (next)
+                                    xtc::updater::clearTrackerUserExited (sigDir);
+                                safe->tell (next ? K ("자동 업데이트를 켰어요. 새 버전이 나오면 백그라운드에서 자동으로 적용해요.")
+                                                 : K ("자동 업데이트를 껐어요. 새 버전 알림만 띄워 드릴게요."));
                             }
                             else if (choice == 1001)
                             {
@@ -2742,27 +2664,302 @@ void ClearXtcEditor::toggleAudition()
     timerCallback();
 }
 
-void ClearXtcEditor::runLoopbackVerify()
+void ClearXtcEditor::stopUpdateWorker()
 {
-    if (measurePanel.isBusy())
-        return;
-    stopHelper();
-    side.stopAim();
-    helperCancel = false;
-    activeHelper = HelperTask::verify;
-    tell (K ("작은 소리를 2초쯤 내면서 PC의 출력을 확인하고 있어요."));
+    updateCancel = true;
+    if (updateThread.joinable())
+        updateThread.join();
+    updateCancel = false;
+    updateBusy = false;
+}
 
-    helperThread = std::thread ([this, device = MeasurePanel::outputDevice().toStdString()]
+void ClearXtcEditor::startUpdateCheck (bool manual)
+{
+   #if JUCE_WINDOWS
+    if (xtc::updater::isNetworkUpdateDisabled())
     {
-        xtc::meas::LoopbackReport report;
-        xtc::meas::verifySystemLoopback (device, report, &helperCancel);
+        if (manual)
+            tell (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."));
+        return;
+    }
+    if (updateBusy.exchange (true))
+        return;
+    if (updateThread.joinable())
+        updateThread.join();
+    updateCancel = false;
+    if (manual)
+        tell (K ("최신 버전을 확인하고 있어요..."));
+
+    const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    juce::Component::SafePointer<ClearXtcEditor> safeThis (this);
+    updateThread = std::thread ([this, safeThis, sig, manual]
+    {
+        auto postNotice = [this] (const juce::String& msg, bool warn)
         {
-            const std::lock_guard<std::mutex> l (resultLock);
-            helperResult = juce::String::fromUTF8 (report.summary.c_str());
-            helperResultWarns = ! report.xtcDetected;
+            const std::lock_guard<std::mutex> lk (updateNoticeLock);
+            pendingUpdateNotice = msg;
+            pendingUpdateWarns  = warn;
+            hasPendingUpdateNotice = true;
+        };
+        xtc::updater::ReleaseInfo info;
+        bool hasUpd = false;
+        std::string err;
+        auto st = xtc::updater::loadUpdateState (sig);
+        const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &updateCancel);
+        st.lastCheckMs = xtc::ht::nowEpochMs();
+        if (! ok)
+        {
+            if (manual && ! updateCancel.load())
+                postNotice (juce::String::fromUTF8 (err.c_str()), true);
+            xtc::updater::saveUpdateState (sig, st);
+            updateBusy = false;
+            return;
         }
-        helperDone = true;
+        st.latestVersion = info.normalizedVer;
+        st.zipName       = info.zipName;
+        st.zipUrl        = info.zipUrl;
+        st.zipSha256     = info.zipSha256;
+        if (! hasUpd)
+        {
+            st.status = "up_to_date";
+            st.errorMsg.clear();
+            xtc::updater::saveUpdateState (sig, st);
+            if (manual)
+                postNotice (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."), false);
+            updateBusy = false;
+            return;
+        }
+        st.status = "available";
+        st.errorMsg.clear();
+        xtc::updater::saveUpdateState (sig, st);
+
+        const bool wantAuto = manual || xtc::updater::isAutoUpdateEnabled (sig);
+        if (! wantAuto)
+        {
+            postNotice (K ("새 버전 v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
+                        + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
+            updateBusy = false;
+            return;
+        }
+        updateBusy = false;
+        juce::MessageManager::callAsync ([safeThis, manual]
+        {
+            if (safeThis != nullptr)
+                safeThis->startUpdateInstall (manual);
+        });
     });
+   #else
+    (void) manual;
+   #endif
+}
+
+void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
+{
+   #if JUCE_WINDOWS
+    if (xtc::updater::isNetworkUpdateDisabled()) return;
+    if (updateBusy.exchange (true)) return;
+    if (updateThread.joinable())
+        updateThread.join();
+    updateCancel = false;
+
+    const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    xtc::updater::clearTrackerUserExited (sig);
+    const std::string hostExe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName().toStdString();
+
+    updateThread = std::thread ([this, sig, hostExe, allowAdminPrompt]
+    {
+        auto postNotice = [this] (const juce::String& msg, bool warn)
+        {
+            const std::lock_guard<std::mutex> lk (updateNoticeLock);
+            pendingUpdateNotice = msg;
+            pendingUpdateWarns  = warn;
+            hasPendingUpdateNotice = true;
+        };
+        auto st = xtc::updater::loadUpdateState (sig);
+        if (st.latestVersion.empty() || ! xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
+        {
+            updateBusy = false;
+            return;
+        }
+        const juce::String verLbl = "v" + juce::String::fromUTF8 (st.latestVersion.c_str());
+        std::filesystem::path stageDir;
+        std::error_code ec;
+        const bool alreadyStaged = ! st.stagedDir.empty()
+                                && std::filesystem::is_regular_file (std::filesystem::u8path (st.stagedDir) / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec)
+                                && ! ec;
+        if (alreadyStaged)
+        {
+            stageDir = std::filesystem::u8path (st.stagedDir);
+        }
+        else
+        {
+            xtc::updater::ReleaseInfo info;
+            info.valid         = ! st.zipUrl.empty() && ! st.zipName.empty();
+            info.tagName       = "v" + st.latestVersion;
+            info.normalizedVer = st.latestVersion;
+            info.zipName       = st.zipName;
+            info.zipUrl        = st.zipUrl;
+            info.zipSha256     = st.zipSha256;
+
+            st.status = "downloading";
+            st.progressPct = 0;
+            xtc::updater::saveUpdateState (sig, st);
+            postNotice (verLbl + K (" 다운로드 중... 0%"), false);
+
+            std::string dlErr;
+            const bool dlOk = xtc::updater::downloadAndStageRelease (
+                info, stageDir,
+                [&] (int pct)
+                {
+                    st.progressPct = pct;
+                    xtc::updater::saveUpdateState (sig, st);
+                    postNotice (verLbl + K (" 다운로드 중... ") + juce::String (pct) + "%", false);
+                },
+                &updateCancel, dlErr);
+            if (! dlOk)
+            {
+                st.status   = "error";
+                st.errorMsg = dlErr;
+                xtc::updater::saveUpdateState (sig, st);
+                if (! updateCancel.load())
+                    postNotice (juce::String::fromUTF8 (dlErr.c_str()), true);
+                updateBusy = false;
+                return;
+            }
+            st.stagedDir   = xtc::updater::utf8FromWide (stageDir.wstring());
+            st.progressPct = 100;
+            xtc::updater::saveUpdateState (sig, st);
+        }
+
+        xtc::ht::ControlBlock cCur {}; xtc::ht::PoseBlock pCur {};
+        proc.getHeadTrackState (cCur, pCur);
+        const DWORD liveTrackerPid = (pCur.heartbeatMs > 0 && (xtc::ht::nowEpochMs() - pCur.heartbeatMs) < 3000) ? pCur.trackerPid : 0;
+
+        const auto topo = xtc::updater::detectInstallTopology (hostExe);
+        if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
+        {
+            st.status = "ready_admin";
+            xtc::updater::saveUpdateState (sig, st);
+            if (! allowAdminPrompt)
+            {
+                postNotice (verLbl + K (" 업데이트가 준비되었어요. 프로필 메뉴에서 관리자 승인으로 설치할 수 있어요."), false);
+                updateBusy = false;
+                return;
+            }
+            if (xtc::updater::isEqualizerApoEditorRunning())
+            {
+                st.status = "waiting_editor_close";
+                xtc::updater::saveUpdateState (sig, st);
+                postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫은 뒤 트레이에서 설치해 주세요."), false);
+                updateBusy = false;
+                return;
+            }
+            std::string err;
+            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, true, err))
+                postNotice (K ("LucidField ") + verLbl + K ("으로 업데이트되었어요."), false);
+            else
+                postNotice (juce::String::fromUTF8 (err.c_str()), true);
+            updateBusy = false;
+            return;
+        }
+
+        if (topo.kind == xtc::updater::InstallKind::eqApoXt)
+        {
+            if (xtc::updater::isEqualizerApoEditorRunning() || xtc::updater::isMeasuringActive (sig))
+            {
+                st.status = "waiting_editor_close";
+                xtc::updater::saveUpdateState (sig, st);
+                // Ensure tracker daemon is running so it applies the staged update within 2 s of Editor.exe closing
+                xtc::ht::HeadTrackSharedMap tmpShm;
+                tmpShm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), false);
+                xtc::ht::ensureTrackerProcessState (true, tmpShm, true, false);
+                postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫는 즉시 자동 설치돼요."), false);
+                updateBusy = false;
+                return;
+            }
+            std::string err;
+            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, false, err))
+                postNotice (verLbl + K (" 업데이트를 적용하고 있어요..."), false);
+            else
+                postNotice (juce::String::fromUTF8 (err.c_str()), true);
+            updateBusy = false;
+            return;
+        }
+
+        if (topo.kind == xtc::updater::InstallKind::standaloneOnly)
+        {
+            const bool isStandaloneApp = topo.hasStandaloneExe
+                                      && (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone);
+            std::string err;
+            const DWORD uiPid = isStandaloneApp ? GetCurrentProcessId() : 0;
+            const std::string relaunch = isStandaloneApp ? topo.standaloneExePath : std::string();
+            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, uiPid, relaunch, false, err))
+            {
+                if (isStandaloneApp)
+                    juce::MessageManager::callAsync ([] { juce::JUCEApplicationBase::quit(); });
+                else
+                    postNotice (K ("LucidField ") + verLbl + K (" 업데이트 완료 — DAW에서 플러그인을 다시 불러오면 새 버전이 적용돼요."), false);
+            }
+            else
+                postNotice (juce::String::fromUTF8 (err.c_str()), true);
+            updateBusy = false;
+            return;
+        }
+
+        postNotice (K ("자동 설치 경로를 찾지 못했어요. GitHub Releases에서 직접 설치해 주세요."), true);
+        updateBusy = false;
+    });
+   #else
+    (void) allowAdminPrompt;
+   #endif
+}
+
+void ClearXtcEditor::pollUpdateState (bool trackerAlive)
+{
+   #if JUCE_WINDOWS
+    {
+        const std::lock_guard<std::mutex> lk (updateNoticeLock);
+        if (hasPendingUpdateNotice)
+        {
+            hasPendingUpdateNotice = false;
+            tell (pendingUpdateNotice, pendingUpdateWarns);
+        }
+    }
+    const int64_t nowMs = xtc::ht::nowEpochMs();
+    if (lastUpdateStatePollMs != 0 && nowMs - lastUpdateStatePollMs < 2000)
+        return;
+    lastUpdateStatePollMs = nowMs;
+
+    const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    cachedUpdateState = xtc::updater::loadUpdateState (sig);
+
+    if (! showedJustUpdatedNotice && ! cachedUpdateState.justUpdatedTo.empty()
+        && xtc::ver::compare (cachedUpdateState.justUpdatedTo, LUCIDFIELD_VERSION_STR) == 0
+        && helperText.isEmpty())
+    {
+        showedJustUpdatedNotice = true;
+        tell (K ("LucidField v") + juce::String::fromUTF8 (cachedUpdateState.justUpdatedTo.c_str()) + K ("으로 자동 업데이트되었어요."));
+    }
+    else if (! notifiedAvailableVersion && cachedUpdateState.status == "available"
+             && ! xtc::updater::isAutoUpdateEnabled (sig)
+             && ! cachedUpdateState.latestVersion.empty()
+             && xtc::ver::isNewerStable (cachedUpdateState.latestVersion, LUCIDFIELD_VERSION_STR)
+             && helperText.isEmpty())
+    {
+        notifiedAvailableVersion = true;
+        tell (K ("새 버전 v") + juce::String::fromUTF8 (cachedUpdateState.latestVersion.c_str())
+              + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."));
+    }
+
+    if (! startupUpdateCheckDone && ! xtc::updater::isNetworkUpdateDisabled())
+    {
+        startupUpdateCheckDone = true;
+        if (! trackerAlive && (nowMs - cachedUpdateState.lastCheckMs >= xtc::updater::kCheckThrottleMs))
+            startUpdateCheck (false);
+    }
+   #else
+    (void) trackerAlive;
+   #endif
 }
 
 //==============================================================================
@@ -2867,7 +3064,6 @@ void ClearXtcEditor::timerCallback()
     }
 
     const bool busy = measurePanel.isBusy();
-    side.setCheckEnabled (activeHelper != HelperTask::verify);
     measureButton.setEnabled (! busy);
 
     bool fromEngine = false;
@@ -2891,6 +3087,9 @@ void ClearXtcEditor::timerCallback()
         }
     }
     side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr, compareOwnedByEditor);
+    updateProfileTooltip (tel);
+    const bool trackerDaemonAlive = (pose.heartbeatMs > 0 && (xtc::ht::nowEpochMs() - pose.heartbeatMs) < 2000 && pose.trackerPid != 0);
+    pollUpdateState (trackerDaemonAlive);
     if (nowMs - roomEqSwitchedAt > 1200)
     {
         const bool liveEng = fromEngine && (tel.flags & xtc::bridge::kFlagEngineNotRunning) == 0;
@@ -2993,7 +3192,7 @@ void ClearXtcEditor::resized()
     measureButton.setButtonText (measuring ? K ("닫기") : K ("귀 측정"));
     const bool prompting = (! measuring && profilePromptMode != 0);
     auditionButton.setVisible (! measuring && ! prompting);
-    profileButton.setVisible  (! measuring && ! prompting && hasFileNow);
+    profileButton.setVisible  (! measuring && ! prompting);
     int x = ui::placeWords (measureButton, w - kEdge - 40, kHeader, true);
     if (prompting)
     {
@@ -3015,9 +3214,8 @@ void ClearXtcEditor::resized()
     else
     {
         if (! measuring)
-            x = ui::placeWords (auditionButton, x - 26, kHeader, true);
-        if (! measuring && hasFileNow)
         {
+            x = ui::placeWords (auditionButton, x - 26, kHeader, true);
             const int pw = profileButton.idealWidth();
             profileButton.setBounds (x - 20 - pw + ui::kReach, kHeader - 14, pw, 28);
             x = profileButton.getX() + ui::kReach;

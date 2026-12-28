@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.11.0 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.12.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,7 @@ FetchContent_MakeAvailable(JUCE)
 
 juce_add_plugin(ClearXTC
     COMPANY_NAME "LucidField"
+    VERSION ${PROJECT_VERSION}
     PLUGIN_MANUFACTURER_CODE Clxt
     PLUGIN_CODE Cxtc
     FORMATS VST3 Standalone
@@ -39,10 +40,11 @@ target_sources(ClearXTC PRIVATE
     Source/MeasurePanel.cpp
     Source/EarAimPanel.cpp
     Source/MeasureAudio.cpp)
-# in-ear measurement in the panel: WASAPI (COM) and the Windows voice (SAPI)
-target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32)
+# in-ear measurement in the panel: WASAPI (COM), Windows voice (SAPI), native updater (WinHTTP + BCrypt)
+target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32 winhttp bcrypt)
 
 target_compile_definitions(ClearXTC PUBLIC
+    LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}"
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
@@ -116,8 +118,9 @@ add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp)
 set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker")
 # C++/WinRT needs coroutines. In C++17 it falls back to <experimental/coroutine>, which newer MSVC (Visual Studio 2026) refuses
 target_compile_options(ClearXtcTracker PRIVATE /await:strict)
+target_compile_definitions(ClearXtcTracker PRIVATE LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}")
 target_include_directories(ClearXtcTracker PRIVATE Source)
-target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp)
+target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp winhttp bcrypt)
 
 if(TARGET ClearXTC_VST3)
     add_dependencies(ClearXTC_VST3 ClearXtcTracker)
