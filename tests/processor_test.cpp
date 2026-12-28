@@ -4558,8 +4558,11 @@ int main()
                                             }
                                         }
                                         ceHud->setDarkTheme (false, false);
+                                        const auto& rrHud = ceHud->getResponseView().getRoomReport();
+                                        const int sumHud = rrHud.scoreDrr + rrHud.scoreEarly + rrHud.scoreSym + rrHud.scoreBass + rrHud.scoreXtc;
                                         uiHudOk = uiHudOk && ceHud->getResponseView().getTab() == 2
-                                               && ceHud->getResponseView().getRoomReport().valid
+                                               && rrHud.valid && rrHud.edtMs >= 15.0f
+                                               && rrHud.roomScore == std::clamp (sumHud, 10, 100)
                                                && ceHud->getSidePanel().getTab() == SidePanel::Tab::stage;
                                     }
                                     std::printf ("[v1.7.0 XRay+HUD] mono=(pan=%+.2f,corr=%+.2f,w=%.2f,c=%.2f) hardR=(pan=%+.2f,r8=%.2f vs r0=%.2f) anti=(corr=%+.2f,w=%.2f) xray=(valid=%d,refl=%zu,score=%d) ui=%d ok=%d\n",

@@ -271,16 +271,27 @@ juce::String ResponseView::getTooltip()
         {
             const int b = (at.x - ui::kReach) / juce::jmax (1, column);
             if (b == 0)
-                return K ("직접음 대 반사음 비(DRR): 왼쪽 ") + ui::number (roomReport.drrLeftDb, 1, true)
-                     + K (" dB · 오른쪽 ") + ui::number (roomReport.drrRightDb, 1, true) + K (" dB (높을수록 XTC에 유리해요)");
+            {
+                juce::String tip = K ("5대 항목 점수: 직접 ") + juce::String (roomReport.scoreDrr) + "/26 · "
+                                 + K ("반사 ") + juce::String (roomReport.scoreEarly) + "/24 · "
+                                 + K ("대칭 ") + juce::String (roomReport.scoreSym) + "/18 · "
+                                 + K ("저역 ") + juce::String (roomReport.scoreBass) + "/16 · XTC "
+                                 + juce::String (roomReport.scoreXtc) + "/16";
+                if (roomReport.historySittings > 0)
+                    tip += K (" (과거 ") + juce::String (roomReport.historySittings) + K ("회 일관성 ")
+                         + juce::String ((int) std::lround (roomReport.historySimPct)) + K ("% · 반사 변화 ")
+                         + ui::number (roomReport.historyDriftDb, 1, true) + " dB)";
+                return tip;
+            }
             if (b == 1)
-                return K ("두 스피커 도착 시간차 ") + ui::number (roomReport.lrArrivalLagUs, 0, true)
-                     + K (" μs · 직접음 음량차 ") + ui::number (roomReport.lrLevelDiffDb, 2, true) + " dB";
+                return K ("1/3옥타브 보정 DRR(400–4000 Hz): 왼쪽 ") + ui::number (roomReport.drrLeftDb, 1, true)
+                     + K (" · 오른쪽 ") + ui::number (roomReport.drrRightDb, 1, true)
+                     + K (" dB · 잔향 T15 ") + juce::String ((int) std::lround (roomReport.edtMs))
+                     + K (" ms · 반대귀 반사 ") + ui::number (roomReport.contraEarlyDb, 1) + " dB";
             if (b == 2)
-                return roomReport.historySittings > 0
-                     ? K ("과거 ") + juce::String (roomReport.historySittings) + K ("회 측정과 250–800 Hz 방 일치도 · 반사 변화 ")
-                       + ui::number (roomReport.historyDriftDb, 1, true) + " dB"
-                     : K ("방 반사·대칭·룸모드를 종합한 XTC 음향 점수(100점 만점)예요.");
+                return K ("GCC-PHAT 도착 시간차 ") + ui::number (roomReport.lrArrivalLagUs, 0, true)
+                     + K (" μs · 직접음 음량차 ") + ui::number (roomReport.lrLevelDiffDb, 2, true)
+                     + K (" dB · 저역 좌우차 ") + ui::number (roomReport.bassLrAsymDb, 1) + " dB";
         }
         return {};
     }
@@ -308,11 +319,9 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     const float numPx = column < 98 ? 24.0f : 30.0f;
     struct Kpi { const char* name; juce::String val; const char* unit; bool warn; };
     const Kpi kpis[3] = {
-        { "직접음 비", ui::number (drrMean, 1, true), "dB", drrMean < 2.0f },
-        { "좌우 대칭", ui::number (rep.lrSeatOffsetCm, 1, true), "cm", std::abs (rep.lrSeatOffsetCm) >= 3.5f },
-        rep.historySittings > 0
-            ? Kpi { "방 일관성", juce::String ((int) std::lround (rep.historySimPct)), "%", rep.historySimPct < 86.0f }
-            : Kpi { "방 점수", juce::String (rep.roomScore), "점", rep.roomScore < 55 }
+        { "방 점수",   juce::String (rep.roomScore),         "점", rep.roomScore < 55 },
+        { "직접음 비", ui::number (drrMean, 1, true),        "dB", drrMean < 2.0f },
+        { "좌우 대칭", ui::number (rep.lrSeatOffsetCm, 1, true), "cm", std::abs (rep.lrSeatOffsetCm) >= 3.5f }
     };
     for (int b = 0; b < 3; ++b)
     {
@@ -337,7 +346,14 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     }
     else
     {
-        ui::sayIn (g, tiny, ui::sub(), K ("방 반사 X-Ray (0–25 ms · 왼쪽 검은선, 오른쪽 청록선)"), x0, 84.0f, x1 - x0);
+        juce::String cap = K ("직접 ") + juce::String (rep.scoreDrr) + "/26 · "
+                         + K ("반사 ") + juce::String (rep.scoreEarly) + "/24 · "
+                         + K ("대칭 ") + juce::String (rep.scoreSym) + "/18 · "
+                         + K ("저역 ") + juce::String (rep.scoreBass) + "/16 · XTC "
+                         + juce::String (rep.scoreXtc) + "/16";
+        if (rep.historySittings > 0)
+            cap += K (" · 일관성 ") + juce::String ((int) std::lround (rep.historySimPct)) + "%";
+        ui::sayIn (g, tiny, ui::sub(), cap, x0, 84.0f, x1 - x0);
     }
 
     const auto axis = ui::font (10.5f);
@@ -480,6 +496,9 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     if (roomSimMask == 0)
     {
         ui::sayIn (g, ui::font (11.0f), ui::mute(), K ("위 항목을 눌러 개선 폭을 예측해 보세요"), rightStart, resY + 2.0f, x1 - rightStart);
+        const juce::String diagMeta = K ("잔향 T15 ") + juce::String ((int) std::lround (rep.edtMs))
+                                    + K (" ms · 반대귀 ") + ui::number (rep.contraEarlyDb, 1) + " dB";
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), diagMeta, rightStart, resY + 18.0f, x1 - rightStart);
     }
     else
     {

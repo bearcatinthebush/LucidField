@@ -3253,6 +3253,139 @@ int main (int argc, char** argv)
                                      maxEnvOver, preHfDb, up04Ok ? 1 : 0, narrowRep.autoHalfAngleDeg, v190Ok ? 1 : 0);
                         check (v190Ok, "v1.9.0: Split-Band Disjoint Pre-Delay POCS, 8192-tap 0ms-latency bass tail, LF04->LF05 upgrade & narrow 45s scan auto-angle guard");
                     }
+
+                    // 13) v1.9.1 regression: RoomXRay v2 precision acoustics & calibrated 5-pillar Room Score
+                    {
+                        auto makeSynRoom = [fs] (int preset)
+                        {
+                            MeasuredSet syn;
+                            syn.ownEars = true; syn.gridFs = fs; syn.sittings = 1;
+                            const int L = (int) (0.150 * fs), pk = 120, itd = 14;
+                            for (int s = 0; s < 2; ++s)
+                            {
+                                FrontResponses fr;
+                                for (int q = 0; q < 4; ++q) fr.h[(size_t) q].assign ((size_t) L, 0.0f);
+                                auto addP = [&] (int q, int at, float amp)
+                                {
+                                    if (at >= 0 && at + 2 < L)
+                                    {
+                                        fr.h[(size_t) q][(size_t) at]       += amp;
+                                        fr.h[(size_t) q][(size_t) (at + 1)] += 0.25f * amp;
+                                        fr.h[(size_t) q][(size_t) (at + 2)] -= 0.12f * amp;
+                                    }
+                                };
+                                const int lagR = (preset == 3) ? 5 : 0;   // exact +104.17 us on preset 3
+                                addP (0, pk, 1.0f); addP (1, pk + itd, 0.38f);
+                                addP (2, pk + lagR + itd, 0.38f); addP (3, pk + lagR, 1.0f);
+                                auto addR = [&] (double msD, float g0, float g1, float g2, float g3)
+                                {
+                                    const int d = (int) std::lround (msD * 1e-3 * fs);
+                                    addP (0, pk + d, g0); addP (1, pk + itd + d - 2, g1);
+                                    addP (2, pk + lagR + itd + d - 2, g2); addP (3, pk + lagR + d, g3);
+                                };
+                                if (preset == 1)        // Studio
+                                {
+                                    addR (3.2, 0.18f, 0.12f, 0.12f, 0.18f);
+                                    addR (6.5, 0.14f, 0.08f, 0.06f, 0.12f);
+                                    uint32_t rng = 12345u + (uint32_t) s * 7u;
+                                    for (int q = 0; q < 4; ++q)
+                                        for (int i = pk + 120; i < L; ++i)
+                                        {
+                                            rng = rng * 1664525u + 1013904223u;
+                                            fr.h[(size_t) q][(size_t) i] += (((float) (rng >> 8) / 16777216.0f - 0.5f) * 2.0f)
+                                                                          * 0.022f * std::exp (-(float) (i - pk) / (float) (0.028 * fs));
+                                        }
+                                }
+                                else if (preset == 2)   // Reflective living room
+                                {
+                                    addR (2.0, 0.45f, 0.30f, 0.30f, 0.45f);
+                                    addR (3.6, 0.42f, 0.34f, 0.14f, 0.18f);
+                                    addR (6.8, 0.25f, 0.22f, 0.22f, 0.25f);
+                                    uint32_t rng = 54321u + (uint32_t) s * 13u;
+                                    for (int q = 0; q < 4; ++q)
+                                        for (int i = pk + 90; i < L; ++i)
+                                        {
+                                            rng = rng * 1664525u + 1013904223u;
+                                            fr.h[(size_t) q][(size_t) i] += (((float) (rng >> 8) / 16777216.0f - 0.5f) * 2.0f)
+                                                                          * 0.055f * std::exp (-(float) (i - pk) / (float) (0.055 * fs));
+                                        }
+                                }
+                                else if (preset == 3)   // Severe untreated room + 52 Hz asymmetric bass boom + loud +3.1 ms contra refl
+                                {
+                                    addR (1.8, 0.58f, 0.42f, 0.16f, 0.18f);
+                                    addR (3.1, 0.50f, 0.85f, 0.85f, 0.46f);   // contra reflection >2x louder than 0.38 direct!
+                                    addR (5.5, 0.35f, 0.32f, 0.28f, 0.32f);
+                                    uint32_t rng = 99991u + (uint32_t) s * 17u;
+                                    for (int q = 0; q < 4; ++q)
+                                        for (int i = pk + 80; i < L; ++i)
+                                        {
+                                            rng = rng * 1664525u + 1013904223u;
+                                            const float t = (float) (i - pk) / (float) fs;
+                                            fr.h[(size_t) q][(size_t) i] += (((float) (rng >> 8) / 16777216.0f - 0.5f) * 2.0f)
+                                                                          * 0.075f * std::exp (-t / 0.075f)
+                                                                          + (q < 2 ? 0.032f : 0.015f) * std::exp (-t / 0.12f) * std::sin (2.0f * (float) kPi * 52.0f * t);
+                                        }
+                                }
+                                syn.longFront.push_back (std::move (fr));
+                            }
+                            return syn;
+                        };
+
+                        const auto syn0 = makeSynRoom (0), syn1 = makeSynRoom (1), syn2 = makeSynRoom (2), syn3 = makeSynRoom (3);
+                        const auto r0 = xray::analyze (syn0, 29.1f, 200.0f);
+                        const auto r1 = xray::analyze (syn1, 29.1f, 200.0f);
+                        const auto r2 = xray::analyze (syn2, 29.1f, 200.0f);
+                        const auto r3 = xray::analyze (syn3, 29.1f, 200.0f);
+
+                        // (a) Mic/Earbud EQ invariance: strong +6 dB HF spectral tilt on LL changes 1/3-oct equalized DRR by < 0.40 dB
+                        auto synEq = syn2;
+                        for (auto& fr : synEq.longFront)
+                        {
+                            size_t Nf = 16384;
+                            std::vector<cd> X (Nf, 0.0);
+                            for (size_t i = 0; i < fr.h[0].size(); ++i) X[i] = fr.h[0][i];
+                            fft (X, false);
+                            for (size_t k = 1; k < Nf / 2; ++k)
+                            {
+                                const double fk = (double) k * fs / (double) Nf;
+                                const double tilt = std::pow (10.0, 6.0 * octaveRamp (fk, 800.0, 3200.0) / 20.0);
+                                X[k] *= tilt;
+                                X[Nf - k] = std::conj (X[k]);
+                            }
+                            fft (X, true);
+                            for (size_t i = 0; i < fr.h[0].size(); ++i) fr.h[0][i] = (float) X[i].real();
+                        }
+                        const auto rEq = xray::analyze (synEq, 29.1f, 200.0f);
+                        const float eqDrrDiff = std::abs (rEq.drrLeftDb - r2.drrLeftDb);
+
+                        // (b) Contralateral direct-peak protection even when +3.1 ms reflection is >2x louder than direct sound
+                        const int pk0 = xray::detail::findDirectPeak (syn3.longFront[0].h[0], fs);
+                        const int pk1 = xray::detail::findContraDirectPeak (syn3.longFront[0].h[1], pk0, fs);
+                        const bool contraPkOk = (pk1 >= pk0 + 2 && pk1 <= pk0 + (int) std::lround (0.85e-3 * fs));
+
+                        // (c) GCC-PHAT arrival lag precision (+104.17 us true lag)
+                        const float lagErrUs = std::abs (r3.lrArrivalLagUs - 104.1667f);
+
+                        // (d) 5-pillar sum parity & monotonic full-range calibration (Anechoic 100 > Studio > Reflective > Severe)
+                        auto sumOk = [] (const xray::Report& r)
+                        {
+                            const int s = r.scoreDrr + r.scoreEarly + r.scoreSym + r.scoreBass + r.scoreXtc;
+                            return r.roomScore == std::clamp (s, 10, 100);
+                        };
+                        const bool scoreCalOk = sumOk (r0) && sumOk (r1) && sumOk (r2) && sumOk (r3)
+                                             && r0.roomScore == 100 && r1.roomScore >= 82
+                                             && r2.roomScore <= 48 && r3.roomScore <= 25
+                                             && r0.edtMs < 35.0f && r1.edtMs > 70.0f && r1.edtMs < 180.0f && r2.edtMs > 250.0f
+                                             && r3.scoreBass <= r1.scoreBass - 6 && r3.bassRoughDb > 3.0f && r3.bassLrAsymDb > 3.5f
+                                             && r3.simCoreGainDb[2] > 0.05f && r3.simCoreGainDb[7] > 0.15f;
+
+                        const bool v191Ok = (eqDrrDiff < 0.40f) && contraPkOk && (lagErrUs < 2.0f) && scoreCalOk;
+                        std::printf ("  [v1.9.1 XRay v2] scores=(%d/%d/%d/%d) T15=(%.0f/%.0f/%.0fms) eqDrrDiff=%.2fdB contraPk=%d(ok=%d) lagErr=%.2fus bassScore=(%d vs %d) sim3=(%+.2f/%+.2fdB) ok=%d\n",
+                                     r0.roomScore, r1.roomScore, r2.roomScore, r3.roomScore,
+                                     r0.edtMs, r1.edtMs, r2.edtMs, eqDrrDiff, pk1 - pk0, contraPkOk ? 1 : 0,
+                                     lagErrUs, r1.scoreBass, r3.scoreBass, r3.simCoreGainDb[2], r3.simCoreGainDb[7], v191Ok ? 1 : 0);
+                        check (v191Ok, "v1.9.1 RoomXRay v2: mic-EQ-invariant DRR, contra peak guard, GCC-PHAT precision, bass modes & 5-pillar score calibration");
+                    }
                 }
             }
         }
