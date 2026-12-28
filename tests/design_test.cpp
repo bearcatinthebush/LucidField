@@ -3386,6 +3386,208 @@ int main (int argc, char** argv)
                                      lagErrUs, r1.scoreBass, r3.scoreBass, r3.simCoreGainDb[2], r3.simCoreGainDb[7], v191Ok ? 1 : 0);
                         check (v191Ok, "v1.9.1 RoomXRay v2: mic-EQ-invariant DRR, contra peak guard, GCC-PHAT precision, bass modes & 5-pillar score calibration");
                     }
+
+                    // 14) v1.9.2 regression (Carbon 33rd+34th integrated fixes 34-1..34-7)
+                    {
+                        // (34-1 + 34-4) ContinuousScan 1024-tap parity, room-history.bin preservation (incl. 512->1024 promotion),
+                        //               Front baseline subtraction (+6 cm off-zero invariance) & pre-mirrored webcam sign recovery
+                        const bool scan1024Ok = (scanRaw.taps == 1024u);
+                        const auto hist34 = (dir / "hist34.bin").u8string();
+                        const bool hApp1 = meas::appendRoomHistoryFromXtch (hist34, f7, 1000LL, true);
+                        const bool hApp2 = meas::appendRoomHistoryFromXtch (hist34, fScan, 2000LL, false);
+                        // Also test legacy 512-tap continuous-scan file mixed into 1024-tap room-history.bin (must zero-pad, never wipe!)
+                        meas::RawFile legacy512 = scanRaw;
+                        legacy512.taps = 512u;
+                        for (auto& q : legacy512.subjects)
+                        {
+                            for (auto& v : q.l) v.resize (512);
+                            for (auto& v : q.r) v.resize (512);
+                        }
+                        if (! legacy512.longFront.empty() && ! legacy512.longFront[0].h[0].empty())
+                            legacy512.longFront[0].h[0][0] += 1.0e-4f;   // distinct fingerprint
+                        const auto fLeg512 = (dir / "scan512_legacy.xtch").u8string();
+                        const bool wr512 = meas::writeXtch (fLeg512, legacy512);
+                        const bool hApp3 = wr512 && meas::appendRoomHistoryFromXtch (hist34, fLeg512, 3000LL, false);
+                        std::vector<meas::RoomHistorySitting> histList34;
+                        const bool histKeepOk = hApp1 && hApp2 && hApp3
+                                             && meas::loadRoomHistory (hist34, fs, histList34)
+                                             && histList34.size() == 3
+                                             && histList34.back().front[0].h[0].size() == 1024u;
+
+                        // Off-zero (+6, +2, -5 cm, +4 deg) trajectory including Opening + Closing Front anchors
+                        auto trajOff = traj;
+                        for (const double tAnc : { sSpec.openStartL() + 0.5, sSpec.openStartR() + 0.5,
+                                                   sSpec.closeStartL() + 0.5, sSpec.closeStartR() + 0.5 })
+                            trajOff.push_back ({ tAnc, 0.0f, 0.0f, 0.0f, 0.0f, true });
+                        for (auto& pt : trajOff)
+                        {
+                            pt.xCm += 6.0f; pt.yCm += 2.0f; pt.zCm -= 5.0f; pt.yawDeg += 4.0f;
+                        }
+                        meas::RawFile rawOff;
+                        const auto repOff = meas::analyzeContinuousScan (recS, fs, sSpec, trajOff, 25.9, 200.0, rawOff);
+                        const double offAngErr = std::abs (repOff.autoHalfAngleDeg - 25.9);
+                        const double offInvErr = std::abs (repOff.autoHalfAngleDeg - sRep.autoHalfAngleDeg);
+
+                        // Pre-mirrored webcam trajectory (x -> -x, yaw -> -yaw)
+                        auto trajMir = traj;
+                        for (auto& pt : trajMir) { pt.xCm = -pt.xCm; pt.yawDeg = -pt.yawDeg; }
+                        meas::RawFile rawMir;
+                        const auto repMir = meas::analyzeContinuousScan (recS, fs, sSpec, trajMir, 25.9, 200.0, rawMir);
+                        const bool scan34Ok = scan1024Ok && histKeepOk
+                                           && repOff.ok && offAngErr < 1.2 && offInvErr < 0.05
+                                           && repMir.ok && repMir.mirrorFlipped
+                                           && std::abs (repMir.autoHalfAngleDeg - 25.9) < 1.2
+                                           && std::abs (repMir.autoHalfAngleDeg - sRep.autoHalfAngleDeg) < 0.05;
+
+                        // (34-2 + 34-3) Off-center XTPM retains 142 ms bass tail (incl. auto-upgraded preLF05) & hHi sub-300 Hz leak < -25 dB
+                        MeasuredSet ms34 = msScan;
+                        ms34.cachedFineHL.clear(); ms34.cachedFineHR.clear();
+                        for (auto& cp : ms34.cachedPoses) cp.preLF05 = true;   // simulate legacy LF04 XTPM poses
+                        for (auto& lf : ms34.longFront)
+                            for (size_t q = 0; q < 4; ++q)
+                                for (int n = 120 + 384; n < (int) lf.h[q].size(); ++n)
+                                {
+                                    const double t = double (n - 120) / fs;
+                                    lf.h[q][(size_t) n] += (float) (0.060 * (q == 0 || q == 3 ? 0.7 : 0.5)
+                                                                    * std::exp (-t / 0.095) * std::sin (2.0 * kPi * 120.0 * t));
+                                }
+                        Params p34_4k = dp; p34_4k.measured = &ms34; p34_4k.highBandAllPass = true; p34_4k.extendedBassTail = false;
+                        Params p34_8k = dp; p34_8k.measured = &ms34; p34_8k.highBandAllPass = true; p34_8k.extendedBassTail = true;
+                        const auto r34_4k = design (p34_4k);
+                        const auto r34_8k = design (p34_8k);
+                        double poseBassTailRatio = 0.0;
+                        if (! r34_8k.poseBank.empty())
+                        {
+                            double eTail8 = 0.0, eTail4 = 0.0;
+                            const auto& p8 = r34_8k.poseBank[0].hd;
+                            for (size_t i = 4096; i < p8.size(); ++i) eTail8 += (double) p8[i] * p8[i];
+                            for (size_t i = 0; i < p8.size(); ++i) eTail4 += (double) p8[i] * p8[i];
+                            poseBassTailRatio = eTail8 / std::max (eTail4, 1e-18);
+                        }
+                        // Check hHi = r34_8k.hd - r34_8k.hdBass sub-300 Hz deviation from pure delay D (must be < -25 dB!)
+                        double maxHiSub300Db = -200.0, maxLoAbove1700Db = -200.0;
+                        {
+                            const int Nc = 16384;
+                            std::vector<cd> Xhi ((size_t) Nc, 0.0), Xlo ((size_t) Nc, 0.0);
+                            for (size_t i = 0; i < r34_8k.hd.size() && i < r34_8k.hdBass.size(); ++i)
+                            {
+                                const size_t idx = (size_t) (((long) i - r34_8k.latency + Nc) % Nc);
+                                Xhi[idx] = (double) (r34_8k.hd[i] - r34_8k.hdBass[i]);
+                                Xlo[idx] = (double) r34_8k.hdBass[i];
+                            }
+                            fft (Xhi, false); fft (Xlo, false);
+                            for (int k = 1; k <= Nc / 2; ++k)
+                            {
+                                const double fk = double (k) * fs / double (Nc);
+                                if (fk >= 50.0 && fk <= 300.0)
+                                    maxHiSub300Db = std::max (maxHiSub300Db, db (std::abs (Xhi[(size_t) k] - cd (1.0, 0.0))));
+                                if (fk >= 1700.0)
+                                    maxLoAbove1700Db = std::max (maxLoAbove1700Db, db (std::abs (Xlo[(size_t) k])));
+                            }
+                        }
+                        const bool pocs34Ok = ! r34_8k.poseBank.empty()
+                                           && r34_8k.poseBank[0].hd.size() == (size_t) kFineExtendedBassTaps48k
+                                           && poseBassTailRatio > 1.0e-7
+                                           && maxHiSub300Db < -25.0
+                                           && maxLoAbove1700Db < -55.0;
+
+                        // (34-5) PoseBlend water-filling Top-8 C0 continuity (max L1 step < 0.02 over 16000-step 4D walk)
+                        float worstStep34 = 0.0f;
+                        int   maxAct34    = 0;
+                        {
+                            dyn::PoseBlend pbW;
+                            std::vector<dyn::PoseFilterTapSet> b25;
+                            b25.push_back ({ dyn::kPoseCenter, 0, 0, 0, 0, res7.hd, res7.hdR, true });
+                            for (int i = 0; i < 24; ++i)
+                                b25.push_back ({ dyn::kPoseScanBase + (uint32_t) i,
+                                                 -16.0f + 32.0f * (float) (i % 6) / 5.0f,
+                                                 (float) ((i % 3) - 1) * 3.0f,
+                                                 -10.0f + 32.0f * (float) (i / 6) / 3.0f,
+                                                 -12.0f + 24.0f * (float) ((i * 5) % 7) / 6.0f,
+                                                 res7.hd, res7.hdR, true });
+                            pbW.prepare (b25.data(), (int) b25.size());
+                            float prevW[dyn::kMaxPoseBins] = {}, curW[dyn::kMaxPoseBins] = {};
+                            for (int st = 0; st < 16000; ++st)
+                            {
+                                const double th = 2.0 * kPi * (double) st / 16000.0;
+                                const float wx = (float) (14.0 * std::sin (th * 3.0));
+                                const float wy = (float) (2.5 * std::cos (th * 5.0));
+                                const float wz = (float) (6.0 + 14.0 * std::cos (th * 2.0));
+                                const float wyaw = (float) (10.0 * std::sin (th * 4.0));
+                                pbW.weights (wx, wy, wz, wyaw, curW, 0);
+                                int act = 0; float l1 = 0.0f;
+                                for (int i = 0; i < dyn::kMaxPoseBins; ++i)
+                                {
+                                    if (curW[i] > 1.0e-6f) ++act;
+                                    if (st > 0) l1 += std::abs (curW[i] - prevW[i]);
+                                    prevW[i] = curW[i];
+                                }
+                                maxAct34 = std::max (maxAct34, act);
+                                if (st > 0) worstStep34 = std::max (worstStep34, l1);
+                            }
+                        }
+                        const bool wf34Ok = (maxAct34 <= dyn::kMaxActiveBlend && worstStep34 < 0.02f);
+
+                        // (34-6 + 34-7) XTCR LF04->LF05 readXtch flag, off-center poseBank propagation & earCurves non-degradation
+                        meas::RawFile rfCl;
+                        bool cl34Ok = meas::readXtch (f7, rfCl);
+                        if (cl34Ok)
+                        {
+                            rfCl.closedLoop.valid = true;
+                            rfCl.closedLoop.binHz = fs / 4096.0;
+                            rfCl.closedLoop.deltaL.assign (2049, cd (1.16, 0.14));
+                            rfCl.closedLoop.deltaR.assign (2049, cd (0.88, -0.11));
+                            const auto fCl34 = (dir / "cl34_lf04.xtch").u8string();
+                            cl34Ok = meas::writeXtch (fCl34, rfCl);
+                            // Patch XTCF tag to LF04 to verify readXtch marks cachedTagLegacy=true and forces LF05 rebuild
+                            std::vector<char> cb;
+                            {
+                                std::ifstream inf (meas::pathOf (fCl34), std::ios::binary);
+                                cb.assign ((std::istreambuf_iterator<char> (inf)), std::istreambuf_iterator<char>());
+                            }
+                            bool patOk = false;
+                            for (size_t i = 0; i + 12 <= cb.size(); ++i)
+                                if (std::memcmp (cb.data() + i, "XTCF", 4) == 0)
+                                {
+                                    const uint32_t t04 = kFineCacheTagLF04;
+                                    std::memcpy (cb.data() + i + 8, &t04, 4);
+                                    patOk = true; break;
+                                }
+                            {
+                                std::ofstream outf (meas::pathOf (fCl34), std::ios::binary);
+                                outf.write (cb.data(), (std::streamsize) cb.size());
+                            }
+                            meas::RawFile rfRd;
+                            const bool rdOk = patOk && meas::readXtch (fCl34, rfRd) && rfRd.cachedTagLegacy && rfRd.closedLoop.valid;
+                            Result rNoCl, rWithCl;
+                            closedloop::designFromRawFile (rfRd, fs, rNoCl,   nullptr, true, false);
+                            closedloop::designFromRawFile (rfRd, fs, rWithCl, nullptr, true, true);
+                            double poseClDiff = 0.0;
+                            if (! rNoCl.poseBank.empty() && ! rWithCl.poseBank.empty())
+                                for (size_t i = 0; i < rNoCl.poseBank[0].hd.size() && i < rWithCl.poseBank[0].hd.size(); ++i)
+                                    poseClDiff = std::max (poseClDiff, (double) std::abs (rWithCl.poseBank[0].hd[i] - rNoCl.poseBank[0].hd[i]));
+                            auto medSep400_1200 = [] (const Result& r)
+                            {
+                                std::vector<double> vals;
+                                for (size_t i = 0; i < r.freqs.size() && i < r.separation.size(); ++i)
+                                    if (r.freqs[i] >= 400.0 && r.freqs[i] <= 1200.0) vals.push_back (r.separation[i]);
+                                if (vals.empty()) return 0.0;
+                                std::nth_element (vals.begin(), vals.begin() + (long) (vals.size() / 2), vals.end());
+                                return vals[vals.size() / 2];
+                            };
+                            const double curveDelta = std::abs (medSep400_1200 (rWithCl) - medSep400_1200 (rNoCl));
+                            cl34Ok = rdOk && rWithCl.hd.size() == (size_t) kFineExtendedBassTaps48k
+                                  && poseClDiff > 1.0e-3 && curveDelta < 0.8;
+                            std::printf ("  [v1.9.2 34th] scan=(taps=%u,hist=%zu,offErr=%.2fdeg,mir=%d) pocs=(hiSub300=%.1fdB,lo1.7k=%.1fdB,pTail=%.1e) wf=(act=%d,step=%.4f) cl=(lf04Leg=%d,taps=%zu,pDiff=%.3f,cDelta=%.2fdB) ok=%d\n",
+                                         scanRaw.taps, histList34.size(), offAngErr, repMir.mirrorFlipped ? 1 : 0,
+                                         maxHiSub300Db, maxLoAbove1700Db, poseBassTailRatio,
+                                         maxAct34, worstStep34,
+                                         rfRd.cachedTagLegacy ? 1 : 0, rWithCl.hd.size(), poseClDiff, curveDelta,
+                                         (scan34Ok && pocs34Ok && wf34Ok && cl34Ok) ? 1 : 0);
+                            check (scan34Ok && pocs34Ok && wf34Ok && cl34Ok,
+                                   "v1.9.2 Carbon 33rd+34th (34-1..34-7): 1024-tap scan/history, off-center 142ms bass, POCS sub-300Hz isolation, C0 water-filling & XTCR parity");
+                        }
+                    }
                 }
             }
         }

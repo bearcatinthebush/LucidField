@@ -315,6 +315,7 @@ struct CachedPoseSpectrum
     // loudspeakers there (HeadAlign.h). v3 adds vertical yCm for 4D Kriging + Recline pose (100% backward compatible).
     bool     truePose  = false;
     bool     legacyTag = false;   // true when loaded from a legacy LF03 XTPM trailer (needs LF04 bass phase continuity)
+    bool     preLF05   = false;   // true when XTPM was fitted before LF05 (60 ms bass fit without 142 ms room-mode tail)
     double   binHz  = 0.0;
     std::vector<cd> hL, hR;
 };
@@ -745,6 +746,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 CachedPoseSpectrum cp;
                 cp.truePose  = pver >= 2;
                 cp.legacyTag = (ptag == kFineCacheTagLegacy);
+                cp.preLF05   = (ptag != kFineCacheTag);
                 uint32_t pBins = 0;
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || (pver >= 3 && ! rd (&cp.yCm, 4))
@@ -3183,8 +3185,8 @@ inline Result design (const Params& p)
         };
         auto ceilProj  = [&] (double fk) { return std::pow (ceilAt (fk), fadeAlphaD (fk)); };
         auto floorProj = [&] (double fk) { return floorLin > 0.0 ? std::pow (floorAt (fk), fadeAlphaD (fk)) : 0.0; };
-        std::vector<cd> XloCur;
-        bool xLoDirty = true;
+        std::vector<cd> XloCur, XhiCur;
+        bool xLoDirty = true, xHiDirty = true;
         for (int pass = 0; pass < maxPasses; ++pass)
         {
             std::vector<cd> X ((size_t) N, 0.0);
@@ -3205,6 +3207,9 @@ inline Result design (const Params& p)
                 }
             }
             if (! outsideLo && ! outsideHi) break;
+            std::vector<cd> Xprev;
+            if (splitBass && (outsideLo != outsideHi))
+                Xprev.assign (X.begin(), X.begin() + Hn);
             for (int k = 0; k < Hn; ++k)
             {
                 const double fk = double (k) * fs / double (N);
@@ -3216,6 +3221,8 @@ inline Result design (const Params& p)
                 //  for exact unit-magnitude all-pass bins where lo == hi, plain c/m projection is monotone and oscillation-free)
                 if (m > 1e-12 && c != m)
                     X[(size_t) k] *= (fine && hi > lo * 1.001) ? (c / m) * std::sqrt (c / m) : (c / m);
+                else if (m <= 1e-12 && lo >= 0.999)
+                    X[(size_t) k] = std::polar (1.0, -2.0 * kPi * double (k) * double (D) / double (N));
             }
             if (splitBass)
             {
@@ -3223,15 +3230,21 @@ inline Result design (const Params& p)
                 {
                     projectSplit (X);
                     xLoDirty = true;
+                    xHiDirty = true;
                 }
                 else if (outsideLo)
                 {
+                    if (xHiDirty)
+                    {
+                        XhiCur.assign ((size_t) N, 0.0);
+                        for (int i = 0; i < L; ++i) XhiCur[(size_t) i] = hHi[(size_t) i];
+                        fft (XhiCur, false);
+                        xHiDirty = false;
+                    }
                     std::vector<cd> Xlo ((size_t) N, 0.0);
                     for (int k = 0; k < Hn; ++k)
-                    {
-                        const cd dly = std::polar (1.0, -2.0 * kPi * double (k) * double (D) / double (N));
-                        Xlo[(size_t) k] = (X[(size_t) k] - dly) * wLpSplit[(size_t) k];
-                    }
+                        Xlo[(size_t) k] = (Xprev[(size_t) k] - XhiCur[(size_t) k])
+                                        + (X[(size_t) k] - Xprev[(size_t) k]) * wLpSplit[(size_t) k];
                     Xlo[(size_t) N / 2] = Xlo[(size_t) N / 2].real();
                     for (int k = 1; k < N / 2; ++k) Xlo[(size_t) (N - k)] = std::conj (Xlo[(size_t) k]);
                     fft (Xlo, true);
@@ -3244,7 +3257,8 @@ inline Result design (const Params& p)
                 }
                 else
                 {
-                    // Freeze hLo (<600 Hz) so extra high-band all-pass passes NEVER erode bass pre-delay or 8192-tap tail!
+                    // Freeze hLo (<600 Hz) and isolate high-band delta with (1 - wLpSplit) so extra high-band all-pass
+                    // passes NEVER leak sub-350 Hz over-relaxation deltas into the 0..127-chopped hHi branch!
                     if (xLoDirty)
                     {
                         XloCur.assign ((size_t) N, 0.0);
@@ -3253,7 +3267,9 @@ inline Result design (const Params& p)
                         xLoDirty = false;
                     }
                     std::vector<cd> Xhi ((size_t) N, 0.0);
-                    for (int k = 0; k < Hn; ++k) Xhi[(size_t) k] = X[(size_t) k] - XloCur[(size_t) k];
+                    for (int k = 0; k < Hn; ++k)
+                        Xhi[(size_t) k] = (Xprev[(size_t) k] - XloCur[(size_t) k])
+                                        + (X[(size_t) k] - Xprev[(size_t) k]) * (1.0 - wLpSplit[(size_t) k]);
                     Xhi[(size_t) N / 2] = Xhi[(size_t) N / 2].real();
                     for (int k = 1; k < N / 2; ++k) Xhi[(size_t) (N - k)] = std::conj (Xhi[(size_t) k]);
                     fft (Xhi, true);
@@ -3262,6 +3278,7 @@ inline Result design (const Params& p)
                         hHi[(size_t) i] = float (Xhi[(size_t) i].real() * windowHi (i));
                         h[(size_t) i]   = hHi[(size_t) i] + hLo[(size_t) i];
                     }
+                    xHiDirty = true;
                 }
             }
             else
@@ -3558,13 +3575,39 @@ inline Result design (const Params& p)
     //   H1R = -0.5 * (dL - dR) + 0.5 * (dL + dR) * H0R
     // Preserves Mono Centre (L = R) at exact 0.000 dB pure delay, 0 ms added latency, and enforces the loudspeaker
     // envelope below 1.25 kHz and strict |H| = 1.000 all-pass transparency above 1.56 kHz via firFrom(..., apCone).
-    if (fine && perEar && p.applyClosedLoopResidual && p.measured != nullptr
-        && p.measured->closedLoopResidual.valid
-        && ! p.measured->closedLoopResidual.deltaL.empty()
-        && p.measured->closedLoopResidual.deltaL.size() == p.measured->closedLoopResidual.deltaR.size()
-        && p.measured->closedLoopResidual.binHz > 0.0)
+    const bool useXtcr = fine && perEar && p.applyClosedLoopResidual && p.measured != nullptr
+                      && p.measured->closedLoopResidual.valid
+                      && ! p.measured->closedLoopResidual.deltaL.empty()
+                      && p.measured->closedLoopResidual.deltaL.size() == p.measured->closedLoopResidual.deltaR.size()
+                      && p.measured->closedLoopResidual.binHz > 0.0;
+    auto evalXtcrDmDs = [&] (double fk, cd& outDm, cd& outDs) noexcept
     {
+        outDm = cd (0.0, 0.0);
+        outDs = cd (1.0, 0.0);
+        if (! useXtcr) return;
         const auto& cr = p.measured->closedLoopResidual;
+        const double b  = fk / cr.binHz;
+        const size_t b0 = (size_t) std::max (0.0, b);
+        const double fb = std::max (0.0, b - double (b0));
+        if (b0 + 1 >= cr.deltaL.size()) return;
+        const cd dL = (1.0 - fb) * cr.deltaL[b0] + fb * cr.deltaL[b0 + 1];
+        const cd dR = (1.0 - fb) * cr.deltaR[b0] + fb * cr.deltaR[b0 + 1];
+        outDm = 0.5 * (dL - dR);
+        outDs = 0.5 * (dL + dR);
+    };
+    auto applyXtcrCascade = [&] (std::vector<cd>& HL, std::vector<cd>& HR)
+    {
+        if (! useXtcr) return;
+        for (int k = 0; k < Hn && k < (int) HL.size() && k < (int) HR.size(); ++k)
+        {
+            cd dm, ds;
+            evalXtcrDmDs (double (k) * fs / double (N), dm, ds);
+            HL[(size_t) k] =  dm + ds * HL[(size_t) k];
+            HR[(size_t) k] = -dm + ds * HR[(size_t) k];
+        }
+    };
+    if (useXtcr)
+    {
         auto realizedOf = [&] (const std::vector<float>& h)
         {
             std::vector<cd> X ((size_t) N, 0.0);
@@ -3573,26 +3616,9 @@ inline Result design (const Params& p)
             X.resize ((size_t) Hn);
             return X;
         };
-        const auto curL = realizedOf (res.hd);
-        const auto curR = realizedOf (res.hdR.empty() ? res.hd : res.hdR);
-        for (int k = 0; k < Hn; ++k)
-        {
-            const double fk = double (k) * fs / double (N);
-            const double b  = fk / cr.binHz;
-            const size_t b0 = (size_t) std::max (0.0, b);
-            const double fb = std::max (0.0, b - double (b0));
-            auto interpC = [&] (const std::vector<cd>& v)
-            {
-                if (b0 + 1 < v.size()) return (1.0 - fb) * v[b0] + fb * v[b0 + 1];
-                return cd (1.0, 0.0);
-            };
-            const cd dL = interpC (cr.deltaL);
-            const cd dR = interpC (cr.deltaR);
-            const cd dm = 0.5 * (dL - dR);
-            const cd ds = 0.5 * (dL + dR);
-            Hraw[(size_t) k]  =  dm + ds * curL[(size_t) k];
-            HrawR[(size_t) k] = -dm + ds * curR[(size_t) k];
-        }
+        Hraw  = realizedOf (res.hd);
+        HrawR = realizedOf (res.hdR.empty() ? res.hd : res.hdR);
+        applyXtcrCascade (Hraw, HrawR);
         res.hd  = firFrom (Hraw,  apCone, -1, &res.hdBass);
         res.hdR = firFrom (HrawR, apCone, -1, &res.hdBassR);
     }
@@ -3664,7 +3690,8 @@ inline Result design (const Params& p)
     if (pooledMode && p.measured != nullptr)
     {
         auto resamplePoseSpec = [&] (double srcBinHz, std::vector<cd> sL, std::vector<cd> sR,
-                                     std::vector<cd>& dstL, std::vector<cd>& dstR)
+                                     std::vector<cd>& dstL, std::vector<cd>& dstR,
+                                     uint32_t poseKind = 0u, bool posePreLF05 = false)
         {
             if (std::abs (srcBinHz * double (N) / fs - 1.0) > 1e-9)
             {
@@ -3684,6 +3711,8 @@ inline Result design (const Params& p)
             }
             dstL.resize ((size_t) Hn);
             dstR.resize ((size_t) Hn);
+            const double loHz   = (useExtBass && posePreLF05) ? kLongBassCrossHz[0] : ((poseKind >= 16u) ? 115.0 : 75.0);
+            const double spanHz = (useExtBass && posePreLF05) ? (kLongBassCrossHz[1] - kLongBassCrossHz[0]) : 70.0;
             for (int k = 0; k < Hn; ++k)
             {
                 const double fk = double (k) * fs / double (N);
@@ -3691,8 +3720,8 @@ inline Result design (const Params& p)
                 const size_t b0 = (size_t) (b + 1e-6);
                 const double fb = std::max (0.0, b - double (b0));
                 auto val = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (1.0); };
-                // Anchor deep modal sub-bass (<120 Hz) smoothly to the multi-sitting pooled front response
-                const double wPose = fk <= 75.0 ? 0.0 : fk >= 145.0 ? 1.0 : 0.5 - 0.5 * std::cos (kPi * (fk - 75.0) / 70.0);
+                // Anchor deep modal sub-bass smoothly to the LF05 142 ms Front response (preserving room-mode tail on legacy LF03/LF04 poses)
+                const double wPose = fk <= loHz ? 0.0 : fk >= loHz + spanHz ? 1.0 : 0.5 - 0.5 * std::cos (kPi * (fk - loHz) / spanHz);
                 dstL[(size_t) k] = (1.0 - wPose) * Hraw[(size_t) k]  + wPose * val (sL);
                 dstR[(size_t) k] = (1.0 - wPose) * HrawR[(size_t) k] + wPose * val (sR);
             }
@@ -3760,11 +3789,15 @@ inline Result design (const Params& p)
                         std::vector<const CachedPoseSpectrum*> matched;
                         for (const auto& hp : p.measured->historyPoses)
                         {
-                            if (hp.kind != cp.kind || hp.truePose != cp.truePose) continue;
+                            if (hp.truePose != cp.truePose) continue;
+                            const bool freeKind = (cp.kind >= 16u || hp.kind >= 16u);
+                            if (! freeKind && hp.kind != cp.kind) continue;
                             if (hp.hL.size() != srcHL.size() || hp.hR.size() != srcHR.size()
                                 || std::abs (hp.binHz - cp.binHz) > 1e-6) continue;
                             if (std::abs (hp.xCm - cp.xCm) > 6.0f || std::abs (hp.yCm - cp.yCm) > 6.0f
                                 || std::abs (hp.zCm - cp.zCm) > 8.0f || std::abs (hp.yawDeg - cp.yawDeg) > 10.0f) continue;
+                            if (freeKind && poseLike4D (cp.xCm, cp.yCm, cp.zCm, cp.yawDeg,
+                                                        hp.xCm, hp.yCm, hp.zCm, hp.yawDeg) < 0.86) continue;
                             matched.push_back (&hp);
                         }
                         if (! matched.empty())
@@ -3814,12 +3847,13 @@ inline Result design (const Params& p)
                         }
                     }
                     std::vector<cd> pHL, pHR;
-                    resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR);
+                    resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR, cp.kind, cp.preLF05);
                     if (naturalTop)
                     {
                         crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
                         crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                     }
+                    applyXtcrCascade (pHL, pHR);
                     const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
                     const int posePrePasses = willMatchTone ? 2 : -1;
                     pf.hd  = firFrom (pHL, apCone, posePrePasses, &pf.hdBass);
@@ -3919,6 +3953,7 @@ inline Result design (const Params& p)
                             crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
                             crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         }
+                        applyXtcrCascade (pHL, pHR);
                         pf.hd  = firFrom (pHL, apCone, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, apCone, -1, &pf.hdBassR);
                     }
@@ -4036,6 +4071,7 @@ inline Result design (const Params& p)
                         crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         if (sideTone)
                             for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
+                        applyXtcrCascade (pHL, pHR);
                         pf.hd  = firFrom (pHL, apCone, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, apCone, -1, &pf.hdBassR);
                     }
@@ -4105,7 +4141,19 @@ inline Result design (const Params& p)
                     const double fb = b - double (b0);
                     cd u, v, g;
                     earRow (h, ear, k, u, v, g);
-                    const cd s = u * ((1.0 - fb) * HL[b0] + fb * HL[b0 + 1]) + v * ((1.0 - fb) * HR[b0] + fb * HR[b0 + 1]);
+                    cd hEvalL = (1.0 - fb) * HL[b0] + fb * HL[b0 + 1];
+                    cd hEvalR = (1.0 - fb) * HR[b0] + fb * HR[b0 + 1];
+                    if (useXtcr)
+                    {
+                        cd dm, ds;
+                        evalXtcrDmDs (double (k) * measuredBinHz, dm, ds);
+                        if (std::abs (ds) > 0.25)
+                        {
+                            hEvalL = (hEvalL - dm) / ds;
+                            hEvalR = (hEvalR + dm) / ds;
+                        }
+                    }
+                    const cd s = u * hEvalL + v * hEvalR;
                     leak[k] = std::norm (g - s); want[k] = std::norm (g + s);
                     side[k] = std::norm (s);     centre[k] = std::norm (g);
                     leakOff[k] = std::norm (g - (u + v)); wantOff[k] = std::norm (g + (u + v));

@@ -446,21 +446,24 @@ struct PoseBlend
             outWeights[safeCentre] = 1.0f;
             return;
         }
-        // Sparse Top-8 cap when dense scan has > kMaxActiveBlend active anchors (zero extra convolver CPU!)
+        // Continuous water-filling soft-threshold Top-8 projection (C0-continuous, zero 8th/9th rank step jumps!)
         if (activeCount > kMaxActiveBlend)
         {
             int ord[kMaxPoseBins];
             for (int i = 0; i < points; ++i) ord[i] = i;
-            std::partial_sort (ord, ord + kMaxActiveBlend, ord + points,
+            std::partial_sort (ord, ord + kMaxActiveBlend + 1, ord + points,
                                [&] (int a, int b) { return w[a] > w[b]; });
+            const double tau = w[ord[kMaxActiveBlend]];
             double topSum = 0.0;
-            for (int k = 0; k < kMaxActiveBlend; ++k) topSum += w[ord[k]];
+            for (int k = 0; k < kMaxActiveBlend; ++k)
+                topSum += std::max (0.0, w[ord[k]] - tau);
             if (topSum > 1.0e-9)
             {
                 for (int k = 0; k < kMaxActiveBlend; ++k)
                 {
                     const int i = ord[k];
-                    outWeights[index[i] == 0 ? safeCentre : index[i]] = (float) (w[i] / topSum);
+                    const double wt = std::max (0.0, w[i] - tau);
+                    outWeights[index[i] == 0 ? safeCentre : index[i]] = (float) (wt / topSum);
                 }
                 return;
             }

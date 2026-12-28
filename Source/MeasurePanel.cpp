@@ -1660,10 +1660,32 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     xtc::ht::MeasurePoseSession liveSession;
     bool hasLiveSession = false;
     std::vector<ScanPoseSample> liveScanTraj;
+    double scanFrontCxSum = 0.0, scanFrontCySum = 0.0, scanFrontFwSum = 0.0, scanFrontYawSum = 0.0;
+    int    scanFrontRawCnt = 0;
+    bool   scanMirrorAtCap = false;
+    float  scanScaleAtCap  = 1.0f;
     const auto liveVerifyMetaFile = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-live-verify.txt");
     const auto liveScanTrajFile   = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-scan-traj.txt");
     xtc::closedloop::LiveVerifyPosture verifyPosture {};
     const int64_t wavModMs = (job == Job::analyze && wav.existsAsFile()) ? wav.getLastModificationTime().toMilliseconds() : 0;
+
+    auto makeLiveClosedLoopOpts = [&] (const juce::File& earsFile)
+    {
+        xtc::closedloop::RuntimeDesignOpts opts;
+        opts.highBandAllPass      = proc.isAllPassHighEnabled();
+        opts.extendedBassTail     = true;
+        opts.delay48k             = proc.isDeepBassEnabled() ? xtc::kDeepDelay48k : 384;
+        opts.roomInvariantMix     = (double) proc.getRoomInvariantMix();
+        opts.halfAngleDegOverride = (double) proc.getSpeakerHalfAngleDeg();
+        opts.distCmOverride       = (double) proc.getSpeakerDistCm();
+        if (earsFile != juce::File())
+        {
+            const auto hf = earsFile.getSiblingFile ("room-history.bin");
+            if (hf.existsAsFile())
+                opts.roomHistoryPathUtf8 = U (hf.getFullPathName());
+        }
+        return opts;
+    };
 
     if (job == Job::scanPlay || job == Job::scanUsb)
     {
@@ -1677,7 +1699,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 return fail (K (kNoUsbRecorder));
         }
         double lastTrajT = -1.0, lastDotT = -1.0;
-        float uncalRefCy = 0.5f, uncalRefFw = 0.0f;
+        xtc::ht::PersistedConfig uncalZero {};
+        bool haveUncalZero = false, snapshottedScanTpl = false;
         bool played = false;
         {
             MeasuringFlagLease flag;
@@ -1724,29 +1747,56 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         if (proc.getHeadTrackState (c, p) && c.enabled != 0
                             && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
                         {
+                            scanMirrorAtCap = (c.mirrorX != 0);
+                            scanScaleAtCap  = std::clamp (c.acousticScaleFactor, 0.35f, 2.8f);
+                            const bool inFrontAnchor = (t >= sSpec.openStartL() && t <= sSpec.openStartR() + sSpec.anchorSweepSec)
+                                                    || (t >= sSpec.closeStartL() && t <= sSpec.closeStartR() + sSpec.anchorSweepSec);
+                            if (inFrontAnchor && p.rawFaceW > 0.02f)
+                            {
+                                if (! snapshottedScanTpl && t >= sSpec.openStartL() + 0.25)
+                                {
+                                    proc.triggerHeadTrackPendingTemplateSnapshot();
+                                    pendingTplActive = true;
+                                    snapshottedScanTpl = true;
+                                }
+                                scanFrontCxSum  += p.rawCx;
+                                scanFrontCySum  += p.rawCy;
+                                scanFrontFwSum  += p.rawFaceW;
+                                scanFrontYawSum += p.rawYawDeg;
+                                ++scanFrontRawCnt;
+                            }
                             const bool hasCalZero = (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
                                                  && c.zeroFaceW > 0.02f;
-                            if (! hasCalZero && uncalRefFw <= 0.02f && p.rawFaceW > 0.02f)
+                            if (! hasCalZero && ! haveUncalZero && p.rawFaceW > 0.02f && t >= sSpec.openStartL())
                             {
-                                uncalRefCy = p.rawCy;
-                                uncalRefFw = p.rawFaceW;
+                                uncalZero.hasZero      = true;
+                                uncalZero.zeroCx       = p.rawCx;
+                                uncalZero.zeroCy       = p.rawCy;
+                                uncalZero.zeroFaceW    = p.rawFaceW;
+                                uncalZero.zeroYawDeg   = p.rawYawDeg;
+                                uncalZero.cameraDistCm = xtc::ht::distanceByFaceCm (p.rawFaceW);
+                                haveUncalZero = true;
                             }
-                            const float refCy   = hasCalZero ? c.zeroCy : uncalRefCy;
-                            const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
+                            const float refCy   = hasCalZero ? c.zeroCy : (haveUncalZero ? uncalZero.zeroCy : p.rawCy);
+                            const float refFw   = hasCalZero ? c.zeroFaceW : (haveUncalZero ? uncalZero.zeroFaceW : std::max (0.02f, p.rawFaceW));
                             const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
-                            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
+                            float rawX = p.xCm, rawZ = p.zCm, camYaw = p.yawDeg;
+                            if (! hasCalZero && haveUncalZero)
+                                xtc::ht::computeMetricPose (p.rawCx, p.rawFaceW, p.rawYawDeg, uncalZero,
+                                                            c.mirrorX != 0, camDist, scanScaleAtCap, rawX, rawZ, camYaw);
+                            const float roomYaw = camYaw + (float) xtc::lookingAtCameraDeg (rawX, rawZ, camDist);
                             xtc::ht::PosePrecisionBlock prec {};
-                            const bool havePrec = proc.getHeadTrackPrecision (prec) && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+                            const bool havePrec = hasCalZero && proc.getHeadTrackPrecision (prec) && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
                             const float tz      = havePrec
-                                                ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
+                                                ? xtc::ht::trustedDepthConcordantCm (rawZ, camDist, roomYaw, prec.nodDeg,
                                                                                      prec.picBoxRatio, prec.zeroPicBoxRatio,
                                                                                      (prec.flags & 1u) != 0u)
-                                                : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
-                            const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+                                                : xtc::ht::trustedDepthCm (rawZ, camDist, roomYaw);
+                            const float zScale  = std::clamp (scanScaleAtCap, 0.75f, 1.10f);
                             const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
                             sp.seen   = true;
-                            sp.xCm    = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
-                            sp.yCm    = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
+                            sp.xCm    = xtc::ht::trustedLateralCm (rawX, rawZ, tz, p.rawCx, c.mirrorX != 0, scanScaleAtCap);
+                            sp.yCm    = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, scanScaleAtCap);
                             sp.zCm    = tz;
                             sp.yawDeg = roomYaw;
                         }
@@ -1816,12 +1866,13 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     { juce::Thread::sleep (30); break; }
                 juce::Thread::sleep (10);
             }
+            const auto clOpts = makeLiveClosedLoopOpts (curFile);
             played = playCustomAndRecord (
                 U (outputDevice()), inName,
                 [&] (double fsOut, int chOut, std::vector<std::vector<float>>& chBuffers, std::string& bErr)
                 {
                     std::vector<float> bufL, bufR;
-                    if (! xtc::closedloop::makeClosedLoopSequence (clSpec, fsOut, baseRaw, bufL, bufR, bErr, nullptr))
+                    if (! xtc::closedloop::makeClosedLoopSequence (clSpec, fsOut, baseRaw, bufL, bufR, bErr, nullptr, clOpts))
                         return false;
                     chBuffers.assign ((size_t) std::max (2, chOut), std::vector<float> (bufL.size(), 0.0f));
                     chBuffers[0] = std::move (bufL);
@@ -2312,7 +2363,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             return;
         }
         xtc::closedloop::ClosedLoopSpec clSpec;
-        const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel);
+        const auto clOpts = makeLiveClosedLoopOpts (baseFile);
+        const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel, clOpts);
         if (! clRep.ok)
         {
             out.error = S (clRep.error);
@@ -2398,6 +2450,34 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         out.autoSpkDistCm    = (float) sRep.autoDistCm;
         for (const auto& cp : scanRaw.cachedPoses)
             out.scanPoints.emplace_back (cp.xCm, cp.zCm);
+        if (job == Job::scanUsb && scanFrontRawCnt >= 4)
+        {
+            const double inv = 1.0 / (double) scanFrontRawCnt;
+            out.calibration.applied       = true;
+            out.calibration.mirrorFlipped = sRep.mirrorFlipped;
+            out.calibration.mirrorX       = sRep.mirrorFlipped ? ! scanMirrorAtCap : scanMirrorAtCap;
+            out.calibration.newScale      = scanScaleAtCap;
+            out.calibration.zeroCx        = (float) (scanFrontCxSum  * inv);
+            out.calibration.zeroCy        = (float) (scanFrontCySum  * inv);
+            out.calibration.zeroFaceW     = (float) (scanFrontFwSum  * inv);
+            out.calibration.zeroYawDeg    = (float) (scanFrontYawSum * inv);
+            bool pairedTpl = false;
+            if (pendingTplActive.load())
+            {
+                const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
+                const auto dstTpl = recordDir.getChildFile (K (kRefTplName));
+                std::vector<float> tmpTpl (48 * 36);
+                xtc::ht::RefFaceSize sz;
+                if (xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &sz)
+                    && xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (dstTpl.getFullPathName()), sz))
+                {
+                    out.tplFile = dstTpl;
+                    pairedTpl   = true;
+                }
+            }
+            out.calibration.hasZero = pairedTpl;
+            out.keepPendingTpl      = pairedTpl;
+        }
 
         text << S (sRep.summaryText);
         const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");

@@ -2352,7 +2352,7 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
             f6.push_back ({ { pr.lFromR, pr.rFromR, pr.lFromL, pr.rFromL } });
             lf.push_back ({ { pr.longIR[2], pr.longIR[3], pr.longIR[0], pr.longIR[1] } });
         }
-        auto fit = precomputeDefaultFine (f6, lf, a.fs, false);
+        auto fit = precomputeDefaultFine (f6, lf, a.fs, true);
         if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
         {
             CachedPoseSpectrum cp;
@@ -2515,117 +2515,125 @@ inline bool readXtch (const std::string& path, RawFile& out)
             {
                 out.longTaps = ltaps;
                 out.longFront = std::move (lf);
-                uint32_t fver = 0, ftag = 0, nBins = 0;
-                double binHz = 0.0;
-                if (rd (magic, 4) && std::memcmp (magic, "XTCF", 4) == 0
-                    && rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-                    && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy) && binHz > 0.0 && nBins > 0 && nBins <= 65536)
+                bool hasNextMagic = rd (magic, 4);
+
+                if (hasNextMagic && std::memcmp (magic, "XTCF", 4) == 0)
                 {
-                    std::vector<float> buf ((size_t) nBins * 4);
-                    if (rd (buf.data(), buf.size() * 4))
+                    uint32_t fver = 0, ftag = 0, nBins = 0;
+                    double binHz = 0.0;
+                    bool cfOk = rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
+                             && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy)
+                             && binHz > 0.0 && nBins > 0 && nBins <= 65536;
+                    if (cfOk)
                     {
-                        out.cachedBinHz = binHz;
-                        out.cachedTagLegacy = (ftag == kFineCacheTagLegacy);
-                        out.cachedHL.resize (nBins);
-                        out.cachedHR.resize (nBins);
-                        for (uint32_t k = 0; k < nBins; ++k)
+                        std::vector<float> buf ((size_t) nBins * 4);
+                        cfOk = rd (buf.data(), buf.size() * 4);
+                        if (cfOk)
                         {
-                            out.cachedHL[k] = { buf[2 * k], buf[2 * k + 1] };
-                            out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
-                        }
-                        uint32_t pver = 0, ptag = 0, nPoses = 0;
-                        bool hasNextMagic = rd (magic, 4);
-                        if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0
-                            && rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
-                            && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
-                            && nPoses > 0 && nPoses <= 32)
-                        {
-                            bool posesOk = true;
-                            for (uint32_t m = 0; m < nPoses; ++m)
+                            out.cachedBinHz = binHz;
+                            out.cachedTagLegacy = (ftag != kFineCacheTag);   // stale LF03 OR LF04 must rebuild LF05 Front
+                            out.cachedHL.resize (nBins);
+                            out.cachedHR.resize (nBins);
+                            for (uint32_t k = 0; k < nBins; ++k)
                             {
-                                CachedPoseSpectrum cp;
-                                cp.truePose  = pver >= 2;
-                                cp.legacyTag = (ptag == kFineCacheTagLegacy);
-                                uint32_t pBins = 0;
-                                if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
-                                    || (pver >= 3 && ! rd (&cp.yCm, 4))
-                                    || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
-                                    || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
-                                { posesOk = false; break; }
-                                std::vector<float> pbuf ((size_t) pBins * 4);
-                                if (! rd (pbuf.data(), pbuf.size() * 4))
-                                { posesOk = false; break; }
-                                cp.hL.resize (pBins);
-                                cp.hR.resize (pBins);
-                                for (uint32_t k = 0; k < pBins; ++k)
-                                {
-                                    cp.hL[k] = { pbuf[2 * k], pbuf[2 * k + 1] };
-                                    cp.hR[k] = { pbuf[2 * (pBins + k)], pbuf[2 * (pBins + k) + 1] };
-                                }
-                                out.cachedPoses.push_back (std::move (cp));
+                                out.cachedHL[k] = { buf[2 * k], buf[2 * k + 1] };
+                                out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
                             }
-                            hasNextMagic = posesOk && rd (magic, 4);
                         }
-                        if (hasNextMagic && std::memcmp (magic, "XTPG", 4) == 0)
+                    }
+                    hasNextMagic = cfOk && rd (magic, 4);
+                }
+                if (hasNextMagic && std::memcmp (magic, "XTPM", 4) == 0)
+                {
+                    uint32_t pver = 0, ptag = 0, nPoses = 0;
+                    bool posesOk = rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
+                                && (pver == 1 || pver == 2 || pver == 3)
+                                && (ptag == kFineCacheTag || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
+                                && nPoses > 0 && nPoses <= 32;
+                    for (uint32_t m = 0; posesOk && m < nPoses; ++m)
+                    {
+                        CachedPoseSpectrum cp;
+                        cp.truePose  = pver >= 2;
+                        cp.legacyTag = (ptag == kFineCacheTagLegacy);
+                        cp.preLF05   = (ptag != kFineCacheTag);
+                        uint32_t pBins = 0;
+                        if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
+                            || (pver >= 3 && ! rd (&cp.yCm, 4))
+                            || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
+                            || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
+                        { posesOk = false; break; }
+                        std::vector<float> pbuf ((size_t) pBins * 4);
+                        if (! rd (pbuf.data(), pbuf.size() * 4))
+                        { posesOk = false; break; }
+                        cp.hL.resize (pBins);
+                        cp.hR.resize (pBins);
+                        for (uint32_t k = 0; k < pBins; ++k)
                         {
-                            uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
-                            bool pgOk = rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
-                                     && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
-                                     && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f;
-                            if (pgOk)
+                            cp.hL[k] = { pbuf[2 * k], pbuf[2 * k + 1] };
+                            cp.hR[k] = { pbuf[2 * (pBins + k)], pbuf[2 * (pBins + k) + 1] };
+                        }
+                        out.cachedPoses.push_back (std::move (cp));
+                    }
+                    hasNextMagic = posesOk && rd (magic, 4);
+                }
+                if (hasNextMagic && std::memcmp (magic, "XTPG", 4) == 0)
+                {
+                    uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
+                    bool pgOk = rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
+                             && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
+                             && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f;
+                    if (pgOk)
+                    {
+                        out.poseHalfAngleDeg = (double) gAng;
+                        out.poseDistCm       = (double) gDist;
+                        out.hasPoseGeometry  = true;
+                        if (gver >= 2)
+                        {
+                            float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
+                            pgOk = rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4);
+                            if (pgOk && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
+                                && aAng >= 8.0f && aAng <= 55.0f && aDist >= 45.0f && aDist <= 500.0f)
                             {
-                                out.poseHalfAngleDeg = (double) gAng;
-                                out.poseDistCm       = (double) gDist;
-                                out.hasPoseGeometry  = true;
-                                if (gver >= 2)
-                                {
-                                    float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
-                                    pgOk = rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4);
-                                    if (pgOk && hasAuto != 0 && std::isfinite (aAng) && std::isfinite (aDist)
-                                        && aAng >= 8.0f && aAng <= 55.0f && aDist >= 45.0f && aDist <= 500.0f)
-                                    {
-                                        out.autoHalfAngleDeg = (double) aAng;
-                                        out.autoDistCm       = (double) aDist;
-                                        out.hasAutoGeometry  = true;
-                                    }
-                                }
+                                out.autoHalfAngleDeg = (double) aAng;
+                                out.autoDistCm       = (double) aDist;
+                                out.hasAutoGeometry  = true;
                             }
-                            hasNextMagic = pgOk && rd (magic, 4);
                         }
-                        if (hasNextMagic && std::memcmp (magic, "XTCR", 4) == 0)
+                    }
+                    hasNextMagic = pgOk && rd (magic, 4);
+                }
+                if (hasNextMagic && std::memcmp (magic, "XTCR", 4) == 0)
+                {
+                    uint32_t rver = 0, rBins = 0; double rBinHz = 0.0;
+                    float mLo = 0.0f, mMi = 0.0f, mHi = 0.0f, pLo = 0.0f, pMi = 0.0f, pHi = 0.0f;
+                    if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
+                        && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
+                        && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
+                        && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 65536u)
+                    {
+                        std::vector<float> rbuf ((size_t) rBins * 4);
+                        if (rd (rbuf.data(), rbuf.size() * 4))
                         {
-                            uint32_t rver = 0, rBins = 0; double rBinHz = 0.0;
-                            float mLo = 0.0f, mMi = 0.0f, mHi = 0.0f, pLo = 0.0f, pMi = 0.0f, pHi = 0.0f;
-                            if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
-                                && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
-                                && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
-                                && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 65536u)
+                            ClosedLoopResidual cr;
+                            cr.binHz      = rBinHz;
+                            cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
+                            cr.postLowDb  = pLo; cr.postMidDb = pMi; cr.postHighDb = pHi;
+                            cr.deltaL.resize (rBins);
+                            cr.deltaR.resize (rBins);
+                            bool finOk = true;
+                            for (uint32_t k = 0; k < rBins; ++k)
                             {
-                                std::vector<float> rbuf ((size_t) rBins * 4);
-                                if (rd (rbuf.data(), rbuf.size() * 4))
-                                {
-                                    ClosedLoopResidual cr;
-                                    cr.binHz      = rBinHz;
-                                    cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
-                                    cr.postLowDb  = pLo; cr.postMidDb = pMi; cr.postHighDb = pHi;
-                                    cr.deltaL.resize (rBins);
-                                    cr.deltaR.resize (rBins);
-                                    bool finOk = true;
-                                    for (uint32_t k = 0; k < rBins; ++k)
-                                    {
-                                        const float rl = rbuf[2 * k], il = rbuf[2 * k + 1];
-                                        const float rr = rbuf[2 * (rBins + k)], ir = rbuf[2 * (rBins + k) + 1];
-                                        if (! std::isfinite (rl) || ! std::isfinite (il) || ! std::isfinite (rr) || ! std::isfinite (ir))
-                                            finOk = false;
-                                        cr.deltaL[k] = { rl, il };
-                                        cr.deltaR[k] = { rr, ir };
-                                    }
-                                    if (finOk)
-                                    {
-                                        cr.valid = true;
-                                        out.closedLoop = std::move (cr);
-                                    }
-                                }
+                                const float rl = rbuf[2 * k], il = rbuf[2 * k + 1];
+                                const float rr = rbuf[2 * (rBins + k)], ir = rbuf[2 * (rBins + k) + 1];
+                                if (! std::isfinite (rl) || ! std::isfinite (il) || ! std::isfinite (rr) || ! std::isfinite (ir))
+                                    finOk = false;
+                                cr.deltaL[k] = { rl, il };
+                                cr.deltaR[k] = { rr, ir };
+                            }
+                            if (finOk)
+                            {
+                                cr.valid = true;
+                                out.closedLoop = std::move (cr);
                             }
                         }
                     }
@@ -2905,11 +2913,32 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
     if (! readXtch (newest, a)) return res;
     const bool frontOnly = a.longTaps > 0 && a.cachedPoses.empty()
                         && std::all_of (a.subjects.begin(), a.subjects.end(), [&] (const auto& q) { return isFrontSubject (q, a.version); });
-    if (frontOnly && readXtch (current, b) && ! b.cachedPoses.empty() && a.fs == b.fs && a.taps == b.taps)
+    if (frontOnly && ! current.empty() && readXtch (current, b) && ! b.cachedPoses.empty()
+        && a.version == 2 && b.version == 2 && a.fs == b.fs && a.longTaps == b.longTaps)
     {
-        res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
-        res.keptPoses  = res.match.similarity >= kSameSetupSimilarity;
-        res.otherSetup = ! res.keptPoses;
+        // Lossless zero-pad promotion for legacy 512-tap continuous-scan files adopted alongside 1024-tap quick-front files
+        const uint32_t maxTaps = std::max (a.taps, b.taps);
+        if (a.taps != b.taps && maxTaps <= 4096)
+        {
+            auto padTo = [maxTaps] (RawFile& rf)
+            {
+                if (rf.taps >= maxTaps) return;
+                for (auto& q : rf.subjects)
+                {
+                    for (auto& v : q.l) v.resize (maxTaps, 0.0f);
+                    for (auto& v : q.r) v.resize (maxTaps, 0.0f);
+                }
+                rf.taps = maxTaps;
+            };
+            padTo (a);
+            padTo (b);
+        }
+        if (a.taps == b.taps)
+        {
+            res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
+            res.keptPoses  = res.match.similarity >= kSameSetupSimilarity;
+            res.otherSetup = ! res.keptPoses;
+        }
     }
     if (res.keptPoses)
     {
@@ -3378,10 +3407,23 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
 
     std::vector<RoomHistorySitting> list;
     if (! clearFirst) loadRoomHistory (historyPath, rf.fs, list);
-    // Keep only compatible tap dimensions and deduplicate identical measurements
-    list.erase (std::remove_if (list.begin(), list.end(), [&] (const RoomHistorySitting& s) {
-        return s.fingerprint == fp || s.front.empty() || s.longFront.empty()
-            || (int) s.front[0].h[0].size() != rf.taps || (int) s.longFront[0].h[0].size() != rf.longTaps;
+    // Keep only compatible long-tap dimensions, deduplicate identical sittings, and losslessly zero-pad 512<->1024 front taps
+    size_t targetSTaps = (size_t) rf.taps;
+    for (const auto& s : list)
+        if (! s.front.empty() && ! s.longFront.empty() && (uint32_t) s.longFront[0].h[0].size() == rf.longTaps
+            && s.front[0].h[0].size() <= 4096u)
+            targetSTaps = std::max (targetSTaps, s.front[0].h[0].size());
+    if (targetSTaps > (size_t) rf.taps && targetSTaps <= 4096u)
+        for (auto& fr : f6)
+            for (auto& h : fr.h) h.resize (targetSTaps, 0.0f);
+    list.erase (std::remove_if (list.begin(), list.end(), [&] (RoomHistorySitting& s) {
+        if (s.fingerprint == fp || s.front.empty() || s.longFront.empty()
+            || (uint32_t) s.longFront[0].h[0].size() != rf.longTaps || s.front[0].h[0].size() > targetSTaps)
+            return true;
+        if (s.front[0].h[0].size() < targetSTaps)
+            for (auto& fr : s.front)
+                for (auto& h : fr.h) h.resize (targetSTaps, 0.0f);
+        return false;
     }), list.end());
     RoomHistorySitting entry;
     entry.epochMs          = epochMs;
@@ -3437,7 +3479,9 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
     {
         if (sit.fingerprint == curFp) continue;
         if (sit.front.empty() || sit.longFront.empty()) continue;
-        if (sit.front[0].h[0].size() != wantSTaps || sit.longFront[0].h[0].size() != wantLTaps) continue;
+        const size_t sitSTaps = sit.front[0].h[0].size();
+        if (sit.longFront[0].h[0].size() != wantLTaps) continue;
+        if (sitSTaps != wantSTaps && (sitSTaps < 256u || sitSTaps > 4096u || wantSTaps < 256u || wantSTaps > 4096u)) continue;
 
         // Reject any sitting from a relocated speaker setup (including 9-pose re-measurements) or a different listener
         const auto m = matchSetups (ms.longFront, sit.longFront, ms.gridFs);
@@ -3449,6 +3493,8 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         const double shiftSamples = shiftUs * 1.0e-6 * ms.gridFs;
         for (auto f : sit.front)
         {
+            if (f.h[0].size() != wantSTaps)
+                for (auto& h : f.h) h.resize (wantSTaps, 0.0f);
             if (std::abs (shiftSamples) > 0.02)
             {
                 delayIR (f.h[2], shiftSamples);
@@ -3568,6 +3614,7 @@ struct ContinuousScanReport
     bool   ok                   = false;
     bool   swapped              = false;
     bool   commonTime           = false;
+    bool   mirrorFlipped        = false;
     double fs                   = 48000.0;
     double clockPpm             = 0.0;
     double frontSnrDb           = 0.0;
@@ -3809,8 +3856,11 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
 
     int scale = 1;
     while (fs > 48000.0 * scale * 1.5) scale *= 2;
-    const int taps = 512 * scale;
-    const int longTaps = 8192 * scale;
+    const double needMs = std::max (10.7, kPreMs + 6.0 + 0.1);
+    int taps = 1;
+    while (taps < (int) std::lround (needMs * 1.0e-3 * fs)) taps <<= 1;
+    int longTaps = 1;
+    while (longTaps < (int) std::lround ((kPreMs + kLongWindowMs + 2.5) * 1.0e-3 * fs)) longTaps <<= 1;
     const int pre = (int) std::lround (kPreMs * 1e-3 * fs);
     const int win6 = (int) std::lround (6.0e-3 * fs);
     const size_t leadAnc = (size_t) (0.28 * fs);
@@ -3973,6 +4023,33 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         return best > 1.0e-9;
     };
 
+    // Stationary Opening + Closing Front webcam baseline so scan anchors sit strictly relative to Front (0, 0, 0, 0)
+    float frontX0 = 0.0f, frontY0 = 0.0f, frontZ0 = 0.0f, frontYaw0 = 0.0f;
+    if (! traj.empty())
+    {
+        double sx = 0.0, sy = 0.0, sz = 0.0, syw = 0.0;
+        int nFrontPts = 0;
+        const double o0 = s.openStartL(),  o1 = s.openStartR()  + s.anchorSweepSec;
+        const double c0 = s.closeStartL(), c1 = s.closeStartR() + s.anchorSweepSec;
+        for (const auto& pt : traj)
+        {
+            if (! pt.seen) continue;
+            if ((pt.tSec >= o0 && pt.tSec <= o1) || (pt.tSec >= c0 && pt.tSec <= c1))
+            {
+                sx += pt.xCm; sy += pt.yCm; sz += pt.zCm; syw += pt.yawDeg;
+                ++nFrontPts;
+            }
+        }
+        if (nFrontPts >= 2)
+        {
+            const double inv = 1.0 / (double) nFrontPts;
+            frontX0   = (float) (sx  * inv);
+            frontY0   = (float) (sy  * inv);
+            frontZ0   = (float) (sz  * inv);
+            frontYaw0 = (float) (syw * inv);
+        }
+    }
+
     for (int m = 0; m < s.frames; ++m)
     {
         if (cancelled()) return rep;
@@ -4010,10 +4087,10 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                 continue;
             }
             const float spanX = maxX - minX, spanY = maxY - minY, spanZ = maxZ - minZ, spanYaw = maxYaw - minYaw;
-            mxX   = std::clamp ((float) (sumX / seenN),   -60.0f, 60.0f);
-            mxY   = std::clamp ((float) (sumY / seenN),   -35.0f, 35.0f);
-            mxZ   = std::clamp ((float) (sumZ / seenN),   -60.0f, 90.0f);
-            mxYaw = std::clamp ((float) (sumYaw / seenN), -45.0f, 45.0f);
+            mxX   = std::clamp ((float) (sumX   / seenN) - frontX0,   -60.0f, 60.0f);
+            mxY   = std::clamp ((float) (sumY   / seenN) - frontY0,   -35.0f, 35.0f);
+            mxZ   = std::clamp ((float) (sumZ   / seenN) - frontZ0,   -60.0f, 90.0f);
+            mxYaw = std::clamp ((float) (sumYaw / seenN) - frontYaw0, -45.0f, 45.0f);
             st.xCm = mxX; st.yCm = mxY; st.zCm = mxZ; st.yawDeg = mxYaw;
             // Doppler / L-R displacement gate (v1.9.0 field-tuned on live 45s human scans: 13->17 & 7->10 valid frames)
             if (spanX > 4.5f || spanY > 3.8f || spanZ > 5.5f || spanYaw > 9.0f)
@@ -4098,13 +4175,12 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         cands.push_back (std::move (cand));
     }
 
-    // 4) Automatic speaker half-angle refinement from webcam lateral scan span + Woodworth front ITD prior (v1.9.0 hardened):
-    //    Requires >= 7 valid frames, >= 14 cm lateral span, sum(x^2) >= 180, and <= 12 deg agreement with Woodworth ITD;
-    //    otherwise falls back cleanly to the Woodworth front ITD angle so narrow scans never mis-estimate shallow angles.
+    // 4) Automatic speaker half-angle refinement from mean-centered lateral covariance + mirror polarity recovery + Woodworth ITD prior:
     double useAngle = safeAngle;
     double useDist  = safeDistCm;
     const double angItd = woodworthAngleDegFromItdUs (frontMeanItd);
-    if (frontMeanItd >= 100.0 && frontMeanItd <= 460.0)
+    const bool haveItdPrior = (frontMeanItd >= 100.0 && frontMeanItd <= 460.0);
+    if (haveItdPrior)
     {
         useAngle             = std::clamp (angItd, 10.0, 52.0);
         rep.hasAutoGeometry  = true;
@@ -4113,22 +4189,47 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     }
     if (! traj.empty() && cands.size() >= 7)
     {
-        double sumX2 = 0.0, sumXY = 0.0, minX = 1e9, maxX = -1e9;
-        for (const auto& c : cands)
+        double meanX = 0.0, meanY = 0.0, minX = 1e9, maxX = -1e9;
+        std::vector<double> yVals (cands.size(), 0.0);
+        for (size_t i = 0; i < cands.size(); ++i)
         {
-            minX = std::min (minX, (double) c.xCm);
-            maxX = std::max (maxX, (double) c.xCm);
-            const double yCm = -(c.spkLagUs - frontLagUs) * 1.0e-6 * kSpeedOfSound * 100.0;
-            sumX2 += (double) c.xCm * (double) c.xCm;
-            sumXY += (double) c.xCm * yCm;
+            minX = std::min (minX, (double) cands[i].xCm);
+            maxX = std::max (maxX, (double) cands[i].xCm);
+            yVals[i] = -(cands[i].spkLagUs - frontLagUs) * 1.0e-6 * kSpeedOfSound * 100.0;
+            meanX += (double) cands[i].xCm;
+            meanY += yVals[i];
         }
-        if ((maxX - minX) >= 14.0 && sumX2 >= 180.0)
+        meanX /= (double) cands.size();
+        meanY /= (double) cands.size();
+        double varX = 0.0, varY = 0.0, covXY = 0.0;
+        for (size_t i = 0; i < cands.size(); ++i)
         {
-            const double sinEst = std::clamp (sumXY / (2.0 * sumX2), std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
-            const double angLat = std::asin (sinEst) * (180.0 / kPi);
-            if (std::abs (angLat - angItd) <= 12.0)
+            const double dx = (double) cands[i].xCm - meanX;
+            const double dy = yVals[i] - meanY;
+            varX  += dx * dx;
+            varY  += dy * dy;
+            covXY += dx * dy;
+        }
+        if ((maxX - minX) >= 14.0 && varX >= 120.0)
+        {
+            // Recover left-right inverted anchors on pre-mirrored webcams even before angle comparison
+            if (covXY < -0.20 * varX)
             {
-                useAngle             = std::clamp (0.75 * angLat + 0.25 * angItd, 10.0, 52.0);
+                rep.mirrorFlipped = true;
+                covXY = -covXY;
+                for (auto& c : cands) { c.xCm = -c.xCm; c.yawDeg = -c.yawDeg; }
+                for (auto& f : rep.frames) if (f.accepted) { f.xCm = -f.xCm; f.yawDeg = -f.yawDeg; }
+            }
+            const double corrR  = covXY / std::sqrt (std::max (1.0e-12, varX * varY));
+            // Ipsilateral ears sit +-8.9 cm from head center, reducing d(L->L)-d(R->R) slope by ~8.9/dist vs head-center angle
+            const double sinEst = std::clamp (covXY / (2.0 * varX) + 8.9 / std::max (45.0, useDist),
+                                              std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
+            const double angLat = std::asin (sinEst) * (180.0 / kPi);
+            const bool wideHighCorr = ((maxX - minX) >= 18.0 && corrR >= 0.90);
+            const double maxItdDiff = wideHighCorr ? 18.0 : 12.0;
+            if (corrR >= 0.75 && (! haveItdPrior || std::abs (angLat - angItd) <= maxItdDiff))
+            {
+                useAngle             = std::clamp ((wideHighCorr || ! haveItdPrior) ? angLat : (0.75 * angLat + 0.25 * angItd), 10.0, 52.0);
                 rep.hasAutoGeometry  = true;
                 rep.autoHalfAngleDeg = useAngle;
                 rep.autoDistCm       = useDist;
@@ -4216,6 +4317,50 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         }
     }
 
+    // Full-band (20 Hz-20 kHz) delay-centered Front average for <185 Hz bass completion of 90 Hz-16 kHz micro-sweeps
+    FrontResponses frontMeanF6, frontMeanLf;
+    for (size_t q = 0; q < 4; ++q)
+    {
+        frontMeanF6.h[q].resize ((size_t) taps, 0.0f);
+        frontMeanLf.h[q].resize ((size_t) longTaps, 0.0f);
+        for (int i = 0; i < taps; ++i)
+            frontMeanF6.h[q][(size_t) i] = 0.5f * (frontCaps[0].f6.h[q][(size_t) i] + frontCaps[1].f6.h[q][(size_t) i]);
+        for (int i = 0; i < longTaps; ++i)
+            frontMeanLf.h[q][(size_t) i] = 0.5f * (frontCaps[0].lf.h[q][(size_t) i] + frontCaps[1].lf.h[q][(size_t) i]);
+    }
+    auto spliceBassFromFront = [fs] (FrontResponses& micro, const FrontResponses& fullFront)
+    {
+        const size_t len = micro.h[0].size();
+        if (len == 0 || fullFront.h[0].size() != len) return;
+        size_t Nfft = 1;
+        while (Nfft < len * 2) Nfft <<= 1;
+        const double binHz = fs / (double) Nfft;
+        for (size_t q = 0; q < 4; ++q)
+        {
+            std::vector<cd> A (Nfft, 0.0), B (Nfft, 0.0);
+            for (size_t i = 0; i < len; ++i) { A[i] = micro.h[q][i]; B[i] = fullFront.h[q][i]; }
+            fft (A, false);
+            fft (B, false);
+            double eA = 0.0, eB = 0.0;
+            for (size_t k = 1; k <= Nfft / 2; ++k)
+            {
+                const double fk = (double) k * binHz;
+                if (fk >= 220.0 && fk <= 600.0) { eA += std::norm (A[k]); eB += std::norm (B[k]); }
+            }
+            const double gScale = (eB > 1e-20 && eA > 1e-20) ? std::clamp (std::sqrt (eA / eB), 0.5, 2.0) : 1.0;
+            A[0] = B[0] * gScale;
+            for (size_t k = 1; k < Nfft / 2; ++k)
+            {
+                const double wHi = octaveRamp ((double) k * binHz, 110.0, 185.0);
+                A[k] = (1.0 - wHi) * (B[k] * gScale) + wHi * A[k];
+                A[Nfft - k] = std::conj (A[k]);
+            }
+            fft (A, true);
+            for (size_t i = 0; i < len; ++i)
+                micro.h[q][i] = (float) A[i].real();
+        }
+    };
+
     // 6) Fit delay-normalized 150 ms XTPM pose spectra in parallel (up to 4 threads) for all distilled anchors
     std::vector<CachedPoseSpectrum> poseSpectra (anchors.size());
     std::vector<bool> poseOk (anchors.size(), false);
@@ -4229,8 +4374,10 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         for (auto* h : { rightIsNear ? &da.f6.h[2] : &da.f6.h[0], rightIsNear ? &da.f6.h[3] : &da.f6.h[1],
                          rightIsNear ? &da.lf.h[2] : &da.lf.h[0], rightIsNear ? &da.lf.h[3] : &da.lf.h[1] })
             delayLowIR (*h, std::abs (lag), fs);
+        spliceBassFromFront (da.f6, frontMeanF6);
+        spliceBassFromFront (da.lf, frontMeanLf);
         std::vector<FrontResponses> f6v { da.f6 }, lfv { da.lf };
-        auto fit = precomputeDefaultFine (f6v, lfv, fs, false);
+        auto fit = precomputeDefaultFine (f6v, lfv, fs, true);
         if (! fit.hL.empty() && fit.hL.size() == fit.hR.size() && fit.binHz > 0.0)
         {
             CachedPoseSpectrum cp;

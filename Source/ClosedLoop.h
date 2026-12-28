@@ -81,9 +81,20 @@ inline std::string serializeRawNoCache (const meas::RawFile& f)
     return o.str();
 }
 
+struct RuntimeDesignOpts
+{
+    bool        highBandAllPass      = true;
+    bool        extendedBassTail     = true;
+    int         delay48k             = 384;
+    double      roomInvariantMix     = 0.0;
+    double      halfAngleDegOverride = 0.0;   // > 0 overrides raw.poseHalfAngleDeg
+    double      distCmOverride       = 0.0;   // > 0 overrides raw.poseDistCm
+    std::string roomHistoryPathUtf8;          // optional room-history.bin path for multi-day mix parity
+};
+
 inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outRes,
                                MeasuredSet* outSet = nullptr, bool useStoredCache = false,
-                               bool applyClosedLoop = true)
+                               bool applyClosedLoop = true, const RuntimeDesignOpts& opts = {})
 {
     const auto blob = serializeRawNoCache (raw);
     if (blob.empty())
@@ -93,7 +104,8 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     if (! loadMeasuredSet (blob.data(), blob.size(), ms, true) || ms.empty())
         return false;
 
-    if (useStoredCache && ! raw.cachedTagLegacy && ! raw.cachedHL.empty()
+    const bool defaultFineRuntime = opts.extendedBassTail && opts.delay48k == 384;
+    if (useStoredCache && defaultFineRuntime && ! raw.cachedTagLegacy && ! raw.cachedHL.empty()
         && raw.cachedHL.size() == raw.cachedHR.size() && raw.cachedBinHz > 0.0)
     {
         ms.cachedFineBinHz = raw.cachedBinHz;
@@ -106,23 +118,30 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
         ms.poseHalfAngleDeg = raw.poseHalfAngleDeg;
         ms.poseDistCm       = raw.poseDistCm;
     }
+    if (opts.roomInvariantMix > 0.01 && ! opts.roomHistoryPathUtf8.empty())
+        meas::attachRoomHistoryToMeasuredSet (opts.roomHistoryPathUtf8, ms);
     if (applyClosedLoop && raw.closedLoop.valid)
         ms.closedLoopResidual = raw.closedLoop;
 
     Params p;
-    p.sampleRate      = fs;
-    p.halfAngleDeg    = raw.hasPoseGeometry ? raw.poseHalfAngleDeg : 25.9;
-    p.distanceM       = raw.hasPoseGeometry ? (0.01 * raw.poseDistCm) : 2.0;
-    p.measured        = &ms;
-    p.headModel       = kMeasuredOriginalIndex;
-    p.fitIterations   = kOwnEarsFitIterations;
-    p.maxBoostDb      = 6.0;
-    p.minGainDb       = xtc::kFineFloorDb;
-    p.bassEnvelopeDb  = 12.0;
-    p.finePerEar      = true;
-    p.sideToneMatch   = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
-    p.sideNaturalHz   = kSideNaturalHz;
-    p.highBandAllPass = true;
+    p.sampleRate       = fs;
+    p.halfAngleDeg     = opts.halfAngleDegOverride > 1.0 ? opts.halfAngleDegOverride
+                       : (raw.hasPoseGeometry ? raw.poseHalfAngleDeg : 25.9);
+    p.distanceM        = opts.distCmOverride > 10.0 ? (0.01 * opts.distCmOverride)
+                       : (raw.hasPoseGeometry ? (0.01 * raw.poseDistCm) : 2.0);
+    p.measured         = &ms;
+    p.headModel        = kMeasuredOriginalIndex;
+    p.fitIterations    = kOwnEarsFitIterations;
+    p.maxBoostDb       = 6.0;
+    p.minGainDb        = xtc::kFineFloorDb;
+    p.bassEnvelopeDb   = 12.0;
+    p.delay48k         = opts.delay48k > 0 ? opts.delay48k : 384;
+    p.finePerEar       = true;
+    p.sideToneMatch    = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
+    p.sideNaturalHz    = kSideNaturalHz;
+    p.highBandAllPass  = opts.highBandAllPass;
+    p.extendedBassTail = opts.extendedBassTail;
+    p.roomInvariantMix = std::clamp (opts.roomInvariantMix, 0.0, 1.0);
     p.applyClosedLoopResidual = applyClosedLoop;
     outRes = design (p);
     if (outSet != nullptr)
@@ -150,10 +169,10 @@ inline std::vector<double> linearConvolve (const std::vector<double>& x, const s
 // Builds the stereo playback sequence with C0 pre-convolved into Virtual-Left and Virtual-Right sweeps.
 inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const meas::RawFile& baseRaw,
                                     std::vector<float>& L, std::vector<float>& R, std::string& error,
-                                    const meas::Prompts* pr = nullptr)
+                                    const meas::Prompts* pr = nullptr, const RuntimeDesignOpts& opts = {})
 {
     Result c0;
-    if (! designFromRawFile (baseRaw, fs, c0, nullptr, true))
+    if (! designFromRawFile (baseRaw, fs, c0, nullptr, true, true, opts))
     {
         error = "기존 내 귀 측정 파일을 읽지 못해 폐루프 검증음을 만들 수 없습니다.";
         return false;
@@ -1152,7 +1171,8 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
 //   - Attaches a reversible "XTCR" trailer to `refinedOut` WITHOUT touching front / longFront / XTPM / room-history.
 inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> rec, double fs,
                                               const ClosedLoopSpec& s, const meas::RawFile& baseRaw,
-                                              meas::RawFile& refinedOut, const std::atomic<bool>* cancel = nullptr)
+                                              meas::RawFile& refinedOut, const std::atomic<bool>* cancel = nullptr,
+                                              const RuntimeDesignOpts& opts = {})
 {
     ClosedLoopReport rep;
     rep.fs = fs;
@@ -1163,7 +1183,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         return rep;
     }
     Result c0;
-    if (! designFromRawFile (baseRaw, fs, c0, nullptr, true, true))
+    if (! designFromRawFile (baseRaw, fs, c0, nullptr, true, true, opts))
     {
         rep.error = "기존 내 귀 측정 파일을 불러오지 못했어요.";
         return rep;
@@ -1253,14 +1273,15 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         return r;
     };
 
-    // Mic L/R swap detection
+    // Mic L/R swap detection (use each channel's own arrival peak with bounds guards)
     {
         const auto r0 = measureOne (s.startL (0));
         double e0 = 0.0, e1 = 0.0;
         for (int i = -pre; i < (int) (0.02 * fs); ++i)
         {
-            e0 += r0.ear[0][(size_t) ((int) r0.peak[0] + i)] * r0.ear[0][(size_t) ((int) r0.peak[0] + i)];
-            e1 += r0.ear[1][(size_t) ((int) r0.peak[0] + i)] * r0.ear[1][(size_t) ((int) r0.peak[0] + i)];
+            const int j0 = (int) r0.peak[0] + i, j1 = (int) r0.peak[1] + i;
+            if (j0 >= 0 && (size_t) j0 < r0.ear[0].size()) e0 += r0.ear[0][(size_t) j0] * r0.ear[0][(size_t) j0];
+            if (j1 >= 0 && (size_t) j1 < r0.ear[1].size()) e1 += r0.ear[1][(size_t) j1] * r0.ear[1][(size_t) j1];
         }
         if (e1 > 2.0 * e0) { std::swap (rec[0], rec[1]); rep.swapped = true; }
     }
@@ -1337,9 +1358,10 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         return rep;
     }
 
-    // 1) Build 0-100 ms closed-loop eardrum transfer spectra Tspec[k] and measure baseline separation
+    // 1) Build closed-loop eardrum transfer spectra Tspec[k] (145 ms for 8192-tap extended bass C0, else 100 ms)
     const int H = nInv / 2 + 1;
     const double binHz = fs / double (nInv);
+    const double clGraphMs = ((int) c0.hd.size() > kFineTaps48k * scale) ? (kLongBassTailMs + 3.0) : kLongGraphMs;
     std::vector<std::array<std::vector<cd>, 4>> Tspec ((size_t) s.pairs);
     std::vector<double> measLow, measMid, measHigh;
     const std::vector<cd> ones ((size_t) H, cd (1.0));
@@ -1351,7 +1373,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
             for (int i = D0; i < captureLen && (i - D0) < nInv; ++i)
             {
                 const double tMs = double (i - D0) / fs * 1e3 - meas::kPreMs;
-                const double u = std::clamp ((kLongGraphMs - tMs) / 1.5, 0.0, 1.0);
+                const double u = std::clamp ((clGraphMs - tMs) / 1.5, 0.0, 1.0);
                 Tspec[(size_t) k][q][(size_t) (i - D0)] = (double) caps[(size_t) k].y[q][(size_t) i] * (u * u * (3.0 - 2.0 * u));
             }
             fft (Tspec[(size_t) k][q], false);
@@ -1576,7 +1598,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         refinedOut.closedLoop = std::move (cr);
 
         Result c1Check;
-        if (! designFromRawFile (refinedOut, fs, c1Check, nullptr, true, true))
+        if (! designFromRawFile (refinedOut, fs, c1Check, nullptr, true, true, opts))
         {
             refinedOut = baseRaw;
             rep.error = "2차 보정 필터 검증에 실패했어요.";
