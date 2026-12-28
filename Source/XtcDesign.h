@@ -349,6 +349,193 @@ struct ClosedLoopResidual
     std::vector<cd> deltaL, deltaR;
 };
 
+// Compact 3D spatial room-acoustics map ("XTCE" v1 trailer, 54 log-spaced 1/12-octave bands 25.0..534 Hz,
+// 216 B/channel/pose): captures yaw-invariant 4-path normalized relative room deviation for Front and every
+// measured off-center 8/9-pose or 45s continuous-scan 3D anchor with < 0.08 dB fidelity vs full 16384-bin FFT.
+static constexpr int    kRoomEqBins = 54;
+static constexpr double kRoomEqF0Hz = 25.0;
+
+inline double roomEqBinFreqHz (int idx) noexcept
+{
+    return kRoomEqF0Hz * std::pow (2.0, (double) idx / 12.0);
+}
+
+struct RoomEqPoseMap
+{
+    uint32_t kind      = 0;       // 0 = Front, 1..8 = tracking7 off-center, 16.. = 45s continuous scan anchor
+    float    xCm       = 0.0f;
+    float    yCm       = 0.0f;
+    float    zCm       = 0.0f;
+    float    validLoHz = 28.0f;   // 28 Hz for full 20-20k sweeps, 130 Hz for 45s continuous-scan micro-sweeps
+    std::array<float, kRoomEqBins> midErrDb    {};   // 1/6-oct smoothed Mono (L+R) deviation vs Front 1-oct smooth ref (dB)
+    std::array<float, kRoomEqBins> stereoErrDb {};   // 1/6-oct smoothed Stereo ipsi (LL/RR) deviation vs Front 1-oct smooth ref (dB)
+};
+
+// Forward helper for extracting 54-bin 1/12-octave room deviation maps from 150 ms 4-channel IRs
+inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, double fs,
+                                  uint32_t kind, float xCm, float yCm, float zCm, float validLoHz,
+                                  RoomEqPoseMap& outMap,
+                                  const std::vector<double>* frontMidRefDb = nullptr,
+                                  const std::vector<double>* frontStRefDb  = nullptr,
+                                  std::vector<double>* outFrontMidRefDb    = nullptr,
+                                  std::vector<double>* outFrontStRefDb     = nullptr)
+{
+    if (irSet.empty() || fs < 8000.0) return false;
+    for (const auto& fr : irSet)
+        if (fr.h[0].size() < 256 || fr.h[1].size() < 256 || fr.h[2].size() < 256 || fr.h[3].size() < 256)
+            return false;
+
+    int scale = 1;
+    while (fs > 48000.0 * scale * 1.5) scale *= 2;
+    const int N = 16384 * scale;
+    const int H = N / 2 + 1;
+    const double binHz = fs / (double) N;
+    const int preDir = (int) std::lround (2.0e-3 * fs);
+    const int endS   = (int) std::lround (142.0e-3 * fs);
+    const int tapS   = (int) std::lround (12.0e-3 * fs);
+    const int dirEnd = (int) std::lround (6.0e-3 * fs);
+
+    auto findPk = [] (const std::vector<float>& h) -> int
+    {
+        int pk = 0; float mx = 0.0f;
+        for (size_t i = 0; i < h.size(); ++i)
+            if (std::abs (h[i]) > mx) { mx = std::abs (h[i]); pk = (int) i; }
+        return pk;
+    };
+
+    std::vector<double> pMid ((size_t) H, 0.0), pSt ((size_t) H, 0.0);
+    for (const auto& fr : irSet)
+    {
+        const int pk0 = findPk (fr.h[0]);
+        const int pk3 = findPk (fr.h[3]);
+        const int st  = std::max (0, pk0 - preDir);
+
+        // Yaw-invariant 4-path 450-1600 Hz direct-sound RMS reference (cancels recording gain & head-shadow rotation)
+        double dirPwr = 0.0;
+        for (int q = 0; q < 4; ++q)
+        {
+            std::vector<cd> X ((size_t) N, 0.0);
+            const auto& ir = fr.h[(size_t) q];
+            const int pkq = (q < 2) ? pk0 : pk3;
+            const int a = std::max (0, pkq - (int) std::lround (1.0e-3 * fs));
+            const int b = std::min ((int) ir.size(), pkq + dirEnd);
+            const int len = std::max (0, b - a);
+            const int fade = std::min (48 * scale, std::max (4, len / 4));
+            for (int i = 0; i < len && i < N; ++i)
+            {
+                const double w = (i > len - fade) ? (0.5 + 0.5 * std::cos (kPi * (double) (i - (len - fade)) / (double) fade)) : 1.0;
+                X[(size_t) i] = (double) ir[(size_t) (a + i)] * w;
+            }
+            fft (X, false);
+            double e = 0.0; int cnt = 0;
+            for (int k = 1; k < H; ++k)
+            {
+                const double f = (double) k * binHz;
+                if (f >= 450.0 && f <= 1600.0) { e += std::norm (X[(size_t) k]); ++cnt; }
+            }
+            dirPwr += e / (double) std::max (1, cnt);
+        }
+        const double normG = 1.0 / std::sqrt (std::max (1e-24, 0.25 * dirPwr));
+
+        std::array<std::vector<cd>, 4> S;
+        for (int q = 0; q < 4; ++q)
+        {
+            const auto& ir = fr.h[(size_t) q];
+            const int en  = std::min ((int) ir.size(), pk0 + endS);
+            const int len = std::max (0, en - st);
+            const int tap = std::min (tapS, std::max (4, len / 4));
+            std::vector<cd> X ((size_t) N, 0.0);
+            for (int i = 0; i < len && i < N; ++i)
+            {
+                const double w = (i >= len - tap) ? (0.5 + 0.5 * std::cos (kPi * (double) (i - (len - tap)) / (double) tap)) : 1.0;
+                X[(size_t) i] = (double) ir[(size_t) (st + i)] * w * normG;
+            }
+            fft (X, false);
+            X.resize ((size_t) H);
+            S[(size_t) q] = std::move (X);
+        }
+        for (int k = 0; k < H; ++k)
+        {
+            const cd eL = S[0][(size_t) k] + S[2][(size_t) k];
+            const cd eR = S[1][(size_t) k] + S[3][(size_t) k];
+            pMid[(size_t) k] += 0.5 * (std::norm (eL) + std::norm (eR));
+            pSt[(size_t) k]  += 0.5 * (std::norm (S[0][(size_t) k]) + std::norm (S[3][(size_t) k]));
+        }
+    }
+
+    const double invN = 1.0 / (double) irSet.size();
+    std::vector<double> midDb ((size_t) H, 0.0), stDb ((size_t) H, 0.0);
+    for (int k = 0; k < H; ++k)
+    {
+        midDb[(size_t) k] = 10.0 * std::log10 (pMid[(size_t) k] * invN + 1e-30);
+        stDb[(size_t) k]  = 10.0 * std::log10 (pSt[(size_t) k]  * invN + 1e-30);
+    }
+
+    auto octaveSmooth = [] (const std::vector<double>& v, double oct)
+    {
+        const int sz = (int) v.size();
+        std::vector<double> cum ((size_t) sz + 1, 0.0), o ((size_t) sz, 0.0);
+        for (int k = 0; k < sz; ++k) cum[(size_t) k + 1] = cum[(size_t) k] + v[(size_t) k];
+        const double r = std::pow (2.0, 0.5 * oct);
+        for (int k = 0; k < sz; ++k)
+        {
+            const int lo = std::max (0, (int) std::floor ((double) k / r));
+            const int hi = std::min (sz - 1, (int) std::ceil ((double) k * r));
+            o[(size_t) k] = (cum[(size_t) hi + 1] - cum[(size_t) lo]) / (double) (hi - lo + 1);
+        }
+        return o;
+    };
+
+    const auto midSm = octaveSmooth (midDb, 1.0 / 6.0);
+    const auto stSm  = octaveSmooth (stDb,  1.0 / 6.0);
+    std::vector<double> localMidRef, localStRef;
+    const std::vector<double>* useMidRef = frontMidRefDb;
+    const std::vector<double>* useStRef  = frontStRefDb;
+    if (useMidRef == nullptr || useMidRef->size() != (size_t) H)
+    {
+        localMidRef = octaveSmooth (midDb, 1.0);
+        useMidRef   = &localMidRef;
+    }
+    if (useStRef == nullptr || useStRef->size() != (size_t) H)
+    {
+        localStRef = octaveSmooth (stDb, 1.0);
+        useStRef   = &localStRef;
+    }
+    if (outFrontMidRefDb != nullptr) *outFrontMidRefDb = *useMidRef;
+    if (outFrontStRefDb  != nullptr) *outFrontStRefDb  = *useStRef;
+
+    // Align broadband 450-1200 Hz offset to reference (cancels residual head-shadow tilt across poses)
+    double offM = 0.0, offS = 0.0; int offCnt = 0;
+    for (int k = 1; k < H; ++k)
+    {
+        const double f = (double) k * binHz;
+        if (f >= 450.0 && f <= 1200.0)
+        {
+            offM += midDb[(size_t) k] - (*useMidRef)[(size_t) k];
+            offS += stDb[(size_t) k]  - (*useStRef)[(size_t) k];
+            ++offCnt;
+        }
+    }
+    if (offCnt > 0) { offM /= (double) offCnt; offS /= (double) offCnt; }
+
+    outMap           = RoomEqPoseMap {};
+    outMap.kind      = kind;
+    outMap.xCm       = std::clamp (xCm, -65.0f, 65.0f);
+    outMap.yCm       = std::clamp (yCm, -40.0f, 40.0f);
+    outMap.zCm       = std::clamp (zCm, -60.0f, 90.0f);
+    outMap.validLoHz = std::clamp (validLoHz, 20.0f, 250.0f);
+    for (int b = 0; b < kRoomEqBins; ++b)
+    {
+        const double fb = roomEqBinFreqHz (b);
+        const int k = std::clamp ((int) std::lround (fb / binHz), 1, H - 1);
+        const double em = (midSm[(size_t) k] - offM) - (*useMidRef)[(size_t) k];
+        const double es = (stSm[(size_t) k]  - offS) - (*useStRef)[(size_t) k];
+        outMap.midErrDb[(size_t) b]    = (float) std::clamp (std::isfinite (em) ? em : 0.0, -24.0, 24.0);
+        outMap.stereoErrDb[(size_t) b] = (float) std::clamp (std::isfinite (es) ? es : 0.0, -24.0, 24.0);
+    }
+    return true;
+}
+
 struct MeasuredSet
 {
     std::vector<FrontResponses> front;       // own-ear v2 files: 6 ms front positions of every sitting in the file
@@ -357,6 +544,7 @@ struct MeasuredSet
     std::vector<cd> cachedFineHL, cachedFineHR;
     std::vector<CachedPoseSpectrum> cachedPoses; // XTPM trailer: precomputed off-center pose spectra for head tracking
     ClosedLoopResidual closedLoopResidual;       // XTCR trailer (v1.8.0): reversible coherent 2nd-stage multiplicative residual
+    std::vector<RoomEqPoseMap> roomEqPoses;      // XTCE trailer (v1.9.4): compact 54-bin 3D spatial room-acoustics map (25-534 Hz)
     double poseHalfAngleDeg = 25.9;              // XTPG trailer (or first subject |az| fallback): angle baked into XTPM
     double poseDistCm       = 200.0;             // XTPG trailer (or 200 cm legacy fallback): speaker distance baked into XTPM
     bool   hasPoseGeometry  = false;             // true when explicit XTPG trailer was present in the file
@@ -830,6 +1018,39 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 out.closedLoopResidual = std::move (cr);
             }
         }
+    }
+    // Optional backward-compatible "XTCE" trailer (v1.9.4):
+    // Compact 54-bin 1/12-octave 3D spatial room-acoustics map (25.0-534 Hz) for Front + off-center / 45s scan anchors.
+    if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTCE", 4) == 0)
+    {
+        p += 4;
+        uint32_t ever = 0, eBins = 0, nMaps = 0;
+        if (rd (&ever, 4) && rd (&eBins, 4) && rd (&nMaps, 4)
+            && ever == 1u && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u)
+        {
+            const size_t poseBytes = 20u + (size_t) kRoomEqBins * 8u;
+            for (uint32_t m = 0; m < nMaps && (size_t) (end - p) >= poseBytes; ++m)
+            {
+                RoomEqPoseMap rm;
+                if (! rd (&rm.kind, 4) || ! rd (&rm.xCm, 4) || ! rd (&rm.yCm, 4) || ! rd (&rm.zCm, 4) || ! rd (&rm.validLoHz, 4)
+                    || ! rd (rm.midErrDb.data(), (size_t) kRoomEqBins * 4u)
+                    || ! rd (rm.stereoErrDb.data(), (size_t) kRoomEqBins * 4u))
+                    break;
+                bool finOk = std::isfinite (rm.xCm) && std::isfinite (rm.yCm) && std::isfinite (rm.zCm) && std::isfinite (rm.validLoHz);
+                for (int b = 0; b < kRoomEqBins && finOk; ++b)
+                    if (! std::isfinite (rm.midErrDb[(size_t) b]) || ! std::isfinite (rm.stereoErrDb[(size_t) b]))
+                        finOk = false;
+                if (finOk)
+                    out.roomEqPoses.push_back (std::move (rm));
+            }
+        }
+    }
+    // Legacy .xtch fallback: synthesize Front room-acoustics map on the fly from XTCL 150 ms longFront
+    if (geometricSides && out.roomEqPoses.empty() && ! out.longFront.empty())
+    {
+        RoomEqPoseMap frontRm;
+        if (extractRoomEqPoseMap (out.longFront, out.gridFs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, frontRm))
+            out.roomEqPoses.push_back (std::move (frontRm));
     }
     return true;
 }

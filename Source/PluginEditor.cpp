@@ -432,7 +432,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
         if (rf.category == 3) return rf.side < 0 ? K ("좌측 벽") : rf.side > 0 ? K ("우측 벽") : K ("측벽 반사");
         return K ("뒷벽 반사");
     };
-    const float rowStep = juce::jlimit (17.5f, 22.0f, ((float) getHeight() - (lowY + 26.0f) - 42.0f) / 3.0f);
+    const float rowStep = juce::jlimit (16.5f, 21.0f, ((float) getHeight() - (lowY + 26.0f) - 48.0f) / 3.0f);
     const int nShow = (int) juce::jmin<size_t> (rep.reflections.size(), 3);
     for (int i = 0; i < nShow; ++i)
     {
@@ -469,7 +469,17 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
                                : rep.drrAsymDb > 0.0f
                                  ? K ("오른쪽이 더 트임 · 좌측 반사 ") + ui::number (rep.drrAsymDb, 1, true) + " dB"
                                  : K ("왼쪽이 더 트임 · 우측 반사 ") + ui::number (-rep.drrAsymDb, 1, true) + " dB";
-    ui::sayIn (g, ui::font (11.0f), ui::mute(), symNote, x0, modeY + 19.0f, leftEnd - x0);
+    ui::sayIn (g, ui::font (11.0f), ui::mute(), symNote, x0, modeY + 17.5f, leftEnd - x0);
+
+    // Compact 3D room-acoustics readiness line (XTCE spatial pose count + 150-400 Hz above-ART / Desk shift)
+    if (rep.spatialRoomPoses > 0)
+    {
+        const juce::String mapNote = rep.spatialRoomPoses >= 2
+            ? (K ("3D 룸맵 ") + juce::String (rep.spatialRoomPoses) + K ("자세 · 이동 편차 ")
+               + ui::number (rep.spatialDriftHiDb, 1) + " dB (150-400 Hz)")
+            : (K ("정면 룸맵 · 150-400 Hz 기복 ") + ui::number (rep.aboveArtRoughDb, 1) + " dB");
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), mapNote, x0, modeY + 32.5f, leftEnd - x0);
+    }
 
     // Draw crisp vector check circles beside the 3 simulator toggle buttons
     for (int i = 0; i < 3; ++i)

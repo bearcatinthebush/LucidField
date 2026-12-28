@@ -3587,6 +3587,160 @@ int main (int argc, char** argv)
                             check (scan34Ok && pocs34Ok && wf34Ok && cl34Ok,
                                    "v1.9.2 Carbon 33rd+34th (34-1..34-7): 1024-tap scan/history, off-center 142ms bass, POCS sub-300Hz isolation, C0 water-filling & XTCR parity");
                         }
+
+                        // [v1.9.4 Room-EQ Foundation]
+                        //   (1) XTCE 54-bin 3D spatial room-acoustics trailer round-trip (with & without XTCR, stripClosedLoopTrailer, 45s scan)
+                        //   (2) matchSetups() 32-180 Hz bass/Dirac state-change detection + room-history & adoptMeasurement isolation
+                        //   (3) Adaptive acoustic-anchored optical z clamp (eliminates +6 cm yaw/recline bloat while preserving 1:1 Desk)
+                        //   (4) RoomXRay v2.1 spatialRoomPoses, aboveArtRoughDb, and spatialDriftHiDb
+                        {
+                            // (1) Build synthetic longFront (flat bass vs +7 dB 45 Hz modal Dirac-OFF resonance)
+                            const int nL = 8192;
+                            const int pkS = (int) std::lround (2.5e-3 * fs);
+                            auto makeRoomFront = [&] (double mode45Amp, double mode180Amp) -> FrontResponses
+                            {
+                                FrontResponses fr;
+                                for (int q = 0; q < 4; ++q)
+                                {
+                                    fr.h[(size_t) q].assign ((size_t) nL, 0.0f);
+                                    const bool contra = (q == 1 || q == 2);
+                                    const int d = pkS + (contra ? 12 : 0);
+                                    fr.h[(size_t) q][(size_t) d] = contra ? 0.52f : 1.0f;
+                                    // Add a realistic damped room mode tail
+                                    for (int i = d; i < nL; ++i)
+                                    {
+                                        const double t = (double) (i - d) / fs;
+                                        double v = 0.0;
+                                        if (mode45Amp > 0.0)
+                                            v += mode45Amp * std::exp (-t / 0.055) * std::sin (2.0 * kPi * 45.0 * t);
+                                        if (mode180Amp > 0.0)
+                                            v += mode180Amp * std::exp (-t / 0.025) * std::sin (2.0 * kPi * 180.0 * t);
+                                        fr.h[(size_t) q][(size_t) i] += (float) v;
+                                    }
+                                }
+                                return fr;
+                            };
+
+                            const FrontResponses frArt  = makeRoomFront (0.0,   0.04);  // Dirac ART ON: flat <150 Hz, mild 180 Hz mode
+                            const FrontResponses frOff  = makeRoomFront (0.045, 0.04);  // Dirac OFF: strong 45 Hz room mode!
+                            const FrontResponses frDesk = makeRoomFront (0.0,   0.11);  // Desk pose: strong +6 dB 180 Hz surge!
+
+                            const auto smSame = meas::matchSetups ({ frArt }, { frArt }, fs);
+                            const auto smDiff = meas::matchSetups ({ frOff }, { frArt }, fs);
+                            const bool bassDetOk = (smSame.similarity >= meas::kSameSetupSimilarity && ! smSame.bassStateChanged && smSame.bassDiffDb < 0.2)
+                                                && (smDiff.similarity >= meas::kSameSetupSimilarity && smDiff.bassStateChanged && smDiff.bassDiffDb >= meas::kBassStateChangeDb);
+
+                            // Write RawFile A (Dirac ART ON with 2 XTCE poses: Front + Desk + XTCR) and verify full round-trip + stripClosedLoopTrailer
+                            meas::RawFile rfA;
+                            rfA.version = 2u; rfA.fs = (uint32_t) fs; rfA.taps = 512u; rfA.longTaps = (uint32_t) nL;
+                            rfA.poseHalfAngleDeg = 25.9; rfA.poseDistCm = 200.0; rfA.hasPoseGeometry = true;
+                            for (const char* nm : { "MyEars-1", "MyEars-5" })
+                            {
+                                meas::RawSubject q; q.name = nm; q.priority = 1.0f; q.az = { 25.9f, -25.9f };
+                                q.l = { std::vector<float> (frArt.h[0].begin(), frArt.h[0].begin() + 512),
+                                        std::vector<float> (frArt.h[2].begin(), frArt.h[2].begin() + 512) };
+                                q.r = { std::vector<float> (frArt.h[1].begin(), frArt.h[1].begin() + 512),
+                                        std::vector<float> (frArt.h[3].begin(), frArt.h[3].begin() + 512) };
+                                rfA.subjects.push_back (std::move (q));
+                                rfA.longFront.push_back (frArt);
+                            }
+                            // Dummy off-center XTPM pose so adoptMeasurement treats rfA as multi-pose
+                            CachedPoseSpectrum cpDsk;
+                            cpDsk.kind = 7u; cpDsk.xCm = 0.0f; cpDsk.yCm = 8.0f; cpDsk.zCm = 26.0f; cpDsk.yawDeg = 0.0f;
+                            cpDsk.truePose = true; cpDsk.binHz = fs / 16384.0;
+                            cpDsk.hL.assign (8193, cd (1.0, 0.0)); cpDsk.hR.assign (8193, cd (1.0, 0.0));
+                            rfA.cachedPoses.push_back (cpDsk);
+                            // Extract Front + Desk XTCE
+                            std::vector<double> fMidRef, fStRef;
+                            RoomEqPoseMap rmFr, rmDsk;
+                            extractRoomEqPoseMap ({ frArt }, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, rmFr, nullptr, nullptr, &fMidRef, &fStRef);
+                            extractRoomEqPoseMap ({ frDesk }, fs, 7u, 0.0f, 8.0f, 26.0f, 28.0f, rmDsk, &fMidRef, &fStRef);
+                            rfA.roomEqPoses = { rmFr, rmDsk };
+                            // Attach valid XTCR to verify XTCR -> XTCE chaining AND stripClosedLoopTrailer preservation
+                            rfA.closedLoop.valid = true; rfA.closedLoop.binHz = fs / 8192.0;
+                            rfA.closedLoop.deltaL.assign (4097, cd (1.0, 0.0)); rfA.closedLoop.deltaR.assign (4097, cd (1.0, 0.0));
+
+                            const std::string fArtPath = (dir / "v194_art.xtch").u8string();
+                            const bool wArtOk = meas::writeXtch (fArtPath, rfA);
+                            meas::RawFile rfRead1;
+                            const bool rArtOk = wArtOk && meas::readXtch (fArtPath, rfRead1)
+                                             && rfRead1.closedLoop.valid && rfRead1.roomEqPoses.size() == 2u
+                                             && rfRead1.roomEqPoses[1].kind == 7u && std::abs (rfRead1.roomEqPoses[1].zCm - 26.0f) < 0.01f;
+                            auto loadFromPath = [] (const std::string& p, MeasuredSet& outMs) -> bool
+                            {
+                                std::ifstream in (meas::pathOf (p), std::ios::binary);
+                                std::vector<char> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+                                return ! b.empty() && loadMeasuredSet (b.data(), b.size(), outMs, true);
+                            };
+                            const bool stripOk = rArtOk && meas::stripClosedLoopTrailer (fArtPath);
+                            MeasuredSet msArt;
+                            const bool loadArtOk = stripOk && loadFromPath (fArtPath, msArt)
+                                                && ! msArt.closedLoopResidual.valid && msArt.roomEqPoses.size() == 2u;
+
+                            // (2) Verify adoptMeasurement drops stale off-center XTCE when Dirac OFF toggles (bassChanged == true)
+                            meas::RawFile rfQuickOff = rfA;
+                            rfQuickOff.cachedPoses.clear();
+                            rfQuickOff.closedLoop = {};
+                            rfQuickOff.longFront = { frOff, frOff };
+                            rfQuickOff.roomEqPoses.clear();
+                            RoomEqPoseMap rmOffFr;
+                            extractRoomEqPoseMap ({ frOff }, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, rmOffFr);
+                            rfQuickOff.roomEqPoses.push_back (rmOffFr);
+                            const std::string fQuickOff = (dir / "v194_qoff.xtch").u8string();
+                            const std::string fAdoptOut = (dir / "v194_adopt.xtch").u8string();
+                            meas::writeXtch (fQuickOff, rfQuickOff);
+                            const auto adBass = meas::adoptMeasurement (fQuickOff, fArtPath, fAdoptOut);
+                            meas::RawFile rfAdOut;
+                            const bool adoptGuardOk = adBass.ok && adBass.keptPoses && adBass.bassChanged
+                                                   && meas::readXtch (fAdoptOut, rfAdOut) && rfAdOut.roomEqPoses.size() == 1u;
+
+                            // Verify attachRoomHistoryToMeasuredSet rejects Dirac OFF sitting against Dirac ART ON sitting
+                            const std::string fHist194 = (dir / "v194_hist.bin").u8string();
+                            meas::appendRoomHistoryFromXtch (fHist194, fArtPath, 1000, true);
+                            meas::appendRoomHistoryFromXtch (fHist194, fQuickOff, 2000, false);
+                            MeasuredSet msHistChk;
+                            loadFromPath (fArtPath, msHistChk);
+                            const int attachedDiff = meas::attachRoomHistoryToMeasuredSet (fHist194, msHistChk);
+                            const bool histGuardOk = (attachedDiff == 0);
+
+                            // (3) Adaptive optical-z clamp: Yaw (+1.5 cm acoustic, +16 cm bloated webcam) clamped <= +3.5 cm,
+                            //     Recline (-7.6 cm acoustic, +2 cm bloated webcam) preserved <= -5.5 cm, Desk (+24 cm) stays wide!
+                            meas::Analysis anZ;
+                            anZ.protocol = meas::Protocol::tracking7; anZ.commonTime = true; anZ.pos.resize (9);
+                            const float acZ9[9] = { 0, 1.5f, -1.0f, 9.0f, 0, 2.0f, -2.0f, 24.0f, -7.6f };
+                            const float acX9[9] = { 0, -4.0f, 4.0f, 0.0f, 0, -10.0f, 10.0f, 0.0f, 0.0f };
+                            std::vector<meas::OpticalZoneSample> oz9 (9);
+                            for (int k = 0; k < 9; ++k)
+                            {
+                                anZ.pos[(size_t) k].ok = true;
+                                anZ.pos[(size_t) k].estXCm = acX9[k]; anZ.pos[(size_t) k].estZCm = acZ9[k];
+                                oz9[(size_t) k].camValid = true;
+                                oz9[(size_t) k].meanXCm  = -acX9[k];
+                                oz9[(size_t) k].meanZCm  = (k == 7) ? 28.5f : (k == 0 || k == 4) ? 0.0f : (acZ9[k] + 12.0f);
+                                oz9[(size_t) k].rawCx    = 0.50f; oz9[(size_t) k].rawCy = 0.50f; oz9[(size_t) k].rawFaceW = 0.08f;
+                            }
+                            meas::applyOpticalPoseCalibration (anZ, oz9, false, 1.0f, 180.0f);
+                            const bool zClampOk = (anZ.pos[1].camZCm <= 3.5f)           // YawL: 1.5 + 1.8 = 3.3 cm (not +7.5!)
+                                               && (anZ.pos[8].camZCm <= -5.5f)          // Recline: -7.6 + 1.8 = -5.8 cm (not -1.6!)
+                                               && (anZ.pos[7].camZCm >= 27.5f);         // Desk: 24.0 + 5.5 -> allows true +28.5 cm!
+
+                            // (4) RoomXRay v2.1 spatial room-map readiness & Desk drift
+                            const auto xr194 = xray::analyze (msArt, 25.9f, 200.0f);
+                            const bool xray194Ok = xr194.valid && xr194.spatialRoomPoses == 2
+                                                && xr194.aboveArtRoughDb > 0.3f && xr194.spatialDriftHiDb > 2.0f;
+
+                            // (5) 45s Continuous Scan saves XTCE with Front (28 Hz) + scan anchors (130 Hz)
+                            const bool scanXtceOk = ! scanRaw.roomEqPoses.empty() && scanRaw.roomEqPoses[0].kind == 0u
+                                                 && scanRaw.roomEqPoses[0].validLoHz <= 30.0f;
+
+                            std::printf ("  [v1.9.4 Foundation] bassDet=(same=%.2fdB,diff=%.2fdB,ok=%d) xtce=(rt=%d,strip=%d,adopt=%d,hist=%d,scan=%zu) zClamp=(yaw=%.1f,rec=%.1f,dsk=%.1f,ok=%d) xray=(poses=%d,art=%.2f,dsk=%.2f,ok=%d)\n",
+                                         smSame.bassDiffDb, smDiff.bassDiffDb, bassDetOk ? 1 : 0,
+                                         rArtOk ? 1 : 0, loadArtOk ? 1 : 0, adoptGuardOk ? 1 : 0, histGuardOk ? 1 : 0, scanRaw.roomEqPoses.size(),
+                                         anZ.pos[1].camZCm, anZ.pos[8].camZCm, anZ.pos[7].camZCm, zClampOk ? 1 : 0,
+                                         xr194.spatialRoomPoses, xr194.aboveArtRoughDb, xr194.spatialDriftHiDb, xray194Ok ? 1 : 0);
+                            check (bassDetOk && rArtOk && loadArtOk && adoptGuardOk && histGuardOk && zClampOk && xray194Ok && scanXtceOk,
+                                   "v1.9.4 Room-EQ Foundation: XTCE 3D room map, bass/Dirac state-change guard, adaptive z clamp, and RoomXRay v2.1");
+                        }
                     }
                 }
             }

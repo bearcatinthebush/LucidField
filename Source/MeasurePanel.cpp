@@ -81,7 +81,7 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
     const auto histFile = target.getSiblingFile ("room-history.bin");
     const auto tmp = target.getSiblingFile (target.getFileName() + ".new");
     how = xtc::meas::adoptMeasurement (U (src.getFullPathName()), U (target.getFullPathName()), U (tmp.getFullPathName()));
-    bool setupChanged = how.otherSetup;
+    bool setupChanged = how.otherSetup || how.bassChanged;
     if (how.ok && target.existsAsFile() && ! setupChanged)
     {
         xtc::meas::RawFile rNew, rOld;
@@ -89,7 +89,7 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
             && ! rNew.longFront.empty() && ! rOld.longFront.empty() && rNew.fs == rOld.fs)
         {
             const auto sm = xtc::meas::matchSetups (rNew.longFront, rOld.longFront, (double) rNew.fs);
-            if (sm.similarity < xtc::meas::kSameSetupSimilarity)
+            if (sm.similarity < xtc::meas::kSameSetupSimilarity || sm.bassStateChanged)
                 setupChanged = true;
         }
     }

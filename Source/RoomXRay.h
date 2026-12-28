@@ -78,6 +78,13 @@ struct Report
     int    historySittings     = 0;
     float  historySimPct       = 100.0f; // 250-800 Hz room similarity vs archive (0..100%)
     float  historyDriftDb      = 0.0f;   // EQ-invariant early-reflection energy change vs archive (dB)
+    float  historyBassDiffDb   = 0.0f;   // 32-180 Hz bass-state RMS difference vs archive (dB)
+
+    // v1.9.4 3D Room-EQ Readiness Diagnostics (from XTCE spatial room-acoustics map + 150-400 Hz above-ART band)
+    int    spatialRoomPoses    = 0;      // count of 3D room-acoustics anchors in XTCE (1 = front-only, >=3 = 3D map ready)
+    float  aboveArtRoughDb     = 0.0f;   // 150-400 Hz Front modal/SBIR RMS roughness above Dirac ART (<150 Hz) ceiling (dB)
+    float  spatialDriftLoDb    = 0.0f;   // 32-150 Hz worst off-center pose RMS deviation vs Front target (dB)
+    float  spatialDriftHiDb    = 0.0f;   // 150-400 Hz worst off-center pose RMS deviation vs Front target (dB, e.g. Desk surge)
 
     // 8-state what-if counterfactual simulator (bit 0 = side absorb, bit 1 = ceiling/desk, bit 2 = seat center)
     float  baseSepCoreDb       = 0.0f;   // 250-1000 Hz cross-sweep XTC separation (positive dB)
@@ -1113,6 +1120,45 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         rep.bassRoughDb  = (float) bassRough;
     }
 
+    // 4b) v1.9.4 3D Room-EQ Readiness Diagnostics from XTCE spatial map (150-400 Hz above-ART roughness & Seat<->Desk drift)
+    {
+        std::vector<RoomEqPoseMap> localMaps = ms.roomEqPoses;
+        if (localMaps.empty() && ! ms.longFront.empty())
+        {
+            RoomEqPoseMap frRm;
+            if (extractRoomEqPoseMap (ms.longFront, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, frRm))
+                localMaps.push_back (std::move (frRm));
+        }
+        rep.spatialRoomPoses = (int) localMaps.size();
+        auto rmsOverRange = [] (const RoomEqPoseMap& rm, double f0, double f1) -> double
+        {
+            const double loUse = std::max (f0, (double) rm.validLoHz);
+            if (loUse > f1) return 0.0;
+            double acc = 0.0; int cnt = 0;
+            for (int b = 0; b < kRoomEqBins; ++b)
+            {
+                const double fb = roomEqBinFreqHz (b);
+                if (fb < loUse || fb > f1) continue;
+                const double e = (double) rm.midErrDb[(size_t) b];
+                acc += e * e;
+                ++cnt;
+            }
+            return cnt > 0 ? std::sqrt (acc / (double) cnt) : 0.0;
+        };
+        for (const auto& rm : localMaps)
+        {
+            if (rm.kind == 0u)
+                rep.aboveArtRoughDb = (float) rmsOverRange (rm, 150.0, 400.0);
+            else
+            {
+                const double dLo = rmsOverRange (rm, 32.0,  150.0);
+                const double dHi = rmsOverRange (rm, 150.0, 400.0);
+                rep.spatialDriftLoDb = std::max (rep.spatialDriftLoDb, (float) dLo);
+                rep.spatialDriftHiDb = std::max (rep.spatialDriftHiDb, (float) dHi);
+            }
+        }
+    }
+
     // 5) Multi-day room drift vs room-history.bin (when historical sittings are attached)
     if (! ms.historyLongFront.empty())
     {
@@ -1160,6 +1206,24 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         }
         const double hisEarlyMean = hisEarlyCnt > 0 ? hisEarlySum / (double) hisEarlyCnt : (double) rep.earlyRatioDb;
         rep.historyDriftDb = (float) ((double) rep.earlyRatioDb - hisEarlyMean);
+
+        // 32-180 Hz bass-state RMS difference vs historical archive (detects Dirac/subwoofer drift)
+        RoomEqPoseMap curRm, hisRm;
+        if (extractRoomEqPoseMap (ms.longFront, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, curRm)
+            && extractRoomEqPoseMap (ms.historyLongFront, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, hisRm))
+        {
+            double bAcc = 0.0; int bCnt = 0;
+            for (int b = 0; b < kRoomEqBins; ++b)
+            {
+                const double fb = roomEqBinFreqHz (b);
+                if (fb < 32.0 || fb > 180.0) continue;
+                const double d = (double) curRm.midErrDb[(size_t) b] - (double) hisRm.midErrDb[(size_t) b];
+                bAcc += d * d;
+                ++bCnt;
+            }
+            if (bCnt > 0)
+                rep.historyBassDiffDb = (float) std::sqrt (bAcc / (double) bCnt);
+        }
     }
 
     // 6) 8-state What-If Counterfactual Simulator (constrained contralateral direct peak + 1.20 ms HRTF guard)

@@ -1856,13 +1856,19 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     {
         if (! zones[k].camValid || ! a.pos[k].ok) continue;
         a.pos[k].hasCamPose   = true;
+        // Adaptive speed-of-sound depth clamp: near the seat, on head turns, or while reclining (estZCm <= 8 cm),
+        // monocular rawFaceW bloats systematically by +5..10% (+6 cm false forward shift, erasing Recline depth and
+        // mismatching runtime trustedDepthCm); hold tightly within +-1.8 cm around speed-of-sound estZCm there while
+        // widening smoothly to +-5.5 cm on deep Desk leans (>= 22 cm) so runtime monocular Desk depth stays 1:1.
+        const float deskBlend = std::clamp ((a.pos[k].estZCm - 8.0f) / 14.0f, 0.0f, 1.0f);
+        const float zTol      = 1.8f + 3.7f * deskBlend;
         float xc = 0.0f, zc = 0.0f, yawRel = 0.0f;
         if (useRawMetric && zones[k].rawFaceW > 0.02f)
         {
             const float zCurRaw = std::clamp (z0New * (cal.zeroFaceW / zones[k].rawFaceW), 25.0f, std::max (320.0f, z0New + 140.0f));
             zc = std::clamp ((z0New - zCurRaw) * newZScale, -90.0f, 90.0f);
             if (a.commonTime)
-                zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
+                zc = std::clamp (zc, a.pos[k].estZCm - zTol, a.pos[k].estZCm + zTol);
             const float zCurClamped = std::clamp (z0New - zc / newZScale, 25.0f, std::max (320.0f, z0New + 140.0f));
             xc     = std::clamp (signOut * 1.498f * ((zones[k].rawCx - 0.5f) * zCurClamped - (cal.zeroCx - 0.5f) * z0New) * cal.newScale, -65.0f, 65.0f);
             yawRel = (maxRawY - minRawY > 1.0f) ? std::clamp (yawSignOut * (zones[k].rawYawDeg - cal.zeroYawDeg), -45.0f, 45.0f)
@@ -1873,7 +1879,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
             xc     = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul * scaleMul;
             zc     = (zones[k].meanZCm - z0) * zScaleMul;
             if (a.commonTime)
-                zc = std::clamp (zc, a.pos[k].estZCm - 6.0f, a.pos[k].estZCm + 6.0f);
+                zc = std::clamp (zc, a.pos[k].estZCm - zTol, a.pos[k].estZCm + zTol);
             yawRel = (zones[k].meanYawDeg - yaw0) * signMul;
         }
         float yc = 0.0f;
@@ -2371,6 +2377,85 @@ inline std::vector<CachedPoseSpectrum> buildOffCenterPoseSpectra (const Analysis
     return out;
 }
 
+inline void appendRoomEqTrailer (std::ostream& o, const std::vector<RoomEqPoseMap>& maps)
+{
+    if (maps.empty()) return;
+    auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
+    auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
+    const uint32_t count = (uint32_t) std::min<size_t> (maps.size(), 32u);
+    o.write ("XTCE", 4);
+    u32 (1u);
+    u32 ((uint32_t) kRoomEqBins);
+    u32 (count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto& m = maps[i];
+        u32 (m.kind);
+        f32 (m.xCm);
+        f32 (m.yCm);
+        f32 (m.zCm);
+        f32 (m.validLoHz);
+        o.write ((const char*) m.midErrDb.data(),    (std::streamsize) ((size_t) kRoomEqBins * 4u));
+        o.write ((const char*) m.stereoErrDb.data(), (std::streamsize) ((size_t) kRoomEqBins * 4u));
+    }
+}
+
+// Extracts Front + all measured off-center 3D spatial room-acoustics maps (25-534 Hz, 1/12-oct) from an Analysis.
+inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double angle)
+{
+    std::vector<RoomEqPoseMap> out;
+    if (! a.commonTime || a.longTaps <= 0 || angle == 0.0)
+        return out;
+
+    auto orientIR = [angle] (const std::array<std::vector<float>, 4>& src) -> FrontResponses
+    {
+        if (angle > 0.0) return { src };
+        return { { src[2], src[3], src[0], src[1] } };
+    };
+
+    std::vector<FrontResponses> frontLong;
+    for (size_t k = 0; k < a.pos.size(); ++k)
+    {
+        const int subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : ((int) k + 1);
+        if (a.pos[k].ok && ownEarPerEarWeight (subjNum) > 0.0 && ! a.pos[k].longIR[0].empty())
+            frontLong.push_back (orientIR (a.pos[k].longIR));
+    }
+    if (frontLong.empty())
+        return out;
+
+    std::vector<double> frontMidRef, frontStRef;
+    RoomEqPoseMap frontMap;
+    if (! extractRoomEqPoseMap (frontLong, a.fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f,
+                                frontMap, nullptr, nullptr, &frontMidRef, &frontStRef))
+        return out;
+    out.push_back (std::move (frontMap));
+
+    if (a.protocol == Protocol::tracking7 && a.pos.size() >= 7)
+    {
+        struct ZoneMap { size_t posIdx; uint32_t kind; };
+        const ZoneMap zones[] = { { 1, 1u }, { 2, 2u }, { 3, 3u }, { 5, 4u }, { 6, 5u },
+                                  { (size_t) Sequence::kDeskPose, 7u }, { (size_t) Sequence::kReclinePose, 8u } };
+        for (const auto& zm : zones)
+        {
+            if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok || a.pos[zm.posIdx].longIR[0].empty())
+                continue;
+            const auto& pr = a.pos[zm.posIdx];
+            const float xCm = std::clamp (pr.hasCamPose ? pr.camXCm : pr.estXCm, -60.0f, 60.0f);
+            const float yCm = pr.hasCamPose ? std::clamp (pr.camYCm, -35.0f, 35.0f) : 0.0f;
+            const float zCm = std::clamp (pr.hasCamPose ? pr.camZCm : pr.estZCm, -60.0f, 90.0f);
+            // Skip pure in-place head turns (< 4 cm 3D translation) so Front isn't polluted with near-duplicate nodes
+            const float dist3d = std::sqrt (xCm * xCm + yCm * yCm + zCm * zCm);
+            if (dist3d < 4.0f)
+                continue;
+            std::vector<FrontResponses> one { orientIR (pr.longIR) };
+            RoomEqPoseMap rm;
+            if (extractRoomEqPoseMap (one, a.fs, zm.kind, xCm, yCm, zCm, 28.0f, rm, &frontMidRef, &frontStRef))
+                out.push_back (std::move (rm));
+        }
+    }
+    return out;
+}
+
 inline bool writeXtch (const std::string& path, const Analysis& a, double angle, double speakerDistCm = 200.0,
                        bool hasAutoGeom = false, double autoAngle = 25.9, double autoDistCm = 200.0)
 {
@@ -2427,6 +2512,8 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         f32 (aAng);
         f32 (aDist);
         u32 (aFlg);
+        const auto roomEqMaps = buildRoomEqPoseMaps (a, angle);
+        appendRoomEqTrailer (o, roomEqMaps);
     }
     return (bool) o;
 }
@@ -2449,6 +2536,7 @@ struct RawFile
     std::vector<cd> cachedHL, cachedHR;
     std::vector<CachedPoseSpectrum> cachedPoses;
     ClosedLoopResidual closedLoop;
+    std::vector<RoomEqPoseMap> roomEqPoses;
 };
 
 inline bool isFrontSubject (const RawSubject& q, uint32_t version)
@@ -2606,6 +2694,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                 {
                     uint32_t rver = 0, rBins = 0; double rBinHz = 0.0;
                     float mLo = 0.0f, mMi = 0.0f, mHi = 0.0f, pLo = 0.0f, pMi = 0.0f, pHi = 0.0f;
+                    bool crOk = false;
                     if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
                         && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
                         && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
@@ -2614,6 +2703,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                         std::vector<float> rbuf ((size_t) rBins * 4);
                         if (rd (rbuf.data(), rbuf.size() * 4))
                         {
+                            crOk = true;
                             ClosedLoopResidual cr;
                             cr.binHz      = rBinHz;
                             cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
@@ -2635,6 +2725,31 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                 cr.valid = true;
                                 out.closedLoop = std::move (cr);
                             }
+                        }
+                    }
+                    hasNextMagic = crOk && rd (magic, 4);
+                }
+                if (hasNextMagic && std::memcmp (magic, "XTCE", 4) == 0)
+                {
+                    uint32_t ever = 0, eBins = 0, nMaps = 0;
+                    if (rd (&ever, 4) && rd (&eBins, 4) && rd (&nMaps, 4)
+                        && ever == 1u && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u)
+                    {
+                        for (uint32_t m = 0; m < nMaps; ++m)
+                        {
+                            RoomEqPoseMap rm;
+                            if (! rd (&rm.kind, 4) || ! rd (&rm.xCm, 4) || ! rd (&rm.yCm, 4) || ! rd (&rm.zCm, 4)
+                                || ! rd (&rm.validLoHz, 4)
+                                || ! rd (rm.midErrDb.data(),    (size_t) kRoomEqBins * 4u)
+                                || ! rd (rm.stereoErrDb.data(), (size_t) kRoomEqBins * 4u))
+                                break;
+                            bool finOk = std::isfinite (rm.xCm) && std::isfinite (rm.yCm)
+                                      && std::isfinite (rm.zCm) && std::isfinite (rm.validLoHz);
+                            for (int b = 0; b < kRoomEqBins && finOk; ++b)
+                                if (! std::isfinite (rm.midErrDb[(size_t) b]) || ! std::isfinite (rm.stereoErrDb[(size_t) b]))
+                                    finOk = false;
+                            if (finOk)
+                                out.roomEqPoses.push_back (std::move (rm));
                         }
                     }
                 }
@@ -2705,6 +2820,8 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
                     f32 ((float) c.imag());
                 }
         }
+        if (! f.roomEqPoses.empty())
+            appendRoomEqTrailer (o, f.roomEqPoses);
     }
     o.close();
     return (bool) o;
@@ -2773,11 +2890,17 @@ inline std::vector<FrontResponses> ownLongFronts (const RawFile& f)
 // is the highest peak of the direct sound, which can be the neighbouring one, 0.25 ms away, the next time: two sittings of the
 // same evening then came out at 0.55, less than some pairs from before and after the move.)
 constexpr double kSameSetupSimilarity = 0.82;
+// 32-180 Hz bass-state change threshold (dB RMS, 1/6-oct smoothed, 200-600 Hz DC-aligned):
+// Same Dirac ART / Dirac OFF state across 4 real days measures 0.66-1.23 dB; toggling Dirac ON<->OFF or changing
+// subwoofer/room-EQ curves measures 2.89-6.14 dB even when 250-800 Hz speaker similarity stays >= 0.85!
+constexpr double kBassStateChangeDb = 2.2;
 
 struct SetupMatch
 {
-    double similarity = 0.0;     // 0..1
-    double speakerLagUs = 0.0;   // how much later in a than in b the right loudspeaker arrives, against the left one
+    double similarity       = 0.0;     // 0..1 (250-800 Hz speaker-room placement match)
+    double speakerLagUs     = 0.0;     // how much later in a than in b the right loudspeaker arrives, against the left one
+    double bassDiffDb       = 0.0;     // 32-180 Hz 1/6-oct RMS bass-state difference (dB; 0 when IRs < 50 ms)
+    bool   bassStateChanged = false;   // true when bassDiffDb >= kBassStateChangeDb (Dirac/subwoofer toggle detected)
 };
 
 inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::vector<FrontResponses>& b, double fs)
@@ -2834,6 +2957,76 @@ inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::
         }
     m.similarity   /= double (A.size() * B.size());
     m.speakerLagUs /= double (A.size() * B.size());
+
+    // Low-frequency bass/Dirac state continuity check (32-180 Hz, requires >= 50 ms long IRs)
+    const size_t minLongSmp = (size_t) std::lround (0.050 * fs);
+    if (a[0].h[0].size() >= minLongSmp && b[0].h[0].size() >= minLongSmp)
+    {
+        int scale = 1;
+        while (fs > 48000.0 * scale * 1.5) scale *= 2;
+        const int Nb = 16384 * scale;
+        const int Hb = Nb / 2 + 1;
+        const double binHz = fs / (double) Nb;
+        const int endB = (int) std::lround (142.0e-3 * fs);
+        const int tapB = (int) std::lround (12.0e-3 * fs);
+
+        auto avgBassMidDb = [&] (const std::vector<FrontResponses>& v)
+        {
+            std::vector<double> pwr ((size_t) Hb, 0.0);
+            for (const auto& fr : v)
+            {
+                std::array<std::vector<cd>, 4> S;
+                for (int q = 0; q < 4; ++q)
+                {
+                    const auto& h = fr.h[(size_t) q];
+                    const int len = std::min ((int) h.size(), endB);
+                    const int tap = std::min (tapB, std::max (4, len / 4));
+                    std::vector<cd> X ((size_t) Nb, 0.0);
+                    for (int i = 0; i < len && i < Nb; ++i)
+                    {
+                        const double w = (i >= len - tap) ? (0.5 + 0.5 * std::cos (kPi * (double) (i - (len - tap)) / (double) tap)) : 1.0;
+                        X[(size_t) i] = (double) h[(size_t) i] * w;
+                    }
+                    fft (X, false);
+                    X.resize ((size_t) Hb);
+                    S[(size_t) q] = std::move (X);
+                }
+                for (int k = 0; k < Hb; ++k)
+                    pwr[(size_t) k] += 0.5 * (std::norm (S[0][(size_t) k] + S[2][(size_t) k])
+                                            + std::norm (S[1][(size_t) k] + S[3][(size_t) k]));
+            }
+            const double invV = 1.0 / (double) std::max<size_t> (1, v.size());
+            std::vector<double> db ((size_t) Hb, 0.0);
+            for (int k = 0; k < Hb; ++k)
+                db[(size_t) k] = 10.0 * std::log10 (pwr[(size_t) k] * invV + 1e-30);
+            octaveMean (db, 1.0 / 6.0);
+            return db;
+        };
+
+        const auto dA = avgBassMidDb (a);
+        const auto dB = avgBassMidDb (b);
+        double off = 0.0, wOff = 0.0;
+        for (int k = 1; k < Hb; ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f >= 200.0 && f <= 600.0) { off += (dA[(size_t) k] - dB[(size_t) k]) / (double) k; wOff += 1.0 / (double) k; }
+        }
+        if (wOff > 0.0) off /= wOff;
+        double acc = 0.0, wSum = 0.0;
+        for (int k = 1; k < Hb; ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f < 32.0 || f > 180.0) continue;
+            const double diff = (dA[(size_t) k] - dB[(size_t) k]) - off;
+            acc  += (diff * diff) / (double) k;
+            wSum += 1.0 / (double) k;
+        }
+        if (wSum > 0.0)
+        {
+            m.bassDiffDb       = std::sqrt (acc / wSum);
+            m.bassStateChanged = (m.bassDiffDb >= kBassStateChangeDb);
+        }
+    }
     return m;
 }
 
@@ -2889,9 +3082,10 @@ inline void mixWithNewFront (CachedPoseSpectrum& pose, const CachedPoseSpectrum&
 
 struct Adopted
 {
-    bool ok = false;
-    bool keptPoses = false;      // the filters for a moved head go on from the measurement before
-    bool otherSetup = false;     // they were left out: the loudspeakers are arranged differently now
+    bool ok          = false;
+    bool keptPoses   = false;    // the filters for a moved head go on from the measurement before
+    bool otherSetup  = false;    // they were left out: the loudspeakers are arranged differently now
+    bool bassChanged = false;    // bass/Dirac state changed (>= kBassStateChangeDb) -> stale off-center XTCE dropped
     SetupMatch match;            // against the measurement before; only looked at for the two above
 };
 
@@ -2936,8 +3130,9 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         if (a.taps == b.taps)
         {
             res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
-            res.keptPoses  = res.match.similarity >= kSameSetupSimilarity;
-            res.otherSetup = ! res.keptPoses;
+            res.keptPoses   = res.match.similarity >= kSameSetupSimilarity;
+            res.otherSetup  = ! res.keptPoses;
+            res.bassChanged = res.match.bassStateChanged;
         }
     }
     if (res.keptPoses)
@@ -2972,6 +3167,27 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         a.autoHalfAngleDeg = b.autoHalfAngleDeg;
         a.autoDistCm       = b.autoDistCm;
         a.hasAutoGeometry  = b.hasAutoGeometry;
+        // Carry over off-center 3D room-acoustics curves (XTCE) ONLY if bass/Dirac state did NOT change;
+        // if Dirac/subwoofer changed, keep only the fresh Front XTCE from `a` so stale off-center bass EQ never leaks!
+        if (! res.bassChanged && ! b.roomEqPoses.empty())
+        {
+            // Keep fresh Front (kind == 0) from `a` if present, then append off-center poses from `b`
+            std::vector<RoomEqPoseMap> merged;
+            for (const auto& rm : a.roomEqPoses)
+                if (rm.kind == 0u) { merged.push_back (rm); break; }
+            if (merged.empty())
+            {
+                const auto ownLf = ownLongFronts (a);
+                RoomEqPoseMap frMap;
+                if (! ownLf.empty() && extractRoomEqPoseMap (ownLf, (double) a.fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, frMap))
+                    merged.push_back (std::move (frMap));
+            }
+            for (const auto& rm : b.roomEqPoses)
+                if (rm.kind != 0u && merged.size() < 32u)
+                    merged.push_back (rm);
+            if (! merged.empty())
+                a.roomEqPoses = std::move (merged);
+        }
         for (auto& q : b.subjects)                       // the side tone of those filters is set by the responses there
             if (q.name.rfind ("MyEars-", 0) == 0 && ! isFrontSubject (q, b.version))
             {
@@ -3483,9 +3699,9 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         if (sit.longFront[0].h[0].size() != wantLTaps) continue;
         if (sitSTaps != wantSTaps && (sitSTaps < 256u || sitSTaps > 4096u || wantSTaps < 256u || wantSTaps > 4096u)) continue;
 
-        // Reject any sitting from a relocated speaker setup (including 9-pose re-measurements) or a different listener
+        // Reject any sitting from a relocated speaker setup OR a changed bass/Dirac state (prevents Dirac OFF <-> ART ON contamination!)
         const auto m = matchSetups (ms.longFront, sit.longFront, ms.gridFs);
-        if (m.similarity < kSameSetupSimilarity)
+        if (m.similarity < kSameSetupSimilarity || m.bassStateChanged)
             continue;
 
         // Align past sitting's right speaker (h[2], h[3]) to current seat arrival lag (+m.speakerLagUs matches adoptMeasurement!)
@@ -4361,13 +4577,37 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         }
     };
 
-    // 6) Fit delay-normalized 150 ms XTPM pose spectra in parallel (up to 4 threads) for all distilled anchors
+    // 6) Fit delay-normalized 150 ms XTPM pose spectra AND extract 3D spatial room maps (XTCE, BEFORE bass splice!)
+    std::vector<double> scanFrontMidRef, scanFrontStRef;
+    RoomEqPoseMap scanFrontRoomMap;
+    const std::vector<FrontResponses> scanFrontLong { frontCaps[0].lf, frontCaps[1].lf };
+    const bool hasScanFrontRoom = extractRoomEqPoseMap (scanFrontLong, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f,
+                                                        scanFrontRoomMap, nullptr, nullptr, &scanFrontMidRef, &scanFrontStRef);
+
     std::vector<CachedPoseSpectrum> poseSpectra (anchors.size());
     std::vector<bool> poseOk (anchors.size(), false);
+    std::vector<RoomEqPoseMap> scanRoomMaps (anchors.size());
+    std::vector<bool> roomMapOk (anchors.size(), false);
     auto fitOneAnchor = [&] (size_t idx)
     {
         if (cancel != nullptr && cancel->load()) return;
         DistilledAnchor da = anchors[idx];
+        // Capture raw 130-534 Hz 3D room response BEFORE spliceBassFromFront overwrites 110-185 Hz!
+        if (hasScanFrontRoom)
+        {
+            const float d3 = std::sqrt (da.xCm * da.xCm + da.yCm * da.yCm + da.zCm * da.zCm);
+            if (d3 >= 4.0f)
+            {
+                std::vector<FrontResponses> rawLf { da.lf };
+                RoomEqPoseMap rm;
+                if (extractRoomEqPoseMap (rawLf, fs, 16u + (uint32_t) idx, da.xCm, da.yCm, da.zCm, 130.0f,
+                                          rm, &scanFrontMidRef, &scanFrontStRef))
+                {
+                    scanRoomMaps[idx] = std::move (rm);
+                    roomMapOk[idx]    = true;
+                }
+            }
+        }
         const double lag = std::clamp (headDelaySeconds (da.xCm, da.zCm, useDist, useAngle),
                                        -kLowAlignMaxUs * 1.0e-6, kLowAlignMaxUs * 1.0e-6);
         const bool rightIsNear = lag > 0.0;
@@ -4437,6 +4677,13 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     for (size_t i = 0; i < poseSpectra.size(); ++i)
         if (poseOk[i])
             outRaw.cachedPoses.push_back (std::move (poseSpectra[i]));
+    if (hasScanFrontRoom)
+    {
+        outRaw.roomEqPoses.push_back (std::move (scanFrontRoomMap));
+        for (size_t i = 0; i < scanRoomMaps.size() && outRaw.roomEqPoses.size() < 32u; ++i)
+            if (roomMapOk[i])
+                outRaw.roomEqPoses.push_back (std::move (scanRoomMaps[i]));
+    }
 
     rep.anchorsSaved = (int) outRaw.cachedPoses.size();
     rep.ok = true;
