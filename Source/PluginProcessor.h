@@ -76,9 +76,12 @@ public:
 
     // v1.10.0 Zero-Latency 3D Head-Tracked Dynamic Room Correction (default OFF; 1=FullBand 32-380 Hz, 2=AboveArt 150-420 Hz)
     int  getRoomEqMode() const noexcept { return roomEqMode.load (std::memory_order_relaxed); }
+    int  getLoadedRoomEqMode() const noexcept { return (int) roomEqConvolver.getActiveMode(); }
+    bool isRoomEqPending() const noexcept { return roomEqDirty.load (std::memory_order_acquire); }
     void setRoomEqMode (int mode, bool persist = true);
     int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
     std::vector<xtc::RoomEqPoseMap> getRoomEqPoseMaps();
+    bool getRoomEqTargetCurveDb (std::array<float, xtc::kRoomEqBins>& outTargetDb);
     static juce::File getRoomEqFile();
 
     int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }

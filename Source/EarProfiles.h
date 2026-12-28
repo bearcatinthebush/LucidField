@@ -239,8 +239,12 @@ inline bool atomicWriteText (const std::filesystem::path& target, const std::str
         if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
     }
    #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-        return true;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        Sleep (3);
+    }
     DeleteFileW (tmp.wstring().c_str());
     return false;
    #else
@@ -308,8 +312,12 @@ inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesys
        #endif
     }
    #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-        return true;
+    for (int attempt = 0; attempt < 40; ++attempt)
+    {
+        if (MoveFileExW (tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        Sleep (3);
+    }
     DeleteFileW (tmp.wstring().c_str());
     return false;
    #else
@@ -336,7 +344,26 @@ inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st
 inline ProfileStoreState loadIndex (const std::string& sigFolder)
 {
     ProfileStoreState st;
-    std::ifstream in (indexFilePath (sigFolder), std::ios::binary);
+    const auto idxPath = indexFilePath (sigFolder);
+    std::ifstream in (idxPath, std::ios::binary);
+   #ifdef _WIN32
+    if (! in)
+    {
+        const auto pw = idxPath.wstring();
+        for (int attempt = 0; attempt < 25 && ! in; ++attempt)
+        {
+            const DWORD attr = GetFileAttributesW (pw.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES)
+            {
+                const DWORD err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+            }
+            Sleep (2);
+            in.clear();
+            in.open (idxPath, std::ios::binary);
+        }
+    }
+   #endif
     if (! in) return st;
 
     std::string line;
@@ -406,7 +433,26 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
 inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHeadTrack& out)
 {
     out = ProfileHeadTrack {};
-    std::ifstream in (pDir / "headtrack-profile.cfg", std::ios::binary);
+    const auto cfgPath = pDir / "headtrack-profile.cfg";
+    std::ifstream in (cfgPath, std::ios::binary);
+   #ifdef _WIN32
+    if (! in)
+    {
+        const auto pw = cfgPath.wstring();
+        for (int attempt = 0; attempt < 25 && ! in; ++attempt)
+        {
+            const DWORD attr = GetFileAttributesW (pw.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES)
+            {
+                const DWORD err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+            }
+            Sleep (2);
+            in.clear();
+            in.open (cfgPath, std::ios::binary);
+        }
+    }
+   #endif
     if (! in) return false;
     std::string line;
     int mCount = 0;

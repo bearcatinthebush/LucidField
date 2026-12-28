@@ -378,7 +378,8 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
                                   const std::vector<double>* frontMidRefDb = nullptr,
                                   const std::vector<double>* frontStRefDb  = nullptr,
                                   std::vector<double>* outFrontMidRefDb    = nullptr,
-                                  std::vector<double>* outFrontStRefDb     = nullptr)
+                                  std::vector<double>* outFrontStRefDb     = nullptr,
+                                  std::array<float, kRoomEqBins>* outTargetCurveDb = nullptr)
 {
     if (irSet.empty() || fs < 8000.0) return false;
     for (const auto& fr : irSet)
@@ -471,17 +472,26 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
         stDb[(size_t) k]  = 10.0 * std::log10 (pSt[(size_t) k]  * invN + 1e-30);
     }
 
-    auto octaveSmooth = [] (const std::vector<double>& v, double oct)
+    // Log-frequency (1/k) weighted fractional-octave smoothing clamped at >= 22 Hz so sub-20 Hz sweep
+    // rolloff never drags down 25-35 Hz AND sloping house curves (e.g. +9 dB Dirac ART) have zero slope bias.
+    const int minK = std::clamp ((int) std::ceil (22.0 / binHz), 1, H - 1);
+    auto octaveSmooth = [minK] (const std::vector<double>& v, double oct)
     {
         const int sz = (int) v.size();
-        std::vector<double> cum ((size_t) sz + 1, 0.0), o ((size_t) sz, 0.0);
-        for (int k = 0; k < sz; ++k) cum[(size_t) k + 1] = cum[(size_t) k] + v[(size_t) k];
+        std::vector<double> cumV ((size_t) sz + 1, 0.0), cumW ((size_t) sz + 1, 0.0), o ((size_t) sz, 0.0);
+        for (int k = 0; k < sz; ++k)
+        {
+            const double wk = (k >= minK) ? (1.0 / (double) k) : 0.0;
+            cumV[(size_t) k + 1] = cumV[(size_t) k] + wk * v[(size_t) k];
+            cumW[(size_t) k + 1] = cumW[(size_t) k] + wk;
+        }
         const double r = std::pow (2.0, 0.5 * oct);
         for (int k = 0; k < sz; ++k)
         {
-            const int lo = std::max (0, (int) std::floor ((double) k / r));
-            const int hi = std::min (sz - 1, (int) std::ceil ((double) k * r));
-            o[(size_t) k] = (cum[(size_t) hi + 1] - cum[(size_t) lo]) / (double) (hi - lo + 1);
+            const int lo = std::max (minK, (int) std::floor ((double) k / r));
+            const int hi = std::max (lo, std::min (sz - 1, (int) std::ceil ((double) k * r)));
+            const double wSum = cumW[(size_t) hi + 1] - cumW[(size_t) lo];
+            o[(size_t) k] = wSum > 1.0e-18 ? ((cumV[(size_t) hi + 1] - cumV[(size_t) lo]) / wSum) : v[(size_t) k];
         }
         return o;
     };
@@ -503,6 +513,30 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
     }
     if (outFrontMidRefDb != nullptr) *outFrontMidRefDb = *useMidRef;
     if (outFrontStRefDb  != nullptr) *outFrontStRefDb  = *useStRef;
+
+    if (outTargetCurveDb != nullptr)
+    {
+        double ancM = 0.0, ancS = 0.0; int ancCnt = 0;
+        for (int k = 1; k < H; ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f >= 350.0 && f <= 550.0)
+            {
+                ancM += (*useMidRef)[(size_t) k];
+                ancS += (*useStRef)[(size_t) k];
+                ++ancCnt;
+            }
+        }
+        if (ancCnt > 0) { ancM /= (double) ancCnt; ancS /= (double) ancCnt; }
+        for (int b = 0; b < kRoomEqBins; ++b)
+        {
+            const double fb = roomEqBinFreqHz (b);
+            const int k = std::clamp ((int) std::lround (fb / binHz), 1, H - 1);
+            const double tgt = 0.72 * ((*useMidRef)[(size_t) k] - ancM)
+                             + 0.28 * ((*useStRef)[(size_t) k]  - ancS);
+            (*outTargetCurveDb)[(size_t) b] = (float) std::clamp (std::isfinite (tgt) ? tgt : 0.0, -24.0, 24.0);
+        }
+    }
 
     // Align broadband 450-1200 Hz offset to reference (cancels residual head-shadow tilt across poses)
     double offM = 0.0, offS = 0.0; int offCnt = 0;
@@ -534,6 +568,16 @@ inline bool extractRoomEqPoseMap (const std::vector<FrontResponses>& irSet, doub
         outMap.stereoErrDb[(size_t) b] = (float) std::clamp (std::isfinite (es) ? es : 0.0, -24.0, 24.0);
     }
     return true;
+}
+
+// Convenience wrapper: extracts the listener's preserved smooth 1-octave house curve (e.g. Dirac ART / Harman
+// bass shelf) across the 54 Room EQ bins (25-534 Hz), anchored to 0.0 dB across 350-550 Hz.
+inline bool extractRoomTargetCurveDb (const std::vector<FrontResponses>& irSet, double fs,
+                                      std::array<float, kRoomEqBins>& outTargetDb)
+{
+    RoomEqPoseMap dummy;
+    return extractRoomEqPoseMap (irSet, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, dummy,
+                                 nullptr, nullptr, nullptr, nullptr, &outTargetDb);
 }
 
 struct MeasuredSet

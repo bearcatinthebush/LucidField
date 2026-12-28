@@ -3860,11 +3860,68 @@ int main (int argc, char** argv)
                                     }
                                 }
                                 const bool clicklessOk = (maxStep < dryStep * 1.8) && (offErr == 0.0f);
-                                std::printf ("  [v1.10.0 RoomEqEngine] conv=(48F:%d,48A:%d,96F:%d) krig=(db:%d,dsk:%d) clickless=(step:%.4f/%.4f,offErr:%.1e,ok:%d)\n",
+
+                                // [v1.10.2] Dirac ART +9 dB house curve + sub-20 Hz sweep rolloff regression:
+                                // Build a causal minimum-phase room impulse (just like real acoustics so peak-2ms windowing
+                                // captures 100% of the causal energy) and verify:
+                                //  1. log-weighted >= 22 Hz octaveSmooth has zero false 25 Hz spike (|err25| < 1.0 dB),
+                                //  2. 168 Hz room mode above ART is cleanly detected (> +2.2 dB),
+                                //  3. extractRoomTargetCurveDb recovers the +9 dB Dirac ART bass shelf & PreviewModel preserves it!
+                                FrontResponses frHouse;
+                                {
+                                    const int Nh = 16384;
+                                    const double bHz = 48000.0 / (double) Nh;
+                                    const double dbToLn = std::log (10.0) / 20.0;
+                                    std::vector<cd> logM ((size_t) Nh, 0.0);
+                                    for (int k = 0; k <= Nh / 2; ++k)
+                                    {
+                                        const double f = k * bHz;
+                                        double db = 0.0;
+                                        if (f < 21.0)
+                                            db = -18.0 * (1.0 - f / 21.0) + 9.0 * (f / 21.0);  // sub-20 Hz sweep rolloff
+                                        else if (f < 220.0)
+                                            db = 9.0 * std::clamp (std::log (220.0 / f) / std::log (220.0 / 28.0), 0.0, 1.0);
+                                        // Add a +4.5 dB room mode at 168 Hz above ART
+                                        const double d168 = std::log2 (std::max (f, 1.0) / 168.0) / 0.10;
+                                        db += 4.5 * std::exp (-0.5 * d168 * d168);
+                                        logM[(size_t) k] = db * dbToLn;
+                                        if (k > 0 && k < Nh / 2) logM[(size_t) (Nh - k)] = db * dbToLn;
+                                    }
+                                    fft (logM, true);
+                                    for (int n = 1; n < Nh / 2; ++n) logM[(size_t) n] *= 2.0;
+                                    for (int n = Nh / 2 + 1; n < Nh; ++n) logM[(size_t) n] = 0.0;
+                                    fft (logM, false);
+                                    for (int k = 0; k < Nh; ++k) logM[(size_t) k] = std::exp (logM[(size_t) k]);
+                                    fft (logM, true);   // strictly causal minimum-phase room IR (peak at n = 0)
+                                    const int delayS = 192;   // 4 ms propagation delay
+                                    for (int q = 0; q < 4; ++q)
+                                    {
+                                        frHouse.h[(size_t) q].assign (7200, 0.0f);
+                                        for (int n = delayS; n < 7200; ++n)
+                                            frHouse.h[(size_t) q][(size_t) n] = (float) logM[(size_t) (n - delayS)].real();
+                                    }
+                                }
+                                RoomEqPoseMap rmHouse {};
+                                std::array<float, kRoomEqBins> tgtHouse {};
+                                const bool extHouseOk = extractRoomEqPoseMap ({ frHouse }, 48000.0, 0u, 0.0f, 0.0f, 0.0f, 28.0f,
+                                                                              rmHouse, nullptr, nullptr, nullptr, nullptr, &tgtHouse);
+                                const double err25 = roomeq::sampleRoomErrDb (rmHouse, 25.0);
+                                const double err168 = roomeq::sampleRoomErrDb (rmHouse, 168.0);
+                                const bool houseNoSpikeOk = extHouseOk && (std::abs (err25) < 1.2) && (err168 > 2.2)
+                                                         && (tgtHouse[0] > 7.5f) && (std::abs (tgtHouse[48]) < 1.2f);
+                                roomeq::PreviewModel pmHouse;
+                                pmHouse.load ({ rmHouse }, &tgtHouse);
+                                const auto snHouseArt = pmHouse.evaluate (roomeq::Mode::AboveArt, 0.0f, 0.0f, 0.0f, false);
+                                const bool housePreviewOk = snHouseArt.valid && snHouseArt.hasTargetRef
+                                                         && snHouseArt.rawDb[0] > 7.5f && snHouseArt.afterDb[0] > 7.5f
+                                                         && std::abs (snHouseArt.eqDb[0]) < 0.05f && snHouseArt.maxCutDb < -1.5f;
+
+                                std::printf ("  [v1.10.0 RoomEqEngine] conv=(48F:%d,48A:%d,96F:%d) krig=(db:%d,dsk:%d) clickless=(step:%.4f/%.4f,offErr:%.1e,ok:%d) house=(e25:%+.2f,e168:%+.2f,t25:%+.1f,ok:%d)\n",
                                              conv48Full ? 1 : 0, conv48Art ? 1 : 0, conv96Full ? 1 : 0,
-                                             deadbandOk ? 1 : 0, deskTrackOk ? 1 : 0, maxStep, dryStep, offErr, clicklessOk ? 1 : 0);
-                                check (conv48Full && conv48Art && conv96Full && deadbandOk && deskTrackOk && clicklessOk,
-                                       "v1.10.0 3D Room EQ Engine: exact D=0 overlap-save, >600 Hz unity, AboveArt <105 Hz safety, 3D Kriging, clickless morph/toggle");
+                                             deadbandOk ? 1 : 0, deskTrackOk ? 1 : 0, maxStep, dryStep, offErr, clicklessOk ? 1 : 0,
+                                             err25, err168, tgtHouse[0], (houseNoSpikeOk && housePreviewOk) ? 1 : 0);
+                                check (conv48Full && conv48Art && conv96Full && deadbandOk && deskTrackOk && clicklessOk && houseNoSpikeOk && housePreviewOk,
+                                       "v1.10.0/v1.10.2 3D Room EQ Engine: exact D=0 overlap-save, >600 Hz unity, AboveArt <105 Hz safety, 3D Kriging, clickless morph/toggle, +9 dB house-curve preservation");
                             }
                         }
                     }

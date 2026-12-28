@@ -4815,9 +4815,19 @@ int main()
                                                 const double off180 = toneRmsDb (180.0,  lr0);
                                                 const double off1k  = toneRmsDb (1000.0, lr0);
 
+                                                auto waitRoomEqMode = [&] (int wantMode)
+                                                {
+                                                    for (int w = 0; w < 250; ++w)
+                                                    {
+                                                        if (! cpEq.isRoomEqPending() && cpEq.getLoadedRoomEqMode() == wantMode)
+                                                            break;
+                                                        juce::Thread::sleep (10);
+                                                    }
+                                                };
+
                                                 // Switch to FullBand (1): cuts 45 Hz & 180 Hz, keeps 1 kHz unity, zero extra latency, L == R exact!
                                                 cpEq.setRoomEqMode (1);
-                                                juce::Thread::sleep (80);
+                                                waitRoomEqMode (1);
                                                 const int latFull = cpEq.getLatencySamples();
                                                 bool extEq = false;
                                                 const auto telFull = cpEq.getLiveTelemetry (extEq);
@@ -4832,21 +4842,21 @@ int main()
 
                                                 // Switch to AboveArt (2): leaves 45 Hz untouched for Dirac ART while cutting 180 Hz!
                                                 cpEq.setRoomEqMode (2);
-                                                juce::Thread::sleep (80);
+                                                waitRoomEqMode (2);
                                                 const auto telArt = cpEq.getLiveTelemetry (extEq);
                                                 const double art45  = toneRmsDb (45.0,   lr2);
                                                 const double art180 = toneRmsDb (180.0,  lr2);
 
                                                 // Compare OFF bypasses Room EQ cleanly (45 Hz back to dry level)
                                                 cpEq.setRoomEqMode (1);
-                                                juce::Thread::sleep (80);
+                                                waitRoomEqMode (1);
                                                 cpEq.setCompareOff (true);
                                                 const double cmp45 = toneRmsDb (45.0, lr2);
                                                 cpEq.setCompareOff (false);
 
                                                 // Switch back to Off (0): returns to bit-exact dry
                                                 cpEq.setRoomEqMode (0);
-                                                juce::Thread::sleep (40);
+                                                waitRoomEqMode (0);
                                                 const double back45 = toneRmsDb (45.0, lr2);
 
                                                 // Verify Tab 2 (방 진단) 3D Room EQ UI strip fits cleanly at 820x510 and 980x610 in Light & Dark themes
@@ -4897,6 +4907,7 @@ int main()
                                                     ceEq->getResponseView().updateRoomEqPose (0.0f, -6.0f, 26.0f, true);
                                                     const auto snapDsk = ceEq->getResponseView().getRoomEqSnapshot();
                                                     const bool curveLiveOk = autoSubOk && snapFr.valid && snapDsk.valid
+                                                                          && snapFr.hasTargetRef && snapDsk.hasTargetRef
                                                                           && snapFr.maxCutDb < -1.5f && snapDsk.maxCutDb < snapFr.maxCutDb - 2.0f;
                                                     if (auto* b0 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("끔")))
                                                         if (b0->onClick) b0->onClick();

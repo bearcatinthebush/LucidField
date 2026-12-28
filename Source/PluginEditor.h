@@ -36,6 +36,7 @@ public:
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
     std::function<xtc::xray::Report()> onNeedRoomXRay;                  // lazily computes Room Acoustic X-Ray on tab 2
     std::function<std::vector<xtc::RoomEqPoseMap>()> onNeedRoomEqMaps;  // lazily loads XTCE 3D room maps for live curve preview
+    std::function<bool(std::array<float, xtc::kRoomEqBins>&)> onNeedRoomEqTarget; // lazily loads preserved 1-oct smooth house curve
     std::function<void(int)> onRoomEqModeChanged;                       // 0=Off, 1=FullBand, 2=AboveArt
 
     void paint (juce::Graphics&) override;

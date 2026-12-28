@@ -963,19 +963,25 @@ inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::st
     return all;
 }
 
-inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8())
+inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8(), bool* outLoaded = nullptr)
 {
+    if (outLoaded != nullptr) *outLoaded = false;
     PersistedConfig cfg;
     const auto primaryPath = std::filesystem::u8path (configFilePathUtf8 (folder));
     std::ifstream in (primaryPath);
    #ifdef _WIN32
     if (! in)
     {
-        std::error_code ec;
-        for (int attempt = 0; attempt < 12 && ! in; ++attempt)
+        const auto pw = primaryPath.wstring();
+        for (int attempt = 0; attempt < 30 && ! in; ++attempt)
         {
-            if (! std::filesystem::exists (primaryPath, ec) || ec)
-                break;
+            const DWORD attr = GetFileAttributesW (pw.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES)
+            {
+                const DWORD err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                    break;
+            }
             Sleep (2);
             in.clear();
             in.open (primaryPath);
@@ -1000,6 +1006,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     }
     if (! in)
         return cfg;
+    if (outLoaded != nullptr) *outLoaded = true;
     std::string line;
     bool sawGeomManual = false;
     while (std::getline (in, line))
@@ -1037,10 +1044,15 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
     const auto dir = std::filesystem::u8path (folder);
     std::filesystem::create_directories (dir, ec);
     const auto target = dir / "LucidField-headtrack.cfg";
+    static std::atomic<uint32_t> sCfgSeq { 1u };
+    const uint32_t seq = sCfgSeq.fetch_add (1u, std::memory_order_relaxed);
    #ifdef _WIN32
-    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + "." + std::to_string ((unsigned) GetCurrentThreadId()) + ".tmp");
+    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs())
+                            + "." + std::to_string ((unsigned) GetCurrentThreadId())
+                            + "." + std::to_string (seq) + ".tmp");
    #else
-    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
+    const auto tmp = dir / ("LucidField-headtrack.cfg." + std::to_string ((unsigned) nowEpochMs())
+                            + "." + std::to_string (seq) + ".tmp");
    #endif
     {
         std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
@@ -1062,11 +1074,11 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
           << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n";
     }
    #ifdef _WIN32
-    for (int attempt = 0; attempt < 8; ++attempt)
+    for (int attempt = 0; attempt < 40; ++attempt)
     {
         if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
             return true;
-        Sleep (2);
+        Sleep (3);
     }
     DeleteFileW (tmp.wstring().c_str());
     return false;

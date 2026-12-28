@@ -970,32 +970,45 @@ static_assert (sizeof (DynamicRoomConvolver) <= 1024, "Keep DynamicRoomConvolver
 // and the predicted corrected room response (After) across 25-534 Hz at their live 3D head pose.
 struct CurveSnapshot
 {
-    bool  valid      = false;
-    int   mode       = 0;        // 0=Off, 1=FullBand, 2=AboveArt
-    int   numPoses   = 0;        // 1=Front only, >=2=3D spatial map
-    bool  tracking3D = false;
-    float poseXCm    = 0.0f, poseYCm = 0.0f, poseZCm = 0.0f;
-    float frontWeight = 1.0f;
-    float rawStdLoDb = 0.0f, eqStdLoDb = 0.0f;    // 35-150 Hz std before -> after
-    float rawStdHiDb = 0.0f, eqStdHiDb = 0.0f;    // 150-400 Hz std before -> after
-    float maxCutDb   = 0.0f, maxCutHz  = 0.0f;
-    float maxBoostDb = 0.0f, maxBoostHz = 0.0f;
-    std::array<float, kRoomEqBins> freqHz  {};
-    std::array<float, kRoomEqBins> rawDb   {};
-    std::array<float, kRoomEqBins> eqDb    {};
-    std::array<float, kRoomEqBins> afterDb {};
+    bool  valid        = false;
+    bool  hasTargetRef = false;  // true when the listener's preserved smooth house curve (e.g. Dirac ART / Harman) is attached
+    int   mode         = 0;      // 0=Off, 1=FullBand, 2=AboveArt
+    int   numPoses     = 0;      // 1=Front only, >=2=3D spatial map
+    bool  tracking3D   = false;
+    float poseXCm      = 0.0f, poseYCm = 0.0f, poseZCm = 0.0f;
+    float frontWeight  = 1.0f;
+    float rawStdLoDb   = 0.0f, eqStdLoDb = 0.0f;  // 35-150 Hz std around preserved target curve before -> after
+    float rawStdHiDb   = 0.0f, eqStdHiDb = 0.0f;  // 150-400 Hz std around preserved target curve before -> after
+    float maxCutDb     = 0.0f, maxCutHz  = 0.0f;
+    float maxBoostDb   = 0.0f, maxBoostHz = 0.0f;
+    std::array<float, kRoomEqBins> freqHz   {};
+    std::array<float, kRoomEqBins> targetDb {};   // preserved smooth house curve anchored to 0 dB @ 350-550 Hz
+    std::array<float, kRoomEqBins> errDb    {};   // pure deviation from targetDb before EQ
+    std::array<float, kRoomEqBins> rawDb    {};   // actual measured room response (= targetDb + errDb)
+    std::array<float, kRoomEqBins> eqDb     {};   // applied minimum-phase EQ filter (+/- dB around 0 dB)
+    std::array<float, kRoomEqBins> afterDb  {};   // predicted corrected room response (= rawDb + eqDb)
 };
 
 struct PreviewModel
 {
     std::vector<RoomEqPoseMap> ordered;
     RoomKriging3D kriging;
+    std::array<float, kRoomEqBins> targetRefDb {};
+    bool hasTargetRef = false;
 
-    void load (const std::vector<RoomEqPoseMap>& maps)
+    void load (const std::vector<RoomEqPoseMap>& maps,
+               const std::array<float, kRoomEqBins>* targetCurveDb = nullptr)
     {
         ordered.clear();
         kriging = {};
+        targetRefDb.fill (0.0f);
+        hasTargetRef = false;
         if (maps.empty()) return;
+        if (targetCurveDb != nullptr)
+        {
+            targetRefDb  = *targetCurveDb;
+            hasTargetRef = true;
+        }
         ordered.reserve (std::min<size_t> (maps.size(), (size_t) RoomKriging3D::kMaxPoints));
         size_t frontIdx = 0;
         for (size_t i = 0; i < maps.size(); ++i)
@@ -1024,14 +1037,15 @@ struct PreviewModel
         if (! track3d) w[0] = 1.0f;
         else           kriging.weights (xCm, yCm, zCm, w);
 
-        snap.valid       = true;
-        snap.mode        = (int) mode;
-        snap.numPoses    = M;
-        snap.tracking3D  = track3d;
-        snap.poseXCm     = track3d ? xCm : 0.0f;
-        snap.poseYCm     = track3d ? yCm : 0.0f;
-        snap.poseZCm     = track3d ? zCm : 0.0f;
-        snap.frontWeight = w[0];
+        snap.valid        = true;
+        snap.hasTargetRef = hasTargetRef;
+        snap.mode         = (int) mode;
+        snap.numPoses     = M;
+        snap.tracking3D   = track3d;
+        snap.poseXCm      = track3d ? xCm : 0.0f;
+        snap.poseYCm      = track3d ? yCm : 0.0f;
+        snap.poseZCm      = track3d ? zCm : 0.0f;
+        snap.frontWeight  = w[0];
 
         double sumRawLo = 0.0, sumRawLo2 = 0.0, sumEqLo = 0.0, sumEqLo2 = 0.0;
         double sumRawHi = 0.0, sumRawHi2 = 0.0, sumEqHi = 0.0, sumEqHi2 = 0.0;
@@ -1055,11 +1069,14 @@ struct PreviewModel
                 rawAcc += wm * errDb;
                 eqAcc  += wm * targetGainDbAt (pm, frontPtr, f, mode);
             }
-            const double aft = rawAcc + eqAcc;
-            snap.freqHz[(size_t) b]  = (float) f;
-            snap.rawDb[(size_t) b]   = (float) rawAcc;
-            snap.eqDb[(size_t) b]    = (float) eqAcc;
-            snap.afterDb[(size_t) b] = (float) aft;
+            const double tgt = hasTargetRef ? (double) targetRefDb[(size_t) b] : 0.0;
+            const double resAft = rawAcc + eqAcc;
+            snap.freqHz[(size_t) b]   = (float) f;
+            snap.targetDb[(size_t) b] = (float) tgt;
+            snap.errDb[(size_t) b]    = (float) rawAcc;
+            snap.rawDb[(size_t) b]    = (float) (tgt + rawAcc);
+            snap.eqDb[(size_t) b]     = (float) eqAcc;
+            snap.afterDb[(size_t) b]  = (float) (tgt + resAft);
 
             if (eqAcc < (double) snap.maxCutDb)   { snap.maxCutDb   = (float) eqAcc; snap.maxCutHz   = (float) f; }
             if (eqAcc > (double) snap.maxBoostDb) { snap.maxBoostDb = (float) eqAcc; snap.maxBoostHz = (float) f; }
@@ -1067,13 +1084,13 @@ struct PreviewModel
             if (f >= 35.0 && f < 150.0)
             {
                 sumRawLo += rawAcc; sumRawLo2 += rawAcc * rawAcc;
-                sumEqLo  += aft;    sumEqLo2  += aft * aft;
+                sumEqLo  += resAft; sumEqLo2  += resAft * resAft;
                 ++nLo;
             }
             else if (f >= 150.0 && f <= 400.0)
             {
                 sumRawHi += rawAcc; sumRawHi2 += rawAcc * rawAcc;
-                sumEqHi  += aft;    sumEqHi2  += aft * aft;
+                sumEqHi  += resAft; sumEqHi2  += resAft * resAft;
                 ++nHi;
             }
         }

@@ -20,6 +20,11 @@
 
 ---
 
+## 2026-12-28 주요 업데이트 (`v1.10.2` · 실측 하우스 커브(`Dirac ART` 등) 보존 표시 & `25 Hz` 경계 스무딩 정밀화)
+- **로그 주파수(`1/k`) 가중 `≥ 22 Hz` 옥타브 스무딩 (`Source/XtcDesign.h`):** 기존 `extractRoomEqPoseMap()`의 1옥타브 스무딩이 `20 Hz` 미만 스윕 롤오프 구간까지 평균하고 선형 FFT 빈 가중치를 사용해 `+9 dB` Dirac ART 등 우하향 하우스 커브의 `25–32 Hz`에 허위 `+3 dB` 경계 피크가 생기던 현상을 제거했습니다(`minK = ceil(22 Hz / binHz)` + `1/k` 로그 대칭 가중치 적용 → `25 Hz` 허위 편차 `+3.05 → +0.53 dB`).
+- **실측 방 응답(하우스 커브 포함) · 보존 타겟 곡선 표시 (`Source/RoomEqEngine.h`, `Source/PluginProcessor.*`, `Source/PluginEditor.*`):** `[룸보정 곡선]`이 편차(`0 dB` 기준)만 표시해 Dirac ART `+9 dB` 저역 상승이 평평해 보이던 UX를 개선해, **`타겟(보존 하우스 커브 점선) · 측정(실측 응답) · 필터(0 dB 기준 파란선) · 보정 후(타겟 추종 실선)`** 4개 곡선과 자동 비대칭 Y축(`−6 ~ +18 dB` 등 `6 dB` 격자)으로 하우스 커브 보존 상태와 룸모드 교정 폭을 직관적으로 확인할 수 있게 했습니다.
+- **Windows NTFS 고속 프로필 전환 & 룸보정 동시 전환 레이스 근본 수정 (`Source/HeadTrackBridge.h`, `Source/EarProfiles.h`, `Source/PluginProcessor.*`):** `savePersistedConfig` 동일 밀리초 `.tmp` 충돌, `loadPersistedConfig`의 `ec != 0` 조기 중단 및 미로드 시 기본값(`25.9°`) 덮어쓰기, `EarProfiles` `MoveFileExW` 재시도 누락, `duplicate/register/setSpeakerGeometry` 락 직렬화, 그리고 `reloadRoomEqBankLocked` 도중 `끔` 전환 경쟁 조건을 모두 수정해 GitHub Actions 태그 빌드 간헐 실패(`dip=0`)를 근본 차단했습니다.
+
 ## 2026-12-28 주요 업데이트 (`v1.10.1` · 실시간 3D 룸보정 곡선 시각화 `25–600 Hz`)
 - **`[방 진단]` 탭 `[반사 ETC]` / `[룸보정 곡선]` 전환 그래프 (`Source/RoomEqEngine.h`, `Source/PluginEditor.*`):**
   - `전체 저역` 또는 `ART 공존` 선택 시 `25–600 Hz` 전용 로그 그래프가 자동으로 열려 **측정된 방 응답(보정 전 점선) · 실시간 적용 필터(파란색 + 음영) · 보정 후 예상 응답(진한 실선)** 3개 곡선을 한눈에 비교할 수 있습니다.

@@ -588,6 +588,22 @@ std::vector<xtc::RoomEqPoseMap> ClearXtcProcessor::getRoomEqPoseMaps()
     return myEars.roomEqPoses;
 }
 
+bool ClearXtcProcessor::getRoomEqTargetCurveDb (std::array<float, xtc::kRoomEqBins>& outTargetDb)
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+    std::vector<xtc::FrontResponses> lf;
+    double fs = 48000.0;
+    {
+        const juce::ScopedLock slDes (designLock);
+        lf = myEars.longFront;
+        fs = myEars.gridFs;
+    }
+    if (lf.empty() || fs < 8000.0)
+        return false;
+    return xtc::extractRoomTargetCurveDb (lf, fs, outTargetDb);
+}
+
 std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePoseAnchors() const
 {
     const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -893,17 +909,21 @@ void ClearXtcProcessor::checkHeadTrackBridge()
     if (! engineStatusWriter)
     {
         const juce::ScopedLock sl (htCtrlLock);
-        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
-        cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
-        cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
-        cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-        cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
-        cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
-        const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
-        const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
-        if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
-            dirty = true;
+        bool cfgLoaded = false;
+        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder, &cfgLoaded);
+        if (cfgLoaded)
+        {
+            htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+            cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+            cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+            cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+            cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+            cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
+            const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
+            const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
+            if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
+                dirty = true;
+        }
         if (! headTrackCtrlShm.isOpenWritable())
             headTrackCtrlShm.open (mapFile, true);
         if (headTrackCtrlShm.isOpenWritable())
@@ -953,17 +973,21 @@ void ClearXtcProcessor::checkHeadTrackBridge()
     }
     else
     {
-        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
-        cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
-        cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
-        cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-        cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
-        cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
-        const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
-        const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
-        if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
-            dirty = true;
+        bool engLoaded = false;
+        const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder, &engLoaded);
+        if (engLoaded)
+        {
+            htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+            cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+            cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+            cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+            cfgHasZero.store         (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+            cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
+            const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
+            const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
+            if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
+                dirty = true;
+        }
     }
 
     // Open dedicated read-only audio-thread mapping once (never closed/unmapped while processor lives!)
@@ -1527,6 +1551,7 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
     distCm       = xtc::ht::clampSpeakerDistCm (distCm);
     speakerGeomSetInSession.store (true, std::memory_order_relaxed);
     {
+        const juce::ScopedLock slProf (profileLock);
         const juce::ScopedLock sl (htCtrlLock);
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
@@ -1537,11 +1562,15 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
         cfgSpeakerHalfAngleDeg.store (halfAngleDeg, std::memory_order_relaxed);
         cfgSpeakerDistCm.store       (distCm, std::memory_order_relaxed);
         cfgSpeakerGeomManual.store   (manual, std::memory_order_relaxed);
+        if (syncActiveProfileNow)
+        {
+            const auto earsFile = getMyEarsFile();
+            if (earsFile != juce::File() && earsFile.existsAsFile())
+                xtc::profiles::syncActiveProfile (sigFolder, earsFile.getFullPathName().toStdString());
+        }
     }
     dirty = true;
     notify();
-    if (syncActiveProfileNow)
-        syncActiveEarProfile();
 }
 
 void ClearXtcProcessor::setSpeakerGeometryAuto()
@@ -1596,7 +1625,9 @@ void ClearXtcProcessor::clearHeadTrackZeroForProfile()
 
 bool ClearXtcProcessor::registerCurrentAsNewProfile (const juce::String& name, juce::String& errOut)
 {
+    const juce::ScopedLock slEars (myEarsCheckLock);
     const juce::ScopedLock sl (profileLock);
+    const juce::ScopedLock slHt (htCtrlLock);
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
     const auto earsFile  = getMyEarsFile();
     if (earsFile == juce::File() || ! earsFile.existsAsFile())
@@ -1616,7 +1647,9 @@ bool ClearXtcProcessor::registerCurrentAsNewProfile (const juce::String& name, j
 
 bool ClearXtcProcessor::duplicateCurrentEarProfile (const juce::String& name, juce::String& errOut)
 {
+    const juce::ScopedLock slEars (myEarsCheckLock);
     const juce::ScopedLock sl (profileLock);
+    const juce::ScopedLock slHt (htCtrlLock);
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
     const auto earsFile  = getMyEarsFile();
     if (earsFile == juce::File() || ! earsFile.existsAsFile())
@@ -2305,7 +2338,7 @@ void ClearXtcProcessor::setRoomEqMode (int mode, bool persist)
         const juce::ScopedLock sl (roomEqFlagLock);
         if (persist)
             writeSignalFile (getRoomEqFile(), juce::String (clean));
-        prev = roomEqMode.exchange (clean, std::memory_order_relaxed);
+        prev = roomEqMode.exchange (clean, std::memory_order_acq_rel);
     }
     if (prev != clean)
     {
@@ -2323,11 +2356,22 @@ void ClearXtcProcessor::reloadRoomEqBankLocked (const xtc::MeasuredSet& activeSe
 {
     roomEqDirty.store (false, std::memory_order_release);
     roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
-    const auto mode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_relaxed));
+    const auto mode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
     if (activeSet.empty() || activeSet.roomEqPoses.empty() || mode == xtc::roomeq::Mode::Off || fs < 8000.0)
+    {
         roomEqConvolver.setModeOff();
-    else
-        roomEqConvolver.loadFromMaps (activeSet.roomEqPoses, fs, mode);
+        return;
+    }
+    roomEqConvolver.loadFromMaps (activeSet.roomEqPoses, fs, mode);
+    // Re-check mode after heavy FFT bank synthesis in case user toggled Off or another mode concurrently
+    const auto liveMode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
+    if (liveMode == xtc::roomeq::Mode::Off)
+        roomEqConvolver.setModeOff();
+    else if (liveMode != mode)
+    {
+        roomEqDirty.store (true, std::memory_order_release);
+        notify();
+    }
 }
 
 void ClearXtcProcessor::checkMeasuringFlag()
@@ -2684,17 +2728,21 @@ void ClearXtcProcessor::run()
             {
                 if (! headTrackAudioShm.isOpen())
                     headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);
-                const auto pcfg = xtc::ht::loadPersistedConfig (getSignalFolder().getFullPathName().toStdString());
-                htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
-                cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
-                cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
-                cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-                cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
-                cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
-                const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
-                const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
-                if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
-                    dirty = true;
+                bool engCfgLoaded = false;
+                const auto pcfg = xtc::ht::loadPersistedConfig (getSignalFolder().getFullPathName().toStdString(), &engCfgLoaded);
+                if (engCfgLoaded)
+                {
+                    htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
+                    cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
+                    cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
+                    cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+                    cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+                    cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
+                    const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
+                    const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
+                    if (std::abs (prevAng - pcfg.speakerHalfAngleDeg) > 0.05f || std::abs (prevDist - pcfg.speakerDistCm) > 0.5f)
+                        dirty = true;
+                }
             }
             else if (! eqApoGuiHost || activeEditors.load (std::memory_order_relaxed) > 0)
             {
