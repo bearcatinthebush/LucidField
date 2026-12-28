@@ -697,7 +697,7 @@ int main (int, char**)
     const std::string mode = argc > 1 ? argv[1] : "";
     auto hasFlag = [&] (const char* f) { for (int i = 2; i < argc; ++i) if (std::string (argv[i]) == f) return true; return false; };
     const bool explicitPositions = hasFlag ("--positions");
-    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "9").c_str()), 1, 20);
+    const int reqPos = std::clamp (std::atoi (arg (argc, argv, "--positions", "8").c_str()), 1, 20);
     const double reqWait = std::clamp (std::atof (arg (argc, argv, "--wait", "0").c_str()), 0.0, 120.0);
     const bool tracking = reqPos >= 7 && reqPos <= 9;
     Sequence s = tracking     ? Sequence::makeTracking7 (reqWait, reqPos)

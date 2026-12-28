@@ -4757,7 +4757,7 @@ int main()
                                             // Verify clearClosedLoopRefinement() strips XTCR cleanly
                                             const bool clearedCl = cp18.clearClosedLoopRefinement() && ! cp18.hasClosedLoopRefinement();
 
-                                            // Verify MeasurePanel 5-tab layout at 820x510 and 980x610 in Light & Dark themes
+                                            // Verify MeasurePanel 3-tab unified layout at 820x510 and 980x610 in Light & Dark themes
                                             bool ui18Ok = true;
                                             if (std::unique_ptr<juce::AudioProcessorEditor> ed18 (p18->createEditor());
                                                 auto* ce18 = dynamic_cast<ClearXtcEditor*> (ed18.get()))
@@ -4774,10 +4774,15 @@ int main()
                                                         ce18->setSize (sz.x, sz.y);
                                                         const int colW = juce::jlimit (300, 360, juce::roundToInt (0.306f * (float) sz.x));
                                                         const int lEnd = sz.x - 32 - colW - 48;
-                                                        for (const char* tabTxt : { "9자세", "연속 스캔", "빠른 정면", "2차 보정", "효과 확인" })
+                                                        for (const char* tabTxt : { "정밀 측정", "빠른 정면", "효과 확인" })
                                                         {
                                                             auto* tb = findButton (*mp18, juce::String::fromUTF8 (tabTxt));
                                                             if (tb == nullptr || tb->getRight() > lEnd)
+                                                                ui18Ok = false;
+                                                        }
+                                                        for (const char* removedTxt : { "9자세", "연속 스캔", "2차 보정" })
+                                                        {
+                                                            if (findButton (*mp18, juce::String::fromUTF8 (removedTxt)) != nullptr)
                                                                 ui18Ok = false;
                                                         }
                                                         for (bool dark : { false, true })
@@ -4792,9 +4797,9 @@ int main()
                                             }
                                             const bool v18Ok = rf18Ok && bins18 >= 15 && hadCl && lat18 == 456
                                                             && monoDiff18 < 1.0e-5f && clearedCl && ui18Ok;
-                                            std::printf ("[v1.8.0] bins=%d hadCl=%d lat=%d monoDiff=%.2e clearedCl=%d ui5tab=%d ok=%d\n",
+                                            std::printf ("[v1.8.0/v1.11.0] bins=%d hadCl=%d lat=%d monoDiff=%.2e clearedCl=%d ui3tab=%d ok=%d\n",
                                                          bins18, hadCl ? 1 : 0, lat18, monoDiff18, clearedCl ? 1 : 0, ui18Ok ? 1 : 0, v18Ok ? 1 : 0);
-                                            check (v18Ok, "v1.8.0: 18-pose dense scan + XTCR pure LTI centre, clearClosedLoopRefinement & 5-tab 820x510 UI");
+                                            check (v18Ok, "v1.8.0/v1.11.0: 18-pose dense scan + XTCR pure LTI centre, clearClosedLoopRefinement & 3-tab 820x510 UI");
 
                                             // [v1.9.0] Verify 8192-tap extended bass tail activeTaps & corrupted autoHalfAngleDeg self-heal
                                             {

@@ -29,15 +29,15 @@ juce::String about (double seconds)
 
 struct Pose { const char* name; const char* say; const char* more; };
 const Pose kPoses[] = {
-    { "정면",        "두 스피커 한가운데를 보세요",      "음악 들을 때처럼 편하게 앉으세요." },
-    { "왼쪽 보기",   "고개만 왼쪽으로 조금 돌리세요",    "정면과 왼쪽 스피커의 중간쯤이에요." },
-    { "오른쪽 보기", "고개만 오른쪽으로 조금 돌리세요",  "정면과 오른쪽 스피커의 중간쯤이에요." },
-    { "앞으로",      "몸을 앞으로 조금 숙이세요",        "얼굴은 정면을 본 채로요." },
-    { "정면",        "처음 자세로 돌아오세요",           "두 스피커 한가운데를 보세요." },
-    { "왼쪽으로",    "몸을 왼쪽으로 조금 옮기세요",      "화면을 본 채로요." },
-    { "오른쪽으로",  "몸을 오른쪽으로 조금 옮기세요",    "가운데를 지나 오른쪽으로요. 화면을 본 채로요." },
-    { "책상",        "책상에서 일할 때처럼 앉으세요",    "앞으로 나와 앉아 화면을 보세요." },
-    { "기대기",      "의자 등받이에 편하게 기대세요",    "등받이에 기댄 채로 정면을 보세요." }
+    { "정면",        "등받이에 편하게 기대어 정면을 보세요",  "평소 음악 들을 때처럼 편하게 앉으세요." },
+    { "왼쪽 보기",   "고개만 왼쪽으로 조금 돌리세요",          "등은 기댄 채로, 정면과 왼쪽 스피커 중간쯤이에요." },
+    { "오른쪽 보기", "고개만 오른쪽으로 조금 돌리세요",        "정면과 오른쪽 스피커의 중간쯤이에요." },
+    { "바로 앉기",   "등받이에서 등을 떼고 허리를 세우세요",   "살짝 앞으로 앉아 정면을 보세요." },
+    { "정면",        "다시 등받이에 편하게 기대어 앉으세요",   "처음 정면 자세로 돌아오세요." },
+    { "왼쪽으로",    "몸을 왼쪽으로 조금 옮기세요",            "화면을 본 채로요." },
+    { "오른쪽으로",  "몸을 오른쪽으로 조금 옮기세요",          "가운데를 지나 오른쪽으로요. 화면을 본 채로요." },
+    { "책상",        "책상에서 일할 때처럼 앉으세요",          "앞으로 다가앉아 화면을 보세요." },
+    { "마무리 보정", "다시 편하게 기대어 정면을 보세요",       "남은 잔차를 정밀 보정해요." }
 };
 
 juce::File recordsRoot()
@@ -271,8 +271,8 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     if (const auto wait = env ("CLEARXTC_MEASURE_WAIT"); wait.isNotEmpty())
         waitSec = juce::jlimit (0.0, 120.0, wait.getDoubleValue());
 
-    const char* names[] = { "9자세", "연속 스캔", "빠른 정면", "2차 보정", "효과 확인" };
-    for (int i = 0; i < 5; ++i)
+    const char* names[] = { "정밀 측정", "빠른 정면", "효과 확인" };
+    for (int i = 0; i < 3; ++i)
     {
         modeButtons[i].setButtonText (K (names[i]));
         ui::style (modeButtons[i], Kind::tab);
@@ -289,26 +289,15 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     profileSaveButton.setButtonText (K ("저장"));
     profileCancelButton.setButtonText (K ("취소"));
     previewButton.setButtonText     (K ("미리 듣기"));
-    clearRefineButton.setButtonText (K ("보정 지우기"));
+    clearRefineButton.setButtonText (K ("2차 보정 원복"));
+    refineOnlyButton.setButtonText  (K ("2차 보정음만 따로 재생"));
     againButton.setButtonText       (K ("다시 재기"));
     zeroButton.setButtonText        (K ("이 자리를 영점으로"));
     doneButton.setButtonText        (K ("완료"));
     logButton.setButtonText         (K ("자세한 기록"));
 
-    startButton.onClick = [this]
-    {
-        const Job j = mode == Mode::scan45 ? Job::scanPlay
-                    : mode == Mode::refine ? Job::refinePlay
-                    : mode == Mode::check  ? Job::checkPlay : Job::play;
-        start (j);
-    };
-    usbButton.onClick = [this]
-    {
-        const Job j = mode == Mode::scan45 ? Job::scanUsb
-                    : mode == Mode::refine ? Job::refineUsb
-                    : mode == Mode::check  ? Job::checkUsb : Job::live;
-        start (j);
-    };
+    startButton.onClick = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };
+    usbButton.onClick   = [this] { start (mode == Mode::check ? Job::checkUsb  : Job::live); };
     openButton.onClick          = [this] { chooseRecording(); };
     stopButton.onClick          = [this] { cancel = true; };
     useButton.onClick           = [this] { useMeasurement(); };
@@ -317,6 +306,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     profileCancelButton.onClick = [this] { namingProfile = false; updateButtons(); refresh(); };
     previewButton.onClick       = [this] { setPreviewing (! previewing); };
     clearRefineButton.onClick   = [this] { clearRefinement(); };
+    refineOnlyButton.onClick    = [this] { start (Job::refinePlay); };
     againButton.onClick         = [this] { setMode (mode); };
     zeroButton.onClick          = [this] { if (onZeroHere) onZeroHere(); };
     doneButton.onClick          = [this] { if (onDone) onDone(); };
@@ -331,7 +321,9 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     for (auto* b : { &useButton, &zeroButton, &profileSaveButton }) ui::style (*b, Kind::filled);
     ui::style (logButton, Kind::text);
     logButton.getProperties().set ("subdued", true);
-    for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &newProfileButton, &previewButton, &clearRefineButton, &againButton, &zeroButton, &doneButton, &profileSaveButton, &profileCancelButton })
+    ui::style (refineOnlyButton, Kind::text);
+    refineOnlyButton.getProperties().set ("subdued", true);
+    for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &newProfileButton, &previewButton, &clearRefineButton, &refineOnlyButton, &againButton, &zeroButton, &doneButton, &profileSaveButton, &profileCancelButton })
         addChildComponent (*b);
     addAndMakeVisible (logButton);
     addAndMakeVisible (camSwitch);
@@ -407,26 +399,10 @@ void MeasurePanel::visibilityChanged()
 
 xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m, bool usb) const
 {
-    if (m == Mode::poses8) return xtc::meas::Sequence::makeTracking7 (waitSec);
+    if (m == Mode::poses8) return xtc::meas::Sequence::makeTracking7 (waitSec, 8);
     // With the webcam it begins as soon as the head is still where the seat is, without it there is time to sit back
     if (m == Mode::front2 && usb) return xtc::meas::Sequence::makeQuickFrontUsb (juce::jmin (waitSec, camFollows ? 3.0 : 6.5));
     if (m == Mode::front2) return xtc::meas::Sequence::makeQuickFront2 (waitSec);
-    if (m == Mode::scan45)
-    {
-        xtc::meas::Sequence s;
-        s.protocol = xtc::meas::Protocol::continuousScan;
-        s.positions = 24;
-        s.wait = usb ? juce::jmin (waitSec, 3.0) : juce::jmin (waitSec, 6.0);
-        return s;
-    }
-    if (m == Mode::refine)
-    {
-        xtc::meas::Sequence s;
-        s.protocol = xtc::meas::Protocol::quickFront2;
-        s.positions = 2;
-        s.wait = usb ? juce::jmin (waitSec, 3.0) : waitSec;
-        return s;
-    }
     xtc::closedloop::LiveVerifySpec check;
     check.wait = waitSec;
     return check.toSequence();
@@ -434,14 +410,11 @@ xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m, bool usb) const
 
 double MeasurePanel::modeLengthSec (Mode m, bool usb) const
 {
-    if (m == Mode::scan45)
-        return xtc::meas::ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), usb).length();
-    if (m == Mode::refine)
-    {
-        xtc::closedloop::ClosedLoopSpec cl;
-        cl.wait = usb ? juce::jmin (waitSec, 3.0) : waitSec;
-        return cl.length();
-    }
+    if (m == Mode::poses8)
+        return usb ? (sequenceFor (m, true).length() + xtc::closedloop::ClosedLoopSpec::makeInlineUsb().length() + 30.0)
+                   : (sequenceFor (m, false).length() + 20.0);
+    if (m == Mode::front2 && usb)
+        return 10.0 + xtc::closedloop::ClosedLoopSpec::makeInlineUsb().length();
     return sequenceFor (m, usb).length();
 }
 
@@ -453,7 +426,7 @@ void MeasurePanel::setMode (Mode m)
     setPreviewing (false);
     mode = m;
     seq = sequenceFor (m, usbReady());
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 3; ++i)
         modeButtons[i].setToggleState (i == (int) m, juce::dontSendNotification);
     outcome = Outcome::none;
     namingProfile = false;
@@ -622,22 +595,32 @@ juce::String MeasurePanel::statusLine() const
         return dur + " · " + dev;
     }
     const double t = elapsed.load();
-    if (running == Job::analyze || t < 0.0)
+    if (running == Job::analyze)
         return {};
-    if (running == Job::scanPlay || running == Job::scanUsb)
+    if (running == Job::live)
     {
-        const auto ss = xtc::meas::ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), running == Job::scanUsb);
-        if (t < ss.wait) return {};
-        const int rem = juce::jmax (0, (int) std::ceil (ss.length() - t));
-        const int f = scanFrameNow.load();
-        if (f < 0)  return K ("정면 기준 · ") + juce::String (rem) + K ("초 남았어요");
-        if (f < ss.frames) return K ("스캔 ") + juce::String (f + 1) + " / " + juce::String (ss.frames) + " · " + juce::String (rem) + K ("초 남았어요");
-        return K ("마무리 정면 · ") + juce::String (rem) + K ("초 남았어요");
+        const int ph = inlinePhase.load();
+        const int totalSteps = seq.positions + 1;
+        if (ph == 1) return juce::String (totalSteps) + " / " + juce::String (totalSteps) + K (" · 1차 계산 중");
+        if (ph == 2) return juce::String (totalSteps) + " / " + juce::String (totalSteps) + K (" · 마무리 정면 맞추기");
+        if (ph == 3)
+        {
+            const auto cl = xtc::closedloop::ClosedLoopSpec::makeInlineUsb();
+            const int rem = juce::jmax (0, (int) std::ceil (cl.length() - inlinePhase2Elapsed.load()));
+            return K ("마무리 2차 보정 · ") + juce::String (rem) + K ("초 남았어요");
+        }
+        if (ph == 4) return K ("마무리 2차 보정 계산 중");
+        if (t < 0.0 || t < seq.wait) return {};
+        if (guided.load())
+            return juce::String (juce::jlimit (1, seq.positions, guidedZone.load() + 1)) + " / " + juce::String (totalSteps);
+        return juce::String (seq.poseAt (t) + 1) + " / " + juce::String (totalSteps);
     }
-    if (running == Job::refinePlay || running == Job::refineUsb)
+    if (t < 0.0)
+        return {};
+    if (running == Job::refinePlay)
     {
         xtc::closedloop::ClosedLoopSpec cl;
-        cl.wait = (running == Job::refineUsb) ? juce::jmin (waitSec, 3.0) : waitSec;
+        cl.wait = waitSec;
         if (t < cl.wait) return {};
         const int rem = juce::jmax (0, (int) std::ceil (cl.length() - t));
         return K ("2차 잔차 측정 · ") + juce::String (rem) + K ("초 남았어요");
@@ -662,32 +645,6 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         switch (outcome)
         {
             case Outcome::none:
-                if (mode == Mode::scan45)
-                {
-                    s.poses = 0;
-                    s.head = K ("45초 동안 천천히 움직이며 3D 스캔해요");
-                    say (K ("처음과 마지막 5초는 정면에서 멈추고, 가운데 32초 동안 좌우·앞뒤로 천천히 움직이세요."));
-                    say (noPhantom, true);
-                    say (camOn ? K ("웹캠 위치와 함께 최대 25개 고밀도 3D 필터로 자동 합성돼요.")
-                               : K ("웹캠을 켜 두면 움직인 위치가 고밀도 3D 필터로 정확히 매핑돼요."));
-                    break;
-                }
-                if (mode == Mode::refine)
-                {
-                    s.poses = 0;
-                    s.head = K ("지금 필터 위에 남은 잔차만 정밀 보정해요");
-                    say (K ("마이크를 끼우고 정면에서 30초만 가만히 계세요. 원본 측정과 다중 자세는 건드리지 않아요."));
-                    say (noPhantom, true);
-                    if (proc.hasClosedLoopRefinement())
-                    {
-                        const auto ci = proc.getClosedLoopInfo();
-                        say (K ("현재 2차 보정 적용 중 (중역 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 언제든 원복할 수 있어요."));
-                    }
-                    else
-                        say (usbReady() ? K ("녹음기가 연결됐어요. 시작하면 바로 2차 보정 신호를 재생해요.")
-                                        : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
-                    break;
-                }
                 if (mode == Mode::check)
                 {
                     s.head = K ("지금 귀에 들리는 그대로 재 봐요");
@@ -697,12 +654,33 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                                     : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
                     break;
                 }
+                s.poses = usbReady() ? (seq.positions + 1) : seq.positions;
+                if (mode == Mode::front2)
+                {
+                    s.head = K ("편하게 기대어 정면을 보세요");
+                    say (K ("L이 왼쪽 귀예요. 정면만 새로 재고 기존 다중 자세는 그대로 이어 써요."));
+                    say (noPhantom, true);
+                    say (usbReady() ? K ("녹음기가 연결됐어요. 정면 측정 뒤 2차 정밀 보정까지 한 번에 끝나요.")
+                                    : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
+                    if (proc.hasClosedLoopRefinement())
+                    {
+                        const auto ci = proc.getClosedLoopInfo();
+                        say (K ("현재 2차 보정 적용 중 (중역 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
+                    }
+                    break;
+                }
                 s.head = K ("마이크를 귀에 끼우세요");
-                say (K ("L이 왼쪽 귀예요. 녹음기의 플러그인 파워를 켜 주세요."));
+                say (K ("L이 왼쪽 귀예요. 등받이가 있으면 평소처럼 편하게 기대어 앉으세요."));
                 say (noPhantom, true);
-                say (K ("문, 커튼, 책상, 의자는 음악 들을 때처럼 두세요."));
-                say (usbReady() ? K ("녹음기가 연결됐어요. 시작하면 나머지는 말로 안내해요.")
+                say (usbReady() ? K ("녹음기가 연결됐어요. 8자세 측정 뒤 마무리 2차 보정까지 한 번에 끝나요.")
                                 : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜면, 나머지는 말로 안내해요."));
+                if (proc.hasClosedLoopRefinement())
+                {
+                    const auto ci = proc.getClosedLoopInfo();
+                    say (K ("현재 2차 보정 적용 중 (중역 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
+                }
+                else
+                    say (K ("문, 커튼, 책상, 의자는 음악 들을 때처럼 두세요."));
                 break;
 
             case Outcome::played:
@@ -762,6 +740,10 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 for (const auto& line : l)
                     if (line.trimStart().startsWith (K ("주의:")) && ++shown <= 2)
                         say (line.fromFirstOccurrenceOf (":", false, false).trim(), true);
+                if (result.refineApplied)
+                    say (K ("2차 폐루프 정밀 보정 자동 적용 (중역 ") + ui::number (result.refineMidBefore, 1) + " → "
+                         + ui::number (result.refineMidAfter, 1) + K (" dB, 교차검증 ")
+                         + ui::number ((float) result.refineGainDb, 2, true) + K (" dB)"));
                 if (previewing)
                     say (K ("지금은 새 측정값으로 들려요. 아직 바꾼 것은 아니에요."));
                 else if (shown == 0 && still)
@@ -824,6 +806,65 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     }
 
     const double t = elapsed.load();
+    if (running == Job::live)
+    {
+        const int ph = inlinePhase.load();
+        s.poses = seq.positions + 1;
+        if (ph == 1)
+        {
+            s.pose = seq.positions;
+            s.poseDone = 0.08f;
+            s.head = K ("마무리 보정을 준비하고 있어요");
+            say (K ("1차 필터를 계산하고 있어요. 등받이에 편하게 기대어 정면을 보세요."));
+            return s;
+        }
+        if (ph == 2)
+        {
+            s.pose = seq.positions;
+            s.poseDone = 0.10f + 0.15f * guidedHeld.load();
+            s.head = K ("다시 편하게 기대어 정면을 보세요");
+            say (K ("남은 잔차를 정밀 보정할게요. 정면 영점에서 잠시 멈춰 주세요."));
+            if (guidedByCam.load())
+            {
+                const auto hint = poseHint (4);
+                say (hint.text, hint.warn);
+                if (guidedSeen.load())
+                {
+                    const auto target = xtc::meas::targetSpecForZone (xtc::meas::Protocol::tracking7, 4);
+                    s.gauge    = true;
+                    s.onTarget = guidedOnTarget.load();
+                    s.held     = guidedHeld.load();
+                    s.from     = -target.maxCrossX;
+                    s.to       =  target.maxCrossX;
+                    s.lowEnd   = K ("왼쪽");
+                    s.highEnd  = K ("오른쪽");
+                    s.low      = -22.0f;
+                    s.high     =  22.0f;
+                    s.value    = guidedX.load();
+                }
+            }
+            return s;
+        }
+        if (ph == 3)
+        {
+            const auto cl = xtc::closedloop::ClosedLoopSpec::makeInlineUsb();
+            const double p2t = inlinePhase2Elapsed.load();
+            s.pose = seq.positions;
+            s.poseDone = (float) juce::jlimit (0.25, 1.0, 0.25 + 0.75 * p2t / std::max (1.0, cl.length()));
+            const bool doneSweeps = p2t >= cl.cueAt (cl.pairs - 1);
+            s.head = doneSweeps ? K ("다 됐어요") : K ("움직이지 마세요");
+            say (doneSweeps ? K ("마무리 정밀 보정을 정리하고 있어요.") : K ("마무리 2차 정밀 보정음이 나오고 있어요."));
+            return s;
+        }
+        if (ph == 4)
+        {
+            s.pose = s.poses;
+            s.head = K ("마무리 보정을 계산하고 있어요");
+            say (K ("잠시만 기다려 주세요."));
+            return s;
+        }
+    }
+
     if (t == -2.0 || running == Job::analyze || t < 0.0)
     {
         s.head = t == -2.0 ? K ("계산하고 있어요") : running == Job::analyze ? K ("녹음을 읽고 있어요") : K ("준비하고 있어요");
@@ -831,43 +872,14 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         return s;
     }
 
-    if (running == Job::scanPlay || running == Job::scanUsb)
-    {
-        s.poses = 0;
-        const auto ss = xtc::meas::ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), running == Job::scanUsb);
-        if (t < ss.wait)
-        {
-            s.head = (running == Job::scanPlay ? K ("녹음을 켜고 ") : juce::String()) + K ("정면을 보세요");
-            say (juce::String (juce::jmax (1, (int) std::ceil (ss.wait - t))) + K ("초 뒤에 시작해요."));
-            return s;
-        }
-        const int f = scanFrameNow.load();
-        if (f < 0)
-        {
-            s.head = K ("정면에서 잠시 멈춰 주세요");
-            say (K ("시작 정면 기준음을 재고 있어요. 신호음이 두 번 울리면 천천히 움직여 주세요."));
-        }
-        else if (f < ss.frames)
-        {
-            s.head = K ("천천히 좌우·앞뒤로 움직여 주세요");
-            say (K ("한 자세마다 1~2초씩 잠시 멈추듯 천천히 움직이면 더 촘촘하게 수집돼요 (")
-                 + juce::String (f + 1) + " / " + juce::String (ss.frames) + ").");
-        }
-        else
-        {
-            s.head = K ("정면으로 돌아와 멈춰 주세요");
-            say (K ("마무리 정면 기준음을 재고 있어요. 곧 끝나요."));
-        }
-        return s;
-    }
-    if (running == Job::refinePlay || running == Job::refineUsb)
+    if (running == Job::refinePlay)
     {
         s.poses = 2;
         xtc::closedloop::ClosedLoopSpec cl;
-        cl.wait = (running == Job::refineUsb) ? juce::jmin (waitSec, 3.0) : waitSec;
+        cl.wait = waitSec;
         if (t < cl.wait)
         {
-            s.head = (running == Job::refinePlay ? K ("녹음을 켜고 ") : juce::String()) + K ("정면을 보세요");
+            s.head = K ("녹음을 켜고 정면을 보세요");
             say (juce::String (juce::jmax (1, (int) std::ceil (cl.wait - t))) + K ("초 뒤에 2차 보정 신호를 재생해요."));
             return s;
         }
@@ -875,8 +887,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         s.pose = t >= cl.cueAt (1) ? 2 : k;
         s.poseDone = (float) juce::jlimit (0.0, 1.0, (t - (k == 0 ? cl.wait : cl.cueAt (0))) / cl.period());
         s.head = s.pose >= 2 ? K ("다 됐어요") : K ("정면에서 가만히 계세요");
-        say (s.pose >= 2 && running == Job::refinePlay ? K ("이제 녹음을 멈추고 녹음 파일을 열어 주세요.")
-                                                       : K ("현재 필터를 통과한 소리로 남은 잔차를 정밀 측정하고 있어요."));
+        say (s.pose >= 2 ? K ("이제 녹음을 멈추고 녹음 파일을 열어 주세요.")
+                         : K ("현재 필터를 통과한 소리로 남은 잔차를 정밀 측정하고 있어요."));
         return s;
     }
 
@@ -901,6 +913,13 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     }
     if (staged ? stage == GuidedStage::finishing : t >= seq.cueAt (seq.positions - 1))
     {
+        if (running == Job::live)
+        {
+            s.pose = seq.positions;
+            s.head = K ("다시 편하게 기대어 정면을 보세요");
+            say (K ("1단계 측정이 끝났어요. 곧바로 마무리 2차 정밀 보정을 이어갈게요."));
+            return s;
+        }
         s.pose = s.poses;
         s.head = K ("다 됐어요");
         if (byHand) say (K ("이제 녹음을 멈추세요."));
@@ -1062,9 +1081,8 @@ void MeasurePanel::paint (juce::Graphics& g)
                 ui::warnDot (g, x0 - 13.0f, y + 14.0f, 13.0f);
             y += ui::sayBlock (g, 13.0f, n.warn ? ui::ink() : ui::sub(), n.text, { x0, y, w, 20.0f }, 1.6f) + 4.0f;
         }
-        const bool showLiveRadar   = worker.joinable() && (running == Job::scanPlay || running == Job::scanUsb) && elapsed.load() >= 0.0;
         const bool showResultRadar = ! worker.joinable() && outcome == Outcome::measured && result.isContinuousScan && ! result.scanPoints.empty();
-        if (showLiveRadar || showResultRadar)
+        if (showResultRadar)
         {
             const float rTop = juce::jmax (y + 6.0f, down (218.0f));
             const float rBot = down (320.0f);
@@ -1134,6 +1152,7 @@ void MeasurePanel::paintPoses (juce::Graphics& g, const Scene& s, float y)
     auto name = [&s, this] (int i)
     {
         if (s.poses >= xtc::meas::Sequence::kDeskPose) return K (kPoses[juce::jlimit (0, (int) std::size (kPoses) - 1, i)].name);
+        if (s.poses == 3) return i == 0 ? K ("정면") : i == 1 ? K ("정면, 한 번 더") : K ("마무리 보정");
         if (s.poses != 2) return juce::String (i + 1);
         return mode == Mode::check ? (i == 0 ? K ("첫 번째") : K ("두 번째")) : (i == 0 ? K ("정면") : K ("정면, 한 번 더"));
     };
@@ -1183,34 +1202,11 @@ void MeasurePanel::paintScanRadar (juce::Graphics& g, float y, float h)
     g.setColour (ui::ink().withMultipliedAlpha (0.45f));
     g.drawEllipse (origin.x - 4.0f, origin.y - 4.0f, 8.0f, 8.0f, 1.2f);
 
-    if (worker.joinable())
+    g.setColour (ui::accent());
+    for (const auto& d : result.scanPoints)
     {
-        std::vector<std::pair<float, float>> dots;
-        {
-            const std::lock_guard<std::mutex> lk (scanLock);
-            dots = liveScanDots;
-        }
-        g.setColour (ui::ink().withMultipliedAlpha (0.45f));
-        for (const auto& d : dots)
-        {
-            const auto p = ptAt (d.first, d.second);
-            g.fillEllipse (p.x - 2.5f, p.y - 2.5f, 5.0f, 5.0f);
-        }
-        if (scanLiveSeen.load())
-        {
-            const auto cur = ptAt (scanLiveX.load(), scanLiveZ.load());
-            g.setColour (ui::accent());
-            g.fillEllipse (cur.x - 5.0f, cur.y - 5.0f, 10.0f, 10.0f);
-        }
-    }
-    else
-    {
-        g.setColour (ui::accent());
-        for (const auto& d : result.scanPoints)
-        {
-            const auto p = ptAt (d.first, d.second);
-            g.fillEllipse (p.x - 3.5f, p.y - 3.5f, 7.0f, 7.0f);
-        }
+        const auto p = ptAt (d.first, d.second);
+        g.fillEllipse (p.x - 3.5f, p.y - 3.5f, 7.0f, 7.0f);
     }
 }
 
@@ -1223,7 +1219,7 @@ void MeasurePanel::resized()
     scale = juce::jlimit (0.7f, 1.15f, ((float) getHeight() - 140.0f) / 410.0f);
 
     int x = kEdge;
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 3; ++i)
         x = ui::placeWords (modeButtons[i], x, kTabs) + 16;
 
     pictureArea = { (float) rightStart, 24.0f, (float) column, (float) column * 9.0f / 16.0f };
@@ -1260,6 +1256,8 @@ void MeasurePanel::resized()
         // [녹음 파일 열기] comes first once there is a recording to open
         if (outcome == Outcome::played) { placeWrap (openButton); placeWrap (againButton); }
         else                            { placeWrap (againButton); placeWrap (openButton); }
+        if (refineOnlyButton.isVisible())
+            ui::placeWords (refineOnlyButton, kEdge, curRow + 56);
     }
 }
 
@@ -1291,9 +1289,9 @@ void MeasurePanel::updateButtons()
     const bool busy = worker.joinable(), usable = hasResultToUse() && ! busy;
     const bool hasEars = proc.getMyEarsPositions() > 0 || ClearXtcProcessor::getMyEarsFile().existsAsFile();
     const bool atStart = ! busy && (outcome == Outcome::none || outcome == Outcome::stopped || outcome == Outcome::failed);
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 3; ++i)
     {
-        const bool needEars = (i == (int) Mode::check || i == (int) Mode::refine);
+        const bool needEars = (i == (int) Mode::check);
         modeButtons[i].setEnabled (! busy && (! needEars || hasEars));
     }
     camSwitch.setEnabled (! busy);
@@ -1305,13 +1303,14 @@ void MeasurePanel::updateButtons()
     ui::style (usbButton, usbReady() ? Kind::filled : Kind::quiet);
     openButton.setVisible (atStart || (! busy && outcome == Outcome::played));
     ui::style (openButton, outcome == Outcome::played ? Kind::filled : Kind::quiet);
-    clearRefineButton.setVisible (atStart && mode == Mode::refine && proc.hasClosedLoopRefinement());
+    clearRefineButton.setVisible (atStart && mode != Mode::check && proc.hasClosedLoopRefinement());
     ui::style (clearRefineButton, Kind::quiet);
+    refineOnlyButton.setVisible (atStart && mode != Mode::check && ! usbReady() && hasEars);
     stopButton.setVisible (busy);
     if (! usable) namingProfile = false;
     useButton.setButtonText (result.isRefinement ? K ("이 보정 쓰기") : K ("이 측정값 쓰기"));
     useButton.setVisible (usable && ! namingProfile);
-    newProfileButton.setVisible (usable && hasEars && ! namingProfile && ! result.isRefinement);
+    newProfileButton.setVisible (usable && hasEars && ! namingProfile && ! result.isRefinement && ! result.preAdoptedPoses);
     previewButton.setVisible (usable && hasEars && ! namingProfile);
     profileNameEdit.setVisible (usable && namingProfile);
     profileSaveButton.setVisible (usable && namingProfile);
@@ -1362,11 +1361,7 @@ void MeasurePanel::start (Job job, const juce::File& wav)
     guidedHeld = 0.0f; guidedX = 0.0f; guidedY = 0.0f; guidedZ = 0.0f; guidedYaw = 0.0f;
     guidedOnTarget = false; guidedSeen = false; camMissing = false;
     guidedByCam = false; guidedAgain = 0; guidedStopped = false;
-    scanFrameNow = -2; scanLiveX = 0.0f; scanLiveZ = 0.0f; scanLiveSeen = false;
-    {
-        const std::lock_guard<std::mutex> lk (scanLock);
-        liveScanDots.clear();
-    }
+    inlinePhase = 0; inlinePhase2Elapsed = 0.0;
     running = job;
     outcome = Outcome::none;
     namingProfile = false;
@@ -1442,7 +1437,7 @@ void MeasurePanel::useMeasurement()
         proc.syncActiveEarProfile();
         outcome = Outcome::inUse;
         askForZero = false;
-        usedNote = K ("원본 측정과 다중 자세는 그대로 유지되며, 2차 보정 탭에서 언제든 원복할 수 있어요.");
+        usedNote = K ("원본 측정과 다중 자세는 그대로 유지되며, '2차 보정 원복'으로 언제든 되돌릴 수 있어요.");
         addLog (K ("2차 잔차 보정 적용 완료: ") + target.getFullPathName());
         if (onProfileChanged) onProfileChanged();
         updateButtons();
@@ -1465,8 +1460,12 @@ void MeasurePanel::useMeasurement()
     // Monotonic stamp bump + seat ears-id cache invalidation + immediate local reload
     proc.notifyEarsFileReplaced();
     outcome = Outcome::inUse;
-    usedNote = how.keptPoses  ? K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
-             : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") : K ("이제 이 값으로 소리를 맞춰요.");
+    usedNote = (how.keptPoses || result.preAdoptedPoses)
+                 ? (result.refineApplied ? K ("정면과 2차 보정은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
+                                         : K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요."))
+             : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 정밀 측정으로 재 주세요.")
+             : result.refineApplied ? K ("1차 측정과 2차 폐루프 정밀 보정을 함께 적용했어요. 언제든 원복할 수 있어요.")
+                                    : K ("이제 이 값으로 소리를 맞춰요.");
     addLog (K ("귀 측정 파일을 바꿨어요: ") + target.getFullPathName());
     if (how.keptPoses || how.otherSetup)
         addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
@@ -1667,14 +1666,57 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     xtc::ht::MeasurePoseSession liveSession;
     bool hasLiveSession = false;
     std::vector<ScanPoseSample> liveScanTraj;
-    double scanFrontCxSum = 0.0, scanFrontCySum = 0.0, scanFrontFwSum = 0.0, scanFrontYawSum = 0.0;
-    int    scanFrontRawCnt = 0;
-    bool   scanMirrorAtCap = false;
-    float  scanScaleAtCap  = 1.0f;
     const auto liveVerifyMetaFile = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-live-verify.txt");
     const auto liveScanTrajFile   = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-scan-traj.txt");
     xtc::closedloop::LiveVerifyPosture verifyPosture {};
     const int64_t wavModMs = (job == Job::analyze && wav.existsAsFile()) ? wav.getLastModificationTime().toMilliseconds() : 0;
+
+    // USB one-stop Phase 2 state (shared across Stage 1 -> Stage 1 analysis -> Phase 2 front-return lock & closed-loop capture)
+    std::unique_ptr<MeasuringFlagLease> livePhase2Lease;
+    std::string liveInName;
+    Prompts livePrompts;
+    bool liveByCam = false;
+    GuidedPoseSample stage1FrontBase {};
+    bool hasStage1FrontBase = false;
+    auto readGuidedPose = [this, uncalRefCy = 0.5f, uncalRefFw = 0.0f] () mutable -> GuidedPoseSample
+    {
+        xtc::ht::ControlBlock c {};
+        xtc::ht::PoseBlock p {};
+        GuidedPoseSample sOut;
+        if (proc.getHeadTrackState (c, p) && c.enabled != 0
+            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+        {
+            const bool hasCalZero = (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
+                                 && c.zeroFaceW > 0.02f;
+            if (! hasCalZero && uncalRefFw <= 0.02f && p.rawFaceW > 0.02f)
+            {
+                uncalRefCy = p.rawCy;
+                uncalRefFw = p.rawFaceW;
+            }
+            const float refCy   = hasCalZero ? c.zeroCy : uncalRefCy;
+            const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
+            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
+            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
+            xtc::ht::PosePrecisionBlock prec {};
+            const bool  havePrec = proc.getHeadTrackPrecision (prec)
+                                && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+            const float tz      = havePrec
+                                ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
+                                                                     prec.picBoxRatio, prec.zeroPicBoxRatio,
+                                                                     (prec.flags & 1u) != 0u)
+                                : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
+            const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
+            const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
+
+            sOut.camLocked = true;
+            sOut.xCm       = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+            sOut.yCm       = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
+            sOut.zCm       = p.zCm;
+            sOut.yawDeg    = p.yawDeg;
+            sOut.nearSeat  = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
+        }
+        return sOut;
+    };
 
     auto makeLiveClosedLoopOpts = [&] (const juce::File& earsFile)
     {
@@ -1694,171 +1736,16 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         return opts;
     };
 
-    if (job == Job::scanPlay || job == Job::scanUsb)
-    {
-        const auto sSpec = ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), job == Job::scanUsb);
-        std::string err, inName;
-        if (job == Job::scanUsb)
-        {
-            const auto want = env ("CLEARXTC_MEASURE_IN");
-            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findUsbRecorder();
-            if (inName.empty())
-                return fail (K (kNoUsbRecorder));
-        }
-        double lastTrajT = -1.0, lastDotT = -1.0;
-        xtc::ht::PersistedConfig uncalZero {};
-        bool haveUncalZero = false, snapshottedScanTpl = false;
-        bool played = false;
-        {
-            MeasuringFlagLease flag;
-            for (int waited = 0; waited < 350; waited += 10)
-            {
-                bool fromExt = false;
-                const auto tel = proc.getLiveTelemetry (fromExt);
-                if (! fromExt || (tel.flags & xtc::bridge::kFlagEngineNotRunning) != 0)
-                    { juce::Thread::sleep (40); break; }
-                if ((tel.flags & xtc::bridge::kFlagMeasuring) != 0)
-                    { juce::Thread::sleep (30); break; }
-                juce::Thread::sleep (10);
-            }
-            played = playCustomAndRecord (
-                U (outputDevice()), inName,
-                [&] (double fsOut, int chOut, std::vector<std::vector<float>>& chBuffers, std::string&)
-                {
-                    std::vector<float> bufL, bufR;
-                    makeContinuousScanSequence (sSpec, fsOut, bufL, bufR, nullptr);
-                    chBuffers.assign ((size_t) std::max (2, chOut), std::vector<float> (bufL.size(), 0.0f));
-                    chBuffers[0] = std::move (bufL);
-                    chBuffers[1] = std::move (bufR);
-                    return true;
-                },
-                job == Job::scanUsb ? &rec : nullptr, &fs, err,
-                [&] (double t)
-                {
-                    elapsed = t;
-                    int fIdx = -1;
-                    if (t < sSpec.wait) fIdx = -2;
-                    else if (t < sSpec.scanBegin()) fIdx = -1;
-                    else if (t < sSpec.closeStartL() - 0.5)
-                        fIdx = juce::jlimit (0, sSpec.frames - 1, (int) ((t - sSpec.scanBegin()) / sSpec.framePeriod()));
-                    else fIdx = sSpec.frames;
-                    scanFrameNow = fIdx;
-
-                    if (t - lastTrajT >= 0.030)
-                    {
-                        lastTrajT = t;
-                        ScanPoseSample sp {};
-                        sp.tSec = t;
-                        xtc::ht::ControlBlock c {};
-                        xtc::ht::PoseBlock p {};
-                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
-                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
-                        {
-                            scanMirrorAtCap = (c.mirrorX != 0);
-                            scanScaleAtCap  = std::clamp (c.acousticScaleFactor, 0.35f, 2.8f);
-                            const bool inFrontAnchor = (t >= sSpec.openStartL() && t <= sSpec.openStartR() + sSpec.anchorSweepSec)
-                                                    || (t >= sSpec.closeStartL() && t <= sSpec.closeStartR() + sSpec.anchorSweepSec);
-                            if (inFrontAnchor && p.rawFaceW > 0.02f)
-                            {
-                                if (! snapshottedScanTpl && t >= sSpec.openStartL() + 0.25)
-                                {
-                                    proc.triggerHeadTrackPendingTemplateSnapshot();
-                                    pendingTplActive = true;
-                                    snapshottedScanTpl = true;
-                                }
-                                scanFrontCxSum  += p.rawCx;
-                                scanFrontCySum  += p.rawCy;
-                                scanFrontFwSum  += p.rawFaceW;
-                                scanFrontYawSum += p.rawYawDeg;
-                                ++scanFrontRawCnt;
-                            }
-                            const bool hasCalZero = (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
-                                                 && c.zeroFaceW > 0.02f;
-                            if (! hasCalZero && ! haveUncalZero && p.rawFaceW > 0.02f && t >= sSpec.openStartL())
-                            {
-                                uncalZero.hasZero      = true;
-                                uncalZero.zeroCx       = p.rawCx;
-                                uncalZero.zeroCy       = p.rawCy;
-                                uncalZero.zeroFaceW    = p.rawFaceW;
-                                uncalZero.zeroYawDeg   = p.rawYawDeg;
-                                uncalZero.cameraDistCm = xtc::ht::distanceByFaceCm (p.rawFaceW);
-                                haveUncalZero = true;
-                            }
-                            const float refCy   = hasCalZero ? c.zeroCy : (haveUncalZero ? uncalZero.zeroCy : p.rawCy);
-                            const float refFw   = hasCalZero ? c.zeroFaceW : (haveUncalZero ? uncalZero.zeroFaceW : std::max (0.02f, p.rawFaceW));
-                            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
-                            float rawX = p.xCm, rawZ = p.zCm, camYaw = p.yawDeg;
-                            if (! hasCalZero && haveUncalZero)
-                                xtc::ht::computeMetricPose (p.rawCx, p.rawFaceW, p.rawYawDeg, uncalZero,
-                                                            c.mirrorX != 0, camDist, scanScaleAtCap, rawX, rawZ, camYaw);
-                            const float roomYaw = camYaw + (float) xtc::lookingAtCameraDeg (rawX, rawZ, camDist);
-                            xtc::ht::PosePrecisionBlock prec {};
-                            const bool havePrec = hasCalZero && proc.getHeadTrackPrecision (prec) && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
-                            const float tz      = havePrec
-                                                ? xtc::ht::trustedDepthConcordantCm (rawZ, camDist, roomYaw, prec.nodDeg,
-                                                                                     prec.picBoxRatio, prec.zeroPicBoxRatio,
-                                                                                     (prec.flags & 1u) != 0u)
-                                                : xtc::ht::trustedDepthCm (rawZ, camDist, roomYaw);
-                            const float zScale  = std::clamp (scanScaleAtCap, 0.75f, 1.10f);
-                            const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
-                            sp.seen   = true;
-                            sp.xCm    = xtc::ht::trustedLateralCm (rawX, rawZ, tz, p.rawCx, c.mirrorX != 0, scanScaleAtCap);
-                            sp.yCm    = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, scanScaleAtCap);
-                            sp.zCm    = tz;
-                            sp.yawDeg = roomYaw;
-                        }
-                        liveScanTraj.push_back (sp);
-                        scanLiveSeen = sp.seen;
-                        if (sp.seen)
-                        {
-                            scanLiveX = sp.xCm;
-                            scanLiveZ = sp.zCm;
-                            if (fIdx >= 0 && fIdx < sSpec.frames && t - lastDotT >= 0.22)
-                            {
-                                lastDotT = t;
-                                const std::lock_guard<std::mutex> lk (scanLock);
-                                if (liveScanDots.size() < 256)
-                                    liveScanDots.emplace_back (sp.xCm, sp.zCm);
-                            }
-                        }
-                    }
-                }, &cancel);
-        }
-        if (! played)
-            return fail (S (err));
-
-        if (! liveScanTraj.empty())
-            saveScanTrajectory (U (liveScanTrajFile.getFullPathName()), liveScanTraj);
-        if (job == Job::scanPlay)
-        {
-            text << K ("45초 3D 연속 스캔 재생이 끝났어요. 녹음을 멈추고 녹음 파일을 열면 고밀도 3D 필터 맵을 만들어요.");
-            finish();
-            return;
-        }
-        if (rec.empty() || rec[0].empty())
-            return fail (K (kNothingRecorded));
-        newRecordDir();
-        writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
-        if (! liveScanTraj.empty())
-            saveScanTrajectory (U (recordDir.getChildFile (K (kScanTrajName)).getFullPathName()), liveScanTraj);
-    }
-    else if (job == Job::refinePlay || job == Job::refineUsb)
+    if (job == Job::refinePlay)
     {
         const auto curFile = ClearXtcProcessor::getMyEarsFile();
         RawFile baseRaw;
         if (curFile == juce::File() || ! curFile.existsAsFile() || ! readXtch (U (curFile.getFullPathName()), baseRaw))
             return fail (K ("2차 보정을 시작하려면 먼저 내 귀 측정 파일이 필요해요."));
 
-        std::string err, inName;
-        if (job == Job::refineUsb)
-        {
-            const auto want = env ("CLEARXTC_MEASURE_IN");
-            inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findUsbRecorder();
-            if (inName.empty())
-                return fail (K (kNoUsbRecorder));
-        }
+        std::string err;
         xtc::closedloop::ClosedLoopSpec clSpec;
-        clSpec.wait = (job == Job::refineUsb) ? juce::jmin (waitSec, 3.0) : waitSec;
+        clSpec.wait = waitSec;
         bool played = false;
         {
             // CRITICAL: makeClosedLoopSequence pre-convolves with C0 -> audiodg MUST stay bypassed during sweep!
@@ -1875,7 +1762,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
             const auto clOpts = makeLiveClosedLoopOpts (curFile);
             played = playCustomAndRecord (
-                U (outputDevice()), inName,
+                U (outputDevice()), {},
                 [&] (double fsOut, int chOut, std::vector<std::vector<float>>& chBuffers, std::string& bErr)
                 {
                     std::vector<float> bufL, bufR;
@@ -1886,21 +1773,14 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     chBuffers[1] = std::move (bufR);
                     return true;
                 },
-                job == Job::refineUsb ? &rec : nullptr, &fs, err,
+                nullptr, &fs, err,
                 [&] (double t) { elapsed = t; }, &cancel);
         }
         if (! played)
             return fail (S (err));
-        if (job == Job::refinePlay)
-        {
-            text << K ("2차 보정 신호 재생이 끝났어요. 녹음을 멈추고 녹음 파일을 열면 잔차를 계산해요.");
-            finish();
-            return;
-        }
-        if (rec.empty() || rec[0].empty())
-            return fail (K (kNothingRecorded));
-        newRecordDir();
-        writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
+        text << K ("2차 보정 신호 재생이 끝났어요. 녹음을 멈추고 녹음 파일을 열면 잔차를 계산해요.");
+        finish();
+        return;
     }
     else if (job == Job::checkPlay || job == Job::checkUsb)
     {
@@ -2043,17 +1923,23 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             inName = want.isNotEmpty() ? findDeviceName (true, U (want)) : findUsbRecorder();
             if (inName.empty())
                 return fail (K (kNoUsbRecorder));
+            liveInName = inName;
         }
-        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t9"
-                                   : runSeq.brisk                             ? "clearxtc_voice_qfu"
-                                   : runSeq.protocol == Protocol::quickFront2 ? "clearxtc_voice_qf2"
-                                                                              : "clearxtc_voice";
+        const auto voiceFolderName = runSeq.protocol == Protocol::tracking7   ? "clearxtc_voice_t8_v3"
+                                   : runSeq.brisk                             ? "clearxtc_voice_qfu_v3"
+                                   : runSeq.protocol == Protocol::quickFront2 ? "clearxtc_voice_qf_v3"
+                                                                              : "clearxtc_voice_v3";
         const auto voiceDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (voiceFolderName);
         Prompts prompts;
         if (makeVoicePrompts (U (voiceDir.getFullPathName()), runSeq.wait, runSeq.positions, err, runSeq.protocol, runSeq.brisk) > 0)
             loadPrompts (U (voiceDir.getFullPathName()), runSeq.positions, prompts);
         else
             text << S (err) << "\n";
+        livePrompts = prompts;
+        // For USB one-stop 2-phase capture, suppress Stage 1's "측정이 모두 끝났습니다" so the user keeps the mics in for Phase 2!
+        Prompts stage1Prompts = prompts;
+        if (job == Job::live)
+            stage1Prompts.end = {};
 
         // Snapshot webcam state right before starting playback.
         // Only look for the poses when head tracking is enabled AND the tracker daemon has a live heartbeat with an open camera
@@ -2068,6 +1954,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                     && (startPose.status == xtc::ht::kStatusSearchingFace
                                         || startPose.status == xtc::ht::kStatusTracking);
         const bool byCam      = (startCtrl.enabled != 0 && startCameraOpen);
+        liveByCam = byCam;
         const bool poseByPose = byCam || job == Job::live;     // a recorder on USB is heard at once: a pose whose sound broke off is asked for again
         if (startCtrl.enabled != 0 && ! startCameraOpen)
         {
@@ -2079,133 +1966,105 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         GuidedScheduleOut gSched;
         bool played = false;
         bool tplCaptured = false;
+        // Single MeasuringFlagLease stays alive continuously across Stage 1 + Stage-1 calc + Phase 2 for Job::live!
+        livePhase2Lease = std::make_unique<MeasuringFlagLease>();
+        for (int waited = 0; waited < 350; waited += 10)
         {
-            MeasuringFlagLease flag;
-            for (int waited = 0; waited < 350; waited += 10)
-            {
-                bool fromExt = false;
-                const auto tel = proc.getLiveTelemetry (fromExt);
-                if (! fromExt || (tel.flags & xtc::bridge::kFlagEngineNotRunning) != 0)
-                    { juce::Thread::sleep (40); break; }
-                if ((tel.flags & xtc::bridge::kFlagMeasuring) != 0)
-                    { juce::Thread::sleep (30); break; }   // 20 ms dry/wet fade-out completion guarantee
-                juce::Thread::sleep (10);
-            }
-            err.clear();
-
-            if (poseByPose)
-            {
-                guided = true;
-                guidedByCam = byCam;
-                played = playGuidedAndRecord (
-                    U (outputDevice()), inName, runSeq, &prompts, byCam,
-                    [&, uncalRefCy = 0.5f, uncalRefFw = 0.0f] () mutable -> GuidedPoseSample
-                    {
-                        xtc::ht::ControlBlock c {};
-                        xtc::ht::PoseBlock p {};
-                        GuidedPoseSample sOut;
-                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
-                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
-                        {
-                            const bool hasCalZero = (p.zeroCalibrated == xtc::ht::kZeroFits || p.zeroCalibrated == xtc::ht::kZeroInRoom)
-                                                 && c.zeroFaceW > 0.02f;
-                            if (! hasCalZero && uncalRefFw <= 0.02f && p.rawFaceW > 0.02f)
-                            {
-                                uncalRefCy = p.rawCy;
-                                uncalRefFw = p.rawFaceW;
-                            }
-                            const float refCy   = hasCalZero ? c.zeroCy : uncalRefCy;
-                            const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
-                            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
-                            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
-                            xtc::ht::PosePrecisionBlock prec {};
-                            const bool  havePrec = proc.getHeadTrackPrecision (prec)
-                                                && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
-                            const float tz      = havePrec
-                                                ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
-                                                                                     prec.picBoxRatio, prec.zeroPicBoxRatio,
-                                                                                     (prec.flags & 1u) != 0u)
-                                                : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
-                            const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
-                            const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
-
-                            sOut.camLocked = true;
-                            sOut.xCm       = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
-                            sOut.yCm       = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
-                            sOut.zCm       = p.zCm;
-                            sOut.yawDeg    = p.yawDeg;
-                            sOut.nearSeat  = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
-                        }
-                        return sOut;
-                    },
-                    [&] (int zIdx)
-                    {
-                        // Snapshot the exact frontal reference template on Zone 0 lock (or Zone 4 Front-2 if Zone 0 missed lock)
-                        // into LucidField-pending-reftpl.bin; promoted atomically on [이 측정값 쓰기]!
-                        if (zIdx == 0 || (zIdx == 4 && ! tplCaptured))
-                        {
-                            xtc::ht::ControlBlock c {};
-                            xtc::ht::PoseBlock p {};
-                            if (proc.getHeadTrackState (c, p) && c.enabled != 0
-                                && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
-                            {
-                                proc.triggerHeadTrackPendingTemplateSnapshot();
-                                pendingTplActive = true;
-                                tplCaptured = true;
-                            }
-                        }
-                    },
-                    gSched, job == Job::live ? &rec : nullptr, &fs, err,
-                    [&] (const GuidedProgress& gp)
-                    {
-                        elapsed         = gp.elapsedSec;
-                        guidedStage     = (int) gp.stage;
-                        guidedZone      = gp.zoneIndex;
-                        guidedStageSec  = gp.stageSec;
-                        guidedHeld      = gp.holdProgress;
-                        guidedOnTarget  = gp.inTarget;
-                        guidedSeen      = gp.camLocked;
-                        guidedX         = gp.relXCm;
-                        guidedY         = gp.relYCm;
-                        guidedZ         = gp.relZCm;
-                        guidedYaw       = gp.relYawDeg;
-                        guidedAgain     = (int) gp.again;
-                        guidedStopped   = gp.stopped;
-
-                        // Sample optical pose during the exact audible sweep window of this zone
-                        if (gp.zoneIndex >= 0 && gp.zoneIndex < (int) accum.size()
-                            && (gp.stage == GuidedStage::sweepingL || gp.stage == GuidedStage::gapLR || gp.stage == GuidedStage::sweepingR))
-                        {
-                            xtc::ht::ControlBlock c {};
-                            xtc::ht::PoseBlock p {};
-                            if (proc.getHeadTrackState (c, p) && c.enabled != 0
-                                && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
-                            {
-                                accum[(size_t) gp.zoneIndex][(size_t) juce::jlimit (0, 2, gp.take)].add (p);
-                            }
-                        }
-                    }, &cancel);
-            }
-            else
-            {
-                guided = false;
-                played = playAndRecord (
-                    U (outputDevice()), inName, runSeq, &prompts, job == Job::live ? &rec : nullptr, &fs, err,
-                    [&] (double t)
-                    {
-                        elapsed = t;
-                        xtc::ht::ControlBlock c {};
-                        xtc::ht::PoseBlock p {};
-                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
-                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
-                        {
-                            for (int zk = 0; zk < runSeq.positions; ++zk)
-                                if (t >= runSeq.startL (zk) + 0.15 && t <= runSeq.startR (zk) + runSeq.sweepSec)
-                                    accum[(size_t) zk][0].add (p);
-                        }
-                    }, &cancel);
-            }
+            bool fromExt = false;
+            const auto tel = proc.getLiveTelemetry (fromExt);
+            if (! fromExt || (tel.flags & xtc::bridge::kFlagEngineNotRunning) != 0)
+                { juce::Thread::sleep (40); break; }
+            if ((tel.flags & xtc::bridge::kFlagMeasuring) != 0)
+                { juce::Thread::sleep (30); break; }   // 20 ms dry/wet fade-out completion guarantee
+            juce::Thread::sleep (10);
         }
+        err.clear();
+
+        if (poseByPose)
+        {
+            guided = true;
+            guidedByCam = byCam;
+            played = playGuidedAndRecord (
+                U (outputDevice()), inName, runSeq, &stage1Prompts, byCam,
+                readGuidedPose,
+                [&] (int zIdx)
+                {
+                    if (zIdx == 0 || (zIdx == 4 && ! hasStage1FrontBase))
+                    {
+                        const auto fp = readGuidedPose();
+                        if (fp.camLocked)
+                        {
+                            stage1FrontBase = fp;
+                            hasStage1FrontBase = true;
+                        }
+                    }
+                    // Snapshot the exact frontal reference template on Zone 0 lock (or Zone 4 Front-2 if Zone 0 missed lock)
+                    // into LucidField-pending-reftpl.bin; promoted atomically on [이 측정값 쓰기]!
+                    if (zIdx == 0 || (zIdx == 4 && ! tplCaptured))
+                    {
+                        xtc::ht::ControlBlock c {};
+                        xtc::ht::PoseBlock p {};
+                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                        {
+                            proc.triggerHeadTrackPendingTemplateSnapshot();
+                            pendingTplActive = true;
+                            tplCaptured = true;
+                        }
+                    }
+                },
+                gSched, job == Job::live ? &rec : nullptr, &fs, err,
+                [&] (const GuidedProgress& gp)
+                {
+                    elapsed         = gp.elapsedSec;
+                    guidedStage     = (int) gp.stage;
+                    guidedZone      = gp.zoneIndex;
+                    guidedStageSec  = gp.stageSec;
+                    guidedHeld      = gp.holdProgress;
+                    guidedOnTarget  = gp.inTarget;
+                    guidedSeen      = gp.camLocked;
+                    guidedX         = gp.relXCm;
+                    guidedY         = gp.relYCm;
+                    guidedZ         = gp.relZCm;
+                    guidedYaw       = gp.relYawDeg;
+                    guidedAgain     = (int) gp.again;
+                    guidedStopped   = gp.stopped;
+
+                    // Sample optical pose during the exact audible sweep window of this zone
+                    if (gp.zoneIndex >= 0 && gp.zoneIndex < (int) accum.size()
+                        && (gp.stage == GuidedStage::sweepingL || gp.stage == GuidedStage::gapLR || gp.stage == GuidedStage::sweepingR))
+                    {
+                        xtc::ht::ControlBlock c {};
+                        xtc::ht::PoseBlock p {};
+                        if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                            && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                        {
+                            accum[(size_t) gp.zoneIndex][(size_t) juce::jlimit (0, 2, gp.take)].add (p);
+                        }
+                    }
+                }, &cancel);
+        }
+        else
+        {
+            guided = false;
+            played = playAndRecord (
+                U (outputDevice()), inName, runSeq, &stage1Prompts, job == Job::live ? &rec : nullptr, &fs, err,
+                [&] (double t)
+                {
+                    elapsed = t;
+                    xtc::ht::ControlBlock c {};
+                    xtc::ht::PoseBlock p {};
+                    if (proc.getHeadTrackState (c, p) && c.enabled != 0
+                        && p.status == xtc::ht::kStatusTracking && (xtc::ht::nowEpochMs() - p.frameMs) < 700)
+                    {
+                        for (int zk = 0; zk < runSeq.positions; ++zk)
+                            if (t >= runSeq.startL (zk) + 0.15 && t <= runSeq.startR (zk) + runSeq.sweepSec)
+                                accum[(size_t) zk][0].add (p);
+                    }
+                }, &cancel);
+        }
+        if (job != Job::live)
+            livePhase2Lease.reset();
         if (! played)
             return fail (S (err));
 
@@ -2287,13 +2146,16 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         wav.copyFileTo (recordDir.getChildFile (K ("녹음.wav")));
     }
 
-    elapsed = -2.0;
+    if (job == Job::live)
+        inlinePhase = 1;
+    else
+        elapsed = -2.0;
     text << S (format ("녹음: %.1f초, %d채널, %.0f Hz\n", (double) rec[0].size() / fs, (int) rec.size(), fs));
     const auto logFile  = recordDir.getChildFile (K ("분석 결과.txt"));
     const auto baseFile = ClearXtcProcessor::getMyEarsFile();
 
     // 0) Auto-detect Live Active-XTC & Head-Tracking Real-Ear Verification (read-only: never modifies my-ears.xtch!)
-    if (job == Job::checkUsb || xtc::closedloop::isLiveVerifyRecording (rec, fs))
+    if (job == Job::checkUsb || (job == Job::analyze && xtc::closedloop::isLiveVerifyRecording (rec, fs)))
     {
         if (! verifyPosture.valid)
         {
@@ -2358,67 +2220,75 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
 
     // 1) Coherent 2nd-Stage Closed-Loop Residual Refinement ("XTCR" trailer, reversible, zero-C0^-1)
-    if (job == Job::refineUsb || xtc::closedloop::isClosedLoopRecording (rec, fs))
+    if (job == Job::analyze)
     {
-        RawFile baseRaw, refinedRaw;
-        if (baseFile == juce::File() || ! baseFile.existsAsFile() || ! readXtch (U (baseFile.getFullPathName()), baseRaw))
+        const bool isStdCl    = xtc::closedloop::isClosedLoopRecording (rec, fs);
+        const auto clInlineSp = xtc::closedloop::ClosedLoopSpec::makeInlineUsb();
+        const bool isInlineCl = ! isStdCl && xtc::closedloop::isClosedLoopRecording (rec, fs, clInlineSp);
+        if (isStdCl || isInlineCl)
         {
-            out.error = K ("2차 보정 기준이 될 기존 귀 측정 파일이 없어요. 먼저 귀 측정을 진행해 주세요.");
-            text << out.error << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
-            logFile.replaceWithText (text);
-            finish();
-            return;
-        }
-        xtc::closedloop::ClosedLoopSpec clSpec;
-        const auto clOpts = makeLiveClosedLoopOpts (baseFile);
-        const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel, clOpts);
-        if (! clRep.ok)
-        {
-            out.error = S (clRep.error);
-            text << out.error << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
-            logFile.replaceWithText (text);
-            finish();
-            return;
-        }
-        out.isRefinement    = true;
-        out.refineApplied   = clRep.applied;
-        out.refineGainDb    = clRep.unseenGainDb;
-        out.refineLowBefore = (float) clRep.measLowDb;
-        out.refineLowAfter  = (float) clRep.postLowDb;
-        text << S (clRep.summaryText) << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
-        if (clRep.applied)
-        {
-            const auto outFile = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
-            if (writeXtch (U (outFile.getFullPathName()), refinedRaw))
+            RawFile baseRaw, refinedRaw;
+            if (baseFile == juce::File() || ! baseFile.existsAsFile() || ! readXtch (U (baseFile.getFullPathName()), baseRaw))
             {
-                out.file   = outFile;
-                out.poses  = 2;
-                out.good   = true;
-                out.depth  = { true, clRep.measMidDb, clRep.postMidDb };
+                out.error = K ("2차 보정 기준이 될 기존 귀 측정 파일이 없어요. 먼저 귀 측정을 진행해 주세요.");
+                text << out.error << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
+                logFile.replaceWithText (text);
+                finish();
+                return;
+            }
+            const xtc::closedloop::ClosedLoopSpec clSpec = isInlineCl ? clInlineSp : xtc::closedloop::ClosedLoopSpec {};
+            const auto clOpts = makeLiveClosedLoopOpts (baseFile);
+            const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel, clOpts);
+            if (! clRep.ok)
+            {
+                out.error = S (clRep.error);
+                text << out.error << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
+                logFile.replaceWithText (text);
+                finish();
+                return;
+            }
+            out.isRefinement    = true;
+            out.refineApplied   = clRep.applied;
+            out.refineGainDb    = clRep.unseenGainDb;
+            out.refineLowBefore = (float) clRep.measLowDb;
+            out.refineLowAfter  = (float) clRep.postLowDb;
+            out.refineMidBefore = (float) clRep.measMidDb;
+            out.refineMidAfter  = (float) clRep.postMidDb;
+            text << S (clRep.summaryText) << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
+            if (clRep.applied)
+            {
+                const auto outFile = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
+                if (writeXtch (U (outFile.getFullPathName()), refinedRaw))
+                {
+                    out.file   = outFile;
+                    out.poses  = 2;
+                    out.good   = true;
+                    out.depth  = { true, clRep.measMidDb, clRep.postMidDb };
+                }
+                else
+                {
+                    out.error = K ("2차 보정 파일을 저장하지 못했어요.");
+                }
             }
             else
             {
-                out.error = K ("2차 보정 파일을 저장하지 못했어요.");
+                out.checked  = true;
+                out.good     = true;
+                out.xtcWasOn = true;
+                out.left[0]  = (float) clRep.measLowDb;
+                out.left[1]  = (float) clRep.measMidDb;
+                out.left[2]  = (float) clRep.measHighDb;
             }
+            logFile.replaceWithText (text);
+            finish();
+            return;
         }
-        else
-        {
-            out.checked  = true;
-            out.good     = true;
-            out.xtcWasOn = true;
-            out.left[0]  = (float) clRep.measLowDb;
-            out.left[1]  = (float) clRep.measMidDb;
-            out.left[2]  = (float) clRep.measHighDb;
-        }
-        logFile.replaceWithText (text);
-        finish();
-        return;
     }
 
-    // 1b) 45-Second Continuous Free-Move 3D Acoustic Scan (Protocol::continuousScan)
-    if (job == Job::scanUsb || isContinuousScanRecording (rec, fs))
+    // 1b) Legacy 45-Second Continuous Free-Move 3D Acoustic Scan WAV backward compatibility
+    if (job == Job::analyze && isContinuousScanRecording (rec, fs))
     {
-        if (liveScanTraj.empty() && job == Job::analyze)
+        if (liveScanTraj.empty())
         {
             const auto siblingTraj = wav.getSiblingFile (K (kScanTrajName));
             if (siblingTraj.existsAsFile())
@@ -2432,7 +2302,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         }
         const double spkAngle  = (double) proc.getSpeakerHalfAngleDeg();
         const double spkDistCm = (double) proc.getSpeakerDistCm();
-        const auto sSpec = ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), job == Job::scanUsb);
+        const auto sSpec = ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), false);
         RawFile scanRaw;
         const auto sRep = analyzeContinuousScan (std::move (rec), fs, sSpec, liveScanTraj, spkAngle, spkDistCm, scanRaw, &cancel);
         if (! sRep.ok)
@@ -2443,7 +2313,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             finish();
             return;
         }
-        if (! liveScanTraj.empty() && job == Job::analyze)
+        if (! liveScanTraj.empty())
             saveScanTrajectory (U (recordDir.getChildFile (K (kScanTrajName)).getFullPathName()), liveScanTraj);
 
         out.isContinuousScan = true;
@@ -2457,34 +2327,6 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         out.autoSpkDistCm    = (float) sRep.autoDistCm;
         for (const auto& cp : scanRaw.cachedPoses)
             out.scanPoints.emplace_back (cp.xCm, cp.zCm);
-        if (job == Job::scanUsb && scanFrontRawCnt >= 4)
-        {
-            const double inv = 1.0 / (double) scanFrontRawCnt;
-            out.calibration.applied       = true;
-            out.calibration.mirrorFlipped = sRep.mirrorFlipped;
-            out.calibration.mirrorX       = sRep.mirrorFlipped ? ! scanMirrorAtCap : scanMirrorAtCap;
-            out.calibration.newScale      = scanScaleAtCap;
-            out.calibration.zeroCx        = (float) (scanFrontCxSum  * inv);
-            out.calibration.zeroCy        = (float) (scanFrontCySum  * inv);
-            out.calibration.zeroFaceW     = (float) (scanFrontFwSum  * inv);
-            out.calibration.zeroYawDeg    = (float) (scanFrontYawSum * inv);
-            bool pairedTpl = false;
-            if (pendingTplActive.load())
-            {
-                const std::string pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolderUtf8);
-                const auto dstTpl = recordDir.getChildFile (K (kRefTplName));
-                std::vector<float> tmpTpl (48 * 36);
-                xtc::ht::RefFaceSize sz;
-                if (xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &sz)
-                    && xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), U (dstTpl.getFullPathName()), sz))
-                {
-                    out.tplFile = dstTpl;
-                    pairedTpl   = true;
-                }
-            }
-            out.calibration.hasZero = pairedTpl;
-            out.keepPendingTpl      = pairedTpl;
-        }
 
         text << S (sRep.summaryText);
         const auto file = recordDir.getChildFile ("ClearXTC-my-ears.xtch");
@@ -2778,6 +2620,160 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     if (writeXtch (U (file.getFullPathName()), a, effectiveSpkAngle, effectiveSpkDistCm,
                    out.autoGeomValid, out.autoSpkAngle, out.autoSpkDistCm))
     {
+        // USB One-Stop Phase 2: In-memory Stage-1 C0 -> webcam frontal return lock -> 14.9 s closed-loop XTCR calibration
+        // while keeping the single MeasuringFlagLease alive continuously!
+        if (job == Job::live && ! cancel.load())
+        {
+            RawFile stage1Raw;
+            if (readXtch (U (file.getFullPathName()), stage1Raw) && ! stage1Raw.longFront.empty())
+            {
+                // For Quick Front with a compatible existing multi-pose file, pre-adopt off-center XTPM/XTCE & autoDistCm
+                // so Phase 2 designs C0 with the exact inherited geometry and keeps all poses in one unified .xtch!
+                if (runSeq.protocol == Protocol::quickFront2 && baseFile != juce::File() && baseFile.existsAsFile())
+                {
+                    const auto adoptedTmp = recordDir.getChildFile ("stage1-adopted.xtch");
+                    const auto ad = adoptMeasurement (U (file.getFullPathName()), U (baseFile.getFullPathName()), U (adoptedTmp.getFullPathName()));
+                    RawFile adRaw;
+                    if (ad.ok && ad.keptPoses && readXtch (U (adoptedTmp.getFullPathName()), adRaw))
+                    {
+                        stage1Raw = std::move (adRaw);
+                        out.preAdoptedPoses = true;
+                        if (stage1Raw.hasAutoGeometry)
+                        {
+                            effectiveSpkAngle  = stage1Raw.autoHalfAngleDeg;
+                            effectiveSpkDistCm = stage1Raw.autoDistCm;
+                            out.autoGeomValid  = true;
+                            out.autoSpkAngle   = (float) effectiveSpkAngle;
+                            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
+                        }
+                        else if (stage1Raw.hasPoseGeometry)
+                        {
+                            effectiveSpkAngle  = stage1Raw.poseHalfAngleDeg;
+                            effectiveSpkDistCm = stage1Raw.poseDistCm;
+                        }
+                    }
+                    adoptedTmp.deleteFile();
+                }
+
+                // CRITICAL: fresh measurement starts at age=0h -> AUDIODG.EXE runs roomInvariantMix=0.0!
+                xtc::closedloop::RuntimeDesignOpts inlineClOpts;
+                inlineClOpts.highBandAllPass      = proc.isAllPassHighEnabled();
+                inlineClOpts.extendedBassTail     = true;
+                inlineClOpts.delay48k             = proc.isDeepBassEnabled() ? xtc::kDeepDelay48k : 384;
+                inlineClOpts.roomInvariantMix     = 0.0;
+                inlineClOpts.halfAngleDegOverride = effectiveSpkAngle;
+                inlineClOpts.distCmOverride       = effectiveSpkDistCm;
+
+                // Phase 2 Front-Return Gate: wait until listener returns comfortably to the backrest Front zero
+                inlinePhase = 2;
+                if (liveByCam && hasStage1FrontBase)
+                {
+                    PoseAutoTriggerState p2Trig;
+                    p2Trig.resetSession();
+                    p2Trig.holdRequiredSec = 0.65;
+                    p2Trig.maxWaitSec      = 8.0;
+                    p2Trig.maxFrontZ       = 5.5f;
+                    p2Trig.setFrontBaseline (stage1FrontBase.xCm, stage1FrontBase.zCm, stage1FrontBase.yawDeg, stage1FrontBase.yCm);
+                    p2Trig.beginZone (4, 0.0);
+                    const int64_t p2StartMs = xtc::ht::nowEpochMs();
+                    while (! cancel.load())
+                    {
+                        const double nowS = 0.001 * (double) (xtc::ht::nowEpochMs() - p2StartMs);
+                        const auto fp = readGuidedPose();
+                        const auto ev = p2Trig.update (Protocol::tracking7, 4, nowS,
+                                                       fp.camLocked, fp.xCm, fp.zCm, fp.yawDeg, fp.yCm);
+                        guidedSeen     = fp.camLocked;
+                        guidedOnTarget = ev.inTarget;
+                        guidedHeld     = ev.holdProgress;
+                        guidedX        = ev.relXCm;
+                        guidedY        = ev.relYCm;
+                        guidedZ        = ev.relZCm;
+                        guidedYaw      = ev.relYawDeg;
+                        if (ev.readyToFire)
+                            break;
+                        juce::Thread::sleep (20);
+                    }
+                }
+                else
+                {
+                    const int settleMs = (runSeq.protocol == Protocol::tracking7) ? 2000 : 400;
+                    for (int w = 0; w < settleMs && ! cancel.load(); w += 25)
+                        juce::Thread::sleep (25);
+                }
+
+                // Phase 2 Closed-Loop 14.9 s playback & capture (still under the single MeasuringFlagLease!)
+                std::vector<std::vector<float>> recCl;
+                double fsCl = 0.0;
+                std::string clErr;
+                bool clPlayed = false;
+                const auto clInline = xtc::closedloop::ClosedLoopSpec::makeInlineUsb();
+                if (! cancel.load())
+                {
+                    inlinePhase = 3;
+                    inlinePhase2Elapsed = 0.0;
+                    Prompts p2Prompts;
+                    p2Prompts.end = livePrompts.end;
+                    clPlayed = playCustomAndRecord (
+                        U (outputDevice()), liveInName,
+                        [&] (double fsOut, int chOut, std::vector<std::vector<float>>& chBuffers, std::string& bErr)
+                        {
+                            std::vector<float> bufL, bufR;
+                            if (! xtc::closedloop::makeClosedLoopSequence (clInline, fsOut, stage1Raw, bufL, bufR, bErr, &p2Prompts, inlineClOpts))
+                                return false;
+                            chBuffers.assign ((size_t) std::max (2, chOut), std::vector<float> (bufL.size(), 0.0f));
+                            chBuffers[0] = std::move (bufL);
+                            chBuffers[1] = std::move (bufR);
+                            return true;
+                        },
+                        &recCl, &fsCl, clErr,
+                        [&] (double t) { inlinePhase2Elapsed = t; }, &cancel);
+                }
+                // Phase 2 capture done -> release bypass lease immediately before ILC math
+                livePhase2Lease.reset();
+
+                if (cancel.load())
+                    return fail (K ("측정을 멈췄어요."));
+
+                inlinePhase = 4;
+                bool mergedXtcr = false;
+                if (clPlayed && ! recCl.empty() && ! recCl[0].empty())
+                {
+                    writeWav (U (recordDir.getChildFile (K ("녹음_2차폐루프.wav")).getFullPathName()), fsCl, recCl);
+                    RawFile refinedRaw;
+                    const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (recCl), fsCl, clInline, stage1Raw, refinedRaw, &cancel, inlineClOpts);
+                    if (clRep.ok && clRep.applied && writeXtch (U (file.getFullPathName()), refinedRaw))
+                    {
+                        mergedXtcr = true;
+                        out.refineApplied   = true;
+                        out.refineGainDb    = clRep.unseenGainDb;
+                        out.refineLowBefore = (float) clRep.measLowDb;
+                        out.refineLowAfter  = (float) clRep.postLowDb;
+                        out.refineMidBefore = (float) clRep.measMidDb;
+                        out.refineMidAfter  = (float) clRep.postMidDb;
+                        text << S (format ("2차 폐루프 정밀 보정 자동 적용 (중역 %+.1f → %+.1f dB, 저역 %+.1f → %+.1f dB, 교차검증 %+.2f dB)\n",
+                                           clRep.measMidDb, clRep.postMidDb, clRep.measLowDb, clRep.postLowDb, clRep.unseenGainDb));
+                    }
+                    else if (clRep.ok)
+                    {
+                        text << S (format ("2차 폐루프 점검: 1차 필터가 이미 최적화되어 추가 잔차 보정은 생략했어요 (교차검증 %+.2f dB).\n",
+                                           clRep.unseenGainDb));
+                    }
+                    else
+                    {
+                        text << K ("2차 폐루프 보정 생략: ") << S (clRep.error) << K (" (1차 측정 결과는 그대로 보존됐어요)\n");
+                    }
+                }
+                else
+                {
+                    text << K ("2차 폐루프 보정 생략: ") << S (clErr.empty() ? "녹음이 비어 있어요." : clErr) << K (" (1차 측정 결과는 그대로 보존됐어요)\n");
+                }
+                // If XTCR wasn't merged, `file` still holds the unadopted Stage-1 front file -> let installFile() adopt cleanly on Apply
+                if (! mergedXtcr)
+                    out.preAdoptedPoses = false;
+            }
+        }
+        livePhase2Lease.reset();
+
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);
         if (out.depth.ok)
@@ -2786,6 +2782,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
     else
     {
+        livePhase2Lease.reset();
         out.error = K ("결과를 저장하지 못했어요. 문서 폴더에 쓸 수 있는지 확인해 주세요.");
         text << "\n" << out.error << "\n" << file.getFullPathName();
     }

@@ -11,11 +11,10 @@
 #include <thread>
 
 // The ear measurement, in place of the main screen while it is open. One instruction at a time at the left, the webcam at the right.
-//   9자세       front, head turned left and right, leaning forward, front, moved left and right, at the desk, reclined
-//   연속 스캔   45-second continuous free-move 3D acoustic scan (2 stationary front anchors + up to 24 dense 4D anchors)
-//   빠른 정면   the front twice
-//   2차 보정    one-click closed-loop coherent multiplicative ILC residual refinement (reversible "XTCR" trailer)
+//   정밀 측정   8 poses (reclined/natural front, yaw L/R, upright, front2, shift L/R, desk) + automatic USB one-stop 2nd-stage closed-loop (XTCR)
+//   빠른 정면   the front twice + automatic off-center inheritance + automatic USB one-stop 2nd-stage closed-loop (XTCR)
 //   효과 확인   sweeps through the filter as it runs: how much really still reaches the far ear. Changes nothing
+// Standalone WAV opening ([녹음 파일 열기]) keeps full backward compatibility for 8/9-pose, quick front, closed-loop, legacy 45s scan, and verify WAVs.
 // With the webcam each pose is waited for, and the sweep starts by itself once the head has been still for 0.8 s; without it a voice
 // and a fixed schedule lead through the poses. When the sweeps were played and what the webcam saw meanwhile is written down
 // (xtc::ht::MeasurePoseSession), so that a recording made with a separate recorder finds them when it is opened.
@@ -66,7 +65,7 @@ public:
         struct Note { juce::String text; bool warn = false; };
         juce::String head;                                 // the instruction, large
         std::vector<Note> notes;                           // under it
-        int   poses = 9, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
+        int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
         float poseDone = 0.0f;                             // 0..1 of that one
         int   numbers = 0;                                 // so many large ones: 효과 확인 has three, a new measurement two
         juce::String numberName[3];
@@ -79,8 +78,8 @@ public:
     void showScene (const Scene& s);                       // for a picture of it; stays until the next click
 
 private:
-    enum class Mode { poses8, scan45, front2, refine, check };
-    enum class Job { play, analyze, live, scanPlay, scanUsb, refinePlay, refineUsb, checkPlay, checkUsb };
+    enum class Mode { poses8, front2, check };
+    enum class Job { play, analyze, live, refinePlay, checkPlay, checkUsb };
     enum class Outcome { none, played, measured, checked, stopped, failed, inUse };
 
     // What the worker hands over at its end
@@ -91,9 +90,10 @@ private:
         xtc::meas::UnifiedOpticalCalibration calibration;
         int  poses = 0;
         bool good = true, checked = false, xtcWasOn = true;
-        bool isRefinement = false, isContinuousScan = false, refineApplied = false;
+        bool isRefinement = false, isContinuousScan = false, refineApplied = false, preAdoptedPoses = false;
         double refineGainDb = 0.0;
         float refineLowBefore = 0.0f, refineLowAfter = 0.0f;
+        float refineMidBefore = 0.0f, refineMidAfter = 0.0f;
         int   scanAnchors = 0, scanAccepted = 0, scanTotal = 0;
         std::vector<std::pair<float, float>> scanPoints;   // captured (xCm, zCm) anchors for 2D coverage radar
         float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
@@ -139,8 +139,8 @@ private:
     void  paintScanRadar (juce::Graphics&, float y, float h);
 
     ClearXtcProcessor& proc;
-    juce::TextButton modeButtons[5];
-    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, clearRefineButton, againButton, zeroButton, doneButton, logButton;
+    juce::TextButton modeButtons[3];
+    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, clearRefineButton, refineOnlyButton, againButton, zeroButton, doneButton, logButton;
     juce::TextEditor profileNameEdit;
     juce::TextButton profileSaveButton, profileCancelButton;
     bool namingProfile = false;
@@ -181,12 +181,9 @@ private:
     std::atomic<bool>   guided { false };                  // pose by pose, each when it is ready: guidedStage tells how far it is
     std::atomic<bool>   guidedByCam { false }, guidedOnTarget { false }, guidedSeen { false }, guidedStopped { false }, camMissing { false };
 
-    // Live 45s continuous scan telemetry & 2D radar dot cache
-    mutable std::mutex scanLock;
-    std::vector<std::pair<float, float>> liveScanDots;
-    std::atomic<int>   scanFrameNow { -2 };
-    std::atomic<float> scanLiveX { 0.0f }, scanLiveZ { 0.0f };
-    std::atomic<bool>  scanLiveSeen { false };
+    // USB one-stop Phase 2 closed-loop live progress (0 = Stage 1, 1 = Stage-1 calc, 2 = Phase-2 front lock, 3 = Phase-2 sweep, 4 = Phase-2 ILC calc)
+    std::atomic<int>    inlinePhase { 0 };
+    std::atomic<double> inlinePhase2Elapsed { 0.0 };
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };

@@ -66,8 +66,9 @@ struct Sequence
     double deskPauseSec = 0.0;               // on top of the pause before Desk
     double reclinePauseSec = 0.0;            // on top of the pause before Recline
 
-    // poses = 7 (before 2026-12-24), 8 (2026-12-24..25), 9 (since 2026-12-26: +Recline)
-    static Sequence makeTracking7 (double waitSec = 15.0, int poses = 9)
+    // poses = 8 (Zone 0..7: reclined/natural Front, Yaw L/R, Upright/LeanFwd, Front2, Shift L/R, Desk);
+    // poses = 9 remains supported in analyzeAutoOpenLoop() for legacy 2026-12-26..28 WAV archives.
+    static Sequence makeTracking7 (double waitSec = 15.0, int poses = 8)
     {
         Sequence s;
         s.protocol = Protocol::tracking7;
@@ -156,9 +157,9 @@ struct Sequence
 };
 
 // Spoken prompts (mono WAV, any rate): start (during the wait), move[k] = before position k
-// (k = 1 .. positions-1; [0] unused), end. Missing prompts fall back to beeps.
+// (k = 1 .. positions-1; [0] unused), phase2 (USB one-stop closed-loop transition), end. Missing prompts fall back to beeps.
 struct Prompt { std::vector<double> x; double fs = 0; };
-struct Prompts { Prompt start, end, again, stop; std::vector<Prompt> move; };     // again: the same pose once more
+struct Prompts { Prompt start, end, again, stop, phase2; std::vector<Prompt> move; };     // again: the same pose once more
 
 inline std::vector<double> makeSweep (double fs, double amp, double durSec = Sequence::sweep)
 {
@@ -355,6 +356,7 @@ inline int loadPrompts (const std::string& dir, int positions, Prompts& p)
     one ("end.wav", p.end);
     one ("again.wav", p.again);
     one ("stop.wav", p.stop);
+    one ("phase2.wav", p.phase2);
     p.move.assign ((size_t) positions, {});
     for (int k = 1; k < positions; ++k) one ("pos" + std::to_string (k + 1) + ".wav", p.move[(size_t) k]);
     return count;
@@ -1636,9 +1638,11 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                     }
                 }
             }
-            if (shiftValid && std::abs (thetaShift - thetaItd) <= 10.0)
+            if (shiftValid && std::abs (thetaShift - thetaItd) <= 16.0)
             {
-                outAngleDeg = std::clamp (0.50 * thetaShift + 0.50 * thetaItd, 10.0, 50.0);
+                // Real human acoustic head radii span ~7.8..10.6 cm (+ low-freq diffraction), so fixed-8.9cm
+                // thetaItd carries +-6..12 deg head-size bias whereas lateral Shift-L/R is head-size-invariant.
+                outAngleDeg = std::clamp (0.75 * thetaShift + 0.25 * thetaItd, 10.0, 50.0);
                 gotAngle    = true;
             }
         }
@@ -1660,7 +1664,9 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         const double dxCm = a.pos[k].acDiffCm / (2.0 * std::max (0.15, sinA));
         const double meanItdK = 0.5 * (a.pos[k].itdL + a.pos[k].itdR);
         const double minDz = (k == 3) ? 8.0 : 14.0;
-        if (dzCm < minDz || dzCm > 65.0 || std::abs (dxCm) > 10.0 || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
+        const double dItdDiff = std::abs ((a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs);
+        if (dzCm < minDz || dzCm > 65.0 || std::abs (dxCm) > 5.5 || dItdDiff > 145.0
+            || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
             continue;
         if (meanItdK <= a.frontMeanItdUs * 1.02 || meanItdK > a.frontMeanItdUs * 1.85)
             continue;
@@ -1994,6 +2000,7 @@ struct PoseAutoTriggerState
     double oppositeSignHoldSec = 1.15;   // slightly longer steady hold before inferring mirrored camera polarity
     double maxWaitSec          = 10.0;   // safety timeout after prompt finishes (never deadlocks!)
     double noCamFallbackSec    = 3.5;    // natural pause wait when webcam is enabled but temporarily unlocked/absent
+    float  maxFrontZ           = 7.5f;   // allowed depth deviation during PoseAxis::front return locks (cm)
     float  maxVelXCmPerSec     = 2.6f;
     float  maxVelYCmPerSec     = 2.6f;
     float  maxVelZCmPerSec     = 3.0f;
@@ -2149,7 +2156,7 @@ struct PoseAutoTriggerState
             switch (spec.axis)
             {
                 case PoseAxis::front:
-                    inZone = (std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY && std::abs (rz) <= 7.5f);
+                    inZone = (std::abs (rx) <= spec.maxCrossX && std::abs (ry) <= spec.maxCrossY && std::abs (rz) <= maxFrontZ);
                     break;
                 case PoseAxis::yawLeft:
                 case PoseAxis::yawRight:
@@ -4448,24 +4455,41 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         }
         meanX /= (double) cands.size();
         meanY /= (double) cands.size();
-        double varX = 0.0, varY = 0.0, covXY = 0.0;
+        double varX = 0.0, rawCov = 0.0;
         for (size_t i = 0; i < cands.size(); ++i)
         {
             const double dx = (double) cands[i].xCm - meanX;
             const double dy = yVals[i] - meanY;
-            varX  += dx * dx;
-            varY  += dy * dy;
-            covXY += dx * dy;
+            varX   += dx * dx;
+            rawCov += dx * dy;
         }
         if ((maxX - minX) >= 14.0 && varX >= 120.0)
         {
-            // Recover left-right inverted anchors on pre-mirrored webcams even before angle comparison
-            if (covXY < -0.20 * varX)
+            // Recover left-right inverted anchors on pre-mirrored webcams BEFORE applying 3D yaw ear-pivot correction
+            if (rawCov < -0.20 * varX)
             {
                 rep.mirrorFlipped = true;
-                covXY = -covXY;
                 for (auto& c : cands) { c.xCm = -c.xCm; c.yawDeg = -c.yawDeg; }
                 for (auto& f : rep.frames) if (f.accepted) { f.xCm = -f.xCm; f.yawDeg = -f.yawDeg; }
+                meanX = -meanX;
+            }
+            // Exact 3D ear-pivot yaw correction: turning head RIGHT (+yaw) moves L ear forward and R ear back by
+            // a*sin(yaw)*cos(theta), shifting ipsilateral yLag = dLL - dRR by -2*a*sin(yaw)*cos(theta).
+            const double cosInit = std::cos (std::clamp (haveItdPrior ? angItd : useAngle, 15.0, 42.0) * kPi / 180.0);
+            meanY = 0.0;
+            for (size_t i = 0; i < cands.size(); ++i)
+            {
+                yVals[i] += 2.0 * 8.9 * std::sin ((double) cands[i].yawDeg * kPi / 180.0) * cosInit;
+                meanY += yVals[i];
+            }
+            meanY /= (double) cands.size();
+            double varY = 0.0, covXY = 0.0;
+            for (size_t i = 0; i < cands.size(); ++i)
+            {
+                const double dx = (double) cands[i].xCm - meanX;
+                const double dy = yVals[i] - meanY;
+                varY  += dy * dy;
+                covXY += dx * dy;
             }
             const double corrR  = covXY / std::sqrt (std::max (1.0e-12, varX * varY));
             // Ipsilateral ears sit +-8.9 cm from head center, reducing d(L->L)-d(R->R) slope by ~8.9/dist vs head-center angle
@@ -4473,17 +4497,18 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                                               std::sin (10.0 * kPi / 180.0), std::sin (52.0 * kPi / 180.0));
             const double angLat = std::asin (sinEst) * (180.0 / kPi);
             const bool rockSolid = ((maxX - minX) >= 18.0 && corrR >= 0.94);
-            const double maxItdDiff = rockSolid ? 16.0 : 8.0;
+            const double maxItdDiff = rockSolid ? 16.0 : 10.0;
             if ((maxX - minX) >= 18.0 && corrR >= 0.85 && (! haveItdPrior || std::abs (angLat - angItd) <= maxItdDiff))
             {
-                useAngle             = std::clamp ((rockSolid || ! haveItdPrior) ? angLat : (0.50 * angLat + 0.50 * angItd), 10.0, 52.0);
+                useAngle             = std::clamp ((rockSolid || ! haveItdPrior) ? angLat : (0.70 * angLat + 0.30 * angItd), 10.0, 52.0);
                 rep.hasAutoGeometry  = true;
                 rep.autoHalfAngleDeg = useAngle;
                 rep.autoDistCm       = useDist;
             }
         }
     }
-    // Purely acoustic forward-pose ITD expansion distance triangulation across accepted scan frames (dz >= 12 cm, |dx| <= 10 cm)
+    // Purely acoustic forward-pose ITD expansion distance triangulation across centered, symmetric forward frames
+    // (dz >= 12 cm, |dx| <= 5.5 cm, acoustic L/R ITD asymmetry delta <= 145 us so off-center/yawed frames never blow up distance)
     if (haveItdPrior && frontMeanItd >= 100.0)
     {
         const double angRad = useAngle * kPi / 180.0;
@@ -4494,7 +4519,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             const double dzCm = c.acSumCm  / (2.0 * std::max (0.5, cosA));
             const double dxCm = c.acDiffCm / (2.0 * std::max (0.15, sinA));
             const double meanI = 0.5 * (c.itdL + c.itdR);
-            if (dzCm < 12.0 || dzCm > 65.0 || std::abs (dxCm) > 10.0 || std::abs (c.yawDeg) > 12.0)
+            const double dItdDiff = std::abs ((c.itdL - c.itdR) - frontItdDiff);
+            if (dzCm < 12.0 || dzCm > 65.0 || std::abs (dxCm) > 5.5 || std::abs (c.yawDeg) > 12.0 || dItdDiff > 145.0)
                 continue;
             if (c.itdL < 60.0 || c.itdR < 60.0 || meanI <= frontMeanItd * 1.03 || meanI > frontMeanItd * 1.85)
                 continue;

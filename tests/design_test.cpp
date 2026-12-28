@@ -1386,7 +1386,7 @@ int main (int argc, char** argv)
         const double trueZ[9]   = { 0.0,   0.4,   0.6, 10.8, 0.0,   2.6,   1.8, 26.0, -10.0 };
         const double trueYaw[9] = { 0.0, -11.7, +12.3,  1.9, 0.0,  +9.0, -11.6, -3.0,   1.0 };
 
-        const auto seq7 = meas::Sequence::makeTracking7 (0.5);
+        const auto seq7 = meas::Sequence::makeTracking7 (0.5, 9);
         check (seq7.positions == 9
                && std::abs (seq7.startL (7) - seq7.startL (6) - seq7.period() - 3.0) < 1.0e-9
                && std::abs (seq7.startL (8) - seq7.startL (7) - seq7.period() - 2.5) < 1.0e-9
@@ -4243,7 +4243,18 @@ int main (int argc, char** argv)
                                     double gAngKeep = 25.9, gDistKeep = 170.0; bool gotDistKeep = true;
                                     const bool estKeepOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 170.0, gAngKeep, gDistKeep, optScale35, &gotDistKeep)
                                                         && ! gotDistKeep && std::abs (gDistKeep - 170.0) < 0.1;
-                                    const bool fix35_6Ok = scanDistOk35 && scan7GuardOk35 && estLeanOk && estKeepOk;
+                                    // Large-head regression (user 021543): frontMeanItd=348 us (thetaItd=40.0 deg) with real Shift-L/R=29.1 deg
+                                    // must NOT reject Shift-L/R and fall back to 40.0 deg, AND off-center Desk (dx=-9.7 cm) must NOT blow up distance!
+                                    anG35.frontMeanItdUs = 348.4;
+                                    anG35.pos[7].ok = true;
+                                    anG35.pos[7].acSumCm  = 43.4;
+                                    anG35.pos[7].acDiffCm = -11.4;   // dx = -9.7 cm off-center -> MUST be rejected!
+                                    anG35.pos[7].itdL = 346.4; anG35.pos[7].itdR = 401.0;
+                                    double gAngBig = 25.9, gDistBig = 180.0; bool gotDistBig = true;
+                                    const bool bigHeadOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 180.0, gAngBig, gDistBig, optScale35, &gotDistBig)
+                                                        && gAngBig >= 29.0 && gAngBig <= 33.5
+                                                        && ! gotDistBig && std::abs (gDistBig - 180.0) < 0.1;
+                                    const bool fix35_6Ok = scanDistOk35 && scan7GuardOk35 && estLeanOk && estKeepOk && bigHeadOk;
 
                                     std::printf ("  [v1.10.4 35th] offComb=(rawErr=%.2fdB->alnErr=%.3fdB,ok=%d) bank3Sync=(gen:%llu->%llu,pk=%.3f,ok=%d) hist=(on=%d,off=%d,ok=%d) geom=(scanD=%.0fcm,7fAng=%.1f/D=%.0f,lean=%.1fdeg/%.0fcm,keep=%d,ok=%d)\n",
                                                  rawErrVsFront35, alnErrVsFront35, fix35_3Ok ? 1 : 0,
@@ -4253,6 +4264,205 @@ int main (int argc, char** argv)
                                                  gAng35, gDist35, estKeepOk ? 1 : 0, fix35_6Ok ? 1 : 0);
                                     check (fix35_3Ok && fix35_4Ok && hist35Ok && fix35_6Ok,
                                            "Carbon 35th (35-3/35-4/35-5/35-6): off-center delayLowIR, 3-bank sync swap, bass-toggle history & speaker angle/dist auto-estimation");
+                                }
+
+                                // [v1.11.0 Measurement Pipeline Unification & Ergonomics Overhaul]
+                                {
+                                    // 1) Tracking8Default_NoReclineTimeout_CoversBackrestUprightDesk
+                                    const auto seq8Def = meas::Sequence::makeTracking7 (0.5);
+                                    const auto specUpright = meas::targetSpecForZone (meas::Protocol::tracking7, 3);
+                                    const auto specDesk    = meas::targetSpecForZone (meas::Protocol::tracking7, 7);
+                                    std::vector<float> s8L, s8R;
+                                    meas::makeSequence (seq8Def, fs, s8L, s8R, nullptr, true);
+                                    const size_t pad8 = (size_t) (0.6 * fs);
+                                    std::vector<std::vector<float>> rec8Def (2, std::vector<float> (s8L.size() + pad8 + 16384, 0.0f));
+                                    const size_t sw8Len = (size_t) std::lround (seq8Def.sweepSec * fs);
+                                    for (int k = 0; k < 8; ++k)
+                                    {
+                                        const auto pl = synthPosePlant (trueX[k], trueZ[k], trueYaw[k]);
+                                        const size_t sL = (size_t) std::lround (seq8Def.startL (k) * fs);
+                                        const size_t sR = (size_t) std::lround (seq8Def.startR (k) * fs);
+                                        auto conv8 = [&] (int ch, size_t at, const float* src, const std::vector<float>& ir)
+                                        {
+                                            const std::vector<double> sx (src, src + sw8Len);
+                                            const auto y = closedloop::linearConvolve (sx, ir);
+                                            for (size_t i = 0; i < y.size() && at + i < rec8Def[(size_t) ch].size(); ++i)
+                                                rec8Def[(size_t) ch][at + i] += (float) y[i];
+                                        };
+                                        conv8 (0, pad8 + sL, s8L.data() + sL, pl.h[0]);
+                                        conv8 (1, pad8 + sL, s8L.data() + sL, pl.h[1]);
+                                        conv8 (0, pad8 + sR, s8R.data() + sR, pl.h[2]);
+                                        conv8 (1, pad8 + sR, s8R.data() + sR, pl.h[3]);
+                                    }
+                                    const auto an8Def = meas::analyzeAutoOpenLoop (rec8Def, fs, 6.0);
+                                    const auto an9Leg = meas::analyzeAutoOpenLoop (rec7,    fs, 6.0);
+                                    const bool t8Ok = (seq8Def.positions == 8)
+                                                   && std::abs (seq8Def.length() - (0.5 + 1.8 + 8 * 11.35 + 3.0 + 1.5)) < 1.0e-9
+                                                   && specUpright.axis == meas::PoseAxis::leanFwd && specUpright.minVal >= 4.0f && specUpright.maxVal >= 20.0f
+                                                   && specDesk.axis    == meas::PoseAxis::leanFwd && specDesk.minVal >= 12.0f && specDesk.maxVal >= 60.0f
+                                                   && an8Def.error.empty() && an8Def.pos.size() == 8 && an8Def.numOk() == 8
+                                                   && an9Leg.error.empty() && an9Leg.pos.size() == 9 && an9Leg.numOk() == 9;
+                                    check (t8Ok, "Tracking8Default_NoReclineTimeout_CoversBackrestUprightDesk");
+
+                                    // 2) InlineClosedLoopSpec_2p2sSweep_ExactDeconvolutionAndIlcGain
+                                    const auto clInline = closedloop::ClosedLoopSpec::makeInlineUsb();
+                                    const auto fBase8 = (dir / "v111_base8.xtch").u8string();
+                                    const bool wBase8 = meas::writeXtch (fBase8, an8Def, 25.9, 170.0, true, 25.9, 170.0);
+                                    meas::RawFile baseRaw8, refRaw8;
+                                    const bool rBase8 = wBase8 && meas::readXtch (fBase8, baseRaw8)
+                                                     && baseRaw8.cachedPoses.size() == 6
+                                                     && baseRaw8.roomEqPoses.size() >= 5
+                                                     && baseRaw8.hasAutoGeometry && std::abs (baseRaw8.autoDistCm - 170.0) < 0.1;
+                                    const size_t base8XtceCount = baseRaw8.roomEqPoses.size();
+
+                                    closedloop::RuntimeDesignOpts inlineOpts;
+                                    inlineOpts.highBandAllPass      = true;
+                                    inlineOpts.extendedBassTail     = true;
+                                    inlineOpts.delay48k             = 384;
+                                    inlineOpts.roomInvariantMix     = 0.0;
+                                    inlineOpts.halfAngleDegOverride = 25.9;
+                                    inlineOpts.distCmOverride       = 170.0;
+
+                                    std::vector<float> inL, inR;
+                                    std::string inErr;
+                                    const bool mkInOk = rBase8 && closedloop::makeClosedLoopSequence (clInline, fs, baseRaw8, inL, inR, inErr, nullptr, inlineOpts);
+                                    // Perturbed asymmetric 2x2 plant (+1.8 dB L gain drift + 22 us R arrival drift)
+                                    auto pertIn = baseRaw8.longFront[0];
+                                    const float gDriftIn = (float) std::pow (10.0, 1.8 / 20.0);
+                                    for (auto& v : pertIn.h[0]) v *= gDriftIn;
+                                    for (auto& v : pertIn.h[1]) v *= gDriftIn;
+                                    meas::delayIR (pertIn.h[2], 22.0e-6 * fs);
+                                    meas::delayIR (pertIn.h[3], 22.0e-6 * fs);
+                                    const size_t padIn = (size_t) (0.05 * fs);   // tight 50 ms lead padding verifies leadSec=0.65 s never clips
+                                    std::vector<std::vector<float>> recIn (2, std::vector<float> (inL.size() + padIn + 16384, 0.0f));
+                                    auto convIn = [&] (const std::vector<float>& spk, const std::vector<float>& ir0, const std::vector<float>& ir1)
+                                    {
+                                        const std::vector<double> sx (spk.begin(), spk.end());
+                                        const auto y0 = closedloop::linearConvolve (sx, ir0);
+                                        const auto y1 = closedloop::linearConvolve (sx, ir1);
+                                        for (size_t i = 0; i < y0.size() && padIn + i < recIn[0].size(); ++i)
+                                        {
+                                            recIn[0][padIn + i] += (float) y0[i];
+                                            recIn[1][padIn + i] += (float) y1[i];
+                                        }
+                                    };
+                                    if (mkInOk) { convIn (inL, pertIn.h[0], pertIn.h[1]); convIn (inR, pertIn.h[2], pertIn.h[3]); }
+                                    const bool detInOk = mkInOk && closedloop::isClosedLoopRecording (recIn, fs, clInline);
+                                    const auto repIn = mkInOk
+                                                     ? closedloop::analyzeClosedLoopIlc (recIn, fs, clInline, baseRaw8, refRaw8, nullptr, inlineOpts)
+                                                     : closedloop::ClosedLoopReport {};
+                                    const auto fRef8 = (dir / "v111_base8_xtcr.xtch").u8string();
+                                    const bool wRef8 = repIn.ok && repIn.applied && meas::writeXtch (fRef8, refRaw8);
+                                    meas::RawFile rr8;
+                                    MeasuredSet msR8;
+                                    bool rt8Ok = wRef8 && meas::readXtch (fRef8, rr8);
+                                    if (rt8Ok)
+                                    {
+                                        std::ifstream inF8 (meas::pathOf (fRef8), std::ios::binary);
+                                        const std::vector<char> b8 ((std::istreambuf_iterator<char> (inF8)), std::istreambuf_iterator<char>());
+                                        rt8Ok = loadMeasuredSet (b8.data(), b8.size(), msR8, true)
+                                             && rr8.closedLoop.valid && msR8.closedLoopResidual.valid
+                                             && rr8.cachedPoses.size() == 6 && msR8.cachedPoses.size() == 6
+                                             && rr8.hasAutoGeometry && std::abs (rr8.autoDistCm - 170.0) < 0.1
+                                             && rr8.roomEqPoses.size() == base8XtceCount && msR8.roomEqPoses.size() == base8XtceCount;
+                                    }
+                                    const bool inlineClOk = std::abs (clInline.length() - 14.90) < 1.0e-9
+                                                         && std::abs (clInline.sweepSec - 2.20) < 1.0e-9
+                                                         && clInline.wait == 0.0
+                                                         && detInOk && repIn.ok && repIn.commonTime && repIn.applied
+                                                         && repIn.unseenGainDb > 1.0 && rt8Ok;
+                                    check (inlineClOk, "InlineClosedLoopSpec_2p2sSweep_ExactDeconvolutionAndIlcGain");
+
+                                    // 3) QuickFrontWithInlineClosedLoop_AdoptPreservesOffCenterAndXtcr
+                                    const auto qfSeq = meas::Sequence::makeQuickFrontUsb (0.5);
+                                    std::vector<float> qfL, qfR;
+                                    meas::makeSequence (qfSeq, fs, qfL, qfR, nullptr, true);
+                                    const size_t padQf = (size_t) (0.4 * fs);
+                                    std::vector<std::vector<float>> recQf (2, std::vector<float> (qfL.size() + padQf + 16384, 0.0f));
+                                    const size_t swQfLen = (size_t) std::lround (qfSeq.sweepSec * fs);
+                                    // Slightly shifted front sitting in the same room (+0.4 cm lateral, same speakers)
+                                    const auto qfPlant = synthPosePlant (0.4, 0.2, 0.0);
+                                    for (int k = 0; k < 2; ++k)
+                                    {
+                                        const size_t sL = (size_t) std::lround (qfSeq.startL (k) * fs);
+                                        const size_t sR = (size_t) std::lround (qfSeq.startR (k) * fs);
+                                        auto convQf = [&] (int ch, size_t at, const float* src, const std::vector<float>& ir)
+                                        {
+                                            const std::vector<double> sx (src, src + swQfLen);
+                                            const auto y = closedloop::linearConvolve (sx, ir);
+                                            for (size_t i = 0; i < y.size() && at + i < recQf[(size_t) ch].size(); ++i)
+                                                recQf[(size_t) ch][at + i] += (float) y[i];
+                                        };
+                                        convQf (0, padQf + sL, qfL.data() + sL, qfPlant.h[0]);
+                                        convQf (1, padQf + sL, qfL.data() + sL, qfPlant.h[1]);
+                                        convQf (0, padQf + sR, qfR.data() + sR, qfPlant.h[2]);
+                                        convQf (1, padQf + sR, qfR.data() + sR, qfPlant.h[3]);
+                                    }
+                                    const auto anQf = meas::analyze (recQf, fs, qfSeq, 6.0, nullptr, true, 25.9, 170.0);
+                                    const auto fQf1 = (dir / "v111_qf_s1.xtch").u8string();
+                                    const auto fQfXtcr = (dir / "v111_qf_xtcr.xtch").u8string();
+                                    const auto fQfAdopt = (dir / "v111_qf_adopted.xtch").u8string();
+                                    meas::RawFile qfRaw1, qfRawXtcr, qfAdopted;
+                                    bool qfAdoptOk = anQf.error.empty()
+                                                  && meas::writeXtch (fQf1, anQf, 25.9, 200.0, true, 25.9, 200.0)
+                                                  && meas::readXtch (fQf1, qfRaw1) && qfRaw1.cachedPoses.empty();
+                                    if (qfAdoptOk)
+                                    {
+                                        std::vector<float> qClL, qClR; std::string qClErr;
+                                        qfAdoptOk = closedloop::makeClosedLoopSequence (clInline, fs, qfRaw1, qClL, qClR, qClErr, nullptr, inlineOpts);
+                                        if (qfAdoptOk)
+                                        {
+                                            auto qPert = qfRaw1.longFront[0];
+                                            for (auto& v : qPert.h[0]) v *= gDriftIn;
+                                            for (auto& v : qPert.h[1]) v *= gDriftIn;
+                                            meas::delayIR (qPert.h[2], 22.0e-6 * fs);
+                                            meas::delayIR (qPert.h[3], 22.0e-6 * fs);
+                                            std::vector<std::vector<float>> recQCl (2, std::vector<float> (qClL.size() + padIn + 16384, 0.0f));
+                                            auto convQCl = [&] (const std::vector<float>& spk, const std::vector<float>& ir0, const std::vector<float>& ir1)
+                                            {
+                                                const std::vector<double> sx (spk.begin(), spk.end());
+                                                const auto y0 = closedloop::linearConvolve (sx, ir0);
+                                                const auto y1 = closedloop::linearConvolve (sx, ir1);
+                                                for (size_t i = 0; i < y0.size() && padIn + i < recQCl[0].size(); ++i)
+                                                {
+                                                    recQCl[0][padIn + i] += (float) y0[i];
+                                                    recQCl[1][padIn + i] += (float) y1[i];
+                                                }
+                                            };
+                                            convQCl (qClL, qPert.h[0], qPert.h[1]);
+                                            convQCl (qClR, qPert.h[2], qPert.h[3]);
+                                            const auto qRep = closedloop::analyzeClosedLoopIlc (recQCl, fs, clInline, qfRaw1, qfRawXtcr, nullptr, inlineOpts);
+                                            qfAdoptOk = qRep.ok && qRep.applied && qfRawXtcr.closedLoop.valid
+                                                     && meas::writeXtch (fQfXtcr, qfRawXtcr);
+                                        }
+                                    }
+                                    meas::Adopted adRes;
+                                    MeasuredSet msAd;
+                                    if (qfAdoptOk)
+                                    {
+                                        adRes = meas::adoptMeasurement (fQfXtcr, fBase8, fQfAdopt);
+                                        qfAdoptOk = adRes.ok && adRes.keptPoses && ! adRes.otherSetup
+                                                 && meas::readXtch (fQfAdopt, qfAdopted);
+                                        if (qfAdoptOk)
+                                        {
+                                            std::ifstream inAd (meas::pathOf (fQfAdopt), std::ios::binary);
+                                            const std::vector<char> bAd ((std::istreambuf_iterator<char> (inAd)), std::istreambuf_iterator<char>());
+                                            qfAdoptOk = loadMeasuredSet (bAd.data(), bAd.size(), msAd, true)
+                                                     && qfAdopted.closedLoop.valid && msAd.closedLoopResidual.valid
+                                                     && qfAdopted.closedLoop.deltaL.size() == qfRawXtcr.closedLoop.deltaL.size()
+                                                     && qfAdopted.cachedPoses.size() == 6 && msAd.cachedPoses.size() == 6
+                                                     && qfAdopted.roomEqPoses.size() == base8XtceCount && msAd.roomEqPoses.size() == base8XtceCount
+                                                     && qfAdopted.hasAutoGeometry && std::abs (qfAdopted.autoDistCm - 170.0) < 0.1
+                                                     && ! qfAdopted.longFront.empty() && qfAdopted.longFront[0].h == qfRawXtcr.longFront[0].h;
+                                        }
+                                    }
+                                    std::printf ("  [v1.11.0] track8=(pos=%d,leg9=%zu,ok=%d) inlineCL=(len=%.2fs,gain=%+.2fdB,xtcr+xtpm+xtpg+xtce=%d) qfAdopt=(kept=%d,xtcr=%d,xtpm=%zu,xtce=%zu,dist=%.0fcm,ok=%d)\n",
+                                                 seq8Def.positions, an9Leg.pos.size(), t8Ok ? 1 : 0,
+                                                 clInline.length(), repIn.unseenGainDb, inlineClOk ? 1 : 0,
+                                                 adRes.keptPoses ? 1 : 0, qfAdopted.closedLoop.valid ? 1 : 0,
+                                                 qfAdopted.cachedPoses.size(), qfAdopted.roomEqPoses.size(),
+                                                 qfAdopted.autoDistCm, qfAdoptOk ? 1 : 0);
+                                    check (qfAdoptOk, "QuickFrontWithInlineClosedLoop_AdoptPreservesOffCenterAndXtcr");
                                 }
                             }
                         }

@@ -19,16 +19,32 @@ namespace xtc::closedloop
 {
 struct ClosedLoopSpec
 {
-    int pairs = 2;             // 2 repeated front pairs -> exact recorder clock-drift ppm estimation + 3 dB SNR gain
-    double levelDb = -15.0;    // peak output level (dBFS) after C0 pre-convolution
-    double wait = 15.0;        // countdown before first sweep
-    static constexpr double lead = 2.0, sweep = 3.0, gapLR = 1.80, pause = 5.0, tail = 1.8;
+    int    pairs    = 2;       // 2 repeated front pairs -> exact clock-drift ppm + cross-pair coherence & holdout validation
+    double levelDb  = -15.0;   // peak output level (dBFS) after C0 pre-convolution
+    double wait     = 15.0;    // countdown before first sweep
+    double leadSec  = 2.0;
+    double sweepSec = 3.0;
+    double gapLRSec = 1.80;
+    double pauseSec = 5.0;
+    double tailSec  = 1.8;
 
-    double period() const { return 2.0 * sweep + gapLR + pause; }   // 12.80 s (distinct from 14.50 s open-loop)
-    double startL (int k) const { return wait + lead + k * period(); }
-    double startR (int k) const { return startL (k) + sweep + gapLR; }   // +4.80 s (distinct from +4.50 s open-loop)
-    double cueAt (int k) const { return startR (k) + sweep + 1.05; }
-    double length() const { return wait + lead + pairs * period() + tail; }
+    static ClosedLoopSpec makeInlineUsb() noexcept
+    {
+        ClosedLoopSpec s;
+        s.wait     = 0.0;      // frontal pose lock already gated before firing!
+        s.leadSec  = 0.65;     // > 0.35 s lead + 0.22 s pre-sweep noise window
+        s.sweepSec = 2.20;     // full 20 Hz-20 kHz high-SNR sweep
+        s.gapLRSec = 1.25;     // > 1.05 s linear deconvolution decay window
+        s.pauseSec = 1.80;     // > 1.05 s R-decay + 0.22 s next-pair noise window
+        s.tailSec  = 1.15;     // total = 0.65 + 7.45 + (4.40 + 1.25) + 1.15 = 14.90 s!
+        return s;
+    }
+
+    double period() const noexcept { return 2.0 * sweepSec + gapLRSec + pauseSec; }
+    double startL (int k) const noexcept { return wait + leadSec + k * period(); }
+    double startR (int k) const noexcept { return startL (k) + sweepSec + gapLRSec; }
+    double cueAt  (int k) const noexcept { return startR (k) + sweepSec + 1.05; }
+    double length() const noexcept { return wait + leadSec + (pairs > 0 ? (pairs - 1) * period() + 2.0 * sweepSec + gapLRSec : 0.0) + tailSec; }
 };
 
 struct ClosedLoopReport
@@ -178,7 +194,7 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
         return false;
     }
     const auto& hdR = c0.hdR.empty() ? c0.hd : c0.hdR;
-    const auto sw = meas::makeSweep (fs, 1.0);
+    const auto sw = meas::makeSweep (fs, 1.0, s.sweepSec);
     const auto cSw = linearConvolve (sw, c0.hs);
     const auto lSw = linearConvolve (sw, c0.hd);
     const auto rSw = linearConvolve (sw, hdR);
@@ -201,7 +217,20 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
     for (auto* v : { &vL_L, &vL_R, &vR_L, &vR_R })
         for (auto& x : *v) x *= scale;
 
-    const size_t totalN = (size_t) std::lround (s.length() * fs);
+    double totalSec = s.length();
+    if (pr != nullptr && ! pr->end.x.empty() && pr->end.fs > 0.0 && s.pairs > 0)
+    {
+        double pPk = 0.0; for (double v : pr->end.x) pPk = std::max (pPk, std::abs (v));
+        if (pPk > 0.0)
+        {
+            size_t b = 0, e = pr->end.x.size();
+            while (b < e && std::abs (pr->end.x[b]) < 0.01 * pPk) ++b;
+            while (e > b && std::abs (pr->end.x[e - 1]) < 0.01 * pPk) --e;
+            const double endDur = std::min (4.0, (double) (e - b) / pr->end.fs);
+            totalSec = std::max (totalSec, s.cueAt (s.pairs - 1) + 0.8 + endDur + 0.25);
+        }
+    }
+    const size_t totalN = (size_t) std::lround (totalSec * fs);
     L.assign (totalN, 0.0f);
     R.assign (totalN, 0.0f);
     auto put = [&] (std::vector<float>& ch, double t0, const std::vector<double>& x)
@@ -244,7 +273,8 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
         say (pr ? &pr->start : nullptr, 0.3, s.wait - 3.6);
         for (int i = 3; i >= 1; --i) beep (s.wait - i, 1000.0);
     }
-    beep (s.wait + 0.6, 880.0);
+    if (s.leadSec >= 1.2)
+        beep (s.wait + 0.6, 880.0);
     for (int k = 0; k < s.pairs; ++k)
     {
         put (L, s.startL (k), vL_L); put (R, s.startL (k), vL_R);
@@ -257,22 +287,22 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
         else
         {
             beep (tb, 990.0); beep (tb + 0.2, 990.0); beep (tb + 0.4, 990.0);
-            say (pr ? &pr->end : nullptr, tb + 0.8, s.length() - 0.2 - (tb + 0.8));
+            say (pr ? &pr->end : nullptr, tb + 0.8, totalSec - 0.15 - (tb + 0.8));
         }
     }
     return true;
 }
 
-// Fast schedule detector: returns true when `rec` contains the 4-sweep (+4.80 s / 12.80 s) closed-loop cadence.
+// Fast schedule detector: returns true when `rec` contains the 4-sweep closed-loop cadence for `s`.
 inline bool isClosedLoopRecording (const std::vector<std::vector<float>>& rec, double fs, const ClosedLoopSpec& s = {})
 {
     if (rec.size() < 2 || fs < 8000.0)
         return false;
-    const double minSpan = (s.startR (s.pairs - 1) + ClosedLoopSpec::sweep + 0.8 - s.startL (0)) * fs;
+    const double minSpan = (s.startR (s.pairs - 1) + s.sweepSec + 0.8 - s.startL (0)) * fs;
     if ((double) rec[0].size() < minSpan)
         return false;
 
-    const auto sweep = meas::makeSweep (fs, 1.0);
+    const auto sweep = meas::makeSweep (fs, 1.0, s.sweepSec);
     size_t N = 1; while (N < (size_t) (16.0 * fs) + sweep.size()) N <<= 1;
     const auto S = meas::spectrum (sweep, N);
     std::vector<double> env (rec[0].size(), 0.0);
@@ -377,7 +407,7 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
     }
     auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄습니다."; return true; } return false; };
 
-    const auto sweep = meas::makeSweep (fs, 1.0);
+    const auto sweep = meas::makeSweep (fs, 1.0, s.sweepSec);
     const size_t sweepN = sweep.size();
     size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
     const auto S = meas::spectrum (sweep, N);
@@ -1190,7 +1220,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     }
     auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
 
-    const auto sweep = meas::makeSweep (fs, 1.0);
+    const auto sweep = meas::makeSweep (fs, 1.0, s.sweepSec);
     const size_t sweepN = sweep.size();
     size_t N = 1; while (N < (size_t) (16.0 * fs) + sweepN) N <<= 1;
     const auto S = meas::spectrum (sweep, N);

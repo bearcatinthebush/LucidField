@@ -565,19 +565,20 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     const std::string waitTxt = std::to_string ((int) std::lround (waitSeconds));
     if (protocol == Protocol::tracking7)
     {
-        const std::string howMany = std::to_string (positions);
         texts = {
-            { "start", waitTxt + "초 뒤에 " + howMany + "자세 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
-            { "pos2",  "고개만 왼쪽으로 조금 돌리세요. 정면과 왼쪽 스피커 중간입니다." },
-            { "pos3",  "고개만 오른쪽으로 조금 돌리세요. 정면과 오른쪽 스피커 중간입니다." },
-            { "pos4",  "정면을 보고, 상체를 앞으로 살짝만 숙이세요." },
-            { "pos5",  "다시 원래 정면 자세로 돌아오세요." },
-            { "pos6",  "화면을 본 채로, 상체를 왼쪽으로 살짝만 옮기세요." },
-            { "pos7",  "화면을 보고, 이번엔 가운데에서 오른쪽으로 살짝만 옮기세요." },
-            { "pos8",  "이제 평소 책상에서 하듯, 앞으로 나와 앉아 화면을 보세요." },
-            { "pos9",  "이제 의자 등받이에 편하게 기대어 앉아 정면을 보세요." },
-            { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
+            { "start",  waitTxt + "초 뒤에 정밀 측정을 시작합니다. 등받이가 있으면 평소 음악 들을 때처럼 편하게 기대어 정면을 보세요." },
+            { "pos2",   "등은 기댄 채로, 고개만 왼쪽으로 조금 돌리세요." },
+            { "pos3",   "이번엔 고개만 오른쪽으로 조금 돌리세요." },
+            { "pos4",   "등받이에서 등을 떼고 허리를 세워, 살짝 앞으로 앉아 정면을 보세요." },
+            { "pos5",   "다시 처음처럼 등받이에 편하게 기대어 정면을 보세요." },
+            { "pos6",   "화면을 본 채로, 상체를 왼쪽으로 조금 옮기세요." },
+            { "pos7",   "화면을 보고, 이번엔 가운데에서 오른쪽으로 조금 옮기세요." },
+            { "pos8",   "이제 책상에서 하듯 앞으로 다가앉아 화면을 보세요." },
+            { "phase2", "마지막으로 다시 편하게 기대어 정면을 보세요. 남은 잔차를 정밀 보정합니다." },
+            { "end",    "측정이 모두 끝났습니다." }
         };
+        if (positions >= 9)
+            texts.insert (texts.begin() + 8, { "pos9", "의자 등받이에 편하게 기대어 정면을 보세요." });
     }
     else if (protocol == Protocol::liveVerify)
     {
@@ -590,16 +591,17 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     else if (protocol == Protocol::quickFront2 && brisk)
     {
         texts = {
-            { "start", "음악 들을 때처럼 앉아 정면을 보세요." },
-            { "end",   "끝났습니다." }
+            { "start",  "평소 음악 들을 때처럼 편하게 기대어 정면을 보세요." },
+            { "phase2", "그대로 정면을 유지해 주세요. 정밀 보정을 이어갑니다." },
+            { "end",    "모두 끝났습니다." }
         };
     }
     else if (protocol == Protocol::quickFront2)
     {
         texts = {
-            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 녹음을 켜고 음악 들을 때처럼 앉아 정면을 보세요." },
+            { "start", waitTxt + "초 뒤에 빠른 정면 측정을 시작합니다. 녹음을 켜고 평소처럼 편하게 기대어 정면을 보세요." },
             { "pos2",  "그대로 정면을 보고 계세요." },
-            { "end",   "측정이 끝났습니다. 녹음을 멈추세요." }
+            { "end",   "측정이 모두 끝났습니다. 녹음을 멈추세요." }
         };
     }
     else

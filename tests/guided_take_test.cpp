@@ -371,8 +371,8 @@ int main()
         const bool same = samePoses (a, strict);
         const auto e = errorsOf (a, r, set);
         tell ("nothing goes wrong", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 9 && std::abs (a.clockPpm - 17.0) < 4.0 && r.seconds < 150.0,
-               "a quiet session: no pose is asked for twice, nine are good");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 8 && std::abs (a.clockPpm - 17.0) < 4.0 && r.seconds < 150.0,
+               "a quiet session: no pose is asked for twice, eight are good");
         check (same, "leaving nothing out gives exactly what the strict reading gives");
         check (close (e), "webcam and sound together: 1 cm, 1.5 deg, 5 % and 0.3 cm");
     });
@@ -384,9 +384,9 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         const auto e = errorsOf (a, r, set);
         tell ("the sound breaks off as on 12-23", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.error.empty() && a.numOk() == 9 && close (e)
+        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.error.empty() && a.numOk() == 8 && close (e)
                && std::all_of (r.reasons.begin(), r.reasons.end(), [] (Again w) { return w == Again::broken; }),
-               "every pose whose sound broke off is measured again at once, and all nine are good");
+               "every pose whose sound broke off is measured again at once, and all eight are good");
     });
     all.emplace_back ([]
     {
@@ -398,8 +398,8 @@ int main()
         tell ("one pose never succeeds", r, &a, &e);
         bool good = false;
         const auto text = a.error.empty() ? report (a, &good) : a.error;
-        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.numOk() == 8 && ! a.pos[6].ok && r.schedule.take[2] == 2 && e.x < 1.0 && e.yaw < 1.5
-               && buildOffCenterPoseSpectra (a, 25.9).size() == 6 && good && text.find ("빼고 만들었어요") != std::string::npos,
+        check (r.ended && r.error.empty() && r.schedule.repeats == 4 && a.numOk() == 7 && ! a.pos[6].ok && r.schedule.take[2] == 2 && e.x < 1.0 && e.yaw < 1.5
+               && buildOffCenterPoseSpectra (a, 25.9).size() == 5 && good && text.find ("빼고 만들었어요") != std::string::npos,
                "after three takes it goes on without that pose, and the rest makes a file");
     });
     all.emplace_back ([]
@@ -410,7 +410,7 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         const auto e = errorsOf (a, r, set);
         tell ("the head moves between the sweeps", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 2 && a.numOk() == 9 && close (e)
+        check (r.ended && r.error.empty() && r.schedule.repeats == 2 && a.numOk() == 8 && close (e)
                && r.reasons == std::vector<Again> { Again::moved, Again::moved }, "who moves between the loudspeakers is asked once more");
     });
     all.emplace_back ([]
@@ -421,7 +421,7 @@ int main()
         auto r = run (set);
         auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         tell ("without a webcam", r, &a);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && a.numOk() == 9 && r.seconds < 185.0, "without a webcam the words set the pace, and a broken pose is still asked for again");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && a.numOk() == 8 && r.seconds < 185.0, "without a webcam the words set the pace, and a broken pose is still asked for again");
     });
     all.emplace_back ([]
     {
@@ -432,7 +432,7 @@ int main()
         auto a = analyze (r.rec, kFs, r.seq);
         const auto e = errorsOf (a, r, set);
         tell ("a recorder on its own", r, &a, &e);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && r.schedule.heardAfterSec < 0.0 && a.error.empty() && a.numOk() == 9 && close (e),
+        check (r.ended && r.error.empty() && r.schedule.repeats == 1 && r.schedule.heardAfterSec < 0.0 && a.error.empty() && a.numOk() == 8 && close (e),
                "its recording is read by the times that count, the take before the repeated one is passed over");
     });
     all.emplace_back ([]
@@ -457,13 +457,13 @@ int main()
             for (const auto& p : a[i].pos) std::printf (" %.0f", p.overOthers);
             std::printf (" dB\n");
         }
-        check (r[0].ended && r[0].error.empty() && r[0].reasons == std::vector<Again> (5, Again::drowned) && a[0].numOk() == 9, "a pose that another sound has drowned is measured again at once");
+        check (r[0].ended && r[0].error.empty() && r[0].reasons == std::vector<Again> (4, Again::drowned) && a[0].numOk() == 8, "a pose that another sound has drowned is measured again at once");
         check (r[1].ended && r[1].error.find ("묻혀요") != std::string::npos && r[1].schedule.repeats == 2 && r[1].seconds < 110.0, "if the sound stays, it stops there and says so");
         bool good = true;
         const auto text = a[2].error.empty() ? report (a[2], &good) : a[2].error;
         bool left = a[2].error.empty() && a[2].numOk() == 4;
-        for (size_t k = 0; left && k < 9; ++k) left = a[2].pos[k].ok == (k < 4) && a[2].pos[k].drowned == (k >= 4);
-        check (left && ! good && text.find ("다른 소리가 섞인 자세는 빼고") != std::string::npos, "read afterwards, the five drowned poses are left out and the listener is told");
+        for (size_t k = 0; left && k < 8; ++k) left = a[2].pos[k].ok == (k < 4) && a[2].pos[k].drowned == (k >= 4);
+        check (left && ! good && text.find ("다른 소리가 섞인 자세는 빼고") != std::string::npos, "read afterwards, the four drowned poses are left out and the listener is told");
     });
     all.emplace_back ([]
     {
@@ -504,7 +504,7 @@ int main()
         const auto r = run (quiet);
         const auto a = analyze (r.rec, kFs, r.seq, 6.0, nullptr, true);
         tell ("very quiet", r, &a);
-        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 9, "a very quiet measurement is still one");
+        check (r.ended && r.error.empty() && r.schedule.repeats == 0 && a.error.empty() && a.numOk() == 8, "a very quiet measurement is still one");
     });
     all.emplace_back ([]
     {

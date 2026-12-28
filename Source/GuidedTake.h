@@ -429,6 +429,14 @@ private:
             beginPose (zone + 1, audible, Again::no);
             return;
         }
+        // USB one-stop 2-phase session: when caller cleared `end` and provided `phase2`, play one gentle move chime +
+        // the Phase-2 transition voice instead of the final triple-beep so the listener keeps the mics in and returns to Front.
+        if (prompts != nullptr && prompts->end.x.empty() && ! prompts->phase2.x.empty())
+        {
+            if (! s.brisk) { both (beepMove); keepAlive (0.25); }
+            finish (audible, &prompts->phase2);
+            return;
+        }
         for (int i = 0; i < 3 && ! s.brisk; ++i) { both (beepEnd); keepAlive (i < 2 ? 0.08 : 0.35); }
         finish (audible, prompts != nullptr ? &prompts->end : nullptr);
     }
