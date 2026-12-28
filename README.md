@@ -20,6 +20,11 @@
 
 ---
 
+## 2026-12-28 주요 업데이트 (`v1.9.3` · 프로필 전환·스피커 배치 동기화 레이스 근본 수정)
+- **프로필 전환(`switchEarProfile`) ↔ 백그라운드 파일 감시(`checkMyEarsFile`) 원자화 (`Source/PluginProcessor.cpp`):**
+  - 기존 `switchEarProfile`이 `applyProfileHeadTrackState`보다 먼저 `bumpEarsStamp()`를 호출해 백그라운드 스레드의 `checkMyEarsFile()`이 전환 직전의 옛 스피커 각도·거리로 새 프로필의 `headtrack.cfg`를 덮어쓸 수 있던 멀티스레드 레이스 조건(`v1.9.0`·`v1.9.1` GitHub Actions 태그 빌드 간헐 실패 원인)을 근본 수정했습니다.
+  - `switchEarProfile` 전체를 `myEarsCheckLock`으로 직렬화해 `activateProfile → applyProfileHeadTrackState → checkMyEarsFile(true) → bumpEarsStamp` 순으로 원자 처리하고, `checkMyEarsFile`의 자동 배치 동기화도 `htCtrlLock` 내부에서 read-modify-write 하도록 보강했습니다(10회 연속 프로필 전환 레이스 스트레스 테스트 추가).
+
 ## 2026-12-28 주요 업데이트 (`v1.9.2` · 33·34차 통합 정밀 검수 7건 수정)
 - **1. 45초 연속 스캔 `1024`탭 통일 · 다중일 이력 보호 · `< 185 Hz` 풀밴드 저역 접합 (`Source/Measure.h`, `Source/XtcDesign.h`):**
   - 45초 연속 스캔의 단기 창 길이를 `빠른 정면`·`9자세`와 동일한 `1024 × scale`로 통일하고, 기존 `512`탭 스캔 파일과 혼용될 때도 `adoptMeasurement`·`room-history.bin`이 무손실 제로패딩으로 승격해 다중일 이력과 스캔 자세가 유실되지 않도록 보호했습니다.

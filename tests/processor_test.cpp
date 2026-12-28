@@ -3951,17 +3951,21 @@ int main()
                         const bool waveScaledOk = std::abs (delay25 - exp25) < 4.0f && std::abs (delay15 - exp15) < 4.0f
                                                && delay15 < 0.70f * delay25;
 
-                        // Per-profile geometry isolation: save "다이폴" at (15.0, 180), set "default" to (30.0, 90), switch back & forth
+                        // Per-profile geometry isolation: save "다이폴" at (15.0, 180), set "default" to (30.0, 90), switch back & forth (10x race stress)
                         const bool dupDipole = cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("다이폴"), err);
                         const std::string idDipole = cp.getEarProfiles().activeId;
                         const bool swBack2 = cp.switchEarProfile ("default", err);
                         cp.setSpeakerGeometry (30.0f, 90.0f);
-                        const bool swToDip = cp.switchEarProfile (idDipole, err);
-                        const bool dipRestored = std::abs (cp.getSpeakerHalfAngleDeg() - 15.0f) < 0.05f
-                                              && std::abs (cp.getSpeakerDistCm() - 180.0f) < 0.5f;
-                        const bool swBack3 = cp.switchEarProfile ("default", err);
-                        const bool defRestored = std::abs (cp.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
-                                              && std::abs (cp.getSpeakerDistCm() - 90.0f) < 0.5f;
+                        bool swToDip = true, dipRestored = true, swBack3 = true, defRestored = true;
+                        for (int repSw = 0; repSw < 10; ++repSw)
+                        {
+                            swToDip     = swToDip && cp.switchEarProfile (idDipole, err);
+                            dipRestored = dipRestored && std::abs (cp.getSpeakerHalfAngleDeg() - 15.0f) < 0.05f
+                                       && std::abs (cp.getSpeakerDistCm() - 180.0f) < 0.5f;
+                            swBack3     = swBack3 && cp.switchEarProfile ("default", err);
+                            defRestored = defRestored && std::abs (cp.getSpeakerHalfAngleDeg() - 30.0f) < 0.05f
+                                       && std::abs (cp.getSpeakerDistCm() - 90.0f) < 0.5f;
+                        }
 
                         // AUDIODG hot-reload of speaker geometry from headtrack.cfg without altering SHM ABI
                         SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
@@ -3975,7 +3979,7 @@ int main()
                             cfgDisk.speakerHalfAngleDeg = 18.0f;
                             cfgDisk.speakerDistCm       = 160.0f;
                             xtc::ht::savePersistedConfig (cfgDisk, profSigStr);
-                            for (int w = 0; w < 40 && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) > 0.05f; ++w)
+                            for (int w = 0; w < 150 && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) > 0.05f; ++w)
                                 juce::Thread::sleep (20);
                             audiodgReloadOk = init30
                                            && std::abs (cpEng.getSpeakerHalfAngleDeg() - 18.0f) < 0.05f

@@ -1624,6 +1624,10 @@ bool ClearXtcProcessor::switchEarProfile (const std::string& profileId, juce::St
         errOut = juce::String::fromUTF8 ("측정 중에는 프로필을 바꿀 수 없어요.");
         return false;
     }
+    // Serialize the entire profile switch against the background designer thread's checkMyEarsFile()
+    // (lock order: myEarsCheckLock -> profileLock / htCtrlLock / designLock, deadlock-free) so
+    // checkMyEarsFile() can never read stale pre-switch geometry and overwrite the newly activated profile.
+    const juce::ScopedLock slEars (myEarsCheckLock);
     xtc::profiles::ProfileHeadTrack ht;
     bool hasRefTpl = false;
     {
@@ -1642,9 +1646,9 @@ bool ClearXtcProcessor::switchEarProfile (const std::string& profileId, juce::St
         }
     }
     juce::ignoreUnused (hasRefTpl);
-    bumpEarsStamp();
     applyProfileHeadTrackState (ht);
-    checkMyEarsFile();
+    checkMyEarsFile (true);
+    bumpEarsStamp();
     return true;
 }
 
@@ -2424,8 +2428,6 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
     const float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
     roomHistoryCount.store (histCount, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
-    float syncAng = 0.0f, syncDist = 0.0f;
-    bool  needAutoGeomSync = false;
     ClosedLoopInfo freshCl {};
     if (fresh.closedLoopResidual.valid)
     {
@@ -2442,54 +2444,70 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
         const juce::SpinLock::ScopedLockType clLock (curveLock);
         closedLoopInfo = freshCl;
     }
+    bool   loadedNonEmpty = false;
+    bool   loadedHasAuto  = false;
+    float  loadedAutoAng  = 0.0f;
+    float  loadedAutoDist = 0.0f;
     {
         const juce::ScopedLock sl (designLock);
         myEars = std::move (fresh);
         myEarsCount = (int) myEars.subjects.size();
         mySittings = myEars.sittings;
-
-        if (! speakerGeomSetInSession.load (std::memory_order_relaxed) && ! myEars.empty())
+        loadedNonEmpty = ! myEars.empty();
+        if (loadedNonEmpty && myEars.hasAutoGeometry)
+        {
+            double ang = myEars.autoHalfAngleDeg;
+            if (myEars.frontItdUs >= 90.0)
+            {
+                const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
+                if (std::abs (ang - angItd) > 10.0)
+                    ang = angItd;
+            }
+            loadedHasAuto  = true;
+            loadedAutoAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
+            loadedAutoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
+        }
+    }
+    if (loadedNonEmpty)
+    {
+        // Hold htCtrlLock across read-modify-write so setSpeakerGeometry / applyProfileHeadTrackState never race
+        const juce::ScopedLock slHt (htCtrlLock);
+        if (! speakerGeomSetInSession.load (std::memory_order_relaxed))
         {
             const bool stuckLegacyManual = cfgSpeakerGeomManual.load (std::memory_order_relaxed);
-            if (myEars.hasAutoGeometry)
+            const float curAng  = cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
+            const float curDist = cfgSpeakerDistCm.load       (std::memory_order_relaxed);
+            float syncAng = curAng, syncDist = curDist;
+            bool needAutoGeomSync = false;
+            if (loadedHasAuto)
             {
-                double ang = myEars.autoHalfAngleDeg;
-                if (myEars.frontItdUs >= 90.0)
-                {
-                    const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
-                    if (std::abs (ang - angItd) > 10.0)
-                        ang = angItd;
-                }
-                syncAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
-                syncDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
+                syncAng  = loadedAutoAng;
+                syncDist = loadedAutoDist;
                 needAutoGeomSync = stuckLegacyManual
-                                || std::abs (syncAng  - cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed)) > 0.05f
-                                || std::abs (syncDist - cfgSpeakerDistCm.load (std::memory_order_relaxed)) > 0.5f;
+                                || std::abs (syncAng  - curAng)  > 0.05f
+                                || std::abs (syncDist - curDist) > 0.5f;
             }
             else if (stuckLegacyManual)
             {
                 // Pre-v1.3 file without 9-pose auto geometry: clear the stuck legacy manual flag
                 // while preserving the profile's existing angle/distance until the next measurement.
-                syncAng  = cfgSpeakerHalfAngleDeg.load (std::memory_order_relaxed);
-                syncDist = cfgSpeakerDistCm.load       (std::memory_order_relaxed);
                 needAutoGeomSync = true;
             }
-        }
-    }
-    if (needAutoGeomSync)
-    {
-        cfgSpeakerHalfAngleDeg.store (syncAng,  std::memory_order_relaxed);
-        cfgSpeakerDistCm.store       (syncDist, std::memory_order_relaxed);
-        cfgSpeakerGeomManual.store   (false,    std::memory_order_relaxed);
-        if (! engineStatusWriter)
-        {
-            const juce::ScopedLock slHt (htCtrlLock);
-            const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
-            auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-            pcfg.speakerHalfAngleDeg   = syncAng;
-            pcfg.speakerDistCm         = syncDist;
-            pcfg.speakerGeometryManual = false;
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
+            if (needAutoGeomSync)
+            {
+                cfgSpeakerHalfAngleDeg.store (syncAng,  std::memory_order_relaxed);
+                cfgSpeakerDistCm.store       (syncDist, std::memory_order_relaxed);
+                cfgSpeakerGeomManual.store   (false,    std::memory_order_relaxed);
+                if (! engineStatusWriter)
+                {
+                    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+                    auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+                    pcfg.speakerHalfAngleDeg   = syncAng;
+                    pcfg.speakerDistCm         = syncDist;
+                    pcfg.speakerGeometryManual = false;
+                    xtc::ht::savePersistedConfig (pcfg, sigFolder);
+                }
+            }
         }
     }
     myEarsFullLoaded.store (true, std::memory_order_release);
