@@ -360,11 +360,13 @@ public:
         // it needs much more agreement: with the width free, repeated patterns (blinds, rows of books) fit by chance
         Compared c = guessed (focal, stay);
         c.ok = believed (c, false);
+        // 37-1: Focal length is unobservable at tiny turns (Fisher information I(f) = O(theta^2)).
+        // Require a genuine >= 8 deg (0.14 rad) pan/tilt before searching alternative focal scales.
         if (! c.ok && ! faint)
             for (float s : { 0.80f, 0.89f, 1.12f, 1.25f })
             {
                 Compared d = guessed (focal * s, stay);
-                d.ok = believed (d, true);
+                d.ok = (std::abs (d.turn.pan()) + std::abs (d.turn.tilt()) >= 0.14f) && believed (d, true);
                 if (d.ok && (! c.ok || d.agree > c.agree)) c = d;
             }
         if (c.ok || (! faint && c.agree > best.agree)) best = c;
@@ -458,7 +460,7 @@ private:
         c.before = stay.agree; c.pairs = m; c.focal = f;
         if (most < 5) return c;
         c = settle (guess, f);
-        if (std::abs (c.turn.pan()) + std::abs (c.turn.tilt()) > 0.03f)         // small differences of the width show only in larger turns
+        if (std::abs (c.turn.pan()) + std::abs (c.turn.tilt()) >= 0.14f)         // focal length is only observable on genuine >= 8 deg turns
             for (float s : { 0.96f, 1.04f })
             {
                 const Compared d = settle (c.turn, f * s);

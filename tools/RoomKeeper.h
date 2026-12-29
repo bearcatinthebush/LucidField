@@ -180,6 +180,14 @@ public:
 
     bool turned() const noexcept { return valid && ! still; }
     bool knows()  const noexcept { return valid; }
+    bool hasCalibratedFocal() const noexcept { return false; }   // 37-1: RoomKeeper never overwrites acoustic lensTanHalfHfov2
+    float calibratedTanHalfHfov2() const noexcept { return xtc::ht::clampTanHalfHfov2 (1.0f / focal); }
+    void setInitialTanHalfHfov2 (float t) noexcept
+    {
+        initialFocal = 1.0f / xtc::ht::clampTanHalfHfov2 (t);
+        if (! valid || (std::abs (turn.pan()) + std::abs (turn.tilt()) < 0.14f))
+            focal = initialFocal;
+    }
 
     // The face as the webcam would see it had it not been turned since the room was noted, and the zero seen like that
     Spot toRoom (const Spot& s) const noexcept { return through (turn.back(), s); }
@@ -196,11 +204,12 @@ private:
     struct Done { bool note = false, learn = false; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
 
     std::string folder, camera, roomCamera;
-    bool  valid = false, still = true, zeroReady = false, holdZero = false, doubt = false, hasSeat = false, opened = false;
+    bool  valid = false, still = true, zeroReady = false, holdZero = false, doubt = false, hasSeat = false, opened = false, focalCalibrated = false;
     int   roomW = 0, roomH = 0, sumW = 0, sumH = 0, count = 0, tries = 0, elsewhere = 0;
     std::shared_ptr<const std::vector<Mark>> marks, first;  // the noted room; what the first of two looks at a new one found
     std::shared_ptr<const std::vector<Mark>> minuteAgo;     // what a good look showed about a minute ago
     Turn  turn, maybe;                                      // from the noted room to the present picture; one that was seen once
+    float initialFocal = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
     float focal = 1.0f / xtc::ht::kDefaultTanHalfHfov2, maybeFocal = 0.0f, share = 0.0f;
     Spot  place, seatPlace;                                 // zero and measured seat in the noted room
     Spot  shown;                                            // the zero as it stands in the present picture
@@ -228,7 +237,8 @@ private:
 
     void forget()
     {
-        valid = holdZero = doubt = false; still = true; sureUs = 0; missed = 0; share = 0.0f;
+        valid = holdZero = doubt = focalCalibrated = false; still = true; sureUs = 0; missed = 0; share = 0.0f;
+        focal = initialFocal;
         turn = Turn(); marks.reset(); first.reset(); minuteAgo.reset();
         tries = elsewhere = 0;
     }
@@ -454,6 +464,13 @@ private:
         marks  = std::move (m);
         valid  = true;
         still  = std::abs (turn.pan()) + std::abs (turn.tilt()) + std::abs (turn.roll()) < 1.0e-7f;
+        // 37-1: Heal legacy unrotated focal drift (e.g. 0.902537 saved at pan = -0.06 deg) back to initialFocal
+        if (std::abs (turn.pan()) + std::abs (turn.tilt()) < 0.14f && std::abs (focal - initialFocal) > 1.0e-4f)
+        {
+            focal = initialFocal;
+            save();
+        }
+        focalCalibrated = false;
         inRoom = {};
         opened = true;
         return true;

@@ -134,7 +134,8 @@ public:
     xtc::aim::Probe makeAimProbe();
     void applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
                                            bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg,
-                                           bool syncActiveProfileNow = true);
+                                           bool syncActiveProfileNow = true, float faceDepthScale = -1.0f,
+                                           float lensTanHalfHfov2 = -1.0f, float lensRadialK1 = 99.0f);
     void setHeadTrackPreferredCamera (const juce::String& camName);
     void renewHeadTrackPreviewLease (int64_t durationMs = 2500);
     bool getHeadTrackState (xtc::ht::ControlBlock& outCtrl, xtc::ht::PoseBlock& outPose) const;
@@ -487,7 +488,7 @@ private:
     std::atomic<float> liveTrackXCm { 0.0f }, liveTrackYCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
-    float   heldXCm = 0.0f, heldYCm = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
+    float   heldXCm = 0.0f, heldYCm = 0.0f, heldYVel = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
     bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;

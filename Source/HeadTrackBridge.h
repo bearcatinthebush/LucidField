@@ -156,7 +156,7 @@ struct PosePrecisionBlock
 {
     uint64_t seq             = 0;        // seqlock (even = valid, odd = writing)
     uint32_t magic           = 0;        // kPrecisionMagic when populated by v1.0.2+ tracker
-    uint32_t flags           = 0;        // bit 0: onFace 3D template lock active
+    uint32_t flags           = 0;        // bit 0: onFace 3D template lock; bit 1: lowerOccluded; bit 2: upperScaleRatio valid
     int64_t  captureEpochMs  = 0;        // exact post-UVC-arrival epoch timestamp (fixes pre-wait frameMs lag)
     float    vxCmPerSec      = 0.0f;     // 2-frame-confirmed gated lateral velocity (cm/s)
     float    vyawDegPerSec   = 0.0f;     // 2-frame-confirmed gated yaw velocity (deg/s)
@@ -164,7 +164,10 @@ struct PosePrecisionBlock
     float    rollDeg         = 0.0f;     // 3D HeadFit roll angle (deg)
     float    picBoxRatio     = 1.0f;     // live fit.w / boxWPx ratio
     float    zeroPicBoxRatio = 1.0f;     // reference refSize.picture / refSize.box at zero
-    float    reserved[4]     = {};
+    float    upperScaleRatio = 1.0f;     // v1.13.0: rigid upper-face (v<-0.02) scale / full-face f.w (1.0 = rigid)
+    float    lensTanHalfHfov2 = 0.0f;    // v1.13.0: live calibrated 2*tan(HFOV/2) (0 = default 1.498)
+    float    lensRadialK1     = 0.0f;    // v1.13.0: live calibrated 1st-order radial distortion k1
+    float    reserved[1]      = {};
 };
 static_assert (sizeof (PosePrecisionBlock) == 64, "PosePrecisionBlock stays 64-byte aligned");
 
@@ -215,10 +218,61 @@ struct PersistedConfig
     float       speakerHalfAngleDeg = kDefaultSpeakerHalfAngleDeg;
     float       speakerDistCm       = kDefaultSpeakerDistCm;
     bool        speakerGeometryManual = false;
+    float       faceDepthScale      = 1.0f;    // personal 3D face-depth / ear-pivot scale [0.72..1.32], 1.0 = generic
+    float       lensTanHalfHfov2    = 1.498f;  // v1.13.0: acoustically calibrated 2*tan(HFOV/2) [0.90..2.60]
+    float       lensRadialK1        = 0.0f;    // v1.13.0: acoustically calibrated 1st-order radial distortion k1 [-0.25..+0.10]
+    bool        lensAcousticCalibrated = false;// 37-1: true ONLY when calibrated from speed-of-sound acoustic measurement
 };
 
 // Standard 84-deg diagonal 16:9 webcam (Elgato Facecam MK.2 24mm equiv) -> ~73.7 deg horizontal FOV -> 2*tan(HFOV/2) = 1.498
 constexpr float kDefaultTanHalfHfov2 = 1.498f;
+
+inline float clampTanHalfHfov2 (float t) noexcept
+{
+    return std::isfinite (t) ? std::clamp (t, 0.90f, 2.60f) : kDefaultTanHalfHfov2;
+}
+
+inline float clampRadialK1 (float k1) noexcept
+{
+    return std::isfinite (k1) ? std::clamp (k1, -0.25f, 0.10f) : 0.0f;
+}
+
+// Removes 1st-order Brown-Conrady radial barrel/pincushion distortion from normalized (cx, cy, faceW).
+// Strictly bounded inside the monotone invertible domain (ru <= 0.92/sqrt(-3*k1)) so barrel corners never fold.
+// Bit-identical no-op (0 flops) when |radialK1| < 1e-5.
+inline void undistortNormPose (float rawCx, float rawCy, float rawFaceW,
+                               float tanHalfHfov2, float radialK1, float frameAspect,
+                               float& outCx, float& outCy, float& outFaceW) noexcept
+{
+    if (std::abs (radialK1) < 1.0e-5f)
+    {
+        outCx = rawCx; outCy = rawCy; outFaceW = rawFaceW;
+        return;
+    }
+    const float T   = clampTanHalfHfov2 (tanHalfHfov2);
+    const float k1  = clampRadialK1 (radialK1);
+    const float asp = std::clamp (frameAspect, 0.35f, 1.5f);
+    const float xd  = (rawCx - 0.5f) * T;
+    const float yd  = (rawCy - 0.5f) * T * asp;
+    const float rd  = std::hypot (xd, yd);
+    const float ruMax = (k1 < -1.0e-5f) ? (0.92f / std::sqrt (-3.0f * k1)) : 4.0f;
+    const float rdMax = ruMax * (1.0f + k1 * ruMax * ruMax);
+    const float rdEff = std::min (rd, rdMax);
+    float ru = std::min (rdEff, ruMax);
+    for (int it = 0; it < 4; ++it)
+    {
+        const float f  = ru * (1.0f + k1 * ru * ru) - rdEff;
+        const float df = std::max (0.15f, 1.0f + 3.0f * k1 * ru * ru);
+        ru = std::clamp (ru - f / df, 0.0f, ruMax);
+    }
+    const float scaleRad = rd > 1.0e-6f ? (ru / rd) : 1.0f;
+    const float xu   = xd * scaleRad;
+    const float yu   = yd * scaleRad;
+    const float jacX = std::max (0.55f, 1.0f + k1 * (3.0f * xu * xu + yu * yu));
+    outCx    = std::clamp (0.5f + xu / T, 0.02f, 0.98f);
+    outCy    = std::clamp (0.5f + yu / (T * asp), 0.02f, 0.98f);
+    outFaceW = std::clamp (rawFaceW / jacX, 0.02f, 0.90f);
+}
 
 // How far away the webcam is nobody has to type in: the size of the face at the zero tells it. The detector's box around an
 // adult's face is this wide (one user at 75, 80 and 180 cm: 15.9, 16.9 and 16.1 cm). Faces differ by some 5 %, less than a
@@ -226,9 +280,9 @@ constexpr float kDefaultTanHalfHfov2 = 1.498f;
 constexpr float kFaceBoxCm = 16.4f;
 constexpr float kNearestCm = 30.0f, kFarthestCm = 450.0f;                      // where a webcam may stand
 inline float asDistanceCm (float cm) noexcept { return std::clamp (cm, kNearestCm, kFarthestCm); }
-inline float distanceByFaceCm (float faceW) noexcept
+inline float distanceByFaceCm (float faceW, float tanHalfHfov2 = kDefaultTanHalfHfov2) noexcept
 {
-    return asDistanceCm (kFaceBoxCm / (kDefaultTanHalfHfov2 * std::max (0.02f, faceW)));
+    return asDistanceCm (kFaceBoxCm / (clampTanHalfHfov2 (tanHalfHfov2) * std::max (0.02f, faceW)));
 }
 
 inline float webcamDistanceCm (const PoseBlock& pose, const ControlBlock& ctrl) noexcept
@@ -242,14 +296,24 @@ constexpr float kFarthestPoseCm = 90.0f;      // forwards or backwards. A desk m
 inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDeg,
                                const PersistedConfig& zeroCfg, bool mirrorX,
                                float cameraDistCm, float acousticScale,
-                               float& outXCm, float& outZCm, float& outYawDeg) noexcept
+                               float& outXCm, float& outZCm, float& outYawDeg,
+                               float rawCy = 0.5f, float frameAspect = 9.0f / 16.0f) noexcept
 {
+    const float T     = clampTanHalfHfov2 (zeroCfg.lensTanHalfHfov2);
+    const float k1    = clampRadialK1 (zeroCfg.lensRadialK1);
     const float z0    = asDistanceCm (cameraDistCm);
-    const float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
-    const float refW  = zeroCfg.hasZero ? std::max (0.02f, zeroCfg.zeroFaceW) : std::max (0.02f, rawFaceW);
+    float refCx = zeroCfg.hasZero ? zeroCfg.zeroCx : 0.5f;
+    float refCy = zeroCfg.hasZero ? zeroCfg.zeroCy : 0.5f;
+    float refW  = zeroCfg.hasZero ? std::max (0.02f, zeroCfg.zeroFaceW) : std::max (0.02f, rawFaceW);
     const float refYaw= zeroCfg.hasZero ? zeroCfg.zeroYawDeg : 0.0f;
+    float curCx = rawCx, curCy = rawCy, curW = std::max (0.02f, rawFaceW);
+    if (std::abs (k1) >= 1.0e-5f)
+    {
+        undistortNormPose (refCx, refCy, refW, T, k1, frameAspect, refCx, refCy, refW);
+        undistortNormPose (curCx, curCy, curW, T, k1, frameAspect, curCx, curCy, curW);
+    }
 
-    const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, rawFaceW)), 25.0f, std::max (320.0f, z0 + 140.0f));
+    const float zCur  = std::clamp (z0 * (refW / std::max (0.02f, curW)), 25.0f, std::max (320.0f, z0 + 140.0f));
     // The scale tells how much larger this listener's face is than most: lateral x uses the full acoustic scale, while
     // monocular depth z caps upward amplification at 1.10x so a stale/high scale never magnifies depth noise into the desk zone.
     const float scale  = std::clamp (acousticScale, 0.35f, 2.8f);
@@ -260,7 +324,7 @@ inline void computeMetricPose (float rawCx, float rawFaceW, float rawYawSensorDe
     const float sign  = mirrorX ? 1.0f : -1.0f;
     // The place beside the camera's axis now less that at the zero point: straight forward from a zero beside the middle of the
     // picture is not a step to the side
-    outXCm   = std::clamp (sign * kDefaultTanHalfHfov2 * ((rawCx - 0.5f) * zCur - (refCx - 0.5f) * z0) * scale, -65.0f, 65.0f);
+    outXCm   = std::clamp (sign * T * ((curCx - 0.5f) * zCur - (refCx - 0.5f) * z0) * scale, -65.0f, 65.0f);
     // estimateYawRawSensorDeg already returns + when nose moves left in raw sensor (listener turned RIGHT);
     // if camera pre-mirrors its UVC stream (mirrorX == true), invert yaw sign accordingly.
     outYawDeg = std::clamp ((mirrorX ? -1.0f : 1.0f) * (rawYawSensorDeg - refYaw), -45.0f, 45.0f);
@@ -290,12 +354,14 @@ inline float trustedDepthCm (float zCm, float cameraDistCm, float roomYawDeg = 0
     return zCm * (1.0f - std::exp (-0.5f * u2 * u2));
 }
 
-// Dual-ruler concordance depth gate: distinguishes genuine rolling-chair / forward-lean shifts
-// (where 3D HeadFit width and multi-scale FaceDetector box width scale together: picBoxErr < 3.5%)
-// from monocular lighting / shadow / nod drift (where pic/box diverges from zeroPicBoxRatio).
+// 3-ruler concordance depth gate: distinguishes genuine rolling-chair / forward-lean shifts
+// (where 3D HeadFit width, rigid upper-face skull width, and multi-scale FaceDetector box width scale together)
+// from monocular lighting / shadow / talking / hand-on-chin / nod drift.
+// When upperFullRatio <= 0.5 (legacy callers or pre-v1.13 trackers), behaves bit-identically to the 2-ruler gate.
 inline float trustedDepthConcordantCm (float zCm, float cameraDistCm, float roomYawDeg,
                                        float nodDeg, float picBoxRatio, float zeroPicBoxRatio,
-                                       bool has3dTemplateLock) noexcept
+                                       bool has3dTemplateLock,
+                                       float upperFullRatio = 0.0f, bool lowerOccluded = false) noexcept
 {
     if (! has3dTemplateLock || picBoxRatio <= 0.2f || zeroPicBoxRatio <= 0.2f)
         return trustedDepthCm (zCm, cameraDistCm, roomYawDeg);
@@ -303,10 +369,22 @@ inline float trustedDepthConcordantCm (float zCm, float cameraDistCm, float room
     const float pbErr    = std::abs (picBoxRatio - zeroPicBoxRatio) / std::max (0.25f, zeroPicBoxRatio);
     const float exYaw    = std::max (0.0f, std::abs (roomYawDeg) - 3.0f);
     const float exNod    = std::max (0.0f, std::abs (nodDeg) - 4.0f);
-    const float agree    = std::max (0.0f, 1.0f - pbErr / 0.035f)
-                         * std::exp (-(exYaw * exYaw + exNod * exNod) / 36.0f);
-    const float disagree = std::clamp ((pbErr - 0.045f) / 0.055f, 0.0f, 1.5f);
-    const float baseFrac = 0.080f - 0.048f * agree + 0.045f * disagree;
+    const bool  hasUpper = (upperFullRatio > 0.5f && upperFullRatio < 1.5f);
+    const float poseOk   = std::exp (-(exYaw * exYaw + exNod * exNod) / 36.0f);
+    const float pbAgree  = std::max (0.0f, 1.0f - pbErr / 0.035f);
+    float agree    = pbAgree * poseOk;
+    float disagree = std::clamp ((pbErr - 0.045f) / 0.055f, 0.0f, 1.5f);
+    float gain     = 0.048f;
+    if (hasUpper)
+    {
+        const float ufErr   = std::abs (upperFullRatio - 1.0f);
+        const float ufAgree = lowerOccluded ? 0.0f
+                                            : std::max (0.0f, 1.0f - std::max (0.0f, ufErr - 0.012f) / 0.025f);
+        agree    *= ufAgree;
+        disagree += std::clamp ((ufErr - 0.025f) / 0.035f, 0.0f, 1.5f) + (lowerOccluded ? 0.85f : 0.0f);
+        gain      = 0.056f;
+    }
+    const float baseFrac = 0.080f - gain * agree + 0.045f * disagree;
     const float doubt    = baseFrac * asDistanceCm (cameraDistCm) + 0.55f * exYaw + 0.40f * exNod;
     const float u        = zCm / std::max (1.0f, doubt);
     const float u2       = u * u;
@@ -317,35 +395,38 @@ inline float trustedDepthConcordantCm (float zCm, float cameraDistCm, float room
 // whenever the face sits off the horizontal optical axis (rawCx != 0.5), while preserving exact pinhole
 // parallax rejection on genuine desk leans (where trustedZCm == rawZCm -> dzCur == 0).
 inline float trustedLateralCm (float rawXCm, float rawZCm, float trustedZCm,
-                               float rawCx, bool mirrorX, float acousticScale) noexcept
+                               float rawCx, bool mirrorX, float acousticScale,
+                               float tanHalfHfov2 = kDefaultTanHalfHfov2) noexcept
 {
     const float scale  = std::clamp (acousticScale, 0.35f, 2.8f);
     const float zScale = std::clamp (scale, 0.75f, 1.10f);
     const float dzCur  = (rawZCm - trustedZCm) / zScale;   // zCurTrusted - zCurRaw
     const float sign   = mirrorX ? 1.0f : -1.0f;
-    return std::clamp (rawXCm + sign * kDefaultTanHalfHfov2 * (rawCx - 0.5f) * dzCur * scale, -65.0f, 65.0f);
+    return std::clamp (rawXCm + sign * clampTanHalfHfov2 (tanHalfHfov2) * (rawCx - 0.5f) * dzCur * scale, -65.0f, 65.0f);
 }
 
 // Height of the head against the zero, + = higher (cm). Uses the exact optical-axis (0.5) pinhole difference
 // matching outXCm so purely horizontal forward/back movement from an off-axis zero produces 0.0 cm false height.
 inline float computeHeightCmAtDepth (float rawCy, float zCur, float zeroCy, float z0,
-                                     float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
+                                     float acousticScale, float frameAspect = 9.0f / 16.0f,
+                                     float tanHalfHfov2 = kDefaultTanHalfHfov2) noexcept
 {
     const float z0Clamped   = asDistanceCm (z0);
     const float zCurClamped = std::clamp (zCur, 25.0f, std::max (320.0f, z0Clamped + 140.0f));
     const float scale       = std::clamp (acousticScale, 0.35f, 2.8f);
     return std::clamp (((0.5f - rawCy) * zCurClamped - (0.5f - zeroCy) * z0Clamped)
-                       * kDefaultTanHalfHfov2 * frameAspect * scale,
+                       * clampTanHalfHfov2 (tanHalfHfov2) * frameAspect * scale,
                        -40.0f, 40.0f);
 }
 
 inline float computeHeightCm (float rawCy, float rawFaceW, float zeroCy, float zeroFaceW, float cameraDistCm,
-                              float acousticScale, float frameAspect = 9.0f / 16.0f) noexcept
+                              float acousticScale, float frameAspect = 9.0f / 16.0f,
+                              float tanHalfHfov2 = kDefaultTanHalfHfov2) noexcept
 {
     const float z0   = asDistanceCm (cameraDistCm);
     const float zCur = std::clamp (z0 * (std::max (0.02f, zeroFaceW) / std::max (0.02f, rawFaceW)),
                                    25.0f, std::max (320.0f, z0 + 140.0f));
-    return computeHeightCmAtDepth (rawCy, zCur, zeroCy, z0, acousticScale, frameAspect);
+    return computeHeightCmAtDepth (rawCy, zCur, zeroCy, z0, acousticScale, frameAspect, tanHalfHfov2);
 }
 
 // Which edge of the camera picture touches the face box (x, y, w, h in 0..1): -1 = the upper, +1 = the lower, 0 = neither.
@@ -522,6 +603,7 @@ struct RefFaceSize
     float picture = 1.0f;   // the zero picture laid onto the face
     float box     = 1.0f;   // the detector's box
     float front   = kFrontNotRead;   // how far the listener was turned from the webcam at the zero (rad)
+    float depthScale = 1.0f;         // personal 3D face depth / ear-pivot scale [0.72..1.32] (v1.13.0+)
     static constexpr float kFrontNotRead = 9.0f;
     bool  frontRead() const noexcept { return std::abs (front) < 1.0f; }
 };
@@ -556,7 +638,8 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
         o.write ((const char*) &magic, 4);
         o.write ((const char*) &n, 4);
         o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
-        for (const float v : { size.shape, size.edges, size.picture, size.box, size.front })
+        for (const float v : { size.shape, size.edges, size.picture, size.box, size.front,
+                               std::clamp (size.depthScale, 0.72f, 1.32f) })
             o.write ((const char*) &v, 4);
     }
    #ifdef _WIN32
@@ -591,6 +674,8 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
                 *v = 1.0f;
         if (! in.read ((char*) &size.front, 4) || ! size.frontRead())
             size.front = RefFaceSize::kFrontNotRead;                    // not in the files of versions before 2026-12-25 03:00
+        if (! in.read ((char*) &size.depthScale, 4) || ! (size.depthScale >= 0.70f && size.depthScale <= 1.35f))
+            size.depthScale = 1.0f;                                     // not in files before v1.13.0
     }
     if (outSize != nullptr)
         *outSize = size;
@@ -627,6 +712,9 @@ struct MeasurePoseSession
     bool    mirrorXAtCapture = false;
     float   camDistAtCapture = 90.0f;
     float   scaleAtCapture   = 1.0f;
+    float   faceDepthScaleAtCapture = 1.0f;
+    float   lensTanHalfHfov2AtCapture = kDefaultTanHalfHfov2;
+    float   lensRadialK1AtCapture     = 0.0f;
     double  sweepSec         = 2.4;
     double  gapLRSec         = 1.15;
     double  heardAfterSec    = -1.0;  // the recording has its sweeps so much later than they were played. < 0: not known
@@ -651,6 +739,9 @@ inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::stri
           << "mirror_x=" << (s.mirrorXAtCapture ? 1 : 0) << "\n"
           << "cam_dist_cm=" << s.camDistAtCapture << "\n"
           << "scale=" << s.scaleAtCapture << "\n"
+          << "face_depth_scale=" << std::clamp (s.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
+          << "lens_tan_hfov2=" << clampTanHalfHfov2 (s.lensTanHalfHfov2AtCapture) << "\n"
+          << "lens_k1=" << clampRadialK1 (s.lensRadialK1AtCapture) << "\n"
           << "sweep_sec=" << s.sweepSec << "\n"
           << "gap_lr_sec=" << s.gapLRSec << "\n"
           << "heard_after_sec=" << s.heardAfterSec << "\n"
@@ -699,6 +790,9 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         else if (k == "mirror_x")      out.mirrorXAtCapture = (v == "1");
         else if (k == "cam_dist_cm")   out.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
         else if (k == "scale")         out.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "face_depth_scale") out.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
+        else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
         else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
         else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
         else if (k == "heard_after_sec") out.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
@@ -749,6 +843,9 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
                     else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
                     else if (k == "cam_dist_cm")   cur.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
                     else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+                    else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
+                    else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
+                    else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
                     else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                     else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
                     else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
@@ -798,6 +895,9 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
               << "mirror_x=" << (it.mirrorXAtCapture ? 1 : 0) << "\n"
               << "cam_dist_cm=" << it.camDistAtCapture << "\n"
               << "scale=" << it.scaleAtCapture << "\n"
+              << "face_depth_scale=" << std::clamp (it.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
+              << "lens_tan_hfov2=" << clampTanHalfHfov2 (it.lensTanHalfHfov2AtCapture) << "\n"
+              << "lens_k1=" << clampRadialK1 (it.lensRadialK1AtCapture) << "\n"
               << "sweep_sec=" << it.sweepSec << "\n"
               << "gap_lr_sec=" << it.gapLRSec << "\n"
               << "heard_after_sec=" << it.heardAfterSec << "\n"
@@ -851,9 +951,12 @@ inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string
                 else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
                 else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
                 else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
-                else if (k == "cam_dist_cm")   cur.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
-                else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-                else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
+                else if (k == "cam_dist_cm")      cur.camDistAtCapture          = asDistanceCm ((float) std::atof (v.c_str()));
+                else if (k == "scale")            cur.scaleAtCapture            = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+                else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
+                else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
+                else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
+                else if (k == "sweep_sec")        cur.sweepSec                  = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                 else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
                 else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
                 else if (k == "zone")
@@ -1117,6 +1220,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     std::istringstream in (content);
     std::string line;
     bool sawGeomManual = false;
+    float rawLensT = kDefaultTanHalfHfov2, rawLensK1 = 0.0f;
     while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
@@ -1139,10 +1243,27 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) std::atof (v.c_str()));
         else if (k == "speaker_geom_manual")    { cfg.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
+        else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
+        else if (k == "lens_k1")                 rawLensK1                 = clampRadialK1 ((float) std::atof (v.c_str()));
+        else if (k == "lens_acoustic")           cfg.lensAcousticCalibrated = (v == "1" || v == "true");
     }
     if (! sawGeomManual && (std::abs (cfg.speakerHalfAngleDeg - kDefaultSpeakerHalfAngleDeg) > 0.15f
                             || std::abs (cfg.speakerDistCm - kDefaultSpeakerDistCm) > 1.0f))
         cfg.speakerGeometryManual = true;
+    // 37-1: Auto-heal any unverified RoomKeeper-drifted lens_tan_hfov2 (absent or lens_acoustic=0) back to default 1.498
+    if (cfg.lensAcousticCalibrated)
+    {
+        cfg.lensTanHalfHfov2 = rawLensT;
+        cfg.lensRadialK1     = rawLensK1;
+    }
+    else
+    {
+        cfg.lensTanHalfHfov2 = kDefaultTanHalfHfov2;
+        cfg.lensRadialK1     = 0.0f;
+        if (cfg.hasZero)
+            cfg.cameraDistCm = distanceByFaceCm (cfg.zeroFaceW, kDefaultTanHalfHfov2);
+    }
     return cfg;
 }
 
@@ -1163,7 +1284,11 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
       << "zero_followed=" << cfg.zeroFollowed << "\n"
       << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
       << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n"
-      << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n";
+      << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n"
+      << "face_depth_scale=" << std::clamp (cfg.faceDepthScale, 0.72f, 1.32f) << "\n"
+      << "lens_tan_hfov2=" << clampTanHalfHfov2 (cfg.lensTanHalfHfov2) << "\n"
+      << "lens_k1=" << clampRadialK1 (cfg.lensRadialK1) << "\n"
+      << "lens_acoustic=" << (cfg.lensAcousticCalibrated ? 1 : 0) << "\n";
     const auto text = o.str();
     const auto target = std::filesystem::u8path (folder) / "LucidField-headtrack.cfg";
     return writeBytesResilient (target, text.data(), text.size());
@@ -1257,22 +1382,42 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
 // Who sits up or sinks down in the same seat does so by less than 10 cm. A webcam tilted by 4.3 degrees lifts a head two metres
 // away by 15 cm (on 2026-12-24 it was 35 cm between two zeros of one day, and the old seat went on being offered).
 constexpr float kTiltedCm = 15.0f;
-inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cyNow) noexcept
+inline bool webcamMovedSince (const SeatZero& seat, float faceWNow, float cyNow,
+                              float tanHalfHfov2 = kDefaultTanHalfHfov2,
+                              float radialK1 = 0.0f, float cxNow = 0.5f,
+                              float frameAspect = 9.0f / 16.0f) noexcept
 {
-    const float cameraDistCm = distanceByFaceCm (seat.faceW);
-    return std::abs (closerThanCm (faceWNow, seat.faceW, cameraDistCm)) > kOutOfReachCm
-        || std::abs (computeHeightCm (cyNow, faceWNow, seat.cy, seat.faceW, cameraDistCm, 1.0f)) > kTiltedCm;
+    float sCx = seat.cx, sCy = seat.cy, sW = seat.faceW;
+    float nCx = cxNow,   nCy = cyNow,   nW = faceWNow;
+    if (std::abs (radialK1) >= 1.0e-5f)
+    {
+        undistortNormPose (seat.cx, seat.cy, seat.faceW, tanHalfHfov2, radialK1, frameAspect, sCx, sCy, sW);
+        undistortNormPose (cxNow,   cyNow,   faceWNow,   tanHalfHfov2, radialK1, frameAspect, nCx, nCy, nW);
+    }
+    const float cameraDistCm = distanceByFaceCm (sW, tanHalfHfov2);
+    return std::abs (closerThanCm (nW, sW, cameraDistCm)) > kOutOfReachCm
+        || std::abs (computeHeightCm (nCy, nW, sCy, sW, cameraDistCm, 1.0f, frameAspect, tanHalfHfov2)) > kTiltedCm;
 }
 
 // Where the present zero lies, seen from the measured seat: + = right, + = forward (cm)
 inline void zeroOffsetFromSeat (const SeatZero& seat, const PersistedConfig& zero, bool mirrorX,
-                                float acousticScale, float& outXCm, float& outZCm) noexcept
+                                float acousticScale, float& outXCm, float& outZCm,
+                                float frameAspect = 9.0f / 16.0f) noexcept
 {
     PersistedConfig ref;
-    ref.hasZero = true;
-    ref.zeroCx = seat.cx; ref.zeroCy = seat.cy; ref.zeroFaceW = seat.faceW;
+    ref.hasZero          = true;
+    ref.zeroCx           = seat.cx;
+    ref.zeroCy           = seat.cy;
+    ref.zeroFaceW        = seat.faceW;
+    ref.lensTanHalfHfov2 = zero.lensTanHalfHfov2;
+    ref.lensRadialK1     = zero.lensRadialK1;
+    float sCx = seat.cx, sCy = seat.cy, sW = seat.faceW;
+    if (std::abs (ref.lensRadialK1) >= 1.0e-5f)
+        undistortNormPose (seat.cx, seat.cy, seat.faceW, ref.lensTanHalfHfov2, ref.lensRadialK1, frameAspect, sCx, sCy, sW);
     float yaw = 0.0f;
-    computeMetricPose (zero.zeroCx, zero.zeroFaceW, 0.0f, ref, mirrorX, distanceByFaceCm (seat.faceW), acousticScale, outXCm, outZCm, yaw);
+    computeMetricPose (zero.zeroCx, zero.zeroFaceW, 0.0f, ref, mirrorX,
+                       distanceByFaceCm (sW, ref.lensTanHalfHfov2),
+                       acousticScale, outXCm, outZCm, yaw, zero.zeroCy, frameAspect);
 }
 
 class HeadTrackSharedMap

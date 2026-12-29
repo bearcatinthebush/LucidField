@@ -5264,6 +5264,101 @@ int main()
                        && pgSyncOk && uiSymOk && firstTimeMenuBtnOk,
                        "v1.12.0: 3x3 UI cleanup, Phase Guard sync, first-run menu button, and offline Zero-DLL Auto-Updater");
             }
+
+            // [v1.13.0] Accuracy-First Head-Tracking Advancement Processor Verification:
+            //   1) applyUnifiedHeadTrackCalibration persists faceDepthScale, lensTanHalfHfov2, lensRadialK1 & syncs EarProfiles
+            //   2) Live audio-thread 3-ruler PosePrecisionBlock (sizeof==64) + zero-bias adaptive heldYCm + wide-FOV/k1 parity
+            {
+                const auto v13Root = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                        .getChildFile ("LucidField_v113_test_" + juce::String (juce::Time::currentTimeMillis()));
+                v13Root.createDirectory();
+                const auto sig13 = v13Root.getChildFile ("sig");
+                sig13.createDirectory();
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sig13.getFullPathName().toRawUTF8());
+
+                auto cp13 = std::make_unique<ClearXtcProcessor>();
+                cp13->prepareToPlay (48000.0, 480);
+                cp13->applyUnifiedHeadTrackCalibration (true, false, 1.04f, true, 0.50f, 0.50f, 0.082f, 0.0f,
+                                                        false, 1.19f, 1.85f, -0.10f);
+                const auto saved13 = xtc::ht::loadPersistedConfig (sig13.getFullPathName().toStdString());
+                const bool cfgPersist13 = saved13.lensAcousticCalibrated
+                                       && std::abs (saved13.faceDepthScale - 1.19f) < 1.0e-3f
+                                       && std::abs (saved13.lensTanHalfHfov2 - 1.85f) < 1.0e-3f
+                                       && std::abs (saved13.lensRadialK1 - (-0.10f)) < 1.0e-3f;
+                // 37-3: EarProfiles snapshot & reload preserves lensAcousticCalibrated + lensTanHalfHfov2 + lensRadialK1
+                xtc::profiles::ProfileHeadTrack pht13;
+                const auto pDir13 = std::filesystem::u8path (v13Root.getChildFile ("prof37").getFullPathName().toStdString());
+                std::filesystem::create_directories (pDir13);
+                pht13.hasZero = true; pht13.zeroFaceW = 0.082f; pht13.faceDepthScale = 1.19f;
+                pht13.lensAcousticCalibrated = true; pht13.lensTanHalfHfov2 = 1.85f; pht13.lensRadialK1 = -0.10f;
+                xtc::profiles::saveProfileHeadTrack (pDir13, pht13);
+                xtc::profiles::ProfileHeadTrack phtBack;
+                const bool profLens37Ok = xtc::profiles::loadProfileHeadTrack (pDir13, phtBack)
+                                       && phtBack.lensAcousticCalibrated
+                                       && std::abs (phtBack.lensTanHalfHfov2 - 1.85f) < 1.0e-3f
+                                       && std::abs (phtBack.lensRadialK1 - (-0.10f)) < 1.0e-3f;
+
+                // Feed live SHM pose + 3-ruler PosePrecisionBlock into audio thread & verify heldYCm adaptive filter + 3-ruler Z
+                xtc::ht::HeadTrackSharedMap shm13;
+                const bool shmOpen13 = shm13.open (xtc::ht::sharedMapFilePathUtf8 (sig13.getFullPathName().toStdString()), true);
+                bool yFilterOk = false, prec3RulerOk = false;
+                if (shmOpen13)
+                {
+                    const int64_t t0 = xtc::ht::nowEpochMs();
+                    xtc::ht::PoseBlock pb {};
+                    pb.heartbeatMs    = t0; pb.frameMs = t0; pb.status = xtc::ht::kStatusTracking;
+                    pb.zeroCalibrated = xtc::ht::kZeroFits; pb.frameWidth = 1280; pb.frameHeight = 720;
+                    pb.cameraDistCm   = 180.0f; pb.rawCx = 0.50f; pb.rawFaceW = 0.082f;
+                    pb.zCm = 10.0f; pb.xCm = 0.0f; pb.yawDeg = 0.0f; pb.confidence = 0.95f;
+                    xtc::ht::PosePrecisionBlock pr {};
+                    pr.captureEpochMs   = t0;
+                    pr.flags            = 1u | 4u;    // onFace + upperScaleRatio valid, NOT lowerOccluded
+                    pr.picBoxRatio      = 1.01f; pr.zeroPicBoxRatio = 1.0f;
+                    pr.upperScaleRatio  = 1.004f;
+                    pr.lensTanHalfHfov2 = 1.498f; pr.lensRadialK1 = 0.0f;
+
+                    // 1) Stationary micro-jitter on rawCy (~+-0.22 cm): heldYCm peak must stay <= 0.06 cm!
+                    juce::AudioBuffer<float> buf (2, 480);
+                    juce::MidiBuffer midi;
+                    float maxStatY = 0.0f;
+                    for (int blk = 0; blk < 40; ++blk)
+                    {
+                        pb.heartbeatMs = pb.frameMs = pr.captureEpochMs = xtc::ht::nowEpochMs();
+                        pb.rawCy = 0.50f + ((blk & 1) ? 0.0014f : -0.0014f);
+                        shm13.writePose (pb);
+                        shm13.writePrecision (pr);
+                        buf.clear();
+                        cp13->processBlock (buf, midi);
+                        if (blk >= 10) maxStatY = std::max (maxStatY, std::abs (cp13->getLiveTrackYCm()));
+                    }
+                    // 2) Genuine sit-up step (+10 cm higher -> rawCy moves up by 10 / (180*1.498*9/16*1.04) = 0.0634)
+                    const float targetRawCy = 0.50f - 10.0f / (180.0f * 1.498f * (9.0f / 16.0f) * 1.04f);
+                    for (int blk = 0; blk < 30; ++blk)
+                    {
+                        pb.heartbeatMs = pb.frameMs = pr.captureEpochMs = xtc::ht::nowEpochMs();
+                        pb.rawCy = targetRawCy;
+                        shm13.writePose (pb);
+                        shm13.writePrecision (pr);
+                        buf.clear();
+                        cp13->processBlock (buf, midi);
+                    }
+                    const float stepY = cp13->getLiveTrackYCm();
+                    yFilterOk = (maxStatY < 0.08f) && (stepY > 9.0f && stepY < 11.0f);
+
+                    // 3) Verify 3-ruler PosePrecisionBlock lowers genuine +10 cm lean suppression AND crushes lowerOccluded fake Z
+                    const float zAgree = xtc::ht::trustedDepthConcordantCm (10.0f, 180.0f, 0.0f, 0.0f, 1.01f, 1.0f, true, 1.004f, false);
+                    const float zOcc   = xtc::ht::trustedDepthConcordantCm ( 6.0f, 180.0f, 0.0f, 0.0f, 1.02f, 1.0f, true, 1.055f, true);
+                    prec3RulerOk = (sizeof (xtc::ht::PosePrecisionBlock) == 64) && (zAgree > 8.0f) && (zOcc < 0.05f);
+                    shm13.close();
+                }
+
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                v13Root.deleteRecursively();
+                std::printf ("[v1.13.1] cfgPersist=%d profLens=%d yFilter=%d prec3Ruler=%d\n",
+                             cfgPersist13 ? 1 : 0, profLens37Ok ? 1 : 0, yFilterOk ? 1 : 0, prec3RulerOk ? 1 : 0);
+                check (cfgPersist13 && profLens37Ok && yFilterOk && prec3RulerOk,
+                       "v1.13.1 (37th): lens_acoustic/EarProfiles persistence, zero-bias adaptive heldYCm, and 3-ruler PosePrecisionBlock");
+            }
     }
 
     mine (true);

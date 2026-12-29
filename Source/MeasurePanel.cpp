@@ -1498,7 +1498,10 @@ void MeasurePanel::useMeasurement()
         }
         else
             cancelPendingTplIfUnused();
-        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, cal.hasZero, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg);
+        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, cal.hasZero, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg,
+                                               true, cal.faceDepthCalibrated ? cal.faceDepthScale : -1.0f,
+                                               cal.lensCalibrated ? cal.lensTanHalfHfov2 : -1.0f,
+                                               cal.lensCalibrated ? cal.lensRadialK1 : 99.0f);
         result.calibration.hasZero = cal.hasZero;
         addLog ((cal.hasZero ? K ("헤드트래킹의 영점을 맞추고 켰어요.") : K ("헤드트래킹을 켰어요. 영점은 그대로 둬요."))
                 + (cal.scaleCalibrated ? K (" 거리 배율 ") + juce::String (cal.newScale, 2) : juce::String())
@@ -1588,7 +1591,10 @@ void MeasurePanel::saveAsNewProfile()
         pendingTplActive = false;
         lastPlayedSessionMs = 0;
         // Pass syncActiveProfileNow = false: profiles/index.txt still points at the previous listener until registerCurrentAsNewProfile()!
-        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg, false);
+        proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg,
+                                               false, cal.faceDepthCalibrated ? cal.faceDepthScale : -1.0f,
+                                               cal.lensCalibrated ? cal.lensTanHalfHfov2 : -1.0f,
+                                               cal.lensCalibrated ? cal.lensRadialK1 : 99.0f);
         result.calibration.hasZero = true;
     }
     else
@@ -1695,22 +1701,36 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
             const float refCy   = hasCalZero ? c.zeroCy : uncalRefCy;
             const float refFw   = hasCalZero ? c.zeroFaceW : (uncalRefFw > 0.02f ? uncalRefFw : std::max (0.02f, p.rawFaceW));
-            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw);
-            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
             xtc::ht::PosePrecisionBlock prec {};
             const bool  havePrec = proc.getHeadTrackPrecision (prec)
                                 && std::abs (prec.captureEpochMs - p.frameMs) <= 50;
+            const float lensT   = (havePrec && prec.lensTanHalfHfov2 > 0.5f)
+                                ? xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+            const float lensK1  = havePrec ? xtc::ht::clampRadialK1 (prec.lensRadialK1) : 0.0f;
+            const float fAsp    = (p.frameWidth > 0 && p.frameHeight > 0)
+                                ? (float) p.frameHeight / (float) p.frameWidth : (9.0f / 16.0f);
+            const float camDist = hasCalZero ? xtc::ht::webcamDistanceCm (p, c) : xtc::ht::distanceByFaceCm (refFw, lensT);
+            const float roomYaw = p.yawDeg + (float) xtc::lookingAtCameraDeg (p.xCm, p.zCm, camDist);
             const float tz      = havePrec
                                 ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
                                                                      prec.picBoxRatio, prec.zeroPicBoxRatio,
-                                                                     (prec.flags & 1u) != 0u)
+                                                                     (prec.flags & 1u) != 0u,
+                                                                     (prec.flags & 4u) != 0u ? prec.upperScaleRatio : 0.0f,
+                                                                     (prec.flags & 2u) != 0u)
                                 : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
             const float zScale  = std::clamp (std::clamp (c.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
             const float zCurTr  = std::clamp (camDist - tz / zScale, 25.0f, std::max (320.0f, camDist + 140.0f));
+            float uRawCx = p.rawCx, uRawCy = p.rawCy, uRawW = p.rawFaceW;
+            float uRefCx = c.zeroCx, uRefCy = refCy, uRefW = std::max (0.02f, refFw);
+            if (std::abs (lensK1) >= 1.0e-5f)
+            {
+                xtc::ht::undistortNormPose (p.rawCx, p.rawCy, p.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
+                xtc::ht::undistortNormPose (c.zeroCx, refCy, std::max (0.02f, refFw), lensT, lensK1, fAsp, uRefCx, uRefCy, uRefW);
+            }
 
             sOut.camLocked  = true;
-            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
-            sOut.yCm        = xtc::ht::computeHeightCmAtDepth (p.rawCy, zCurTr, refCy, camDist, c.acousticScaleFactor);
+            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, uRawCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
+            sOut.yCm        = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTr, uRefCy, camDist, c.acousticScaleFactor, fAsp, lensT);
             sOut.zCm        = p.zCm;
             sOut.trustedZCm = tz;
             sOut.yawDeg     = p.yawDeg;
@@ -1848,9 +1868,19 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                            const float tz      = havePrec
                                                                                ? xtc::ht::trustedDepthConcordantCm (p.zCm, camDist, roomYaw, prec.nodDeg,
                                                                                                                     prec.picBoxRatio, prec.zeroPicBoxRatio,
-                                                                                                                    (prec.flags & 1u) != 0u)
+                                                                                                                    (prec.flags & 1u) != 0u,
+                                                                                                                    (prec.flags & 4u) != 0u ? prec.upperScaleRatio : 0.0f,
+                                                                                                                    (prec.flags & 2u) != 0u)
                                                                                : xtc::ht::trustedDepthCm (p.zCm, camDist, roomYaw);
-                                                           sumX += xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, p.rawCx, c.mirrorX != 0, c.acousticScaleFactor);
+                                                           const float lensT  = (havePrec && prec.lensTanHalfHfov2 > 0.5f)
+                                                                              ? xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+                                                           const float lensK1 = havePrec ? xtc::ht::clampRadialK1 (prec.lensRadialK1) : 0.0f;
+                                                           const float fAsp   = (p.frameWidth > 0 && p.frameHeight > 0)
+                                                                              ? (float) p.frameHeight / (float) p.frameWidth : (9.0f / 16.0f);
+                                                           float uRawCx = p.rawCx, uRawCy = p.rawCy, uRawW = p.rawFaceW;
+                                                           if (std::abs (lensK1) >= 1.0e-5f)
+                                                               xtc::ht::undistortNormPose (p.rawCx, p.rawCy, p.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
+                                                           sumX += xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, uRawCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
                                                            sumZ += tz;
                                                            sumYaw += p.yawDeg;
                                                            sumFps += p.fps;
@@ -2077,6 +2107,10 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         liveSession.mirrorXAtCapture = (startCtrl.mirrorX != 0);
         liveSession.camDistAtCapture = xtc::ht::webcamDistanceCm (startPose, startCtrl);
         liveSession.scaleAtCapture   = startCtrl.acousticScaleFactor > 0.1f ? startCtrl.acousticScaleFactor : 1.0f;
+        const auto capDiskCfg = xtc::ht::loadPersistedConfig (sigFolderUtf8);
+        liveSession.faceDepthScaleAtCapture   = capDiskCfg.faceDepthScale;
+        liveSession.lensTanHalfHfov2AtCapture = capDiskCfg.lensTanHalfHfov2;
+        liveSession.lensRadialK1AtCapture     = capDiskCfg.lensRadialK1;
         liveSession.sweepSec         = runSeq.sweepSec;
         liveSession.gapLRSec         = runSeq.gapLRSec;
         liveSession.heardAfterSec    = liveSession.webcamDriven && job == Job::live ? gSched.heardAfterSec : -1.0;
@@ -2554,7 +2588,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     if (sessionMatches)
     {
         out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
-                                                 liveSession.camDistAtCapture);
+                                                 liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
+                                                 liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture);
         const bool hadCalBeforeOld = out.calibration.applied;
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
 

@@ -104,7 +104,7 @@ struct OneEuroFilter
         return 1.0f / (1.0f + tau / std::max (1.0e-4f, dt));
     }
 
-    float filter (float x, float dt) noexcept
+    float filter (float x, float dt, float reliability = 1.0f) noexcept
     {
         if (! init || dt <= 0.0f || dt > 0.5f)
         {
@@ -121,27 +121,30 @@ struct OneEuroFilter
             heldPrev  = false;
             return x;
         }
+        const float r = std::clamp (reliability, 0.12f, 1.0f);
         // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
         const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
         const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
-        const bool confirmedMove = (std::abs (vInstPrev) > vDead && v1 * vInstPrev > 0.0f)
-                                || (std::abs (dxPrev) > vDead && v2 * dxPrev > 0.0f);
+        const bool confirmedMove = (r >= 0.72f)
+                                && ((std::abs (vInstPrev) > vDead && v1 * vInstPrev > 0.0f)
+                                    || (std::abs (dxPrev) > vDead && v2 * dxPrev > 0.0f));
         float xIn = x;
-        if (spikeKnee > 0.0f && ! confirmedMove)
+        const float effKnee = spikeKnee > 0.0f ? spikeKnee * (0.45f + 0.55f * r) : 0.0f;
+        if (effKnee > 0.0f && ! confirmedMove)
         {
             const float innov = x - xPrev;
-            if (std::abs (innov) > spikeKnee)
+            if (std::abs (innov) > effKnee)
             {
                 const float s = innov > 0.0f ? 1.0f : -1.0f;
-                xIn = xPrev + s * (spikeKnee + 0.12f * (std::abs (innov) - spikeKnee));
+                xIn = xPrev + s * (effKnee + (0.12f * r) * (std::abs (innov) - effKnee));
             }
         }
         const float dx       = (xIn - xPrev) / dt;
-        const float aD       = alphaOf (dCutoff, dt);
+        const float aD       = alphaOf (dCutoff * (0.5f + 0.5f * r), dt);
         const float dxHat    = aD * dx + (1.0f - aD) * dxPrev;
-        const float vForBeta = (spikeKnee <= 0.0f || confirmedMove) ? std::abs (dxHat)
-                                                                    : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
-        const float cut      = minCutoff + beta * vForBeta;
+        const float vForBeta = (effKnee <= 0.0f || confirmedMove) ? std::abs (dxHat)
+                                                                  : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
+        const float cut      = minCutoff * r + beta * (r * r) * vForBeta;
         const float aX       = alphaOf (cut, dt);
         const float xHat     = aX * xIn + (1.0f - aX) * xPrev;
         xPrev  = xHat;
@@ -170,7 +173,7 @@ struct OneEuroFilter
         {
             float vEff = 0.0f;
             const bool notSpikeJump = std::abs (v1) <= 4.0f * std::max (std::abs (vInstPrev), vDead);
-            if (notSpikeJump && v1 * dxHat > 0.0f && v2 * dxHat > 0.0f && vInstPrev * dxHat > 0.0f)
+            if (r >= 0.72f && notSpikeJump && v1 * dxHat > 0.0f && v2 * dxHat > 0.0f && vInstPrev * dxHat > 0.0f)
             {
                 const float m = std::min ({ std::abs (dxHat), std::abs (v1), std::abs (v2), std::abs (vInstPrev) });
                 vEff = dxHat >= 0.0f ? m : -m;
@@ -178,12 +181,13 @@ struct OneEuroFilter
             const float span = std::max (1.0e-4f, vFull - vDead);
             const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
             const float gate = u * u * (3.0f - 2.0f * u);
-            lastVel = gate * vEff;
+            const float leadScale = r >= 0.999f ? 1.0f : std::clamp ((r - 0.65f) / 0.30f, 0.0f, 1.0f);
+            lastVel = gate * vEff * leadScale;
             tgt = std::clamp (leadSec * lastVel, -maxLead, maxLead);
             const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
             const bool reversedNow = (v1 * leadPrev < 0.0f) && (std::abs (v1) > vDead);
             if (std::abs (tgt) < std::abs (leadPrev))
-                tau = (reversedNow || ! notSpikeJump) ? 0.015f : std::max (0.042f, 1.25f * tauX);
+                tau = (reversedNow || ! notSpikeJump || r < 0.72f) ? 0.015f : std::max (0.042f, 1.25f * tauX);
             else
                 tau = 0.025f;
         }
@@ -1160,9 +1164,12 @@ struct OpticalPoseVision
             glideTurn = glideX = glideY = glideSize = 0.0f;
             zeroSize  = 1.0f;
             zeroFrontShape = 0.0f;
+            const float keepDepth = refSize.depthScale;
             refSize       = {};
             refSize.shape = fit.shape * pointShape;   // the rulers follow with the mean of the zero (ZeroTaker)
             refSize.front = front;
+            refSize.depthScale = std::clamp (keepDepth, 0.72f, 1.32f);
+            head.setDepthScale (refSize.depthScale);
             head.setZeroPicture (refTpl, refSize.shape);
             zeroFront.forget();
             zeroShowsFace = clear;
@@ -1203,9 +1210,22 @@ struct OpticalPoseVision
             for (size_t i = 0; i < sum.size(); ++i) refTpl[i] = (float) ((sum[i] - m) / std::sqrt (v));
     }
 
+    void setDepthScale (float s)
+    {
+        const float ds = std::clamp (s, 0.72f, 1.32f);
+        refSize.depthScale = ds;
+        head.setDepthScale (ds);
+        own.head.setDepthScale (ds);
+        mirror.setDepthScale (ds);
+        for (auto& e : earlier)
+            e.head.setDepthScale (ds);
+    }
+
     // Follows the face from picture to picture, by the zero picture and where that does not fit by one taken on the way
     bool fitPictures (const uint8_t* img, bool look)
     {
+        head.setDepthScale (refSize.depthScale);
+        own.head.setDepthScale (refSize.depthScale);
         if (head.setZeroPicture (refTpl, refSize.shape))
         {
             forgetViews();                     // they were measured against the zero before
@@ -1340,11 +1360,12 @@ struct OpticalPoseVision
         if (! onOwn)
             return head.headX (fit, pointShape);
         const float zero = zeroTurn(), now = zero + laidTurn();
+        const float fd   = head.faceDepth();
         const float c    = std::cos (own.fit.rollRad), s = std::sin (own.fit.rollRad);
         const float ps   = std::max (0.25f, pointShape);
-        const float ux   = -HeadFit::kFaceDepth * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
-        const float uy   = +HeadFit::kFaceDepth * std::sin (own.fit.nodRad) / ps;
-        const float ux0  = -HeadFit::kFaceDepth * std::sin (zero);
+        const float ux   = -fd * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
+        const float uy   = +fd * std::sin (own.fit.nodRad) / ps;
+        const float ux0  = -fd * std::sin (zero);
         return own.fit.cx - ((ux * c - uy * s) - ux0) * (own.size * own.fit.w);
     }
     float laidY() const noexcept
@@ -1352,10 +1373,11 @@ struct OpticalPoseVision
         if (! onOwn)
             return head.headY (fit, pointShape);
         const float now = zeroTurn() + laidTurn();
+        const float fd  = head.faceDepth();
         const float c   = std::cos (own.fit.rollRad), s = std::sin (own.fit.rollRad);
         const float ps  = std::max (0.25f, pointShape);
-        const float ux  = -HeadFit::kFaceDepth * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
-        const float uy  = +HeadFit::kFaceDepth * std::sin (own.fit.nodRad) / ps;
+        const float ux  = -fd * std::sin (now) * std::cos (own.fit.nodRad) + head.middleInZero();
+        const float uy  = +fd * std::sin (own.fit.nodRad) / ps;
         return own.fit.cy - (ux * s + uy * c) * (own.size * own.fit.w);
     }
     // Online front-adapted vertical-height distance ruler on yaw (V2, verified across 120 synthetic scenarios -67% yaw z error
@@ -1537,6 +1559,7 @@ struct OpticalPoseVision
         own.high       = at.shape * pointShape;
         own.frontShape = 0.0f;
         own.picture    = taken;
+        own.head.setDepthScale (refSize.depthScale);
         own.head.setPicture (own.picture, own.high, clear ? seen.turnRad : 0.0f);
         own.sum.assign (own.picture.begin(), own.picture.end());
         own.laid  = 1;
@@ -1695,7 +1718,7 @@ struct OpticalPoseVision
         }
         if (holding())
         {
-            cxPx = featCxPx + (HeadFit::kFaceDepth * std::sin (rawYawDeg / toDeg) - head.middleInZero()) * bwPx;
+            cxPx = featCxPx + (head.faceDepth() * std::sin (rawYawDeg / toDeg) - head.middleInZero()) * bwPx;
             return rawYawDeg;
         }
         // Not on the face any more: back to the front within a second or two. Where the features lie between the outer edges of the
@@ -3018,11 +3041,16 @@ struct PendingZeroSnapshot
         if (! sigFolder.empty())
         {
             const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
-            pcfg.speakerHalfAngleDeg   = disk.speakerHalfAngleDeg;
-            pcfg.speakerDistCm         = disk.speakerDistCm;
-            pcfg.speakerGeometryManual = disk.speakerGeometryManual;
+            pcfg.speakerHalfAngleDeg    = disk.speakerHalfAngleDeg;
+            pcfg.speakerDistCm          = disk.speakerDistCm;
+            pcfg.speakerGeometryManual  = disk.speakerGeometryManual;
+            pcfg.faceDepthScale         = disk.faceDepthScale;
+            pcfg.lensTanHalfHfov2       = disk.lensTanHalfHfov2;
+            pcfg.lensRadialK1           = disk.lensRadialK1;
+            pcfg.lensAcousticCalibrated = disk.lensAcousticCalibrated;
             xtc::ht::savePersistedConfig (pcfg, sigFolder);
         }
+        f.vision.setDepthScale (backupRefSize.depthScale);
         active           = false;
         capturing        = false;
         waitingToCapture = false;
@@ -3484,18 +3512,38 @@ struct TrayActions
         const float rYaw    = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, camDist);
         const float tz      = xtc::ht::trustedDepthConcordantCm (pose.zCm, camDist, rYaw, prec.nodDeg,
                                                                  prec.picBoxRatio, prec.zeroPicBoxRatio,
-                                                                 (prec.flags & 1u) != 0u);
+                                                                 (prec.flags & 1u) != 0u,
+                                                                 (prec.flags & 4u) != 0u ? prec.upperScaleRatio : 0.0f,
+                                                                 (prec.flags & 2u) != 0u);
+        const float lensT   = prec.lensTanHalfHfov2 > 0.5f ? xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2) : pcfg.lensTanHalfHfov2;
+        const float lensK1  = std::abs (prec.lensRadialK1) >= 1.0e-5f ? xtc::ht::clampRadialK1 (prec.lensRadialK1) : pcfg.lensRadialK1;
+        const float fAsp    = (pose.frameWidth > 0 && pose.frameHeight > 0)
+                            ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
+        float uRawCx = pose.rawCx, uRawCy = pose.rawCy, uRawW = pose.rawFaceW;
+        if (std::abs (lensK1) >= 1.0e-5f)
+            xtc::ht::undistortNormPose (pose.rawCx, pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
         const float tx      = xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, tz,
-                                                         pose.rawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor);
+                                                         uRawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT);
         float seatX = 0.0f, seatZ = 0.0f;
         if (seat.valid && pcfg.hasZero && pose.zeroCalibrated != xtc::ht::kZeroOutOfReach
             && ! activeEarsId.empty() && seat.earsId == activeEarsId && seat.camera == pcfg.preferredCamera
-            && (webcamStands || ! xtc::ht::webcamMovedSince (seat, pcfg.zeroFaceW, pcfg.zeroCy)))
+            && (webcamStands || ! xtc::ht::webcamMovedSince (seat, pcfg.zeroFaceW, pcfg.zeroCy, lensT, lensK1, pcfg.zeroCx, fAsp)))
         {
             float sxOff = 0.0f, szOff = 0.0f;
-            xtc::ht::zeroOffsetFromSeat (seat, pcfg, pcfg.mirrorX, pcfg.acousticScaleFactor, sxOff, szOff);
-            const float syOff = xtc::ht::computeHeightCm (pcfg.zeroCy, pcfg.zeroFaceW, seat.cy, seat.faceW,
-                                                          xtc::ht::distanceByFaceCm (seat.faceW), pcfg.acousticScaleFactor);
+            xtc::ht::PersistedConfig zForSeat = pcfg;
+            zForSeat.lensTanHalfHfov2 = lensT;
+            zForSeat.lensRadialK1     = lensK1;
+            xtc::ht::zeroOffsetFromSeat (seat, zForSeat, pcfg.mirrorX, pcfg.acousticScaleFactor, sxOff, szOff, fAsp);
+            float uSeatCx = seat.cx, uSeatCy = seat.cy, uSeatW = seat.faceW;
+            float uZeroCx = pcfg.zeroCx, uZeroCy = pcfg.zeroCy, uZeroW = pcfg.zeroFaceW;
+            if (std::abs (lensK1) >= 1.0e-5f)
+            {
+                xtc::ht::undistortNormPose (seat.cx, seat.cy, seat.faceW, lensT, lensK1, fAsp, uSeatCx, uSeatCy, uSeatW);
+                xtc::ht::undistortNormPose (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW, lensT, lensK1, fAsp, uZeroCx, uZeroCy, uZeroW);
+            }
+            const float syOff = xtc::ht::computeHeightCm (uZeroCy, uZeroW, uSeatCy, uSeatW,
+                                                          xtc::ht::distanceByFaceCm (uSeatW, lensT),
+                                                          pcfg.acousticScaleFactor, fAsp, lensT);
             if (std::abs (sxOff) > 2.5f || std::abs (szOff) > 6.5f || std::abs (syOff) > 3.5f)
             {
                 seatX = -sxOff;
@@ -5028,6 +5076,218 @@ int runSelfTest()
                    semverOk && jsonOk && redir36Ok && pidStage36Ok && renameAside36Ok
                    && goodStageOk && tamperRejected && hotSwapVerified && idleAliveOk);
         }
+
+        // [v1.13.0] Accuracy-First 3-Stage Head-Tracking Advancement Regression Suite:
+        //   Stage 1: Glasses specular pre-masking + lower-face occlusion uLike retention + personal depthScale calib & persistence
+        //   Stage 2: Rigid upper-face scale (v < -0.02) + 3-ruler trustedDepthConcordantCm + confidence-gated OneEuroFilter
+        //   Stage 3: Auto HFOV (tanHalfHfov2) & Brown-Conrady radial k1 undistortion + PersistedConfig round-trip
+        {
+            static constexpr int W = 320, H = 180;
+            auto renderV13 = [] (const DrawnHead& dh, bool glare, bool lowerOcc)
+            {
+                std::vector<uint8_t> img ((size_t) (W * H), 52);
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x)
+                        img[(size_t) (y * W + x)] = (uint8_t) (45 + (x * 24) / W + (y * 16) / H);
+                dh.draw (img, W, H);
+                const auto b = dh.box ((float) W, (float) H, false);
+                const float cx = (b.x + 0.5f * b.w) * W, cy = (b.y + 0.5f * b.h) * H, bw = b.w * W, bh = b.h * H;
+                if (glare)
+                {
+                    for (const float side : { -0.21f, +0.21f })
+                    {
+                        const float gx = cx + side * bw, gy = cy - 0.14f * bh, rx = 0.13f * bw, ry = 0.08f * bh;
+                        for (int y = std::max (0, (int) (gy - ry - 1)); y <= std::min (H - 1, (int) (gy + ry + 1)); ++y)
+                            for (int x = std::max (0, (int) (gx - rx - 1)); x <= std::min (W - 1, (int) (gx + rx + 1)); ++x)
+                            {
+                                const float d = std::hypot ((x - gx) / std::max (1.0f, rx), (y - gy) / std::max (1.0f, ry));
+                                if (d <= 1.0f) img[(size_t) (y * W + x)] = (uint8_t) (d < 0.75f ? 254 : 248);
+                            }
+                    }
+                }
+                if (lowerOcc)
+                {
+                    const int y0 = std::clamp ((int) (cy + 0.04f * bh), 0, H - 1), y1 = std::clamp ((int) (cy + 0.58f * bh), 0, H - 1);
+                    const int x0 = std::clamp ((int) (cx - 0.42f * bw), 0, W - 1), x1 = std::clamp ((int) (cx + 0.42f * bw), 0, W - 1);
+                    for (int y = y0; y <= y1; ++y)
+                        for (int x = x0; x <= x1; ++x)
+                            img[(size_t) (y * W + x)] = (uint8_t) (34 + ((x - x0) * 55) / std::max (1, x1 - x0));
+                }
+                return img;
+            };
+
+            // Stage 1a: Glasses glare pre-masking + Lower-face occlusion uLike retention
+            DrawnHead zh; zh.away = 85.0f; zh.deep = 1.0f;
+            const auto img0 = renderV13 (zh, false, false);
+            const auto b0   = zh.box ((float) W, (float) H, false);
+            PictureFit f0 { (b0.x + 0.5f * b0.w) * W, (b0.y + 0.5f * b0.h) * H, b0.w * W, 0.0f, HeadFit::kBoxShape, 1.0f };
+            std::vector<float> tpl0; HeadFit::cut (img0.data(), W, H, f0, tpl0);
+            HeadFit hf; hf.setZeroPicture (tpl0.data(), HeadFit::kBoxShape);
+            hf.setCameraPicture (img0.data(), W, H, 1.0f, 16.4f / zh.away);
+            f0 = hf.refine (f0, 12);
+            const float baseHX = hf.headX (f0, 1.0f), baseW = f0.w;
+
+            // Glare test (+6 cm right, -10 deg yaw)
+            PictureFit fg = f0;
+            for (int s = 1; s <= 12; ++s)
+            {
+                DrawnHead h = zh; h.x = 6.0f * (float) s / 12.0f; h.yaw = -10.0f * (float) s / 12.0f;
+                const auto ig = renderV13 (h, true, false);
+                hf.setCameraPicture (ig.data(), W, H, 1.0f, 16.4f / h.away);
+                fg = hf.refine (fg, 6);
+            }
+            const float glareXErr = std::abs (-(hf.headX (fg, 1.0f) - baseHX) / baseW * 16.4f - 6.0f);
+            const bool glareOk = fg.like > 0.80f && glareXErr < 1.2f;
+
+            // Lower occlusion test (38% hand over lower face)
+            PictureFit fo = f0;
+            for (int s = 1; s <= 10; ++s)
+            {
+                DrawnHead h = zh; h.yaw = 15.0f * (float) s / 10.0f;
+                const auto io = renderV13 (h, false, true);
+                hf.setCameraPicture (io.data(), W, H, 1.0f, 16.4f / h.away);
+                fo = hf.refine (fo, 6);
+            }
+            const bool occOk = fo.like > 0.68f && hf.lastLowerOccluded() && hf.lastUpperLikeness() > 0.72f;
+
+            // Stage 1b: Personal depthScale calibration with +1.2 cm DC bias invariance + RefFaceSize v1.13/legacy persistence
+            const float xOptDc[2] = { +1.2f - 0.65f, +1.2f + 0.65f };
+            const float xAcDc[2]  = { 0.0f, 0.0f };
+            const float yawDc[2]  = { -20.0f * (float) (kPi / 180.0), +20.0f * (float) (kPi / 180.0) };
+            const float dsLearned = HeadFit::calibrateDepthScaleFromTurns (1.0f, xOptDc, xAcDc, yawDc, 2, 16.4f);
+            bool depthPersistOk = (dsLearned > 1.20f && dsLearned <= 1.32f);
+            {
+                const auto tmp13 = std::filesystem::temp_directory_path() / L"lucidfield_v113_selftest";
+                std::error_code ec;
+                std::filesystem::remove_all (tmp13, ec);
+                std::filesystem::create_directories (tmp13, ec);
+                const std::string pTpl = (tmp13 / "reftpl.bin").u8string();
+                xtc::ht::RefFaceSize szOut; szOut.shape = 1.25f; szOut.edges = 1.02f; szOut.picture = 0.98f; szOut.box = 1.0f; szOut.front = 0.05f; szOut.depthScale = 1.18f;
+                std::vector<float> rb (tpl0.size());
+                xtc::ht::RefFaceSize szIn;
+                const bool rtOk = xtc::ht::saveRefTemplateFile (tpl0.data(), tpl0.size(), pTpl, szOut)
+                               && xtc::ht::loadRefTemplateFile (rb.data(), rb.size(), pTpl, &szIn)
+                               && std::abs (szIn.depthScale - 1.18f) < 1.0e-4f;
+                // Legacy 5-float template file (without trailing depthScale) must load cleanly with depthScale == 1.0f
+                const std::string pLeg = (tmp13 / "reftpl_legacy.bin").u8string();
+                {
+                    std::ofstream o (std::filesystem::u8path (pLeg), std::ios::binary | std::ios::trunc);
+                    const uint32_t mg = 0x5254504Cu, nn = (uint32_t) tpl0.size();
+                    o.write ((const char*) &mg, 4); o.write ((const char*) &nn, 4);
+                    o.write ((const char*) tpl0.data(), (std::streamsize) (tpl0.size() * sizeof (float)));
+                    for (const float v : { 1.25f, 1.02f, 0.98f, 1.0f, 0.05f }) o.write ((const char*) &v, 4);
+                }
+                xtc::ht::RefFaceSize szLeg;
+                const bool legOk = xtc::ht::loadRefTemplateFile (rb.data(), rb.size(), pLeg, &szLeg)
+                                && std::abs (szLeg.depthScale - 1.0f) < 1.0e-5f;
+                // Stage 3 + 37-1/37-2c PersistedConfig (lens_acoustic gate + auto-heal) & MeasurePoseHistory round-trip
+                xtc::ht::PersistedConfig pc13;
+                pc13.faceDepthScale         = 0.84f;
+                pc13.lensTanHalfHfov2       = 1.92f;
+                pc13.lensRadialK1           = -0.11f;
+                pc13.lensAcousticCalibrated = true;
+                xtc::ht::savePersistedConfig (pc13, tmp13.u8string());
+                const auto pcBack = xtc::ht::loadPersistedConfig (tmp13.u8string());
+                const bool cfg13Ok = pcBack.lensAcousticCalibrated
+                                  && std::abs (pcBack.faceDepthScale - 0.84f) < 1.0e-3f
+                                  && std::abs (pcBack.lensTanHalfHfov2 - 1.92f) < 1.0e-3f
+                                  && std::abs (pcBack.lensRadialK1 - (-0.11f)) < 1.0e-3f;
+                // 37-1 auto-heal: unverified RoomKeeper-drifted cfg (lens_tan_hfov2=1.10799, no lens_acoustic) heals to 1.498 / 177.5cm
+                {
+                    std::ofstream o (tmp13 / "LucidField-headtrack.cfg", std::ios::binary | std::ios::trunc);
+                    o << "has_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.06168\ncamera_dist_cm=239.946\nlens_tan_hfov2=1.10799\nlens_k1=-0.05\n";
+                }
+                const auto pcHealed = xtc::ht::loadPersistedConfig (tmp13.u8string());
+                const bool heal37_1Ok = ! pcHealed.lensAcousticCalibrated
+                                     && std::abs (pcHealed.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f
+                                     && std::abs (pcHealed.lensRadialK1) < 1.0e-5f
+                                     && std::abs (pcHealed.cameraDistCm - xtc::ht::distanceByFaceCm (0.06168f)) < 0.2f;
+                // 37-2c: MeasurePoseHistory preserves face_depth_scale, lens_tan_hfov2, lens_k1
+                xtc::ht::MeasurePoseSession histS;
+                histS.createdEpochMs            = 123456;
+                histS.faceDepthScaleAtCapture   = 1.17f;
+                histS.lensTanHalfHfov2AtCapture = 2.05f;
+                histS.lensRadialK1AtCapture     = -0.09f;
+                xtc::ht::RecordedZonePose rz {}; rz.camValid = true; histS.zones.push_back (rz);
+                const std::string histP = (tmp13 / "hist.txt").u8string();
+                xtc::ht::appendMeasurePoseHistory (histS, histP);
+                const auto histLoaded = xtc::ht::loadMeasurePoseHistory (histP);
+                const bool hist37_2Ok = ! histLoaded.empty()
+                                     && std::abs (histLoaded[0].faceDepthScaleAtCapture - 1.17f) < 1.0e-3f
+                                     && std::abs (histLoaded[0].lensTanHalfHfov2AtCapture - 2.05f) < 1.0e-3f
+                                     && std::abs (histLoaded[0].lensRadialK1AtCapture - (-0.09f)) < 1.0e-3f;
+                // 37-3 SeatZero lens consistency on 95-deg wide camera (+8.00 cm offset must NOT inflate to +11.66 cm)
+                xtc::ht::SeatZero sz95; sz95.valid = true; sz95.cx = 0.5f; sz95.cy = 0.5f; sz95.faceW = (16.4f / 110.0f) / 2.183f;
+                xtc::ht::PersistedConfig z95; z95.hasZero = true; z95.zeroCy = 0.5f; z95.zeroFaceW = sz95.faceW;
+                z95.zeroCx = 0.5f - (8.0f / 110.0f) / 2.183f;
+                z95.lensTanHalfHfov2 = 2.183f; z95.lensRadialK1 = 0.0f;
+                float sOx = 0.0f, sOz = 0.0f;
+                xtc::ht::zeroOffsetFromSeat (sz95, z95, false, 1.0f, sOx, sOz);
+                const bool seat37_3Ok = std::abs (sOx - 8.0f) < 0.05f && std::abs (sOz) < 0.05f;
+                // 37-4a Monotone-bounded undistortNormPose at extreme barrel corner (T=2.30, k1=-0.22, rawCx=0.92)
+                float uc37 = 0.0f, uy37 = 0.0f, uw37 = 0.0f;
+                xtc::ht::undistortNormPose (0.92f, 0.50f, 0.080f, 2.30f, -0.22f, 9.0f / 16.0f, uc37, uy37, uw37);
+                const bool mono37_4Ok = std::isfinite (uc37) && std::isfinite (uw37) && uw37 > 0.080f && uw37 <= 0.146f;
+                depthPersistOk = depthPersistOk && rtOk && legOk && cfg13Ok && heal37_1Ok && hist37_2Ok && seat37_3Ok && mono37_4Ok;
+                std::filesystem::remove_all (tmp13, ec);
+            }
+
+            // Stage 2: Rigid upper-face scale + 3-ruler trustedDepthConcordantCm + Confidence-gated OneEuroFilter
+            const float zTalkOld = xtc::ht::trustedDepthConcordantCm (6.0f, 180.0f, 0.0f, 0.0f, 1.02f, 1.0f, true);
+            const float zTalkNew = xtc::ht::trustedDepthConcordantCm (6.0f, 180.0f, 0.0f, 0.0f, 1.02f, 1.0f, true, 1.055f, true);
+            const float zLeanOld = xtc::ht::trustedDepthConcordantCm (10.0f, 180.0f, 0.0f, 2.0f, 1.01f, 1.0f, true);
+            const float zLeanNew = xtc::ht::trustedDepthConcordantCm (10.0f, 180.0f, 0.0f, 2.0f, 1.01f, 1.0f, true, 1.005f, false);
+            const float zLegSame = xtc::ht::trustedDepthConcordantCm (10.0f, 180.0f, 0.0f, 2.0f, 1.01f, 1.0f, true, 0.0f, false);
+            const bool depth3RulerOk = (zTalkNew < 0.05f && zTalkNew < 0.25f * zTalkOld)
+                                    && (zLeanNew > zLeanOld + 1.2f && zLeanNew > 8.0f)
+                                    && (std::abs (zLegSame - zLeanOld) < 1.0e-6f);
+
+            OneEuroFilter fBase { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
+            OneEuroFilter fConf = fBase;
+            float maxGlitchBase = 0.0f, maxGlitchConf = 0.0f, cleanDiff = 0.0f;
+            for (int i = 0; i < 80; ++i)
+            {
+                const float xClean = (i < 20) ? 0.0f : std::sin ((float) i * 0.1f) * 0.04f;
+                const float yB = fBase.filter (xClean, 1.0f / 60.0f);
+                const float yC = fConf.filter (xClean, 1.0f / 60.0f, 1.0f);
+                cleanDiff = std::max (cleanDiff, std::abs (yB - yC));
+            }
+            fBase.reset(); fConf.reset();
+            for (int i = 0; i < 80; ++i)
+            {
+                const bool bad = (i >= 30 && i < 33);
+                const float x = bad ? 3.8f : 0.0f;
+                const float yB = fBase.filter (x, 1.0f / 60.0f, 1.0f);
+                const float yC = fConf.filter (x, 1.0f / 60.0f, bad ? 0.25f : 1.0f);
+                if (i >= 30) { maxGlitchBase = std::max (maxGlitchBase, std::abs (yB)); maxGlitchConf = std::max (maxGlitchConf, std::abs (yC)); }
+            }
+            const bool confFiltOk = (cleanDiff < 1.0e-6f) && (maxGlitchBase > 2.0f) && (maxGlitchConf < 0.15f);
+
+            // Stage 3: Wide 95-deg + barrel k1 = -0.14 undistort + metric pose exact recovery
+            const float trueT = 2.0f * std::tan (47.5f * (float) (kPi / 180.0)), trueK1 = -0.14f, asp = 9.0f / 16.0f;
+            const float z0True = 110.0f, trueX = -18.0f, trueZ = 28.0f, trueY = -3.0f;
+            const float zPt = z0True - trueZ;
+            const float xn = -trueX / zPt, yn = -trueY / zPt, r2 = xn * xn + yn * yn;
+            const float rawCx = 0.5f + (xn * (1.0f + trueK1 * r2)) / trueT;
+            const float rawCy = 0.5f + (yn * (1.0f + trueK1 * r2)) / (trueT * asp);
+            const float rawW  = ((16.4f / zPt) / trueT) * (1.0f + trueK1 * (3.0f * xn * xn + yn * yn));
+            xtc::ht::PersistedConfig zWide;
+            zWide.hasZero = true; zWide.zeroCx = 0.5f; zWide.zeroCy = 0.5f;
+            zWide.zeroFaceW = (16.4f / z0True) / trueT;
+            zWide.lensTanHalfHfov2 = trueT; zWide.lensRadialK1 = trueK1;
+            const float camDistW = xtc::ht::distanceByFaceCm (zWide.zeroFaceW, trueT);
+            float outX = 0, outZ = 0, outYaw = 0;
+            xtc::ht::computeMetricPose (rawCx, rawW, 0.0f, zWide, false, camDistW, 1.0f, outX, outZ, outYaw, rawCy, asp);
+            const bool lensOptOk = std::abs (camDistW - z0True) < 0.1f
+                                && std::abs (outX - trueX) < 0.05f
+                                && std::abs (outZ - trueZ) < 0.05f;
+
+            std::printf ("     v1.13.0 HT: glare=(lk=%.2f,xErr=%.2fcm) occ=(lk=%.2f,uLk=%.2f) ds=%.2f 3ruler=(talk=%.2f,lean=%.2f) confGlitch=(%.2f->%.2fcm) wide95=(xErr=%.3f,zErr=%.3fcm)\n",
+                         fg.like, glareXErr, fo.like, hf.lastUpperLikeness(), dsLearned, zTalkNew, zLeanNew,
+                         maxGlitchBase, maxGlitchConf, std::abs (outX - trueX), std::abs (outZ - trueZ));
+            check ("v1.13.0 headTracking: glare pre-mask, lowerOcc uLike, depthScale calib/persist, 3-ruler depth, conf-gated 1-Euro & wide95/k1 optics",
+                   glareOk && occOk && depthPersistOk && depth3RulerOk && confFiltOk && lensOptOk);
+        }
     }
 
     std::printf (failed == 0 ? "PASS ClearXtcTracker selftest\n" : "FAIL ClearXtcTracker selftest: %d\n", failed);
@@ -6010,11 +6270,15 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
     auto saveDaemonConfig = [&] ()
     {
-        // Preserve per-profile speaker geometry updated externally by the VST3 Editor
+        // Preserve per-profile speaker geometry & acoustically calibrated face/lens optics written externally by the VST3 Editor
         const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.speakerHalfAngleDeg   = disk.speakerHalfAngleDeg;
-        pcfg.speakerDistCm         = disk.speakerDistCm;
-        pcfg.speakerGeometryManual = disk.speakerGeometryManual;
+        pcfg.speakerHalfAngleDeg    = disk.speakerHalfAngleDeg;
+        pcfg.speakerDistCm          = disk.speakerDistCm;
+        pcfg.speakerGeometryManual  = disk.speakerGeometryManual;
+        pcfg.faceDepthScale         = disk.faceDepthScale;
+        pcfg.lensTanHalfHfov2       = disk.lensTanHalfHfov2;
+        pcfg.lensRadialK1           = disk.lensRadialK1;
+        pcfg.lensAcousticCalibrated = disk.lensAcousticCalibrated;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
     };
     xtc::ht::ControlBlock ctrl {};
@@ -6035,6 +6299,14 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
         shm.writeControl (ctrl);
+    }
+    else if (pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)
+    {
+        // 37-1: Immediately push auto-healed cameraDistCm into live SHM & disk cfg on startup
+        ctrl.cameraDistCm = pcfg.cameraDistCm;
+        ctrl.updatedMs    = xtc::ht::nowEpochMs();
+        shm.writeControl (ctrl);
+        saveDaemonConfig();
     }
 
     // Initialize Windows built-in FaceDetector
@@ -6090,6 +6362,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize))
     {
         vision.hasRefTpl = true;
+        const float ds = std::abs (pcfg.faceDepthScale - 1.0f) > 0.005f ? pcfg.faceDepthScale : vision.refSize.depthScale;
+        vision.setDepthScale (ds);
+        pcfg.faceDepthScale = vision.refSize.depthScale;
         if (vision.refSize.shape <= 0.0f)
             pcfg.zeroYawDeg = 0.0f;   // from an older build, which stored its drifted +-9 deg here
         if (xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize))
@@ -6112,7 +6387,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
     }
     if (pcfg.hasZero)
-        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
     std::error_code noPicture;
     pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
     // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead with 1-frame duplicate hold
@@ -6134,6 +6409,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     PendingZeroSnapshot pending;
     SeatDailyStats seatStats;
     xtc::room::RoomKeeper room;
+    room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
     room.open (sigFolder);
     if (pcfg.zeroFaceW != widthBefore)
         room.recounted (widthBefore, pcfg.zeroFaceW);
@@ -6176,6 +6452,13 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             allowFirstEverAutoZero = false;
             pending.commit();
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
+            {
+                const auto diskOpt = xtc::ht::loadPersistedConfig (sigFolder);
+                pcfg.faceDepthScale         = diskOpt.faceDepthScale;
+                pcfg.lensTanHalfHfov2       = diskOpt.lensTanHalfHfov2;
+                pcfg.lensRadialK1           = diskOpt.lensRadialK1;
+                pcfg.lensAcousticCalibrated = diskOpt.lensAcousticCalibrated;
+            }
             bool promotedFromPending = false;
             if (ctrl.zeroFaceW <= 0.0f)
             {
@@ -6195,7 +6478,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
                 pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
                 pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
-                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
                 float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
                 xtc::ht::RefFaceSize loadedSz;
                 if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
@@ -6229,6 +6512,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                     vision.zeroFrontShape = 0.0f;
                     vision.letGo();
                 }
+                const float ds = std::abs (pcfg.faceDepthScale - 1.0f) > 0.005f ? pcfg.faceDepthScale : vision.refSize.depthScale;
+                vision.setDepthScale (ds);
+                pcfg.faceDepthScale = vision.refSize.depthScale;
             }
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
@@ -6249,6 +6535,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
             pcfg.preferredCamera     = ctrl.preferredCamera;
             saveDaemonConfig();
+            vision.setDepthScale (pcfg.faceDepthScale);
         }
 
         if (ctrl.enabled == 0 || ! (ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs))
@@ -6301,6 +6588,17 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         if (prefChanged)
         {
             activePrefCam = ctrl.preferredCamera;
+            pcfg.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
+            pcfg.lensRadialK1           = 0.0f;
+            pcfg.lensAcousticCalibrated = false;
+            if (pcfg.hasZero) pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
+            // Write directly so saveDaemonConfig() does not restore the old camera's lens optics from disk
+            const auto diskGeom = xtc::ht::loadPersistedConfig (sigFolder);
+            pcfg.speakerHalfAngleDeg   = diskGeom.speakerHalfAngleDeg;
+            pcfg.speakerDistCm         = diskGeom.speakerDistCm;
+            pcfg.speakerGeometryManual = diskGeom.speakerGeometryManual;
+            pcfg.faceDepthScale        = diskGeom.faceDepthScale;
+            xtc::ht::savePersistedConfig (pcfg, sigFolder);
             cam.close();
             lastOpenFailed = false;
             follower.forget();
@@ -6336,7 +6634,11 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                     room.cameraOpened (qpcUs());
                     if (! vision.hasRefTpl && pcfg.hasZero
                         && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize))
+                    {
                         vision.hasRefTpl = true;
+                        const float ds = std::abs (pcfg.faceDepthScale - 1.0f) > 0.005f ? pcfg.faceDepthScale : vision.refSize.depthScale;
+                        vision.setDepthScale (ds);
+                    }
                     filtX.reset(); filtZ.reset(); filtYaw.reset();
                     smoothedFps = cam.nominalFps;
                     prevFrameTickUs = qpcUs();
@@ -6465,7 +6767,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         if (! follower.lumaUnstable && room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
         {
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
             saveDaemonConfig();
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
@@ -6494,7 +6796,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             const float rawFh = follower.faceH();
 
             const bool wasOut = reach.out;
-            const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw);
+            const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw, pcfg.lensTanHalfHfov2);
             if (! follower.lumaUnstable)
                 reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, room.stands (curTickUs) ? ZeroReach::stands : room.asks() ? ZeroReach::asked : ZeroReach::unknown, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
@@ -6503,27 +6805,51 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             const bool inRoom = room.turned() && ! reach.out && ! room.carried() && ! taker.busy;
             const auto at = inRoom ? room.toRoom ({ rawCx, rawCy, rawFw }) : xtc::room::Spot { rawCx, rawCy, rawFw };
             xtc::ht::PersistedConfig roomZero = inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg;
+            roomZero.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
+            roomZero.lensRadialK1     = pcfg.lensRadialK1;
             if (inRoom && pending.active)
                 roomZero.zeroFaceW = std::clamp (roomZero.zeroFaceW * pending.faceWScale, 0.02f, 0.85f);
             outPose.cameraDistCm = pending.active && pcfg.hasZero ? pcfg.cameraDistCm
-                                 : roomZero.hasZero ? xtc::ht::distanceByFaceCm (roomZero.zeroFaceW) : away;
-            computeMetricPose (at.cx, at.w, vision.rawYawDeg, roomZero, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw);
+                                 : roomZero.hasZero ? xtc::ht::distanceByFaceCm (roomZero.zeroFaceW, pcfg.lensTanHalfHfov2) : away;
+            const float camAsp = (cam.width > 0 && cam.height > 0) ? (float) cam.height / (float) cam.width : (9.0f / 16.0f);
+            computeMetricPose (at.cx, at.w, vision.rawYawDeg, roomZero, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw, at.cy, camAsp);
 
             seatStats.record (sigFolder, true, pcfg, follower, xRaw, zRaw, ! taker.busy && ! pending.active && ! reach.out && ! room.carried() && ! follower.lumaUnstable, nowMs);
 
+            outPose.faceBox[0] = std::clamp (rawCx - 0.5f * rawFw, 0.0f, 1.0f);
+            outPose.faceBox[1] = std::clamp (rawCy - 0.5f * rawFh, 0.0f, 1.0f);
+            outPose.faceBox[2] = std::clamp (rawFw, 0.0f, 1.0f);
+            outPose.faceBox[3] = std::clamp (rawFh, 0.0f, 1.0f);
+
+            float frameRel = 1.0f;
+            if (follower.lumaUnstable)
+                frameRel *= 0.25f;
+            if (vision.onFace())
+            {
+                const float lk = vision.laid().like;
+                if (lk < 0.78f)
+                    frameRel *= std::clamp ((lk - 0.42f) / 0.36f, 0.25f, 1.0f);
+                const HeadFit& activeHf = vision.onOwn ? vision.own.head : vision.head;
+                if (activeHf.lastLowerOccluded())
+                    frameRel *= 0.78f;
+            }
+            else if (vision.holding())
+            {
+                frameRel *= 0.35f;
+            }
+            if (xtc::ht::faceCutAt (outPose.faceBox) != 0)
+                frameRel *= 0.65f;
+            frameRel = std::clamp (frameRel, 0.12f, 1.0f);
+
             outPose.status     = xtc::ht::kStatusTracking;
-            outPose.xCm        = filtX.filter (xRaw, dtSec);
-            outPose.zCm        = filtZ.filter (zRaw, dtSec);
-            outPose.yawDeg     = filtYaw.filter (yawRaw, dtSec);
+            outPose.xCm        = filtX.filter (xRaw, dtSec, frameRel);
+            outPose.zCm        = filtZ.filter (zRaw, dtSec, frameRel);
+            outPose.yawDeg     = filtYaw.filter (yawRaw, dtSec, frameRel);
             outPose.confidence = std::clamp (vision.confidence, 0.2f, 1.0f);
             outPose.rawCx      = rawCx;
             outPose.rawCy      = rawCy;
             outPose.rawFaceW   = rawFw;
             outPose.rawYawDeg  = vision.rawYawDeg;
-            outPose.faceBox[0] = std::clamp (rawCx - 0.5f * rawFw, 0.0f, 1.0f);
-            outPose.faceBox[1] = std::clamp (rawCy - 0.5f * rawFh, 0.0f, 1.0f);
-            outPose.faceBox[2] = std::clamp (rawFw, 0.0f, 1.0f);
-            outPose.faceBox[3] = std::clamp (rawFh, 0.0f, 1.0f);
         }
         else
         {
@@ -6533,7 +6859,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         outPose.zeroCalibrated = ! pcfg.hasZero ? xtc::ht::kZeroNone : reach.out || room.carried() ? xtc::ht::kZeroOutOfReach
                                : room.stands (curTickUs) ? xtc::ht::kZeroInRoom : xtc::ht::kZeroFits;
         xtc::ht::PosePrecisionBlock prec {};
-        prec.captureEpochMs = frameCaptureMs;
+        prec.captureEpochMs   = frameCaptureMs;
+        prec.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
+        prec.lensRadialK1     = pcfg.lensRadialK1;
         if (following)
         {
             const float zeroRatio = vision.refSize.picture / std::max (0.1f, vision.refSize.box);
@@ -6541,13 +6869,16 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                                   ? (OpticalPoseVision::yawDepthWidth (vision.own.fit, vision.own.frontShape, vision.pointShape) * vision.own.size)
                                   : (OpticalPoseVision::yawDepthWidth (vision.fit, vision.zeroFrontShape, vision.pointShape) / std::max (0.1f, vision.refSize.picture));
             const float boxNorm   = vision.boxWPx / std::max (0.1f, vision.refSize.box);
-            prec.flags            = vision.onFace() ? 1u : 0u;
+            const HeadFit& activeHf = vision.onOwn ? vision.own.head : vision.head;
+            const bool lowerOcc   = vision.onFace() && activeHf.lastLowerOccluded();
+            prec.flags            = (vision.onFace() ? 1u : 0u) | (lowerOcc ? 2u : 0u) | (vision.onFace() ? 4u : 0u);
             prec.vxCmPerSec       = filtX.lastVel;
             prec.vyawDegPerSec    = filtYaw.lastVel;
             prec.nodDeg           = vision.rawNodDeg;
             prec.rollDeg          = vision.rawRollDeg;
             prec.picBoxRatio      = (vision.onFace() && boxNorm > 4.0f) ? (picNorm / boxNorm) * zeroRatio : zeroRatio;
             prec.zeroPicBoxRatio  = zeroRatio;
+            prec.upperScaleRatio  = vision.onFace() ? activeHf.lastUpperScaleRatio() : 1.0f;
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);

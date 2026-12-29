@@ -20,6 +20,22 @@
 
 ---
 
+## 2026-12-29 주요 업데이트 (`v1.13.1` · 37차 정밀 검수 5건 전수 수정 & 정확도 최우선 3단계 헤드트래킹 고도화)
+- **37차 검수 5건 전수 수정 (`37-1`~`37-5`):**
+  - **`37-1` 비가관측 `RoomKeeper` 초점거리 오염 차단 & 자가 치유:** 무회전 상태에서 `RoomKeeper` 초점거리 역주입으로 `Elgato Facecam MK.2`(`177.5 cm`)가 `239.95 cm`로 팽창하던 문제를 원천 차단하고, 음속 실측 출처(`lens_acoustic=1`) 게이트와 부팅 즉시 자가 치유 + `RoomAnchor` `≥ 8°` 회전 가드를 적용했습니다.
+  - **`37-2` `Measure.h` 렌즈 보정 선행 & 무왜곡 1:1 `XTPM` 앵커 + 히스토리 로더 복구:** 렌즈 `HFOV`/`k1` 보정을 3단계 `XTPM` 스탬핑 앞으로 옮기고 `1.498f` 하드코딩을 제거해 첫 광각·협각·배럴 측정에서도 `.xtch` 앵커와 런타임 트래커가 1:1 일치하도록 바로잡았으며 `loadMeasurePoseHistory`의 `face_depth_scale`/`lens_tan_hfov2`/`lens_k1` 파싱을 복구했습니다.
+  - **`37-3` 데몬·프로필·좌석 영점·가이드 측정·`SearchingFace` 렌즈 완전 동기화:** `saveDaemonConfig` 덮어쓰기 소실, `EarProfiles`/`SeatZero`/`MeasurePanel`의 기본 `1.498` 폴백, 얼굴 미검출 중 `prec.lensTanHalfHfov2 = 0` 드롭을 모두 해소했습니다.
+  - **`37-4` 배럴 왜곡 단조 구간 클램프 & `HeadFit` 기각 스텝 야코비안 복원:** 광각 배럴 가장자리 폴딩 특이점(`ru ≤ 0.92 / √(-3|k1|)`)과 `HeadFit::refine()` 기각 스텝 시 `read3[]`/`lowerOccluded` 오염 및 `solve()` 중앙값 가드를 보강했습니다.
+  - **`37-5` 관리자 업데이터 비승격 트래커 실행 플래그 수정:** `AppUpdater::spawnTrackerProcess()`에 `SeImpersonatePrivilege` 활성화와 `CreateProcessWithTokenW` 불법 `DETACHED_PROCESS` 제거(`CREATE_NO_WINDOW` 단독)를 적용했습니다.
+- **1단계 — 개인 3D 얼굴 깊이(`faceDepthScale`) 자동 보정 · 안경 반사 마스킹 · 하안면 가림 락 유지 (`tools/HeadFit.h`, `Source/HeadTrackBridge.h`, `Source/Measure.h`, `Source/EarProfiles.h`):**
+  - 8자세 인이어 측정의 `고개 좌/우 회전(Yaw-L/R)`에서 음속 ITD 실측 귀 중심과 광학 헤드 중심의 잔차를 DC 편차 제거 최소제곱으로 풀어 개인별 3D 얼굴 깊이·이어-피벗 배율(`face_depth_scale`, `0.72–1.32`)을 자동 보정·프로필별 저장합니다(`deep=0.78/1.24` 회전 시 횡누설 `-39~-41%`, 깊이 누설 `-25~-57%`).
+  - `HeadFit::read()`가 블러·그라디언트 계산 **이전**에 국소 포화 반사(`luma ≥ 246` + 4이웃)를 사전 마스킹해 안경 모니터 반사 환경에서 락 성공률 `0/5 → 5/5`, 횡오차 `7.11 → 0.70 cm (-90%)`로 복원했습니다. 컵·손으로 하안면이 가려진 경우에도 순수 Cauchy IRLS 정밀도를 훼손하지 않고 상안면 유사도(`uLike`)로 락 유지 마진을 `+0.20` 끌어올렸습니다.
+- **2단계 — 3-Ruler 강체 상안면 깊이 정합 · 신뢰도 가중 적응 1-Euro 필터 · 무편향 적응 높이(`heldYCm`) (`tools/HeadFit.h`, `Source/HeadTrackBridge.h`, `tools/xtc_tracker.cpp`, `Source/PluginProcessor.cpp`):**
+  - `HeadFit`이 수렴된 야코비안을 재사용해 추가 영상 샘플링 없이(`< 5 µs`) 눈·눈썹 강체 상안면 스케일 비율(`upperScaleRatio`)과 하안면 가림 플래그를 64바이트 ABI 불변 `PosePrecisionBlock`으로 전송하고, `trustedDepthConcordantCm()` 3중 자(전체·상안면·검출 박스) 정합으로 말하기·턱괴기 허위 깊이는 `-96%` 차단하면서 실제 `+8/+10 cm` 앞숙임·기대기 오차를 `-39~-54%` 줄였습니다.
+  - `OneEuroFilter`에 프레임 신뢰도(`lumaUnstable`, `HeadFit::like`, `lowerOccluded`, `faceCutAt`) 가중치를 통합해 정상 정지·이동은 `100%` 비트 동일하게 유지하면서 3프레임 노출 플래시·가림 글리치(`+3.8 cm`)를 `2.94 → 0.05 cm (-98%)` 억제했습니다. 오디오 스레드의 `heldYCm`도 무편향 적응 필터로 정지 수직 흔들림 `-60%`, `+10 cm` 일어남 응답 `60 → 10 ms`를 달성했습니다.
+- **3단계 — 카메라 실제 시야각(`HFOV`) & 1차 방사 배럴 왜곡(`k1`) 자동 보정 (`Source/HeadTrackBridge.h`, `tools/RoomKeeper.h`, `Source/Measure.h`, `tools/xtc_tracker.cpp`):**
+  - 8자세 측정(`LeanFwd/Desk`·`Shift-L/R`)의 경험적 베이즈 소프트-임계 `HFOV` 추정 및 릿지 정규화 방사 왜곡 `k1` 추정과 `RoomKeeper` 배경 코너 기반 `focal` 자동 추출을 결합해 기본 84° 웹캠은 무회귀로 유지하면서 60° 협각 및 85–95° 광각·배럴 렌즈(`k1 = -0.14`)의 깊이·가장자리 오차를 `53–79%` 줄였습니다.
+
 ## 2026-12-29 주요 업데이트 (`v1.12.0` · 우측 3탭 대칭 개편 · 외부 DLL 0 네이티브 자동 업데이트)
 - **우측 패널 `신호 모니터`·`출력 점검` 제거 & 3×3 대칭 UI 완성 (`Source/PluginEditor.h/.cpp`, `tools/xtc_tracker.cpp`):**
   - 우측 패널을 **`[위치 | 음장 | 카메라]`** 3탭으로 정리해 좌측(`[분리도 | 필터 | 방 진단]`), 측정(`[정밀 측정 | 빠른 정면 | 효과 확인]`)과 전체 UI를 3×3 대칭 구조로 통일했습니다.

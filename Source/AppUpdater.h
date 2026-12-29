@@ -1294,6 +1294,20 @@ inline bool spawnTrackerProcess (const std::filesystem::path& exe, DWORD waitOld
 
     if (dropAdminViaExplorer)
     {
+        // 37-5: Enable SeImpersonatePrivilege on our elevated token and call CreateProcessWithTokenW
+        // without illegal DETACHED_PROCESS (which fails 100% with ERROR_INVALID_PARAMETER = 87).
+        HANDLE hSelfTok = nullptr;
+        if (OpenProcessToken (GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok))
+        {
+            TOKEN_PRIVILEGES tp {};
+            if (LookupPrivilegeValueW (nullptr, L"SeImpersonatePrivilege", &tp.Privileges[0].Luid))
+            {
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges (hSelfTok, FALSE, &tp, sizeof (tp), nullptr, nullptr);
+            }
+            CloseHandle (hSelfTok);
+        }
         HWND shellWnd = GetShellWindow();
         DWORD shellPid = 0;
         if (shellWnd != nullptr && GetWindowThreadProcessId (shellWnd, &shellPid) != 0 && shellPid != 0)
@@ -1312,7 +1326,7 @@ inline bool spawnTrackerProcess (const std::filesystem::path& exe, DWORD waitOld
                         PROCESS_INFORMATION pi {};
                         std::wstring cmdMut = cmd;
                         const bool ok = CreateProcessWithTokenW (hPrimTok, 0, exe.c_str(), cmdMut.data(),
-                                                                 CREATE_NO_WINDOW | DETACHED_PROCESS,
+                                                                 CREATE_NO_WINDOW,
                                                                  nullptr, nullptr, &si, &pi) != FALSE;
                         if (ok) { CloseHandle (pi.hThread); CloseHandle (pi.hProcess); }
                         CloseHandle (hPrimTok);

@@ -1344,10 +1344,20 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     const float z       = fresh ? (havePrec
                                    ? xtc::ht::trustedDepthConcordantCm (pose.zCm, camDist, yaw0, htPrec->nodDeg,
                                                                         htPrec->picBoxRatio, htPrec->zeroPicBoxRatio,
-                                                                        (htPrec->flags & 1u) != 0u)
+                                                                        (htPrec->flags & 1u) != 0u,
+                                                                        (htPrec->flags & 4u) != 0u ? htPrec->upperScaleRatio : 0.0f,
+                                                                        (htPrec->flags & 2u) != 0u)
                                    : xtc::ht::trustedDepthCm (pose.zCm, camDist, yaw0))
                                 : engineFollows ? t.trackZCm : 0.0f;
-    const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, pose.rawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor)
+    const float lensT   = (havePrec && htPrec->lensTanHalfHfov2 > 0.5f)
+                        ? xtc::ht::clampTanHalfHfov2 (htPrec->lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+    const float lensK1  = havePrec ? xtc::ht::clampRadialK1 (htPrec->lensRadialK1) : 0.0f;
+    const float fAsp    = (pose.frameWidth > 0 && pose.frameHeight > 0)
+                        ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
+    float uRawCx = pose.rawCx, uRawCy = pose.rawCy, uRawW = pose.rawFaceW;
+    if (fresh && std::abs (lensK1) >= 1.0e-5f)
+        xtc::ht::undistortNormPose (pose.rawCx, pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
+    const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, uRawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT)
                                 : engineFollows ? t.trackXCm : 0.0f;
     const float yaw     = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
                         + (float) xtc::lookingAtCameraDeg (x, z, camDist);
@@ -1398,16 +1408,21 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     float up = 0.0f;
     if (fresh && seat.hasZero)
     {
-        const float z0          = xtc::ht::distanceByFaceCm (seat.zeroFaceW);
+        const float z0          = xtc::ht::distanceByFaceCm (seat.zeroFaceW, lensT);
         const float roomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, z0);
         const float trustedZ    = havePrec
                                 ? xtc::ht::trustedDepthConcordantCm (pose.zCm, z0, roomYawDeg, htPrec->nodDeg,
                                                                      htPrec->picBoxRatio, htPrec->zeroPicBoxRatio,
-                                                                     (htPrec->flags & 1u) != 0u)
+                                                                     (htPrec->flags & 1u) != 0u,
+                                                                     (htPrec->flags & 4u) != 0u ? htPrec->upperScaleRatio : 0.0f,
+                                                                     (htPrec->flags & 2u) != 0u)
                                 : xtc::ht::trustedDepthCm (pose.zCm, z0, roomYawDeg);
         const float zScale      = std::clamp (std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f), 0.75f, 1.10f);
         const float zCurTrusted = std::clamp (z0 - trustedZ / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
-        up = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, seat.zeroCy, z0, ctrl.acousticScaleFactor);
+        float uZeroCx = seat.zeroCx, uZeroCy = seat.zeroCy, uZeroW = seat.zeroFaceW;
+        if (std::abs (lensK1) >= 1.0e-5f)
+            xtc::ht::undistortNormPose (seat.zeroCx, seat.zeroCy, seat.zeroFaceW, lensT, lensK1, fAsp, uZeroCx, uZeroCy, uZeroW);
+        up = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTrusted, uZeroCy, z0, ctrl.acousticScaleFactor, fAsp, lensT);
     }
     upCm += 0.45f * (up - upCm);
     if (tab == Tab::position && (lastHabitsReadMs == 0 || juce::Time::currentTimeMillis() - lastHabitsReadMs > 4000))

@@ -1205,11 +1205,20 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
         seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
         seatState.followed = cfg.zeroFollowed;
         if (seat.valid && cfg.hasZero && seatPendingToken == 0 && ! webcamElsewhere() && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
-            && (webcamStands() || ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy)))
+            && (webcamStands() || ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx)))
         {
             seatState.known = true;
             xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
-            seatState.yCm = xtc::ht::computeHeightCm (cfg.zeroCy, cfg.zeroFaceW, seat.cy, seat.faceW, xtc::ht::distanceByFaceCm (seat.faceW), cfg.acousticScaleFactor);
+            float uZeroCx = cfg.zeroCx, uZeroCy = cfg.zeroCy, uZeroW = cfg.zeroFaceW;
+            float uSeatCx = seat.cx,    uSeatCy = seat.cy,    uSeatW = seat.faceW;
+            if (std::abs (cfg.lensRadialK1) >= 1.0e-5f)
+            {
+                xtc::ht::undistortNormPose (cfg.zeroCx, cfg.zeroCy, cfg.zeroFaceW, cfg.lensTanHalfHfov2, cfg.lensRadialK1, 9.0f / 16.0f, uZeroCx, uZeroCy, uZeroW);
+                xtc::ht::undistortNormPose (seat.cx,    seat.cy,    seat.faceW,    cfg.lensTanHalfHfov2, cfg.lensRadialK1, 9.0f / 16.0f, uSeatCx, uSeatCy, uSeatW);
+            }
+            seatState.yCm = xtc::ht::computeHeightCm (uZeroCy, uZeroW, uSeatCy, uSeatW,
+                                                      xtc::ht::distanceByFaceCm (uSeatW, cfg.lensTanHalfHfov2),
+                                                      cfg.acousticScaleFactor, 9.0f / 16.0f, cfg.lensTanHalfHfov2);
             // What a wrong zero costs on the user's own ears (250-1000 Hz, same day): 2.5 cm sideways ~-2.5 dB, 4 cm sideways -4.2 dB,
             // 4 cm vertical height ~-5 dB (height is not tracked by the filters), and >6.5 cm depth pushes PoseBlend off the front filter.
             seatState.off = std::abs (seatState.xCm) > 2.5f || std::abs (seatState.zCm) > 6.5f || std::abs (seatState.yCm) > 3.5f;
@@ -1228,7 +1237,8 @@ bool ClearXtcProcessor::restoreSeatZero()
         const auto folder = getSignalFolder().getFullPathName().toStdString();
         const auto seat = xtc::ht::loadSeatZero (folder);
         const auto cfg = xtc::ht::loadPersistedConfig (folder);
-        if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId() || (! webcamStands() && xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy)))
+        if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId()
+            || (! webcamStands() && xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx)))
             return false;
         // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
         std::vector<float> tpl (48 * 36);
@@ -1317,7 +1327,8 @@ void ClearXtcProcessor::cancelHeadTrackPendingTemplateSnapshot()
 
 void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, bool mirrorX, float acousticScale,
                                                           bool hasZero, float zeroCx, float zeroCy, float zeroFaceW, float zeroYawDeg,
-                                                          bool syncActiveProfileNow)
+                                                          bool syncActiveProfileNow, float faceDepthScale,
+                                                          float lensTanHalfHfov2, float lensRadialK1)
 {
     acousticScale = juce::jlimit (0.35f, 2.8f, acousticScale);
     bool shouldSyncProfile = false;
@@ -1335,6 +1346,18 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
         pcfg.enabled             = enableTracking;
         pcfg.mirrorX             = mirrorX;
         pcfg.acousticScaleFactor = acousticScale;
+        if (faceDepthScale > 0.1f)
+            pcfg.faceDepthScale  = juce::jlimit (0.72f, 1.32f, faceDepthScale);
+        if (lensTanHalfHfov2 > 0.5f)
+        {
+            pcfg.lensTanHalfHfov2       = xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
+            pcfg.lensAcousticCalibrated = true;
+        }
+        if (std::abs (lensRadialK1) <= 1.0f)
+        {
+            pcfg.lensRadialK1           = xtc::ht::clampRadialK1 (lensRadialK1);
+            pcfg.lensAcousticCalibrated = true;
+        }
         if (hasZero)
         {
             pcfg.hasZero    = true;
@@ -1342,14 +1365,23 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
             pcfg.zeroCy     = juce::jlimit (0.05f, 0.95f, zeroCy);
             pcfg.zeroFaceW  = juce::jlimit (0.02f, 0.85f, zeroFaceW);
             pcfg.zeroYawDeg = juce::jlimit (-45.0f, 45.0f, zeroYawDeg);
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+            float uZeroCx = pcfg.zeroCx, uZeroCy = pcfg.zeroCy, uZeroW = pcfg.zeroFaceW;
+            if (std::abs (pcfg.lensRadialK1) >= 1.0e-5f)
+                xtc::ht::undistortNormPose (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                            pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, 9.0f / 16.0f,
+                                            uZeroCx, uZeroCy, uZeroW);
+            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (uZeroW, pcfg.lensTanHalfHfov2);
             // Promote pending Zone-0 refTpl immediately on disk too in case tracker daemon is not running yet
             std::vector<float> tmpTpl (48 * 36);
             xtc::ht::RefFaceSize size;
             const auto pendPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
             const auto livePath = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
             if (xtc::ht::loadRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, &size))
+            {
+                size.depthScale = pcfg.faceDepthScale;
+                xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), pendPath, size);
                 xtc::ht::saveRefTemplateFile (tmpTpl.data(), tmpTpl.size(), livePath, size);
+            }
         }
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         if (hasZero && ! restoringSeat)
@@ -1518,15 +1550,24 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     pcfg.hasZero               = ht.hasZero;
     pcfg.acousticScaleFactor   = juce::jlimit (0.35f, 2.8f, ht.acousticScaleFactor);
     pcfg.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
-    pcfg.speakerDistCm         = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
-    pcfg.speakerGeometryManual = ht.speakerGeometryManual;
+    pcfg.speakerDistCm          = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+    pcfg.speakerGeometryManual  = ht.speakerGeometryManual;
+    pcfg.faceDepthScale         = juce::jlimit (0.72f, 1.32f, ht.faceDepthScale);
+    pcfg.lensAcousticCalibrated = ht.lensAcousticCalibrated;
+    pcfg.lensTanHalfHfov2       = ht.lensAcousticCalibrated ? xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+    pcfg.lensRadialK1           = ht.lensAcousticCalibrated ? xtc::ht::clampRadialK1 (ht.lensRadialK1) : 0.0f;
     if (ht.hasZero)
     {
         pcfg.zeroCx       = juce::jlimit (0.05f, 0.95f, ht.zeroCx);
         pcfg.zeroCy       = juce::jlimit (0.05f, 0.95f, ht.zeroCy);
         pcfg.zeroFaceW    = juce::jlimit (0.02f, 0.85f, ht.zeroFaceW);
         pcfg.zeroYawDeg   = juce::jlimit (-45.0f, 45.0f, ht.zeroYawDeg);
-        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+        float uZeroCx = pcfg.zeroCx, uZeroCy = pcfg.zeroCy, uZeroW = pcfg.zeroFaceW;
+        if (std::abs (pcfg.lensRadialK1) >= 1.0e-5f)
+            xtc::ht::undistortNormPose (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                        pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, 9.0f / 16.0f,
+                                        uZeroCx, uZeroCy, uZeroW);
+        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (uZeroW, pcfg.lensTanHalfHfov2);
     }
     else
     {
@@ -1880,7 +1921,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
 {
     if (measureBypass.load (std::memory_order_relaxed))
     {
-        heldXCm = heldYCm = heldZCm = heldYawDeg = heldRoomYawDeg = 0.0f;
+        heldXCm = heldYCm = heldYVel = heldZCm = heldYawDeg = heldRoomYawDeg = 0.0f;
         liveHtOn.store (false, std::memory_order_relaxed);
         liveHtLocked.store (false, std::memory_order_relaxed);
         setEnginePose (0.0f, 0.0f, 0.0f, false, false, 0.0f, true);
@@ -1931,7 +1972,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
     liveHtOn.store (htOn, std::memory_order_relaxed);
     if (! htOn)
     {
-        heldXCm = heldYCm = heldZCm = heldYawDeg = heldRoomYawDeg = 0.0f;
+        heldXCm = heldYCm = heldYVel = heldZCm = heldYawDeg = heldRoomYawDeg = 0.0f;
         lastValidPoseMs = 0;
         liveHtLocked.store (false, std::memory_order_relaxed);
         liveTrackFps.store (0.0f, std::memory_order_relaxed);
@@ -1972,22 +2013,42 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         const float roomYawRaw   = poseYawNow + (float) xtc::lookingAtCameraDeg (poseXNow, pose.zCm, cameraDistCm);
         heldZCm = havePrec
                 ? xtc::ht::trustedDepthConcordantCm (pose.zCm, cameraDistCm, roomYawRaw, prec.nodDeg,
-                                                     prec.picBoxRatio, prec.zeroPicBoxRatio, (prec.flags & 1u) != 0u)
+                                                     prec.picBoxRatio, prec.zeroPicBoxRatio, (prec.flags & 1u) != 0u,
+                                                     (prec.flags & 4u) != 0u ? prec.upperScaleRatio : 0.0f,
+                                                     (prec.flags & 2u) != 0u)
                 : xtc::ht::trustedDepthCm (pose.zCm, cameraDistCm, roomYawRaw);
         const bool useCfgZero    = cfgHasZero.load (std::memory_order_acquire)
                                 && (ctrl.updatedMs == 0 || (epochNow - ctrl.updatedMs) > 1500);
         const float zeroCyNow    = useCfgZero ? cfgZeroCy.load (std::memory_order_relaxed) : ctrl.zeroCy;
         const float zeroFaceWNow = useCfgZero ? cfgZeroFaceW.load (std::memory_order_relaxed) : ctrl.zeroFaceW;
         const float scaleNow     = useCfgZero ? cfgScale.load (std::memory_order_relaxed) : ctrl.acousticScaleFactor;
-        heldXCm                  = xtc::ht::trustedLateralCm (poseXNow, pose.zCm, heldZCm, pose.rawCx, ctrl.mirrorX != 0, scaleNow);
+        const float lensT        = (havePrec && prec.lensTanHalfHfov2 > 0.5f)
+                                 ? xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+        const float lensK1       = havePrec ? xtc::ht::clampRadialK1 (prec.lensRadialK1) : 0.0f;
+        const float frameAsp     = (pose.frameWidth > 0 && pose.frameHeight > 0)
+                                 ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
+        float uRawCx = pose.rawCx, uRawCy = pose.rawCy, uRawW = pose.rawFaceW;
+        if (std::abs (lensK1) >= 1.0e-5f)
+            xtc::ht::undistortNormPose (pose.rawCx, pose.rawCy, pose.rawFaceW, lensT, lensK1, frameAsp, uRawCx, uRawCy, uRawW);
+        heldXCm                  = xtc::ht::trustedLateralCm (poseXNow, pose.zCm, heldZCm, uRawCx, ctrl.mirrorX != 0, scaleNow, lensT);
         if (zeroFaceWNow > 0.02f && pose.rawFaceW > 0.02f)
         {
             const float zScale      = std::clamp (std::clamp (scaleNow, 0.35f, 2.8f), 0.75f, 1.10f);
             const float z0          = xtc::ht::asDistanceCm (cameraDistCm);
             const float zCurTrusted = std::clamp (z0 - heldZCm / zScale, 25.0f, std::max (320.0f, z0 + 140.0f));
-            const float rawY        = xtc::ht::computeHeightCmAtDepth (pose.rawCy, zCurTrusted, zeroCyNow, z0, scaleNow);
+            float uZeroCx = 0.5f, uZeroCy = zeroCyNow, uZeroW = zeroFaceWNow;
+            if (std::abs (lensK1) >= 1.0e-5f)
+                xtc::ht::undistortNormPose (ctrl.zeroCx, zeroCyNow, zeroFaceWNow, lensT, lensK1, frameAsp, uZeroCx, uZeroCy, uZeroW);
+            const float rawY        = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTrusted, uZeroCy, z0, scaleNow, frameAsp, lensT);
             const float dtSec       = blockSamples > 0 ? blkSec : 0.030f;
-            const float alphaY      = 1.0f - std::exp (-dtSec / 0.022f);
+            const float dxY         = (rawY - heldYCm) / std::max (0.001f, dtSec);
+            const float aDY         = 1.0f / (1.0f + (1.0f / (2.0f * (float) xtc::kPi * 2.0f)) / dtSec);
+            heldYVel                = aDY * dxY + (1.0f - aDY) * heldYVel;
+            const float errY        = std::abs (rawY - heldYCm);
+            const float uErrY       = std::clamp ((errY - 0.22f) / 0.85f, 0.0f, 1.0f);
+            const float sErrY       = uErrY * uErrY * (3.0f - 2.0f * uErrY);
+            const float cutY        = 0.08f + 5.8f * sErrY + 0.35f * std::max (0.0f, std::abs (heldYVel) - 2.5f);
+            const float alphaY      = 1.0f / (1.0f + (1.0f / (2.0f * (float) xtc::kPi * cutY)) / dtSec);
             heldYCm += alphaY * (rawY - heldYCm);
         }
         heldYawDeg      = poseYawNow;
@@ -2005,6 +2066,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         {
             heldXCm        *= 0.96f;
             heldYCm        *= 0.96f;
+            heldYVel       *= 0.85f;
             heldZCm        *= 0.96f;
             heldYawDeg     *= 0.96f;
             heldRoomYawDeg *= 0.96f;

@@ -24,26 +24,80 @@ class HeadFit
 {
 public:
     static constexpr int   kW = 48, kH = 36;       // the zero picture: -0.42 ... 0.42 face widths by -0.30 ... 0.28 face heights
-    static constexpr float kFaceDepth = 0.54f;     // the features lie this far in front of the line between the ears (face widths)
+    static constexpr float kFaceDepth = 0.54f;     // mean features-to-ear-axis depth (face widths)
     static constexpr float kBoxShape  = 1.28f;     // height to width of a detector's high box
+
+    float faceDepth() const noexcept { return kFaceDepth * depthScale; }
+    float getDepthScale() const noexcept { return depthScale; }
+    bool  lastLowerOccluded() const noexcept { return lowerOccluded; }
+    float lastUpperLikeness() const noexcept { return upperLike; }
+    float lastUpperScaleRatio() const noexcept { return upperScaleRatio; }
+
+    void setDepthScale (float s)
+    {
+        s = std::clamp (s, 0.70f, 1.35f);
+        if (std::abs (s - depthScale) < 0.005f) return;
+        depthScale = s;
+        if (! zero.empty())
+            makePoints (highOfZero > 0.0f ? highOfZero : 1.2f);
+    }
+
+    // Solves personal 3D face depth / ear-pivot scale from acoustic vs optical lateral offsets at rotated poses
+    // (e.g. Yaw-L and Yaw-R during 8-pose measurement where acoustic ITD measures true interaural midpoint to ~0.15 cm).
+    // Returns updated depthScale clamped to [0.72, 1.32]. Odd-symmetric in sin(yaw), so constant DC offsets cancel.
+    static float calibrateDepthScaleFromTurns (float currentScale,
+                                               const float* xOptCm, const float* xAcousticCm,
+                                               const float* yawRad, int count,
+                                               float faceWidthCm = 16.4f) noexcept
+    {
+        double sL = 0.0, sE = 0.0, sLL = 0.0, sLE = 0.0;
+        int used = 0;
+        bool hasPos = false, hasNeg = false;
+        for (int i = 0; i < count; ++i)
+        {
+            if (std::abs (yawRad[i]) < 0.14f) continue;   // require >= 8 deg turn for strong lever arm
+            const double lever = (double) kFaceDepth * std::sin ((double) yawRad[i]) * (double) faceWidthCm;
+            const double err   = (double) xOptCm[i] - (double) xAcousticCm[i];
+            sL  += lever;
+            sE  += err;
+            sLL += lever * lever;
+            sLE += lever * err;
+            ++used;
+            if (yawRad[i] > 0.0f) hasPos = true; else hasNeg = true;
+        }
+        double num = sLE, den = sLL;
+        if (used >= 2 && hasPos && hasNeg)
+        {
+            // Remove constant DC lateral bias so residual zero offset cancels cleanly
+            const double mL = sL / (double) used, mE = sE / (double) used;
+            num = sLE - (double) used * mL * mE;
+            den = sLL - (double) used * mL * mL;
+        }
+        if (den < 1.5) return std::clamp (currentScale, 0.72f, 1.32f);
+        // Step with 1.5x gain because HeadFit's solved yaw co-varies slightly with depthScale
+        const double delta = std::clamp (num / den, -0.30, 0.30);
+        return std::clamp ((float) ((double) currentScale + 1.50 * delta), 0.72f, 1.32f);
+    }
 
     // Place of the head (interaural midpoint between the ears) in window pixels when the head is only moved,
     // removing 3D facial-surface parallax across yaw (turnRad), pitch (nodRad), and tilt (rollRad).
-    // Note: ux0 excludes `middle` so roll==0 stays bit-identical to `f.cx + (kFaceDepth*(sin(turn+front)*cos(nod)-sin(front)) - middle)*f.w`.
+    // Note: ux0 excludes `middle` so roll==0 stays bit-identical to `f.cx + (faceDepth()*(sin(turn+front)*cos(nod)-sin(front)) - middle)*f.w`.
     float headX (const PictureFit& f, float shapeOfPoint = 1.0f) const noexcept
     {
+        const float fd  = faceDepth();
         const float c   = std::cos (f.rollRad), s = std::sin (f.rollRad);
-        const float ux  = -kFaceDepth * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
-        const float uy  = +kFaceDepth * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
-        const float ux0 = -kFaceDepth * std::sin (front);
+        const float ux  = -fd * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
+        const float uy  = +fd * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
+        const float ux0 = -fd * std::sin (front);
         return f.cx - ((ux * c - uy * s) - ux0) * f.w;
     }
 
     float headY (const PictureFit& f, float shapeOfPoint = 1.0f) const noexcept
     {
+        const float fd = faceDepth();
         const float c  = std::cos (f.rollRad), s = std::sin (f.rollRad);
-        const float ux = -kFaceDepth * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
-        const float uy = +kFaceDepth * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
+        const float ux = -fd * std::sin (f.turnRad + front) * std::cos (f.nodRad) + middle;
+        const float uy = +fd * std::sin (f.nodRad) / std::max (0.25f, shapeOfPoint);
         return f.cy - (ux * s + uy * c) * f.w;
     }
 
@@ -205,6 +259,13 @@ public:
             if (std::abs (x) + std::abs (y) + std::abs (size) + 0.5f * f.w * (std::abs (tilt) + std::abs (high) + std::abs (turn) + std::abs (nod)) < 0.03f)
                 break;
         }
+        // 37-4b: If the last step was rejected, restore read3[]/seen[]/upperLike/lowerOccluded to `best`
+        if (best.cx != f.cx || best.cy != f.cy || best.w != f.w
+            || best.turnRad != f.turnRad || best.nodRad != f.nodRad || best.rollRad != f.rollRad)
+        {
+            best.like = read<3> (best);
+        }
+        upperScaleRatio = computeUpperScaleRatio (best);
         return best;
     }
 
@@ -252,6 +313,10 @@ private:
     std::vector<float>  seen, off, sorted;
     std::vector<float>  zero;
     float  highOfZero = 0.0f, middle = 0.0f, front = 0.0f;
+    float  depthScale = 1.0f;
+    float  upperLike  = -1.0f;
+    float  upperScaleRatio = 1.0f;
+    bool   lowerOccluded = false;
     double sumTT = 0.0, sumVT = 0.0, sumSeen = 0.0;
 
     const uint8_t* img = nullptr;
@@ -337,7 +402,7 @@ private:
             const float v = -0.30f + 0.58f * ((float) j / (float) (kH - 1)), y = v * high + 0.5f * (kBoxShape - high) + 0.065f, e = 0.02f;
             const auto  place = [] (int n) { return 0.01f * (float) (n - kAcross / 2); };
             if (front != 0.0f)
-                for (int n = 0; n < kAcross; ++n) skin[n] = depth (place (n), y) - kFaceDepth;
+                for (int n = 0; n < kAcross; ++n) skin[n] = (depth (place (n), y) - kFaceDepth) * depthScale;
             for (int i = kEdge; i < kW - kEdge; ++i)
             {
                 const float seenAt = -0.42f + 0.84f * ((float) i / (float) (kW - 1)) - middle;
@@ -356,8 +421,9 @@ private:
                         if (closer > nearest) { nearest = closer; u = x; hit = true; }
                     }
                 }
-                const float z  = depth (u, y) - kFaceDepth;
-                const float dx = (depth (u + e, y) - depth (u - e, y)) / (2.0f * e), dy = (depth (u, y + e) - depth (u, y - e)) / (2.0f * e);
+                const float z  = (depth (u, y) - kFaceDepth) * depthScale;
+                const float dx = (depth (u + e, y) - depth (u - e, y)) / (2.0f * e) * depthScale;
+                const float dy = (depth (u, y + e) - depth (u, y - e)) / (2.0f * e) * depthScale;
                 const float l  = 1.0f / std::sqrt (1.0f + dx * dx + dy * dy);
                 points.push_back ({ u, v, z, u * sf + z * cf, -dx * l, -dy * l, l, zero[(size_t) (j * kW + i)] });
                 if (std::abs (u) > 0.40f || ! hit)
@@ -377,6 +443,8 @@ private:
                     cn = std::cos (f.nodRad), sn = std::sin (f.nodRad), perShape = 1.0f / pointShape;
         const float right = (float) (imgW - 3) - 1.0e-3f, bottom = (float) (imgH - 3) - 1.0e-3f;
         double n = 0.0;
+        int nVisible = 0, nSpec = 0;
+        uint8_t specMask[kN];
         for (int k = 0; k < kN; ++k)
         {
             const Point& q  = points[(size_t) k];
@@ -386,39 +454,62 @@ private:
             const float  p  = f.w * (1.0f + nearness * (z2 - q.was));          // what comes closer to the camera grows
             const float  x  = p * (x2 * c - y1 * s), y = p * (x2 * s + y1 * c);
             const float  facing = q.nx * st + (q.nz * cn - q.ny * sn) * ct;    // 0 and less: turned away from the camera
-            const float  wt = std::clamp ((facing - 0.08f) * 4.0f, 0.0f, 1.0f);
-            seen[(size_t) k] = wt;
-            n += wt;
+            float wt = std::clamp ((facing - 0.08f) * 4.0f, 0.0f, 1.0f);
 
             const float    px = std::clamp (f.cx + x, 1.0f, right), py = std::clamp (f.cy + y, 1.0f, bottom);
             const int      ix = (int) px, iy = (int) py;
             const float    fx = px - (float) ix, fy = py - (float) iy, gx = 1.0f - fx, gy = 1.0f - fy;
             const uint8_t* a = img + iy * imgW + ix;
             const uint8_t* b = a + imgW;
+            const uint8_t* up = a - imgW;
+            const uint8_t* dn = b + imgW;
             const float    value = gy * (gx * (float) a[0] + fx * (float) a[1]) + fy * (gx * (float) b[0] + fx * (float) b[1]);
+
+            // Specular eyeglass glare detection (monitor/lamp reflections saturate luma >= 246 and corrupt local blur/gradients).
+            // Mask pixel + immediate 4-neighbor gradient ring whenever localized (< 45% of face); overexposed rooms fall back safely.
+            const bool isSpec = (a[0] >= 246 || a[1] >= 246 || b[0] >= 246 || b[1] >= 246
+                              || a[-1] >= 246 || a[2] >= 246 || b[-1] >= 246 || b[2] >= 246
+                              || up[0] >= 246 || up[1] >= 246 || dn[0] >= 246 || dn[1] >= 246);
+            specMask[k] = isSpec ? 1u : 0u;
+            if (wt > 0.1f) { ++nVisible; if (isSpec) ++nSpec; }
+            seen[(size_t) k] = wt;
+            n += wt;
+
             __m128* out = &read3[(size_t) (R * k)];
-            const __m128 weight = _mm_set1_ps (wt);
             out[0] = _mm_setr_ps (1.0f, q.shade, value, 0.0f);
-            soft[(size_t) (R * k)] = _mm_mul_ps (weight, out[0]);
             if constexpr (R == 3)
             {
-                const uint8_t* up = a - imgW;
-                const uint8_t* dn = b + imgW;
                 const float dx = 0.5f * (gy * (gx * (float) (a[1] - a[-1]) + fx * (float) (a[2] - a[0])) + fy * (gx * (float) (b[1] - b[-1]) + fx * (float) (b[2] - b[0])));
                 const float dy = 0.5f * (gy * (gx * (float) (b[0] - up[0]) + fx * (float) (b[1] - up[1])) + fy * (gx * (float) (dn[0] - a[0]) + fx * (float) (dn[1] - a[1])));
                 const float alongX = p * (dx * c + dy * s), alongY = p * (dy * c - dx * s), grows = dx * x + dy * y;
                 const float y1n = -y0 * sn + q.z * cn * perShape, z1n = -y0 * pointShape * cn - q.z * sn;
                 out[1] = _mm_setr_ps (dx, dy, grows / f.w, dy * x - dx * y);
                 out[2] = _mm_setr_ps (alongY * q.v * cn, -alongX * z2 + f.w * nearness * x2 / p * grows, -alongX * z1n * st + alongY * y1n, -q.shade);
-                soft[(size_t) (R * k + 1)] = _mm_mul_ps (weight, out[1]);
-                soft[(size_t) (R * k + 2)] = _mm_mul_ps (weight, out[2]);
             }
         }
+        // Apply localized specular pre-mask BEFORE blur<R>() so monitor reflections on glasses never pollute local mean/gradients!
+        if (nSpec > 0 && nVisible > 0 && nSpec * 100 < nVisible * 45)
+        {
+            n = 0.0;
+            for (int k = 0; k < kN; ++k)
+            {
+                if (specMask[k]) seen[(size_t) k] = 0.0f;
+                n += seen[(size_t) k];
+            }
+        }
+        for (int k = 0; k < kN; ++k)
+        {
+            const __m128 weight = _mm_set1_ps (seen[(size_t) k]);
+            for (int r = 0; r < R; ++r)
+                soft[(size_t) (R * k + r)] = _mm_mul_ps (weight, read3[(size_t) (R * k + r)]);
+        }
         sumSeen = n;
-        if (n < 0.35 * kN)
+        if (n < 0.28 * kN)
             return -1.0f;
         blur<R>();
         double vv = 0.0, tt = 0.0, vt = 0.0;
+        double vvU = 0.0, ttU = 0.0, vtU = 0.0, nU = 0.0;
+        double vvL = 0.0, ttL = 0.0, vtL = 0.0, nL = 0.0;
         for (int k = 0; k < kN; ++k)
         {
             const __m128* around = &soft[(size_t) (R * k)];
@@ -434,10 +525,25 @@ private:
             vv += wt * v[2] * v[2];
             tt += wt * v[1] * v[1];
             vt += wt * v[2] * v[1];
+            if (points[(size_t) k].v < -0.02f)
+            {
+                vvU += wt * v[2] * v[2]; ttU += wt * v[1] * v[1]; vtU += wt * v[2] * v[1]; nU += wt;
+            }
+            else if (points[(size_t) k].v >= 0.04f)
+            {
+                vvL += wt * v[2] * v[2]; ttL += wt * v[1] * v[1]; vtL += wt * v[2] * v[1]; nL += wt;
+            }
         }
+        const float fullLike = (vv > 0.3 * n && tt > 1.0e-3) ? (float) (vt / std::sqrt (vv * tt)) : -1.0f;
+        const float uLike    = (nU > 0.10 * kN && vvU > 0.3 * nU && ttU > 1.0e-3) ? (float) (vtU / std::sqrt (vvU * ttU)) : -1.0f;
+        const float lLike    = (nL > 0.08 * kN && vvL > 0.3 * nL && ttL > 1.0e-3) ? (float) (vtL / std::sqrt (vvL * ttL)) : -1.0f;
+        upperLike     = uLike;
+        lowerOccluded = (uLike > 0.70f && lLike < uLike - 0.25f);
         sumTT = tt;
         sumVT = vt;
-        return vv > 0.3 * n && tt > 1.0e-3 ? (float) (vt / std::sqrt (vv * tt)) : -1.0f;
+        if (lowerOccluded)
+            return std::max (fullLike, 0.90f * uLike);
+        return fullLike;
     }
 
     // Two running sums over 2 kBlur + 1 points in each direction
@@ -490,7 +596,13 @@ private:
             alignas (16) float v[4];
             _mm_store_ps (v, read3[(size_t) (3 * k)]);
             off[(size_t) k] = gain * v[1] - v[2];
-            if (seen[(size_t) k] > 0.3f) sorted[m++] = std::abs (off[(size_t) k]);
+            if (seen[(size_t) k] > 0.3f)
+                sorted[m++] = std::abs (off[(size_t) k]);
+        }
+        if (m < 8)
+        {
+            for (int i = 0; i < U; ++i) move[i] = 0.0;
+            return;
         }
         std::nth_element (sorted.begin(), sorted.begin() + (ptrdiff_t) (m / 2), sorted.begin() + (ptrdiff_t) m);
         const float perScale = 1.0f / (4.5f * sorted[m / 2] + 1.0e-3f);
@@ -548,5 +660,81 @@ private:
                 }
         }
         for (int i = 0; i < U; ++i) move[i] = q[i][U];
+    }
+
+    // 4-DOF (X, Y, SIZE, GAIN) Cauchy-IRLS rigid upper-face (brows/eyes/upper nose bridge, v < -0.02) scale probe.
+    // Reuses the already-computed read3[] Jacobians from the converged refine() step (< 5 us, zero image reads).
+    // Returns upperRigidW / f.w (~1.00 on genuine 3D rigid motion; diverges when jaw/mouth/hand warps lower face).
+    float computeUpperScaleRatio (const PictureFit& f) noexcept
+    {
+        if (f.like < 0.45f || f.w < 12.0f || sumSeen < 0.25 * kN)
+            return 1.0f;
+        double ttU = 0.0, vtU = 0.0, nU = 0.0;
+        for (int k = 0; k < kN; ++k)
+        {
+            if (points[(size_t) k].v >= -0.02f || seen[(size_t) k] <= 0.1f) continue;
+            alignas (16) float v[4];
+            _mm_store_ps (v, read3[(size_t) (3 * k)]);
+            const double wt = seen[(size_t) k];
+            ttU += wt * v[1] * v[1];
+            vtU += wt * v[2] * v[1];
+            nU  += wt;
+        }
+        if (nU < 0.10 * kN || ttU < 1.0e-3)
+            return 1.0f;
+        const float gainU = (float) (vtU / ttU);
+        size_t m = 0;
+        for (int k = 0; k < kN; ++k)
+        {
+            if (points[(size_t) k].v >= -0.02f || seen[(size_t) k] <= 0.3f) continue;
+            alignas (16) float v[4];
+            _mm_store_ps (v, read3[(size_t) (3 * k)]);
+            const float r = gainU * v[1] - v[2];
+            off[(size_t) k] = r;
+            sorted[m++] = std::abs (r);
+        }
+        if (m < 40) return 1.0f;
+        std::nth_element (sorted.begin(), sorted.begin() + (ptrdiff_t) (m / 2), sorted.begin() + (ptrdiff_t) m);
+        const float perScale = 1.0f / (4.5f * sorted[m / 2] + 1.0e-3f);
+
+        double q[4][5] = {};
+        double err = 0.0;
+        for (int k = 0; k < kN; ++k)
+        {
+            if (points[(size_t) k].v >= -0.02f || seen[(size_t) k] <= 0.1f) continue;
+            alignas (16) float v[4], c0[4], c1[4];
+            _mm_store_ps (v,  read3[(size_t) (3 * k)]);
+            _mm_store_ps (c0, read3[(size_t) (3 * k + 1)]);
+            _mm_store_ps (c1, read3[(size_t) (3 * k + 2)]);
+            const float r   = gainU * v[1] - v[2];
+            const float rel = r * perScale;
+            const float wt  = seen[(size_t) k] / (1.0f + rel * rel);
+            const double jv[4] = { c0[0], c0[1], c0[2], c1[3] };
+            for (int i = 0; i < 4; ++i)
+            {
+                const double wi = (double) wt * jv[i];
+                for (int j = 0; j < 4; ++j) q[i][j] += wi * jv[j];
+                q[i][4] += wi * (double) r;
+            }
+            err += (double) wt * r * r;
+        }
+        const double var = 12.0 * err / nU;
+        const double sigW = 0.12 * (double) f.w;
+        q[2][2] += var / (sigW * sigW);
+        for (int i = 0; i < 4; ++i) q[i][i] = q[i][i] * 1.001 + 1.0e-9;
+        for (int i = 0; i < 4; ++i)
+        {
+            const double piv = q[i][i];
+            if (std::abs (piv) < 1.0e-15) return 1.0f;
+            for (int j = i; j <= 4; ++j) q[i][j] /= piv;
+            for (int o = 0; o < 4; ++o)
+                if (o != i)
+                {
+                    const double g = q[o][i];
+                    for (int j = i; j <= 4; ++j) q[o][j] -= g * q[i][j];
+                }
+        }
+        const float dw = std::clamp ((float) q[2][4], -0.20f * f.w, 0.20f * f.w);
+        return std::clamp ((f.w + dw) / f.w, 0.80f, 1.20f);
     }
 };

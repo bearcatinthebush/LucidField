@@ -67,6 +67,10 @@ struct ProfileHeadTrack
     float            speakerHalfAngleDeg   = xtc::ht::kDefaultSpeakerHalfAngleDeg;
     float            speakerDistCm         = xtc::ht::kDefaultSpeakerDistCm;
     bool             speakerGeometryManual = false;
+    float            faceDepthScale        = 1.0f;
+    float            lensTanHalfHfov2      = xtc::ht::kDefaultTanHalfHfov2;
+    float            lensRadialK1          = 0.0f;
+    bool             lensAcousticCalibrated = false;
     RoomTurnSnapshot roomTurn;
 };
 
@@ -393,7 +397,11 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
       << "acoustic_scale=" << ht.acousticScaleFactor << "\n"
       << "speaker_half_angle_deg=" << xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg) << "\n"
       << "speaker_dist_cm=" << xtc::ht::clampSpeakerDistCm (ht.speakerDistCm) << "\n"
-      << "speaker_geom_manual=" << (ht.speakerGeometryManual ? 1 : 0) << "\n";
+      << "speaker_geom_manual=" << (ht.speakerGeometryManual ? 1 : 0) << "\n"
+      << "face_depth_scale=" << std::clamp (ht.faceDepthScale, 0.72f, 1.32f) << "\n"
+      << "lens_tan_hfov2=" << xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2) << "\n"
+      << "lens_k1=" << xtc::ht::clampRadialK1 (ht.lensRadialK1) << "\n"
+      << "lens_acoustic=" << (ht.lensAcousticCalibrated ? 1 : 0) << "\n";
     if (ht.roomTurn.valid)
     {
         o << "room_valid=1\n"
@@ -417,6 +425,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     std::string line;
     int mCount = 0;
     bool sawGeomManual = false;
+    float rawLensT = xtc::ht::kDefaultTanHalfHfov2, rawLensK1 = 0.0f;
     while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
@@ -434,6 +443,10 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
         else if (k == "speaker_geom_manual")    { out.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
+        else if (k == "face_depth_scale")        out.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")          rawLensT                  = xtc::ht::clampTanHalfHfov2 ((float) std::atof (v.c_str()));
+        else if (k == "lens_k1")                 rawLensK1                 = xtc::ht::clampRadialK1 ((float) std::atof (v.c_str()));
+        else if (k == "lens_acoustic")           out.lensAcousticCalibrated = (v == "1" || v == "true");
         else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
         else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
@@ -448,6 +461,16 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     if (! sawGeomManual && (std::abs (out.speakerHalfAngleDeg - xtc::ht::kDefaultSpeakerHalfAngleDeg) > 0.15f
                             || std::abs (out.speakerDistCm - xtc::ht::kDefaultSpeakerDistCm) > 1.0f))
         out.speakerGeometryManual = true;
+    if (out.lensAcousticCalibrated)
+    {
+        out.lensTanHalfHfov2 = rawLensT;
+        out.lensRadialK1     = rawLensK1;
+    }
+    else
+    {
+        out.lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2;
+        out.lensRadialK1     = 0.0f;
+    }
     if (! out.roomTurn.valid || mCount != 9 || out.roomTurn.roomW < 80 || out.roomTurn.roomH < 60
         || ! (out.roomTurn.focal > 0.3f && out.roomTurn.focal < 1.5f))
         out.roomTurn = RoomTurnSnapshot {};
@@ -514,7 +537,11 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     ht.acousticScaleFactor = pcfg.acousticScaleFactor;
     ht.speakerHalfAngleDeg   = pcfg.speakerHalfAngleDeg;
     ht.speakerDistCm         = pcfg.speakerDistCm;
-    ht.speakerGeometryManual = pcfg.speakerGeometryManual;
+    ht.speakerGeometryManual  = pcfg.speakerGeometryManual;
+    ht.faceDepthScale         = pcfg.faceDepthScale;
+    ht.lensTanHalfHfov2       = pcfg.lensTanHalfHfov2;
+    ht.lensRadialK1           = pcfg.lensRadialK1;
+    ht.lensAcousticCalibrated = pcfg.lensAcousticCalibrated;
     readRoomTurnSnapshot (sigFolder, ht.roomTurn);
     return saveProfileHeadTrack (pDir, ht);
 }
@@ -640,12 +667,12 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     if (outHt.hasZero && outHt.roomTurn.valid && readRoomTurnSnapshot (sigFolder, liveTurn))
     {
         reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW);
-        outHt.cameraDistCm = xtc::ht::distanceByFaceCm (outHt.zeroFaceW);
+        outHt.cameraDistCm = xtc::ht::distanceByFaceCm (outHt.zeroFaceW, outHt.lensTanHalfHfov2);
         auto seat = xtc::ht::loadSeatZero (sigFolder);
         if (seat.valid)
         {
             reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
-            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW);
+            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW, outHt.lensTanHalfHfov2);
             xtc::ht::saveSeatZero (seat, sigFolder);
             copyFileAtomic (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), targetDir / "seat-zero.txt", false);
         }

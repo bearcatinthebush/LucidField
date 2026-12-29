@@ -4507,6 +4507,75 @@ int main (int argc, char** argv)
                                         check (fix36_5Ok && fix36_6Ok,
                                                "Carbon 36th (36-5/36-6): compareFrontFilters XTCR parity & USB Phase-2 mirror + trustedZCm drift gate");
                                     }
+
+                                    // [v1.13.0] Head-tracking acoustic-optical auto-calibration:
+                                    //   1) Personal faceDepthScale from Yaw-L/Yaw-R residuals (with +1.0 cm DC offset invariance)
+                                    //   2) Empirical-Bayes HFOV (60/95 deg recovery, 74 deg zero false drift) & Ridge radial k1
+                                    {
+                                        auto runOptCal = [] (float trueT, float trueK1, float z0True, float yawLeakCm, float dcBiasCm,
+                                                             meas::Analysis* outAn = nullptr)
+                                        {
+                                            meas::Analysis an;
+                                            an.protocol   = meas::Protocol::tracking7;
+                                            an.commonTime = true;
+                                            an.frontIdx0  = 0; an.frontIdx1 = 4;
+                                            an.pos.resize (8);
+                                            for (auto& pr : an.pos) pr.ok = true;
+                                            an.pos[1].estYawDeg = -20.0f; an.pos[2].estYawDeg = +20.0f;
+                                            an.pos[3].estZCm    = +14.0f;
+                                            an.pos[5].estXCm    = -16.0f; an.pos[6].estXCm    = +16.0f;
+                                            an.pos[7].estZCm    = +34.0f;
+
+                                            constexpr float asp = 9.0f / 16.0f;
+                                            auto mkZone = [&] (float xCm, float yCm, float zCm, float yawDeg) -> meas::OpticalZoneSample
+                                            {
+                                                meas::OpticalZoneSample s;
+                                                s.camValid = true;
+                                                const float z  = z0True - zCm;
+                                                const float xn = -xCm / z, yn = -yCm / z, r2 = xn * xn + yn * yn;
+                                                s.rawCx     = 0.5f + (xn * (1.0f + trueK1 * r2)) / trueT;
+                                                s.rawCy     = 0.5f + (yn * (1.0f + trueK1 * r2)) / (trueT * asp);
+                                                s.rawFaceW  = ((16.4f / z) / trueT) * (1.0f + trueK1 * (3.0f * xn * xn + yn * yn));
+                                                s.rawYawDeg = yawDeg;
+                                                s.meanXCm   = xCm; s.meanZCm = zCm; s.meanYawDeg = yawDeg;
+                                                return s;
+                                            };
+                                            std::vector<meas::OpticalZoneSample> oz (8);
+                                            oz[0] = mkZone (  0.0f,  0.0f,  0.0f,   0.0f);
+                                            oz[1] = mkZone (dcBiasCm - yawLeakCm, 0.0f, 0.0f, -20.0f);
+                                            oz[2] = mkZone (dcBiasCm + yawLeakCm, 0.0f, 0.0f, +20.0f);
+                                            oz[3] = mkZone (  0.0f,  0.0f, 14.0f,   0.0f);
+                                            oz[4] = mkZone (  0.0f,  0.0f,  0.0f,   0.0f);
+                                            oz[5] = mkZone (-16.0f,  0.0f,  0.0f,   0.0f);
+                                            oz[6] = mkZone (+16.0f,  0.0f,  0.0f,   0.0f);
+                                            oz[7] = mkZone (  0.0f, -3.0f, 34.0f,   0.0f);
+                                            const auto cal = meas::applyOpticalPoseCalibration (an, oz, false, 1.0f, z0True);
+                                            if (outAn != nullptr) *outAn = an;
+                                            return cal;
+                                        };
+                                        const float t60 = 2.0f * std::tan (30.0f * (float) (kPi / 180.0));
+                                        const float t95 = 2.0f * std::tan (47.5f * (float) (kPi / 180.0));
+                                        meas::Analysis anWide;
+                                        const auto calDef  = runOptCal (1.498f,  0.00f, 180.0f, 0.65f, +1.0f);
+                                        const auto cal60   = runOptCal (t60,     0.00f, 180.0f, 0.00f,  0.0f);
+                                        const auto calWide = runOptCal (t95,    -0.14f,  95.0f, 0.00f,  0.0f, &anWide);
+                                        // 37-2: First-time wide95+barrel XTPM anchors MUST already use finalized lens optics (1:1 runtime parity!)
+                                        const bool xtpm37_2Ok = std::abs (anWide.pos[6].camXCm - 16.0f) < 0.8f
+                                                             && std::abs (anWide.pos[7].camZCm - 34.0f) < 1.2f
+                                                             && std::abs (anWide.pos[7].camYCm - (-3.0f)) < 0.6f;
+                                        const bool v13CalOk = calDef.faceDepthCalibrated && calDef.faceDepthScale > 1.20f
+                                                           && ! calDef.lensCalibrated && std::abs (calDef.lensTanHalfHfov2 - 1.498f) < 1.0e-3f
+                                                           && cal60.lensCalibrated && std::abs (cal60.lensTanHalfHfov2 - t60) < 0.05f
+                                                           && calWide.lensCalibrated && std::abs (calWide.lensTanHalfHfov2 - t95) < 0.08f
+                                                           && calWide.lensRadialK1 < -0.08f && xtpm37_2Ok;
+                                        std::printf ("  [v1.13.1 OptCal] def=(ds=%.2f,lensCal=%d) narrow60=(T=%.3f/%.3f) wide95=(T=%.3f/%.3f,k1=%+.3f,xtpmX=%+.2f,Z=%+.2f,Y=%+.2f) ok=%d\n",
+                                                     calDef.faceDepthScale, calDef.lensCalibrated ? 1 : 0,
+                                                     cal60.lensTanHalfHfov2, t60,
+                                                     calWide.lensTanHalfHfov2, t95, calWide.lensRadialK1,
+                                                     anWide.pos[6].camXCm, anWide.pos[7].camZCm, anWide.pos[7].camYCm,
+                                                     v13CalOk ? 1 : 0);
+                                        check (v13CalOk, "v1.13.1 (37-2): acoustic-optical faceDepthScale, SCAD HFOV/k1 & 1:1 undistorted XTPM anchors");
+                                    }
                                 }
                             }
                         }
