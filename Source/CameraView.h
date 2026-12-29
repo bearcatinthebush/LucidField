@@ -84,15 +84,21 @@ public:
         if (zero != nullptr)
         {
             const auto p = onScreen (frame, zero->x, zero->y);
-            g.setColour (juce::Colours::white.withAlpha (0.36f));
+            g.setColour (juce::Colours::black.withAlpha (0.45f));
+            g.fillRect (std::round (p.x - 1.5f), frame.getY(), 3.0f, frame.getHeight());
+            g.fillRect (frame.getX(), std::round (p.y - 1.5f), frame.getWidth(), 3.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.50f));
             g.fillRect (std::round (p.x - 0.5f), frame.getY(), 1.0f, frame.getHeight());
             g.fillRect (frame.getX(), std::round (p.y - 0.5f), frame.getWidth(), 1.0f);
         }
         if (face != nullptr && face[2] > 0.0f && face[3] > 0.0f)
         {
             const auto a = onScreen (frame, face[0], face[1]), b = onScreen (frame, face[0] + face[2], face[1] + face[3]);
+            const juce::Rectangle<float> box (a, b);
+            g.setColour (juce::Colours::black.withAlpha (0.55f));
+            g.drawRoundedRectangle (box, 3.0f, 3.2f);
             g.setColour (juce::Colours::white);
-            g.drawRoundedRectangle (juce::Rectangle<float> (a, b), 3.0f, 1.5f);
+            g.drawRoundedRectangle (box, 3.0f, 1.5f);
         }
     }
 

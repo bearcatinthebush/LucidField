@@ -203,7 +203,8 @@ struct ZoneAccum
 {
     double sx = 0, sx2 = 0, sz = 0, sy = 0, sy2 = 0;
     double scx = 0, scy = 0, sfw = 0, sry = 0;
-    int n = 0;
+    double sDist = 0, sAsp = 0;
+    int n = 0, nDist = 0, nAsp = 0;
     void add (const xtc::ht::PoseBlock& p) noexcept
     {
         sx  += p.xCm;    sx2 += (double) p.xCm * p.xCm;
@@ -211,8 +212,20 @@ struct ZoneAccum
         sy  += p.yawDeg; sy2 += (double) p.yawDeg * p.yawDeg;
         scx += p.rawCx;  scy += p.rawCy;
         sfw += p.rawFaceW; sry += p.rawYawDeg;
+        if (p.cameraDistCm >= xtc::ht::kNearestCm && p.cameraDistCm <= xtc::ht::kFarthestCm)
+        {
+            sDist += p.cameraDistCm;
+            ++nDist;
+        }
+        if (p.frameWidth > 0 && p.frameHeight > 0)
+        {
+            sAsp += std::clamp ((double) p.frameHeight / (double) p.frameWidth, 0.35, 1.5);
+            ++nAsp;
+        }
         ++n;
     }
+    float meanCamDistCm() const noexcept   { return nDist > 0 ? (float) (sDist / (double) nDist) : 0.0f; }
+    float meanFrameAspect() const noexcept { return nAsp > 0 ? (float) (sAsp / (double) nAsp) : 0.0f; }
     xtc::ht::RecordedZonePose finish (int idx, double startL, double startR) const noexcept
     {
         xtc::ht::RecordedZonePose z {};
@@ -1091,10 +1104,11 @@ void MeasurePanel::paint (juce::Graphics& g)
         }
         else
         {
+            const float gaugeY = juce::jmax (y + 18.0f, down (212.0f));
             if (s.gauge)
-                paintGauge (g, s, down (212.0f));
+                paintGauge (g, s, gaugeY);
             if (s.poses > 0 && s.numbers == 0)
-                paintPoses (g, s, down (270.0f));
+                paintPoses (g, s, juce::jmax (s.gauge ? gaugeY + 46.0f : y + 18.0f, down (270.0f)));
         }
     }
 
@@ -1738,13 +1752,14 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 latRefCx = uRCx;
             }
 
-            sOut.camLocked  = true;
-            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, latRefCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
-            sOut.yCm        = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTr, uRefCy, camDist, c.acousticScaleFactor, fAsp, lensT);
-            sOut.zCm        = p.zCm;
-            sOut.trustedZCm = tz;
-            sOut.yawDeg     = p.yawDeg;
-            sOut.nearSeat   = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
+            sOut.camLocked   = true;
+            sOut.xCm         = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, latRefCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
+            sOut.yCm         = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTr, uRefCy, camDist, c.acousticScaleFactor, fAsp, lensT);
+            sOut.zCm         = p.zCm;
+            sOut.trustedZCm  = tz;
+            sOut.hasTrustedZ = true;
+            sOut.yawDeg      = p.yawDeg;
+            sOut.nearSeat    = ! hasCalZero || (std::abs (sOut.xCm) < 12.0f && std::abs (tz) < 15.0f);
         }
         return sOut;
     };
@@ -2121,19 +2136,32 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         liveSession.faceDepthScaleAtCapture   = capDiskCfg.faceDepthScale;
         liveSession.lensTanHalfHfov2AtCapture = capDiskCfg.lensTanHalfHfov2;
         liveSession.lensRadialK1AtCapture     = capDiskCfg.lensRadialK1;
+        liveSession.frameAspectAtCapture      = (startPose.frameWidth > 0 && startPose.frameHeight > 0)
+                                              ? std::clamp ((float) startPose.frameHeight / (float) startPose.frameWidth, 0.35f, 1.5f)
+                                              : (9.0f / 16.0f);
         liveSession.sweepSec         = runSeq.sweepSec;
         liveSession.gapLRSec         = runSeq.gapLRSec;
         liveSession.heardAfterSec    = liveSession.webcamDriven && job == Job::live ? gSched.heardAfterSec : -1.0;
         liveSession.zones.clear();
         int validCamCount = 0;
+        double sumSweptDist = 0.0, sumSweptAsp = 0.0;
+        int nSweptDist = 0, nSweptAsp = 0;
         for (int zk = 0; zk < runSeq.positions; ++zk)
         {
             const double stL = liveSession.webcamDriven ? gSched.actualStartL[(size_t) zk] : runSeq.startL (zk);
             const double stR = liveSession.webcamDriven ? gSched.actualStartR[(size_t) zk] : runSeq.startR (zk);
-            auto zp = accum[(size_t) zk][liveSession.webcamDriven ? (size_t) juce::jlimit (0, 2, gSched.take[(size_t) zk]) : 0].finish (zk, stL, stR);
-            if (zp.camValid) ++validCamCount;
+            const auto& acc  = accum[(size_t) zk][liveSession.webcamDriven ? (size_t) juce::jlimit (0, 2, gSched.take[(size_t) zk]) : 0];
+            auto zp = acc.finish (zk, stL, stR);
+            if (zp.camValid)
+            {
+                ++validCamCount;
+                if (acc.meanCamDistCm() > 1.0f)   { sumSweptDist += acc.meanCamDistCm();   ++nSweptDist; }
+                if (acc.meanFrameAspect() > 0.1f) { sumSweptAsp  += acc.meanFrameAspect(); ++nSweptAsp;  }
+            }
             liveSession.zones.push_back (zp);
         }
+        if (nSweptDist > 0) liveSession.camDistAtCapture     = xtc::ht::asDistanceCm ((float) (sumSweptDist / (double) nSweptDist));
+        if (nSweptAsp > 0)  liveSession.frameAspectAtCapture = std::clamp ((float) (sumSweptAsp / (double) nSweptAsp), 0.35f, 1.5f);
         liveSession.webcamUsed = (validCamCount > 0);
         hasLiveSession = true;
 
@@ -2571,8 +2599,11 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     {
         double estAng = spkAngle, estDist = spkDistCm;
         const double capScale = sessionMatches ? (double) liveSession.scaleAtCapture : (double) proc.getHeadTrackAcousticScale();
+        const float  capLensT = sessionMatches ? liveSession.lensTanHalfHfov2AtCapture : xtc::ht::kDefaultTanHalfHfov2;
+        const float  capLensK = sessionMatches ? liveSession.lensRadialK1AtCapture : 0.0f;
+        const float  capAsp   = sessionMatches ? liveSession.frameAspectAtCapture : (9.0f / 16.0f);
         bool gotDist = false;
-        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist))
+        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist, capLensT, capLensK, capAsp))
         {
             out.autoGeomValid = true;
             out.autoSpkAngle  = (float) estAng;
@@ -2598,7 +2629,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     {
         out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
                                                  liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
-                                                 liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture);
+                                                 liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture,
+                                                 liveSession.frameAspectAtCapture);
         const bool hadCalBeforeOld = out.calibration.applied;
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
 
@@ -2726,16 +2758,15 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         p2Trig.inferredSign = -1.0f;
                         p2Trig.signLocked   = true;
                     }
-                    p2Trig.setFrontBaseline (stage1FrontBase.xCm, stage1FrontBase.zCm, stage1FrontBase.yawDeg, stage1FrontBase.yCm);
+                    const float baseZ = stage1FrontBase.hasTrustedZ ? stage1FrontBase.trustedZCm : stage1FrontBase.zCm;
+                    p2Trig.setFrontBaseline (stage1FrontBase.xCm, baseZ, stage1FrontBase.yawDeg, stage1FrontBase.yCm);
                     p2Trig.beginZone (4, 0.0);
                     const int64_t p2StartMs = xtc::ht::nowEpochMs();
                     while (! cancel.load())
                     {
                         const double nowS = 0.001 * (double) (xtc::ht::nowEpochMs() - p2StartMs);
                         const auto fp = readGuidedPose();
-                        const float dzRaw = fp.zCm - stage1FrontBase.zCm;
-                        const float dzTz  = fp.trustedZCm - stage1FrontBase.trustedZCm;
-                        const float p2Z   = (std::abs (dzTz) < std::abs (dzRaw)) ? (stage1FrontBase.zCm + dzTz) : fp.zCm;
+                        const float p2Z = fp.hasTrustedZ ? fp.trustedZCm : fp.zCm;
                         const auto ev = p2Trig.update (Protocol::tracking7, 4, nowS,
                                                        fp.camLocked, fp.xCm, p2Z, fp.yawDeg, fp.yCm);
                         guidedSeen     = fp.camLocked;

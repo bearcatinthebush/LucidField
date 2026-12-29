@@ -50,13 +50,14 @@ struct GuidedProgress
 
 struct GuidedPoseSample
 {
-    bool  camLocked  = false;
-    float xCm        = 0.0f;
-    float yCm        = 0.0f;
-    float zCm        = 0.0f;
-    float trustedZCm = 0.0f;                 // concordant trusted depth (filters raw monocular lighting drift)
-    float yawDeg     = 0.0f;
-    bool  nearSeat   = true;                 // false: far from the zero, a brisk session waits until the listener is back
+    bool  camLocked   = false;
+    float xCm         = 0.0f;
+    float yCm         = 0.0f;
+    float zCm         = 0.0f;
+    float trustedZCm  = 0.0f;                 // concordant trusted depth (filters raw monocular lighting drift)
+    bool  hasTrustedZ = false;
+    float yawDeg      = 0.0f;
+    bool  nearSeat    = true;                 // false: far from the zero, a brisk session waits until the listener is back
 };
 
 struct GuidedScheduleOut
@@ -154,12 +155,13 @@ public:
         }
         else if (stage == GuidedStage::guidingPose)
         {
+            const float effZ = seen.hasTrustedZ ? seen.trustedZCm : seen.zCm;
             if (audible < promptEnd)          // nothing starts while somebody is still speaking
             {
                 trig.beginZone (zone, sec);
                 eval.relXCm    = trig.hasBaseZero ? (seen.xCm - trig.baseX) * trig.inferredSign : 0.0f;
                 eval.relYCm    = trig.hasBaseZero ? (seen.yCm - trig.baseY) : 0.0f;
-                eval.relZCm    = trig.hasBaseZero ? (seen.zCm - trig.baseZ) : 0.0f;
+                eval.relZCm    = trig.hasBaseZero ? (effZ - trig.baseZ) : 0.0f;
                 eval.relYawDeg = trig.hasBaseZero ? (seen.yawDeg - trig.baseYaw) * trig.inferredSign : 0.0f;
             }
             else
@@ -167,7 +169,7 @@ public:
                 if (trig.activeZone != zone)
                     trig.beginZone (zone, sec);
                 trig.nearSeat = ! s.brisk || seen.nearSeat;
-                eval = trig.update (s.protocol, zone, sec, seen.camLocked, seen.xCm, seen.zCm, seen.yawDeg, seen.yCm);
+                eval = trig.update (s.protocol, zone, sec, seen.camLocked, seen.xCm, effZ, seen.yawDeg, seen.yCm);
                 if (eval.readyToFire)
                     playSweeps (audible);
             }
@@ -346,7 +348,7 @@ private:
     void playSweeps (uint64_t audible)
     {
         if ((zone == 0 || (zone == 4 && s.protocol == Protocol::tracking7)) && seen.camLocked && ! trig.hasBaseZero)
-            trig.setFrontBaseline (seen.xCm, seen.zCm, seen.yawDeg, seen.yCm);
+            trig.setFrontBaseline (seen.xCm, seen.hasTrustedZ ? seen.trustedZCm : seen.zCm, seen.yawDeg, seen.yCm);
         if (onLock)
             onLock (zone);
         both (beepLock);

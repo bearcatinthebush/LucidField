@@ -1280,9 +1280,25 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
                 a.pos[k].acDiffCm = 34300.0 * (dMeanLSec - dMeanRSec);
                 a.pos[k].acSumCm  = -34300.0 * (dMeanLSec + dMeanRSec);
-                const double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
-                const double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
-                const double geomAzDeg = (xCm * cosHalf / safeDistCm) * (180.0 / kPi);
+                // Exact 2-circle trilateration around L=(-Sx, Sz) and R=(+Sx, Sz) (eliminates -0.8..-2 cm curved-wavefront depth bias)
+                const double sx0 = safeDistCm * sinHalf;
+                const double sz0 = safeDistCm * cosHalf;
+                const double rL  = safeDistCm + 0.5 * (a.pos[k].acDiffCm - a.pos[k].acSumCm);
+                const double rR  = safeDistCm + 0.5 * (-a.pos[k].acDiffCm - a.pos[k].acSumCm);
+                double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
+                double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
+                if (rL > 10.0 && rR > 10.0)
+                {
+                    const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
+                    const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
+                    if (disc >= 100.0)
+                    {
+                        xCm = xExact;
+                        zCm = sz0 - std::sqrt (disc);
+                    }
+                }
+                const double zRel      = std::max (20.0, sz0 - zCm);
+                const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
                 const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
                 const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
@@ -1550,7 +1566,7 @@ struct UnifiedOpticalCalibration
     std::string summaryLog;
 };
 
-// Recomputes estXCm / estZCm / estYawDeg from stored angle-independent acoustic path shifts for a new speaker geometry.
+// Recomputes estXCm / estZCm / estYawDeg from stored angle-independent acoustic path shifts via exact 2-circle trilateration.
 inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double speakerDistCm)
 {
     if (! a.commonTime || a.pos.empty() || a.frontMeanItdUs <= 0.0) return;
@@ -1559,6 +1575,8 @@ inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double spe
     const double usPerDegOne = a.frontMeanItdUs / safeAngle;
     const double sinHalf     = std::sin (safeAngle * kPi / 180.0);
     const double cosHalf     = std::cos (safeAngle * kPi / 180.0);
+    const double sx0         = safeDistCm * sinHalf;
+    const double sz0         = safeDistCm * cosHalf;
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         if (k == a.frontIdx0 || k == a.frontIdx1 || ! a.pos[k].ok)
@@ -1566,9 +1584,22 @@ inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double spe
             a.pos[k].estXCm = a.pos[k].estZCm = a.pos[k].estYawDeg = 0.0f;
             continue;
         }
-        const double xCm       = a.pos[k].acDiffCm / (2.0 * sinHalf);
-        const double zCm       = a.pos[k].acSumCm  / (2.0 * cosHalf);
-        const double geomAzDeg = (xCm * cosHalf / safeDistCm) * (180.0 / kPi);
+        const double rL = safeDistCm + 0.5 * (a.pos[k].acDiffCm - a.pos[k].acSumCm);
+        const double rR = safeDistCm + 0.5 * (-a.pos[k].acDiffCm - a.pos[k].acSumCm);
+        double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
+        double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
+        if (rL > 10.0 && rR > 10.0)
+        {
+            const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
+            const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
+            if (disc >= 100.0)
+            {
+                xCm = xExact;
+                zCm = sz0 - std::sqrt (disc);
+            }
+        }
+        const double zRel      = std::max (20.0, sz0 - zCm);
+        const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
         const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
         const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
         a.pos[k].estXCm        = (float) std::clamp (xCm, -45.0, 45.0);
@@ -1585,14 +1616,15 @@ inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
 
 // Auto-estimates speaker half-angle and distance from a 9-pose ear measurement without requiring manual tape-measure input:
 //   1) Half-angle: stabilizes Shift-L/R depth with speed-of-sound acSumCm (immune to yaw rawFaceW bloat!) and subtracts
-//      off-axis (zeroCx - 0.5) * z0New pinhole origin, then inverse-variance blends (0.65 shift + 0.35 Woodworth ITD prior)
-//      to prevent circular scale cancellation while tracking narrow dipole & wide setups.
-//   2) Distance: pure acoustic triangulation from forward poses (LeanFwd k=3, Desk k=7) via ITD expansion ratio —
-//      completely independent of webcam distance z0New, head radius, mic gain, and first-order head yaw!
+//      off-axis (zeroCx - 0.5) * z0New pinhole origin under real lens HFOV/k1 optics, then blends (0.75 shift + 0.25 Woodworth ITD prior).
+//   2) Distance: exact closed-form acoustic triangulation d0 = (0.5*acSumCm) / (1 - sin(a)/sin(thFwd)) from forward poses
+//      (LeanFwd k=3, Desk k=7) via ITD expansion ratio — zero small-angle bias and independent of webcam distance or head radius!
 inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<OpticalZoneSample>& zones,
                                      double curAngle, double curDistCm,
                                      double& outAngleDeg, double& outDistCm,
-                                     double opticalScale = 1.0, bool* outGotDist = nullptr)
+                                     double opticalScale = 1.0, bool* outGotDist = nullptr,
+                                     float lensTanHalfHfov2 = 1.498f, float lensRadialK1 = 0.0f,
+                                     float frameAspect = 9.0f / 16.0f)
 {
     outAngleDeg = std::clamp (std::abs (curAngle), 8.0, 55.0);
     outDistCm   = std::clamp (curDistCm, 45.0, 500.0);
@@ -1602,6 +1634,32 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
 
     const double thetaItd = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
     const double effScale = std::clamp (opticalScale > 0.1 ? opticalScale : 1.0, 0.55, 1.80);
+    const double lensT    = std::clamp (std::isfinite (lensTanHalfHfov2) && lensTanHalfHfov2 > 0.5f ? (double) lensTanHalfHfov2 : 1.498, 0.90, 2.60);
+    const float  lensK1   = std::clamp (std::isfinite (lensRadialK1) ? lensRadialK1 : 0.0f, -0.25f, 0.10f);
+    const float  fAsp     = std::clamp (std::isfinite (frameAspect) ? frameAspect : (9.0f / 16.0f), 0.35f, 1.5f);
+    auto undistortOpt = [lensT, lensK1, fAsp] (float rx, float ry, float rw, float& ox, float& oy, float& ow) noexcept
+    {
+        if (std::abs (lensK1) < 1.0e-5f) { ox = rx; oy = ry; ow = rw; return; }
+        const float T = (float) lensT;
+        const float xd = (rx - 0.5f) * T, yd = (ry - 0.5f) * T * fAsp;
+        const float rd = std::hypot (xd, yd);
+        const float ruMax = (lensK1 < -1.0e-5f) ? (0.92f / std::sqrt (-3.0f * lensK1)) : 4.0f;
+        const float rdMax = ruMax * (1.0f + lensK1 * ruMax * ruMax);
+        const float rdEff = std::min (rd, rdMax);
+        float ru = std::min (rdEff, ruMax);
+        for (int it = 0; it < 4; ++it)
+        {
+            const float fv = ru * (1.0f + lensK1 * ru * ru) - rdEff;
+            const float df = std::max (0.15f, 1.0f + 3.0f * lensK1 * ru * ru);
+            ru = std::clamp (ru - fv / df, 0.0f, ruMax);
+        }
+        const float sc   = rd > 1.0e-6f ? (ru / rd) : 1.0f;
+        const float xu   = xd * sc, yu = yd * sc;
+        const float jacX = std::max (0.55f, 1.0f + lensK1 * (3.0f * xu * xu + yu * yu));
+        ox = std::clamp (0.5f + xu / T, 0.02f, 0.98f);
+        oy = std::clamp (0.5f + yu / (T * fAsp), 0.02f, 0.98f);
+        ow = std::clamp (rw / jacX, 0.02f, 0.90f);
+    };
     bool gotAngle = false;
 
     // 1) Half-angle from calibrated acoustic-depth-stabilized optical Shift-L/R + Woodworth ITD prior
@@ -1612,12 +1670,19 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         double sumFw = 0.0, sumCx = 0.0; int nF = 0;
         for (size_t idx : { a.frontIdx0, a.frontIdx1 })
             if (idx < zones.size() && zones[idx].camValid && a.pos[idx].ok && zones[idx].rawFaceW > 0.02f)
-            { sumFw += zones[idx].rawFaceW; sumCx += zones[idx].rawCx; ++nF; }
+            {
+                float ux, uy, uw;
+                undistortOpt (zones[idx].rawCx, zones[idx].rawCy, zones[idx].rawFaceW, ux, uy, uw);
+                sumFw += uw; sumCx += ux; ++nF;
+            }
         if (nF > 0)
         {
+            float u5x, u5y, u5w, u6x, u6y, u6w;
+            undistortOpt (zones[5].rawCx, zones[5].rawCy, zones[5].rawFaceW, u5x, u5y, u5w);
+            undistortOpt (zones[6].rawCx, zones[6].rawCy, zones[6].rawFaceW, u6x, u6y, u6w);
             const double zeroFw = sumFw / (double) nF;
             const double zeroCx = sumCx / (double) nF;
-            const double z0New  = std::clamp (16.4 / (1.498 * zeroFw), 30.0, 450.0);
+            const double z0New  = std::clamp (16.4 / (lensT * zeroFw), 30.0, 450.0);
             const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
             double cosIter = std::cos (std::clamp (thetaItd, 10.0, 50.0) * kPi / 180.0);
             double thetaShift = thetaItd;
@@ -1628,8 +1693,8 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                 const double zAc6  = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
                 const double z5    = std::clamp (z0New - zAc5, 30.0, 450.0);
                 const double z6    = std::clamp (z0New - zAc6, 30.0, 450.0);
-                const double x5Opt = 1.498 * (((double) zones[5].rawCx - 0.5) * z5 - (zeroCx - 0.5) * z0New) * effScale;
-                const double x6Opt = 1.498 * (((double) zones[6].rawCx - 0.5) * z6 - (zeroCx - 0.5) * z0New) * effScale;
+                const double x5Opt = lensT * (((double) u5x - 0.5) * z5 - (zeroCx - 0.5) * z0New) * effScale;
+                const double x6Opt = lensT * (((double) u6x - 0.5) * z6 - (zeroCx - 0.5) * z0New) * effScale;
                 const double optSpanCm = std::abs (x6Opt - x5Opt);
                 shiftValid = false;
                 if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
@@ -1658,7 +1723,8 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         gotAngle    = true;
     }
 
-    // 2) Purely acoustic speaker distance triangulation from forward poses (LeanFwd k=3 >= 8 cm, Desk k=7 >= 14 cm)
+    // 2) Exact closed-form purely acoustic speaker distance triangulation from forward poses (LeanFwd k=3 >= 8 cm, Desk k=7 >= 14 cm)
+    //    From exact triangle geometry: rFwd = d0 - 0.5*acSumCm and sin(thFwd) = (d0*sinA)/rFwd -> d0 = (0.5*acSumCm) / (1 - sinA/sin(thFwd))
     const double angRad = outAngleDeg * kPi / 180.0;
     const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
     double wDistSum = 0.0, wSum = 0.0;
@@ -1682,11 +1748,12 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             const double m = 0.5 * (lo + hi), mr = m * kPi / 180.0;
             (mr + std::sin (mr) < targetF ? lo : hi) = m;
         }
-        const double tanFwd = std::tan (0.5 * (lo + hi) * kPi / 180.0);
-        const double denom  = tanFwd * cosA - sinA;
+        const double thFwdRad = 0.5 * (lo + hi) * kPi / 180.0;
+        const double sinFwd   = std::sin (thFwdRad);
+        const double denom    = 1.0 - sinA / std::max (1.0e-4, sinFwd);
         if (denom > 1.0e-3)
         {
-            const double dEst = (tanFwd * dzCm) / denom;
+            const double dEst = (0.5 * a.pos[k].acSumCm) / denom;
             if (dEst >= 50.0 && dEst <= 400.0)
             {
                 const double w = dzCm * dzCm;   // quadratic leverage (Desk ~27 cm >> LeanFwd ~9 cm)
@@ -1714,7 +1781,8 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                                                               float camDistAtCapture = 90.0f,
                                                               float faceDepthAtCapture = 1.0f,
                                                               float lensTanHalfHfov2AtCapture = 1.498f,
-                                                              float lensRadialK1AtCapture = 0.0f)
+                                                              float lensRadialK1AtCapture = 0.0f,
+                                                              float frameAspect = 9.0f / 16.0f)
 {
     UnifiedOpticalCalibration cal;
     cal.mirrorX          = mirrorXAtCapture;
@@ -1776,9 +1844,9 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     // (only when real rawCx moved across Shift-L/Shift-R; synthetic tests that keep rawCx constant use zCorr = 1.0).
     const bool useZCorr = cal.hasZero && cal.zeroFaceW > 0.02f && a.commonTime && zones.size() >= 7
                        && std::abs (zones[6].rawCx - zones[5].rawCx) > 1.0e-3f;
-    static constexpr float kFrameAsp = 9.0f / 16.0f;
-    auto undistortLocal = [] (float rx, float ry, float rw, float T, float k1,
-                              float& ox, float& oy, float& ow) noexcept
+    const float kFrameAsp = std::clamp (std::isfinite (frameAspect) ? frameAspect : (9.0f / 16.0f), 0.35f, 1.5f);
+    auto undistortLocal = [kFrameAsp] (float rx, float ry, float rw, float T, float k1,
+                                       float& ox, float& oy, float& ow) noexcept
     {
         if (std::abs (k1) < 1.0e-5f) { ox = rx; oy = ry; ow = rw; return; }
         const float xd    = (rx - 0.5f) * T, yd = (ry - 0.5f) * T * kFrameAsp;
@@ -1905,7 +1973,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     {
         if (! useZCorr) return 1.0f;
         const float zCur  = std::clamp (safeCamDistAtCapture - zones[k].meanZCm / oldZScale, 35.0f, 400.0f);
-        const float zTrue = std::max (35.0f, z0New - a.pos[k].estZCm);
+        const float zTrue = std::max (35.0f, z0New - a.pos[k].estZCm / oldZScale);
         return std::clamp (lensRatio * (zTrue / zCur), 0.70f, 1.45f);
     };
 
@@ -3114,8 +3182,162 @@ struct SetupMatch
     double similarity       = 0.0;     // 0..1 (250-800 Hz speaker-room placement match)
     double speakerLagUs     = 0.0;     // how much later in a than in b the right loudspeaker arrives, against the left one
     double bassDiffDb       = 0.0;     // 32-180 Hz 1/6-oct RMS bass-state difference (dB; 0 when IRs < 50 ms)
+    double tempAlpha        = 1.0;     // v1.14.0 speed-of-sound time-scale factor aligning b -> a (1.0 = none; >1 = b stretched to match a)
     bool   bassStateChanged = false;   // true when bassDiffDb >= kBassStateChangeDb (Dirac/subwoofer toggle detected)
 };
+
+// v1.14.0 Speed-of-Sound Thermal Drift Helpers:
+//   When room temperature shifts by dT (c ~ sqrt(T_K), ~+0.173%/degC), reflection & interaural arrival times scale around
+//   the speaker's ipsilateral direct-sound peak by alpha = c_old / c_new: dst[i] = src[pk + (i - pk) / alpha], and in the
+//   frequency domain room-inverse spectra scale as H_new(f) = H_old(alpha * f).
+inline void warpIrTimeScale (std::vector<float>& h, double alpha, double fs, double anchorPk = -1.0)
+{
+    if (h.size() < 16 || ! std::isfinite (alpha) || std::abs (alpha - 1.0) < 1.0e-5)
+        return;
+    const double invAlpha = 1.0 / std::clamp (alpha, 0.980, 1.020);
+    double pk = anchorPk;
+    if (pk < 0.0 || pk >= (double) h.size())
+    {
+        const size_t pkSearch = std::min (h.size(), (size_t) std::max<long> (64L, std::lround (0.015 * fs)));
+        size_t bestPk = 0;
+        float mx = 0.0f;
+        for (size_t i = 0; i < pkSearch; ++i)
+            if (std::abs (h[i]) > mx) { mx = std::abs (h[i]); bestPk = i; }
+        pk = (double) bestPk;
+    }
+    std::vector<float> dst (h.size(), 0.0f);
+    const int n = (int) h.size();
+    for (int i = 0; i < n; ++i)
+    {
+        const double t = pk + ((double) i - pk) * invAlpha;
+        const int i0 = (int) std::floor (t);
+        const double f = t - (double) i0;
+        if (i0 >= 1 && i0 + 2 < n)
+        {
+            const double y0 = (double) h[(size_t) (i0 - 1)], y1 = (double) h[(size_t) i0];
+            const double y2 = (double) h[(size_t) (i0 + 1)], y3 = (double) h[(size_t) (i0 + 2)];
+            const double c0 = y1;
+            const double c1 = 0.5 * (y2 - y0);
+            const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+            const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+            dst[(size_t) i] = (float) (((c3 * f + c2) * f + c1) * f + c0);
+        }
+        else if (i0 >= 0 && i0 + 1 < n)
+        {
+            dst[(size_t) i] = (float) ((1.0 - f) * (double) h[(size_t) i0] + f * (double) h[(size_t) (i0 + 1)]);
+        }
+    }
+    h.swap (dst);
+}
+
+// Anchors L-speaker pair (q=0,1) to L-ipsi peak pk0 and R-speaker pair (q=2,3) to R-ipsi peak pk3 so physical ITD scales by alpha
+inline void warpFrontResponsesTimeScale (FrontResponses& fr, double alpha, double fs)
+{
+    if (! std::isfinite (alpha) || std::abs (alpha - 1.0) < 1.0e-5)
+        return;
+    const size_t pkSearch = (size_t) std::max<long> (64L, std::lround (0.015 * fs));
+    auto findPk = [pkSearch] (const std::vector<float>& h) -> double
+    {
+        size_t pk = 0; float mx = 0.0f;
+        const size_t lim = std::min (h.size(), pkSearch);
+        for (size_t i = 0; i < lim; ++i)
+            if (std::abs (h[i]) > mx) { mx = std::abs (h[i]); pk = i; }
+        return (double) pk;
+    };
+    const double pk0 = findPk (fr.h[0]);
+    const double pk3 = findPk (fr.h[3]);
+    warpIrTimeScale (fr.h[0], alpha, fs, pk0);
+    warpIrTimeScale (fr.h[1], alpha, fs, pk0);
+    warpIrTimeScale (fr.h[2], alpha, fs, pk3);
+    warpIrTimeScale (fr.h[3], alpha, fs, pk3);
+}
+
+inline void warpSpectrumFreqScale (CachedPoseSpectrum& cp, double alpha)
+{
+    if (cp.hL.size() != cp.hR.size() || cp.hL.size() < 4 || cp.binHz <= 0.0
+        || ! std::isfinite (alpha) || std::abs (alpha - 1.0) < 1.0e-5)
+        return;
+    const double a = std::clamp (alpha, 0.980, 1.020);
+    const size_t n = cp.hL.size();
+    const size_t N = (n - 1) * 2;
+    const bool useZeroPad4x = (N >= 64) && ((N & (N - 1)) == 0) && (N <= 65536);
+    if (useZeroPad4x)
+    {
+        // 4x zero-padded two-sided FFT bandlimited interpolation (eliminates 1.5..15 dB Cartesian linear scalloping!)
+        const size_t M = N * 4;
+        auto warpChan = [&] (std::vector<cd>& h)
+        {
+            std::vector<cd> X (N, 0.0);
+            X[0]     = cd (h[0].real(), 0.0);
+            X[N / 2] = cd (h[N / 2].real(), 0.0);
+            for (size_t k = 1; k < N / 2; ++k)
+            {
+                X[k]     = h[k];
+                X[N - k] = std::conj (h[k]);
+            }
+            fft (X, true);
+            std::vector<cd> P (M, 0.0);
+            for (size_t t = 0; t < N / 2; ++t)
+                P[t] = cd (X[t].real(), 0.0);
+            P[N / 2]     = cd (0.5 * X[N / 2].real(), 0.0);
+            P[M - N / 2] = cd (0.5 * X[N / 2].real(), 0.0);
+            for (size_t t = 1; t < N / 2; ++t)
+                P[M - t] = cd (X[N - t].real(), 0.0);
+            fft (P, false);
+            std::vector<cd> out (n);
+            out[0] = h[0];
+            for (size_t k = 1; k < n; ++k)
+            {
+                const double mPos = (double) k * a * 4.0;
+                if (mPos >= (double) (M / 2))
+                    out[k] = P[M / 2];
+                else
+                {
+                    const size_t i0 = (size_t) mPos;
+                    const double fr = mPos - (double) i0;
+                    if (i0 >= 1 && i0 + 2 <= M / 2)
+                    {
+                        const cd y0 = P[i0 - 1], y1 = P[i0], y2 = P[i0 + 1], y3 = P[i0 + 2];
+                        const cd c0 = y1;
+                        const cd c1 = 0.5 * (y2 - y0);
+                        const cd c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                        const cd c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                        out[k] = ((c3 * fr + c2) * fr + c1) * fr + c0;
+                    }
+                    else
+                    {
+                        out[k] = (1.0 - fr) * P[i0] + fr * P[i0 + 1];
+                    }
+                }
+            }
+            h.swap (out);
+        };
+        warpChan (cp.hL);
+        warpChan (cp.hR);
+        return;
+    }
+    std::vector<cd> nL (n), nR (n);
+    nL[0] = cp.hL[0];
+    nR[0] = cp.hR[0];
+    for (size_t k = 1; k < n; ++k)
+    {
+        const double pos = (double) k * a;
+        if (pos >= (double) (n - 1))
+        {
+            nL[k] = cp.hL[n - 1];
+            nR[k] = cp.hR[n - 1];
+        }
+        else
+        {
+            const size_t i0 = (size_t) pos;
+            const double fr = pos - (double) i0;
+            nL[k] = (1.0 - fr) * cp.hL[i0] + fr * cp.hL[i0 + 1];
+            nR[k] = (1.0 - fr) * cp.hR[i0] + fr * cp.hR[i0 + 1];
+        }
+    }
+    cp.hL.swap (nL);
+    cp.hR.swap (nR);
+}
 
 inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::vector<FrontResponses>& b, double fs)
 {
@@ -3144,35 +3366,121 @@ inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::
     SetupMatch m;
     if (A.empty() || B.empty()) return m;
     const long reach = std::lround (0.8e-3 * fs);
-    for (const auto& x : A)
-        for (const auto& y : B)
-        {
-            double ex = 0.0, ey = 0.0, sum = 0.0, lag[2] {};
-            for (size_t speaker = 0; speaker < 2; ++speaker)
+    auto evalPairSet = [&] (const std::vector<std::array<std::vector<cd>, 4>>& Bx, double& outSim, double& outLagUs)
+    {
+        outSim = 0.0;
+        outLagUs = 0.0;
+        for (const auto& x : A)
+            for (const auto& y : Bx)
             {
-                std::vector<cd> cross (N, 0.0);
-                for (size_t q = 2 * speaker; q < 2 * speaker + 2; ++q)
+                double ex = 0.0, ey = 0.0, sum = 0.0, lag[2] {};
+                for (size_t speaker = 0; speaker < 2; ++speaker)
+                {
+                    std::vector<cd> cross (N, 0.0);
+                    for (size_t q = 2 * speaker; q < 2 * speaker + 2; ++q)
+                        for (size_t k = 1; k < N / 2; ++k)
+                        {
+                            cross[k] += weight[k] * x[q][k] * std::conj (y[q][k]);
+                            ex += weight[k] * std::norm (x[q][k]);
+                            ey += weight[k] * std::norm (y[q][k]);
+                        }
+                    fft (cross, true);
+                    auto at = [&] (long l) { return cross[(size_t) ((l + (long) N) % (long) N)].real(); };
+                    long best = 0;
+                    for (long l = -reach; l <= reach; ++l) if (at (l) > at (best)) best = l;
+                    const double y0 = at (best - 1), y1 = at (best), y2 = at (best + 1), den = y0 - 2.0 * y1 + y2;
+                    lag[speaker] = double (best) + (std::abs (den) > 1e-30 ? std::clamp (0.5 * (y0 - y2) / den, -0.5, 0.5) : 0.0);
+                    sum += y1 * double (N);
+                }
+                outSim   += std::max (0.0, sum) / std::sqrt (std::max (ex * ey, 1e-60));
+                outLagUs += (lag[1] - lag[0]) / fs * 1.0e6;
+            }
+        outSim   /= double (A.size() * Bx.size());
+        outLagUs /= double (A.size() * Bx.size());
+    };
+    evalPairSet (B, m.similarity, m.speakerLagUs);
+
+    // v1.14.0 Speed-of-sound (alpha) thermal drift search (+-8.5 degC -> alpha in [0.985, 1.015]):
+    // Anchors each speaker pair (q=0,1 -> pk0; q=2,3 -> pk3) so physical ITD scales with alpha, uses finer 0.0004
+    // refinement with zero dead-zone around 1.0, and strictly gates acceptance on canonical 250-800 Hz similarity gain!
+    const size_t minLongSmpCheck = (size_t) std::lround (0.040 * fs);
+    if (m.similarity >= 0.68 && m.similarity < 0.992
+        && ! a.empty() && ! b.empty() && a[0].h[0].size() >= minLongSmpCheck && b[0].h[0].size() >= minLongSmpCheck)
+    {
+        // Pre-rotate B spectra around each speaker's ipsilateral direct peak (pk0 for q=0,1; pk3 for q=2,3)
+        std::vector<std::array<double, 4>> bPk (b.size());
+        std::vector<std::array<std::vector<cd>, 4>> B0 (b.size());
+        const size_t pkSearch = (size_t) std::max<long> (64L, std::lround (0.015 * fs));
+        for (size_t j = 0; j < b.size(); ++j)
+        {
+            auto findPk = [pkSearch] (const std::vector<float>& h) -> double
+            {
+                size_t pk = 0; float mx = 0.0f;
+                for (size_t i = 0; i < std::min (h.size(), pkSearch); ++i)
+                    if (std::abs (h[i]) > mx) { mx = std::abs (h[i]); pk = i; }
+                return (double) pk;
+            };
+            const double pkL = findPk (b[j].h[0]);
+            const double pkR = findPk (b[j].h[3]);
+            for (size_t q = 0; q < 4; ++q)
+            {
+                bPk[j][q] = (q < 2) ? pkL : pkR;
+                B0[j][q].resize (N / 2 + 1);
+                for (size_t k = 0; k <= N / 2; ++k)
+                    B0[j][q][k] = B[j][q][k] * std::polar (1.0, +2.0 * kPi * (double) k * bPk[j][q] / (double) N);
+            }
+        }
+        auto evalAlpha = [&] (double alpha, double& outSim, double& outLagUs)
+        {
+            std::vector<std::array<std::vector<cd>, 4>> Bw (b.size());
+            for (size_t j = 0; j < b.size(); ++j)
+                for (size_t q = 0; q < 4; ++q)
+                {
+                    Bw[j][q].assign (N / 2 + 1, cd (0.0));
                     for (size_t k = 1; k < N / 2; ++k)
                     {
-                        cross[k] += weight[k] * x[q][k] * std::conj (y[q][k]);
-                        ex += weight[k] * std::norm (x[q][k]);
-                        ey += weight[k] * std::norm (y[q][k]);
+                        if (weight[k] <= 0.0) continue;
+                        const double pos = (double) k * alpha;
+                        const size_t k0 = std::min<size_t> ((size_t) pos, N / 2 - 1);
+                        const double fr = std::clamp (pos - (double) k0, 0.0, 1.0);
+                        const cd v0 = (1.0 - fr) * B0[j][q][k0] + fr * B0[j][q][k0 + 1];
+                        Bw[j][q][k] = v0 * std::polar (1.0, -2.0 * kPi * (double) k * bPk[j][q] / (double) N);
                     }
-                fft (cross, true);
-                auto at = [&] (long l) { return cross[(size_t) ((l + (long) N) % (long) N)].real(); };
-                long best = 0;
-                for (long l = -reach; l <= reach; ++l) if (at (l) > at (best)) best = l;
-                const double y0 = at (best - 1), y1 = at (best), y2 = at (best + 1), den = y0 - 2.0 * y1 + y2;
-                lag[speaker] = double (best) + (std::abs (den) > 1e-30 ? std::clamp (0.5 * (y0 - y2) / den, -0.5, 0.5) : 0.0);
-                sum += y1 * double (N);
-            }
-            m.similarity   += std::max (0.0, sum) / std::sqrt (std::max (ex * ey, 1e-60));
-            m.speakerLagUs += (lag[1] - lag[0]) / fs * 1.0e6;
+                }
+            evalPairSet (Bw, outSim, outLagUs);
+        };
+        double bestA = 1.0, bestSim = m.similarity, bestLag = m.speakerLagUs;
+        // Coarse scan in 0.0018 steps (~1.0 degC), then fine 0.0004 steps (~0.23 degC) around winner (no dead-zone around 1.0)
+        for (int step = -8; step <= 8; ++step)
+        {
+            if (step == 0) continue;
+            const double candA = std::clamp (1.0 + 0.0018 * (double) step, 0.985, 1.015);
+            double s = 0.0, l = 0.0;
+            evalAlpha (candA, s, l);
+            if (s > bestSim) { bestSim = s; bestA = candA; bestLag = l; }
         }
-    m.similarity   /= double (A.size() * B.size());
-    m.speakerLagUs /= double (A.size() * B.size());
+        {
+            const double centerA = bestA;
+            for (int fstep = -4; fstep <= 4; ++fstep)
+            {
+                if (fstep == 0) continue;
+                const double candA = std::clamp (centerA + 0.0004 * (double) fstep, 0.985, 1.015);
+                double s = 0.0, l = 0.0;
+                evalAlpha (candA, s, l);
+                if (s > bestSim) { bestSim = s; bestA = candA; bestLag = l; }
+            }
+        }
+        // Strict gate: accept thermal warp ONLY when |alpha - 1| >= 0.0015 (~0.8 degC) AND similarity improves by >= +0.0020
+        if (std::abs (bestA - 1.0) >= 0.0015 && bestSim >= m.similarity + 0.0020)
+        {
+            m.tempAlpha    = bestA;
+            m.similarity   = bestSim;
+            m.speakerLagUs = bestLag;
+        }
+    }
 
-    // Low-frequency bass/Dirac state continuity check (32-180 Hz, requires >= 50 ms long IRs)
+    // Low-frequency bass/Dirac state continuity check (32-180 Hz, requires >= 50 ms long IRs; applies tempAlpha so room-mode
+    // thermal frequency shifts never falsely trip bassStateChanged!)
     const size_t minLongSmp = (size_t) std::lround (0.050 * fs);
     if (a[0].h[0].size() >= minLongSmp && b[0].h[0].size() >= minLongSmp)
     {
@@ -3218,7 +3526,16 @@ inline SetupMatch matchSetups (const std::vector<FrontResponses>& a, const std::
         };
 
         const auto dA = avgBassMidDb (a);
-        const auto dB = avgBassMidDb (b);
+        std::vector<FrontResponses> bBass;
+        const std::vector<FrontResponses>* bBassPtr = &b;
+        if (std::abs (m.tempAlpha - 1.0) >= 0.0015)
+        {
+            bBass = b;
+            for (auto& fr : bBass)
+                warpFrontResponsesTimeScale (fr, m.tempAlpha, fs);
+            bBassPtr = &bBass;
+        }
+        const auto dB = avgBassMidDb (*bBassPtr);
         double off = 0.0, wOff = 0.0;
         for (int k = 1; k < Hb; ++k)
         {
@@ -3351,7 +3668,8 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
     }
     if (res.keptPoses)
     {
-        const double us = res.match.speakerLagUs;
+        const double us    = res.match.speakerLagUs;
+        const double alpha = res.match.tempAlpha;
         auto liftBass = [] (CachedPoseSpectrum& s)
         {
             for (size_t k = 0; k < s.hL.size() && k < s.hR.size(); ++k)
@@ -3367,10 +3685,14 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         auto newFront = front (a);
         if (oldFront.legacyTag) liftBass (oldFront);
         if (newFront.legacyTag) liftBass (newFront);
+        if (std::abs (alpha - 1.0) >= 0.0015)
+            warpSpectrumFreqScale (oldFront, alpha);
         shiftSpeakerLag (oldFront, us);
         for (auto& cp : b.cachedPoses)
         {
             if (cp.legacyTag) liftBass (cp);
+            if (std::abs (alpha - 1.0) >= 0.0015)
+                warpSpectrumFreqScale (cp, alpha);
             shiftSpeakerLag (cp, us);
             if (cp.truePose) mixWithNewFront (cp, oldFront, newFront);      // older files' filters carry the delay of their place, a front filter does not
         }
@@ -3406,7 +3728,19 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
             if (q.name.rfind ("MyEars-", 0) == 0 && ! isFrontSubject (q, b.version))
             {
                 for (size_t i = 0; i < q.az.size(); ++i)
+                {
+                    if (std::abs (alpha - 1.0) >= 0.0015)
+                    {
+                        const auto& ipsi = (q.az[i] >= 0.0f) ? q.l[i] : q.r[i];
+                        size_t pk = 0; float mx = 0.0f;
+                        const size_t lim = std::min (ipsi.size(), (size_t) std::max<long> (64L, std::lround (0.015 * a.fs)));
+                        for (size_t n = 0; n < lim; ++n)
+                            if (std::abs (ipsi[n]) > mx) { mx = std::abs (ipsi[n]); pk = n; }
+                        warpIrTimeScale (q.l[i], alpha, (double) a.fs, (double) pk);
+                        warpIrTimeScale (q.r[i], alpha, (double) a.fs, (double) pk);
+                    }
                     if (q.az[i] < 0.0f) { delayIR (q.l[i], us * 1.0e-6 * a.fs); delayIR (q.r[i], us * 1.0e-6 * a.fs); }
+                }
                 a.subjects.push_back (std::move (q));
             }
     }
@@ -3515,7 +3849,9 @@ inline BeforeAfter compareFrontFilters (const std::string& newest, const std::st
     CachedPoseSpectrum was;
     was.binHz = b.cachedBinHz; was.hL = b.cachedHL; was.hR = b.cachedHR;
     applyClosedLoopToCachedSpectrum (was, b.closedLoop);
-    shiftSpeakerLag (was, matchSetups (here, there, fs).speakerLagUs);
+    const auto mm = matchSetups (here, there, fs);
+    // Keep only head-tracking lateral lag alignment on `was` (the live old filter does NOT warp itself when room temp drifts!)
+    shiftSpeakerLag (was, mm.speakerLagUs);
     r.now    = 0.5 * (there1 + there0);
     r.before = leftAtFarEar (was, here, fs);
     r.ok     = there1 < 0.0 && there0 < 0.0;
@@ -3940,13 +4276,16 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         if (m.similarity < kSameSetupSimilarity || m.bassStateChanged)
             continue;
 
-        // Align past sitting's right speaker (h[2], h[3]) to current seat arrival lag (+m.speakerLagUs matches adoptMeasurement!)
+        // Align past sitting's speed-of-sound thermal drift (v1.14.0) + right speaker arrival lag (+m.speakerLagUs)
         const double shiftUs      = (std::abs (m.speakerLagUs) <= 450.0) ? m.speakerLagUs : 0.0;
         const double shiftSamples = shiftUs * 1.0e-6 * ms.gridFs;
+        const bool   doThermal    = (std::abs (m.tempAlpha - 1.0) >= 0.0015);
         for (auto f : sit.front)
         {
             if (f.h[0].size() != wantSTaps)
                 for (auto& h : f.h) h.resize (wantSTaps, 0.0f);
+            if (doThermal)
+                warpFrontResponsesTimeScale (f, m.tempAlpha, ms.gridFs);
             if (std::abs (shiftSamples) > 0.02)
             {
                 delayIR (f.h[2], shiftSamples);
@@ -3956,6 +4295,8 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         }
         for (auto l : sit.longFront)
         {
+            if (doThermal)
+                warpFrontResponsesTimeScale (l, m.tempAlpha, ms.gridFs);
             if (std::abs (shiftSamples) > 0.02)
             {
                 delayIR (l.h[2], shiftSamples);
@@ -3981,6 +4322,8 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
                     }
                     cp.legacyTag = false;
                 }
+                if (doThermal)
+                    warpSpectrumFreqScale (cp, m.tempAlpha);
                 if (std::abs (shiftUs) > 0.2)
                     shiftSpeakerLag (cp, shiftUs);
                 ms.historyPoses.push_back (std::move (cp));

@@ -352,6 +352,19 @@ int wmain (int argc, wchar_t** argv)
     arithmetic();
     listeners();
     wholeRuns();
+    // Audit: zeroFor() under radial barrel distortion (k1 = -0.15) must distort (cx, cy, faceW) jointly so
+    // sitting at ref reports exact target offsetX with 0.00 cm fake depth (z) and 0.00 cm fake height (y)!
+    {
+        const float lensT = 2.0f * std::tan (45.0f * (float) (kPi / 180.0)), lensK1 = -0.15f, asp = 9.0f / 16.0f;
+        const HeadReading ref { 0.62, 0.36, 0.14, 0.0 };
+        const float dist = xtc::ht::calibratedDistanceCm ((float) ref.cx, (float) ref.cy, (float) ref.width, lensT, lensK1, asp);
+        const double wantUs = delayUsAt (4.0);
+        const auto zCfg = zeroFor (ref, wantUs, false, dist, 1.0f, kHalfAngleDeg, kSpeakerDistCm, lensT, lensK1, asp);
+        float rx = 0.0f, rz = 0.0f, ryaw = 0.0f;
+        xtc::ht::computeMetricPose ((float) ref.cx, (float) ref.width, 0.0f, zCfg, false, dist, 1.0f, rx, rz, ryaw, (float) ref.cy, asp);
+        std::printf ("[barrelZeroFor] wantX=+4.00cm -> gotX=%+.3fcm gotZ=%+.4fcm (want 0.0000)\n", rx, rz);
+        check (std::abs (rx - 4.0f) < 0.05f && std::abs (rz) < 0.02f, "zeroFor barrel distortion round-trip yields zero fake depth");
+    }
     std::printf (failures == 0 ? "ALL PASS\n" : "%d FAILED\n", failures);
     return failures;
 }

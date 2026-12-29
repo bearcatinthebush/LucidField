@@ -58,6 +58,11 @@ if (Test-Path $cfg) {
     }
 }
 
+# Ensure cross-session ProgramData\LucidField grants Modify/Replace to both LOCAL SERVICE (audiodg.exe) and Users (Editor/Tracker)
+$progLucid = Join-Path $env:ProgramData 'LucidField'
+New-Item -ItemType Directory -Force $progLucid -ErrorAction SilentlyContinue | Out-Null
+try { & icacls.exe $progLucid /grant '*S-1-5-19:(OI)(CI)(M)' '*S-1-5-32-545:(OI)(CI)(M)' /T /C /Q 2>$null | Out-Null } catch {}
+
 # Reconcile any stale updater state left from an older background check/stage
 $updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
 if (Test-Path $updStateFile) {

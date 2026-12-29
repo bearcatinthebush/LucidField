@@ -339,13 +339,17 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
     const int tailTap  = std::max (8, (int) std::lround (10.0e-3 * fs));
 
     std::vector<cd> Xdir (N, 0.0), XdirShort (N, 0.0), Xear (N, 0.0), Xrev (N, 0.0), Xnoi (N, 0.0);
-    const int nLen = std::max (0, pk - (int) std::lround (0.80e-3 * fs));
+    // Skip windowIR's initial 1.5 ms cosine fade-in when measuring the pre-direct noise floor so noise isn't underestimated
+    const int nEnd = std::max (0, pk - (int) std::lround (0.80e-3 * fs));
+    int nStart = (int) std::lround (1.50e-3 * fs);
+    if (nEnd - nStart < 16) nStart = 0;
+    const int nLen = std::max (0, nEnd - nStart);
     if (nLen >= 16)
     {
         for (int i = 0; i < nLen; ++i)
         {
             const double wn = 0.5 - 0.5 * std::cos (2.0 * kPi * (double) i / (double) (nLen - 1));
-            Xnoi[(size_t) i] = (double) h[(size_t) i] * wn;
+            Xnoi[(size_t) i] = (double) h[(size_t) (nStart + i)] * wn;
         }
         fft (Xnoi, false);
     }
@@ -440,12 +444,16 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
     for (size_t i = 0; i < h.size(); ++i)
         bp[i] = lp2.tick (lp1.tick (hp2.tick (hp1.tick ((double) h[i]))));
 
+    // Estimate in-band (380-4200 Hz) noise power spectrally from Xnoi (immune to causal Butterworth startup transients)
     double noiseBp = 0.0;
-    if (nLen >= 16)
+    if (noiseNorm > 0.0)
     {
-        for (int i = 0; i < nLen; ++i)
-            noiseBp += bp[(size_t) i] * bp[(size_t) i];
-        noiseBp /= (double) nLen;
+        const int kb0 = std::max (1, (int) std::floor (380.0 / binHz));
+        const int kb1 = std::min ((int) (N / 2) - 1, (int) std::ceil (4200.0 / binHz));
+        double sumN = 0.0;
+        for (int k = kb0; k <= kb1; ++k)
+            sumN += std::norm (Xnoi[(size_t) k]);
+        noiseBp = (2.0 * sumN / (double) N) * noiseNorm;
     }
     const int edtLen = std::max (1, revEnd);
     std::vector<double> pClean ((size_t) edtLen, 0.0);
@@ -1264,14 +1272,14 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     }
 
     // Genuine acoustically treatable room/desk reflections start at >= 1.65 ms (protects <1.5 ms pinna/collar diffraction)
-    // Keep mask & 1 (asymmetric / late side wall) and mask & 2 (symmetric early <= 5.5 ms) strictly disjoint!
-    auto isSideTarget = [] (const Reflection& rf) noexcept
+    // Align What-If masks strictly with geometry-aware symCut / sideCut cutoffs and keep them strictly disjoint!
+    auto isSideTarget = [symCut, sideCut] (const Reflection& rf) noexcept
     {
-        return rf.delayMs >= 1.65f && rf.delayMs <= 12.0f && (rf.side != 0 || (rf.category == 3 && rf.delayMs > 5.5f));
+        return rf.delayMs >= 1.65f && rf.delayMs <= sideCut && (rf.side != 0 || (rf.category == 3 && rf.delayMs >= symCut));
     };
-    auto isSymTarget = [] (const Reflection& rf) noexcept
+    auto isSymTarget = [symCut] (const Reflection& rf) noexcept
     {
-        return rf.delayMs >= 1.65f && rf.delayMs <= 5.5f && rf.side == 0;
+        return rf.delayMs >= 1.65f && rf.delayMs < symCut && rf.side == 0;
     };
     for (int idx = 0; idx < (int) rep.reflections.size(); ++idx)
     {

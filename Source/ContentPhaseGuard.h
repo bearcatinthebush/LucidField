@@ -45,38 +45,47 @@ public:
     void prepare (double sampleRate) noexcept
     {
         fs = std::max (8000.0, sampleRate);
-        hpL.setHighPass  (fs, 30.0,   0.70710678);
+        // Decimate ultrasonic rates (>= 54 kHz) down to ~48 kHz analysis rate using boxcar anti-aliasing
+        // (sinc nulls at 48/96/192 kHz, <0.04 dB droop at 2.5 kHz) for 4-12x lower high-SR CPU.
+        dec = (fs > 54000.0) ? std::max (1, (int) std::lround (fs / 48000.0)) : 1;
+        fsAnal = fs / (double) dec;
+        const double fsCtrl = fsAnal / (double) kCtrlStride;
+
+        hpL.setHighPass  (fsAnal, 30.0,   0.70710678);
         hpR = hpL;
         // 4th-order Butterworth LPF at 220 Hz (24 dB/oct)
-        lp1L.setLowPass  (fs, 220.0,  0.54119610);
+        lp1L.setLowPass  (fsAnal, 220.0,  0.54119610);
         lp1R = lp1L;
-        lp2L.setLowPass  (fs, 220.0,  1.30656296);
+        lp2L.setLowPass  (fsAnal, 220.0,  1.30656296);
         lp2R = lp2L;
 
         // XTC-band side power reference (30-2500 Hz) so mono kicks and >4 kHz hi-hats never mask anti-phase pads
-        hpSideRef.setHighPass (fs, 30.0,   0.70710678);
-        lpSideRef.setLowPass  (fs, 2500.0, 0.70710678);
+        hpSideRef.setHighPass (fsAnal, 30.0,   0.70710678);
+        lpSideRef.setLowPass  (fsAnal, 2500.0, 0.70710678);
 
         // Mid-band 260 Hz pre-HPF + 3 cascaded (4th-order) narrow BPFs at 520, 735, 1040 Hz (Q = 2.6)
-        hpMidL.setHighPass (fs, 260.0, 0.70710678);
+        hpMidL.setHighPass (fsAnal, 260.0, 0.70710678);
         hpMidR = hpMidL;
-        bp1aL.setBandPass (fs, 520.0,  2.60); bp1bL = bp1aL; bp1aR = bp1aL; bp1bR = bp1aL;
-        bpMaL.setBandPass (fs, 735.0,  2.60); bpMbL = bpMaL; bpMaR = bpMaL; bpMbR = bpMaL;
-        bp2aL.setBandPass (fs, 1040.0, 2.60); bp2bL = bp2aL; bp2aR = bp2aL; bp2bR = bp2aL;
+        bp1aL.setBandPass (fsAnal, 520.0,  2.60); bp1bL = bp1aL; bp1aR = bp1aL; bp1bR = bp1aL;
+        bpMaL.setBandPass (fsAnal, 735.0,  2.60); bpMbL = bpMaL; bpMaR = bpMaL; bpMbR = bpMaL;
+        bp2aL.setBandPass (fsAnal, 1040.0, 2.60); bp2bL = bp2aL; bp2aR = bp2aL; bp2bR = bp2aL;
 
-        aEnvLo   = (float) (1.0 - std::exp (-1.0 / (0.120 * fs)));
-        aEnvMd   = (float) (1.0 - std::exp (-1.0 / (0.150 * fs)));
-        aEnvRef  = (float) (1.0 - std::exp (-1.0 / (0.200 * fs)));
-        aF5      = (float) (1.0 - std::exp (-1.0 / (0.005 * fs)));
-        aF25     = (float) (1.0 - std::exp (-1.0 / (0.025 * fs)));
-        aEv      = (float) (1.0 - std::exp (-1.0 / (0.550 * fs)));
-        aPos     = (float) (1.0 - std::exp (-1.0 / (0.150 * fs)));
-        aAtk     = (float) (1.0 - std::exp (-1.0 / (0.040 * fs)));
-        aRel     = (float) (1.0 - std::exp (-1.0 / (0.180 * fs)));
-        aPkDec     = (float) std::exp (-1.0 / (4.000 * fs));
-        holdStep   = (float) (1.0 / (3.200 * fs));
-        maskCharge = (float) (1.0 / (0.150 * fs));
-        maskDrain  = (float) (1.0 / (0.500 * fs));
+        aEnvLo   = (float) (1.0 - std::exp (-1.0 / (0.120 * fsAnal)));
+        aEnvMd   = (float) (1.0 - std::exp (-1.0 / (0.150 * fsAnal)));
+        aEnvRef  = (float) (1.0 - std::exp (-1.0 / (0.200 * fsAnal)));
+        aF5      = (float) (1.0 - std::exp (-1.0 / (0.005 * fsAnal)));
+        aF25     = (float) (1.0 - std::exp (-1.0 / (0.025 * fsAnal)));
+        aPkDec   = (float) std::exp (-1.0 / (4.000 * fsAnal));
+
+        aEv        = (float) (1.0 - std::exp (-1.0 / (0.550 * fsCtrl)));
+        aPos       = (float) (1.0 - std::exp (-1.0 / (0.150 * fsCtrl)));
+        holdStep   = (float) (1.0 / (3.200 * fsCtrl));
+        maskCharge = (float) (1.0 / (0.150 * fsCtrl));
+        maskDrain  = (float) (1.0 / (0.500 * fsCtrl));
+
+        // Double-precision gain smoothing coefficients eliminate IEEE-754 float32 fixed-point stall (~0.99974)
+        aAtk = 1.0 - std::exp (-1.0 / (0.040 * fs));
+        aRel = 1.0 - std::exp (-1.0 / (0.180 * fs));
         reset();
     }
 
@@ -90,6 +99,8 @@ public:
         bpMaL.reset(); bpMbL.reset(); bpMaR.reset(); bpMbR.reset();
         bp2aL.reset(); bp2bL.reset(); bp2aR.reset(); bp2bR.reset();
 
+        decCnt = 0; ctrlCnt = 0;
+        decSumL = decSumR = 0.0f;
         pSideXtc = 0.0f;
         pLLo = pRLo = c0Lo = pSLo = pSPkLo = f5Lo = f25Lo = posEvLo = posHoldLo = maskHoldLo = 0.0f;
         prevLoL = prevLoR = qLo = pLoUL = pLoDR = 0.0f;
@@ -99,13 +110,15 @@ public:
         prev1L = prev1R = prevMR = prevM2R = 0.0f;
         q1 = p1UL = p1DR = qM = pMUL = pMDR = q2 = p2UL = p2DR = 0.0f;
         evLo = evMd = 0.0f;
-        alphaLo = 1.0f;
-        alphaMd = 1.0f;
+        tgtLo = tgtMd = 1.0;
+        alphaLo = 1.0;
+        alphaMd = 1.0;
     }
 
     bool isSettledIdle() const noexcept
     {
-        return alphaLo >= 0.9999f && alphaMd >= 0.9999f
+        return alphaLo >= 0.9999 && alphaMd >= 0.9999
+            && tgtLo >= 0.9999 && tgtMd >= 0.9999
             && evLo < 1.0e-4f && evMd < 1.0e-4f
             && posEvLo < 1.0e-4f && posEvMd < 1.0e-4f
             && posHoldLo <= 0.0f && posHoldMd <= 0.0f
@@ -126,45 +139,141 @@ public:
             posHoldLo = posHoldMd = 0.0f;
             maskHoldLo = maskHoldMd = 0.0f;
             pSPkLo = pSPkMd = 0.0f;
-            if (alphaLo >= 0.9999f && alphaMd >= 0.9999f)
+            tgtLo = tgtMd = 1.0;
+            if (alphaLo >= 0.9999 && alphaMd >= 0.9999)
             {
-                alphaLo = alphaMd = 1.0f;
+                alphaLo = alphaMd = 1.0;
                 outLo = outMd = 1.0f;
                 return;
             }
-            alphaLo += aRel * (1.0f - alphaLo);
-            alphaMd += aRel * (1.0f - alphaMd);
-            if (alphaLo > 0.9999f) alphaLo = 1.0f;
-            if (alphaMd > 0.9999f) alphaMd = 1.0f;
-            outLo = alphaLo;
-            outMd = alphaMd;
+            alphaLo += aRel * (1.0 - alphaLo);
+            alphaMd += aRel * (1.0 - alphaMd);
+            if (alphaLo >= 0.9995) alphaLo = 1.0;
+            if (alphaMd >= 0.9995) alphaMd = 1.0;
+            outLo = (float) alphaLo;
+            outMd = (float) alphaMd;
             return;
         }
 
+        float inL = rawL, inR = rawR;
+        bool runAnal = true;
+        if (dec > 1)
+        {
+            decSumL += rawL;
+            decSumR += rawR;
+            if (++decCnt < dec)
+                runAnal = false;
+            else
+            {
+                const float invDec = 1.0f / (float) dec;
+                inL = decSumL * invDec;
+                inR = decSumR * invDec;
+                decSumL = decSumR = 0.0f;
+                decCnt = 0;
+            }
+        }
+
+        if (runAnal)
+        {
+            // 2 * side^2 == L^2 + R^2 for pure anti-phase L = -R, and == 0 for pure mono L = R
+            const float sideXtc = lpSideRef.process (hpSideRef.process (0.5f * (inL - inR)));
+            pSideXtc += aEnvRef * (2.0f * sideXtc * sideXtc - pSideXtc);
+
+            // 1) Low-band analysis (30-220 Hz, 24 dB/oct)
+            const float lLo  = lp2L.process (lp1L.process (hpL.process (inL)));
+            const float rLo  = lp2R.process (lp1R.process (hpR.process (inR)));
+            const float oLoL = prevLoL, oLoR = prevLoR;  prevLoL = lLo; prevLoR = rLo;
+            const float uLoL = 0.5f * (lLo + oLoL), dLoR = rLo - oLoR;
+            const float sLo  = 0.5f * (lLo - rLo);
+            const float eLo  = lLo * lLo + rLo * rLo;
+            pLLo  += aEnvLo * (lLo * lLo - pLLo);
+            pRLo  += aEnvLo * (rLo * rLo - pRLo);
+            c0Lo  += aEnvLo * (lLo * rLo - c0Lo);
+            pSLo  += aEnvLo * (2.0f * sLo * sLo - pSLo);
+            qLo   += aEnvLo * (0.5f * (oLoL * rLo - lLo * oLoR) - qLo);
+            pLoUL += aEnvLo * (uLoL * uLoL - pLoUL);
+            pLoDR += aEnvLo * (dLoR * dLoR - pLoDR);
+            f5Lo  += aF5    * (eLo - f5Lo);
+            f25Lo += aF25   * (eLo - f25Lo);
+            pSPkLo = std::max (pSLo, pSPkLo * aPkDec);
+
+            // 2) Mid-band 3-filter analysis (260 Hz pre-HPF -> 520, 735, 1040 Hz 4th-order BPFs)
+            const float hL   = hpMidL.process (inL);
+            const float hR   = hpMidR.process (inR);
+            const float m1L  = bp1bL.process (bp1aL.process (hL));
+            const float m1R  = bp1bR.process (bp1aR.process (hR));
+            const float mML  = bpMbL.process (bpMaL.process (hL));
+            const float mMR  = bpMbR.process (bpMaR.process (hR));
+            const float m2L  = bp2bL.process (bp2aL.process (hL));
+            const float m2R  = bp2bR.process (bp2aR.process (hR));
+            const float o1L  = prev1L,  o1R = prev1R;   prev1L  = m1L; prev1R  = m1R;
+            const float oML  = prevML,  oMR = prevMR;   prevML  = mML; prevMR  = mMR;
+            const float o2L  = prevM2L, o2R = prevM2R;  prevM2L = m2L; prevM2R = m2R;
+            const float dmML = mML - oML;
+            const float dm2L = m2L - o2L;
+            const float u1L  = 0.5f * (m1L + o1L), d1R = m1R - o1R;
+            const float uML  = 0.5f * (mML + oML), dMR = mMR - oMR;
+            const float u2L  = 0.5f * (m2L + o2L), d2R = m2R - o2R;
+            const float s1   = 0.5f * (m1L - m1R);
+            const float sM   = 0.5f * (mML - mMR);
+            const float s2   = 0.5f * (m2L - m2R);
+
+            const float eMd = m1L * m1L + m1R * m1R + mML * mML + mMR * mMR + m2L * m2L + m2R * m2R;
+            p1L   += aEnvMd * (m1L * m1L - p1L);
+            p1R   += aEnvMd * (m1R * m1R - p1R);
+            c1    += aEnvMd * (m1L * m1R - c1);
+            pML   += aEnvMd * (mML * mML - pML);
+            pMR   += aEnvMd * (mMR * mMR - pMR);
+            cM    += aEnvMd * (mML * mMR - cM);
+            p2L   += aEnvMd * (m2L * m2L - p2L);
+            p2R   += aEnvMd * (m2R * m2R - p2R);
+            c2    += aEnvMd * (m2L * m2R - c2);
+            pSMd  += aEnvMd * (2.0f * (s1 * s1 + sM * sM + s2 * s2) - pSMd);
+            c1MRe += aEnvMd * (m1L * mML  - c1MRe);
+            c1MIm += aEnvMd * (m1L * dmML - c1MIm);
+            pDM   += aEnvMd * (dmML * dmML - pDM);
+            cM2Re += aEnvMd * (mML * m2L  - cM2Re);
+            cM2Im += aEnvMd * (mML * dm2L - cM2Im);
+            pD2   += aEnvMd * (dm2L * dm2L - pD2);
+            q1    += aEnvMd * (0.5f * (o1L * m1R - m1L * o1R) - q1);
+            p1UL  += aEnvMd * (u1L * u1L - p1UL);
+            p1DR  += aEnvMd * (d1R * d1R - p1DR);
+            qM    += aEnvMd * (0.5f * (oML * mMR - mML * oMR) - qM);
+            pMUL  += aEnvMd * (uML * uML - pMUL);
+            pMDR  += aEnvMd * (dMR * dMR - pMDR);
+            q2    += aEnvMd * (0.5f * (o2L * m2R - m2L * o2R) - q2);
+            p2UL  += aEnvMd * (u2L * u2L - p2UL);
+            p2DR  += aEnvMd * (d2R * d2R - p2DR);
+            f5Md  += aF5    * (eMd - f5Md);
+            f25Md += aF25   * (eMd - f25Md);
+            pSPkMd = std::max (pSMd, pSPkMd * aPkDec);
+
+            // Control-rate nonlinear decision logic (~6 kHz @ 48 kHz = 0.167 ms, 30x faster than 5 ms envelope)
+            if (++ctrlCnt >= kCtrlStride)
+            {
+                ctrlCnt = 0;
+                updateControlTargets();
+            }
+        }
+
+        alphaLo += (tgtLo < alphaLo ? aAtk : aRel) * (tgtLo - alphaLo);
+        alphaMd += (tgtMd < alphaMd ? aAtk : aRel) * (tgtMd - alphaMd);
+        if (tgtLo >= 0.9999 && alphaLo >= 0.9995) alphaLo = 1.0;
+        if (tgtMd >= 0.9999 && alphaMd >= 0.9995) alphaMd = 1.0;
+        outLo = (float) alphaLo;
+        outMd = (float) alphaMd;
+    }
+
+    float currentShare() const noexcept { return (float) std::min (alphaLo, alphaMd); }
+
+private:
+    static constexpr int kCtrlStride = 8;
+
+    void updateControlTargets() noexcept
+    {
         constexpr float kEps = 1.0e-14f;
-        // 2 * side^2 == L^2 + R^2 for pure anti-phase L = -R, and == 0 for pure mono L = R
-        const float sideXtc = lpSideRef.process (hpSideRef.process (0.5f * (rawL - rawR)));
-        pSideXtc += aEnvRef * (2.0f * sideXtc * sideXtc - pSideXtc);
 
-        // 1) Low-band analysis (30-220 Hz, 24 dB/oct): rejects mid leakage & 50 cm AB 330 Hz notes,
-        //    plus bias-free antisymmetric quadrature zero-lag gate (rejects Decca-tree cello 2.55 ms & Haas bass 3.40 ms)
-        const float lLo  = lp2L.process (lp1L.process (hpL.process (rawL)));
-        const float rLo  = lp2R.process (lp1R.process (hpR.process (rawR)));
-        const float oLoL = prevLoL, oLoR = prevLoR;  prevLoL = lLo; prevLoR = rLo;
-        const float uLoL = 0.5f * (lLo + oLoL), dLoR = rLo - oLoR;
-        const float sLo  = 0.5f * (lLo - rLo);
-        const float eLo  = lLo * lLo + rLo * rLo;
-        pLLo  += aEnvLo * (lLo * lLo - pLLo);
-        pRLo  += aEnvLo * (rLo * rLo - pRLo);
-        c0Lo  += aEnvLo * (lLo * rLo - c0Lo);
-        pSLo  += aEnvLo * (2.0f * sLo * sLo - pSLo);
-        qLo   += aEnvLo * (0.5f * (oLoL * rLo - lLo * oLoR) - qLo);
-        pLoUL += aEnvLo * (uLoL * uLoL - pLoUL);
-        pLoDR += aEnvLo * (dLoR * dLoR - pLoDR);
-        f5Lo  += aF5    * (eLo - f5Lo);
-        f25Lo += aF25   * (eLo - f25Lo);
-        pSPkLo = std::max (pSLo, pSPkLo * aPkDec);
-
+        // 1) Low-band control decision
         const float denLo = std::sqrt (std::max (0.0f, pLLo * pRLo)) + kEps;
         const float ic0Lo = std::clamp (c0Lo / denLo, -1.0f, 1.0f);
         const float qcLo  = std::clamp (qLo / (std::sqrt (std::max (0.0f, pLoUL * pLoDR)) + kEps), -1.0f, 1.0f);
@@ -194,64 +303,9 @@ public:
         else if (rawLo <= 0.5f && evLo < 0.15f)
             maskHoldLo = 0.0f;
         evLo += (monoMaskedLo ? 0.18f * aEv : aEv) * (rawLo - evLo);
-        const float pLo   = smoothstep (0.35f, 0.75f, evLo);
+        const float pLo = smoothstep (0.35f, 0.75f, evLo);
 
-        // 2) Mid-band 3-filter analysis (260 Hz pre-HPF -> 520, 735, 1040 Hz 4th-order BPFs):
-        //    - Adjacent non-harmonic pairs (520&735) or (735&1040) catch 1-octave anti-phase synths while defeating
-        //      1:2 and 1:3 spaced-mic harmonics (clarinet, horn, saw) and single-tone skirt leak (coh1M, cohM2).
-        //    - Signed-ILD uniformity rejects L+R binaural multi-instrument duets/trios while catching L=-0.75R.
-        const float hL   = hpMidL.process (rawL);
-        const float hR   = hpMidR.process (rawR);
-        const float m1L  = bp1bL.process (bp1aL.process (hL));
-        const float m1R  = bp1bR.process (bp1aR.process (hR));
-        const float mML  = bpMbL.process (bpMaL.process (hL));
-        const float mMR  = bpMbR.process (bpMaR.process (hR));
-        const float m2L  = bp2bL.process (bp2aL.process (hL));
-        const float m2R  = bp2bR.process (bp2aR.process (hR));
-        const float o1L  = prev1L,  o1R = prev1R;   prev1L  = m1L; prev1R  = m1R;
-        const float oML  = prevML,  oMR = prevMR;   prevML  = mML; prevMR  = mMR;
-        const float o2L  = prevM2L, o2R = prevM2R;  prevM2L = m2L; prevM2R = m2R;
-        const float dmML = mML - oML;
-        const float dm2L = m2L - o2L;
-        const float u1L  = 0.5f * (m1L + o1L), d1R = m1R - o1R;
-        const float uML  = 0.5f * (mML + oML), dMR = mMR - oMR;
-        const float u2L  = 0.5f * (m2L + o2L), d2R = m2R - o2R;
-        const float s1   = 0.5f * (m1L - m1R);
-        const float sM   = 0.5f * (mML - mMR);
-        const float s2   = 0.5f * (m2L - m2R);
-
-        const float eMd = m1L * m1L + m1R * m1R + mML * mML + mMR * mMR + m2L * m2L + m2R * m2R;
-        p1L   += aEnvMd * (m1L * m1L - p1L);
-        p1R   += aEnvMd * (m1R * m1R - p1R);
-        c1    += aEnvMd * (m1L * m1R - c1);
-        pML   += aEnvMd * (mML * mML - pML);
-        pMR   += aEnvMd * (mMR * mMR - pMR);
-        cM    += aEnvMd * (mML * mMR - cM);
-        p2L   += aEnvMd * (m2L * m2L - p2L);
-        p2R   += aEnvMd * (m2R * m2R - p2R);
-        c2    += aEnvMd * (m2L * m2R - c2);
-        pSMd  += aEnvMd * (2.0f * (s1 * s1 + sM * sM + s2 * s2) - pSMd);
-        c1MRe += aEnvMd * (m1L * mML  - c1MRe);
-        c1MIm += aEnvMd * (m1L * dmML - c1MIm);
-        pDM   += aEnvMd * (dmML * dmML - pDM);
-        cM2Re += aEnvMd * (mML * m2L  - cM2Re);
-        cM2Im += aEnvMd * (mML * dm2L - cM2Im);
-        pD2   += aEnvMd * (dm2L * dm2L - pD2);
-        // Zero-bias antisymmetric inter-channel quadrature: 0.5*(oL*mR - mL*oR) === 0 sample-by-sample for L = -g*R
-        // at every frequency and sample rate, while equaling +sin(2*pi*f*tau) for any physical acoustic ITD tau.
-        q1    += aEnvMd * (0.5f * (o1L * m1R - m1L * o1R) - q1);
-        p1UL  += aEnvMd * (u1L * u1L - p1UL);
-        p1DR  += aEnvMd * (d1R * d1R - p1DR);
-        qM    += aEnvMd * (0.5f * (oML * mMR - mML * oMR) - qM);
-        pMUL  += aEnvMd * (uML * uML - pMUL);
-        pMDR  += aEnvMd * (dMR * dMR - pMDR);
-        q2    += aEnvMd * (0.5f * (o2L * m2R - m2L * o2R) - q2);
-        p2UL  += aEnvMd * (u2L * u2L - p2UL);
-        p2DR  += aEnvMd * (d2R * d2R - p2DR);
-        f5Md  += aF5    * (eMd - f5Md);
-        f25Md += aF25   * (eMd - f25Md);
-        pSPkMd = std::max (pSMd, pSPkMd * aPkDec);
-
+        // 2) Mid-band control decision
         const float ic1   = std::clamp (c1 / (std::sqrt (std::max (0.0f, p1L * p1R)) + kEps), -1.0f, 1.0f);
         const float icM   = std::clamp (cM / (std::sqrt (std::max (0.0f, pML * pMR)) + kEps), -1.0f, 1.0f);
         const float ic2   = std::clamp (c2 / (std::sqrt (std::max (0.0f, p2L * p2R)) + kEps), -1.0f, 1.0f);
@@ -318,20 +372,12 @@ public:
         else if (rawMd <= 0.5f && evMd < 0.15f)
             maskHoldMd = 0.0f;
         evMd += (monoMaskedMd ? 0.18f * aEv : aEv) * (rawMd - evMd);
-        const float pMd   = smoothstep (0.35f, 0.75f, evMd);
+        const float pMd = smoothstep (0.35f, 0.75f, evMd);
 
-        const float tgtLo = 1.0f - 0.85f * pLo;   // [0.15, 1.00]
-        const float tgtMd = 1.0f - 0.75f * pMd;   // [0.25, 1.00]
-
-        alphaLo += (tgtLo < alphaLo ? aAtk : aRel) * (tgtLo - alphaLo);
-        alphaMd += (tgtMd < alphaMd ? aAtk : aRel) * (tgtMd - alphaMd);
-        outLo = alphaLo;
-        outMd = alphaMd;
+        tgtLo = 1.0 - 0.85 * (double) pLo;   // [0.15, 1.00]
+        tgtMd = 1.0 - 0.75 * (double) pMd;   // [0.25, 1.00]
     }
 
-    float currentShare() const noexcept { return std::min (alphaLo, alphaMd); }
-
-private:
     static float smoothstep (float e0, float e1, float x) noexcept
     {
         const float t = std::clamp ((x - e0) / (e1 - e0), 0.0f, 1.0f);
@@ -388,10 +434,13 @@ private:
         }
     };
 
-    double fs = 48000.0;
+    double fs = 48000.0, fsAnal = 48000.0;
+    int    dec = 1, decCnt = 0, ctrlCnt = 0;
+    float  decSumL = 0.0f, decSumR = 0.0f;
     float  aEnvLo = 0.00017f, aEnvMd = 0.00014f, aEnvRef = 0.00010f, aF5 = 0.0042f, aF25 = 0.00083f;
-    float  aEv = 0.000038f, aPos = 0.00014f, aAtk = 0.0005f, aRel = 0.00011f, aPkDec = 0.999995f, holdStep = 6.5e-6f;
-    float  maskCharge = 0.00014f, maskDrain = 0.000042f;
+    float  aEv = 0.00030f, aPos = 0.0011f, aPkDec = 0.999995f, holdStep = 5.2e-5f;
+    float  maskCharge = 0.0011f, maskDrain = 0.00033f;
+    double aAtk = 0.0005, aRel = 0.00011;
     Biquad hpL, hpR, lp1L, lp1R, lp2L, lp2R;
     Biquad hpSideRef, lpSideRef;
     Biquad hpMidL, hpMidR;
@@ -406,6 +455,7 @@ private:
     float  prev1L = 0.0f, prev1R = 0.0f, prevMR = 0.0f, prevM2R = 0.0f;
     float  q1 = 0.0f, p1UL = 0.0f, p1DR = 0.0f, qM = 0.0f, pMUL = 0.0f, pMDR = 0.0f, q2 = 0.0f, p2UL = 0.0f, p2DR = 0.0f;
     float  evLo = 0.0f, evMd = 0.0f;
-    float  alphaLo = 1.0f, alphaMd = 1.0f;
+    double tgtLo = 1.0, tgtMd = 1.0;
+    double alphaLo = 1.0, alphaMd = 1.0;
 };
 } // namespace xtc::dyn

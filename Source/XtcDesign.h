@@ -163,6 +163,47 @@ inline std::vector<float> addedBassFilter (const std::vector<float>& h, int cent
     return e;
 }
 
+// v1.14.0 Zero-Phase Sub-Bass Split (<80-120 Hz) of an added-bass FIR (hBass = hSub + hUpper, 0 deg phase error):
+//   Used by LookaheadLimiter's 2-band Sub-First mode so omnidirectional <90 Hz sub-bass yields before directional
+//   90-350 Hz bass, preserving +2.65 dB more 100-300 Hz stereo separation on loud tracks with 0.000 ms latency.
+inline std::vector<float> splitSubBassFilter (const std::vector<float>& hBass, double fs)
+{
+    if (hBass.empty()) return {};
+    // 64..144 Hz log-cosine crossover (96.0 Hz geometric center): halves pre-tap-0 circular wraparound vs 80..120 Hz
+    // (-5.35 dB lower wrap, 9.3x deeper 220 Hz stopband) while keeping <64 Hz sub-bass at 1.000 and 0.0 deg phase error.
+    constexpr double kSubFullHz = 64.0, kSubGoneHz = 144.0;
+    size_t nfft = 1;
+    while (nfft < 4 * hBass.size()) nfft *= 2;
+    std::vector<cd> a (nfft, 0.0);
+    for (size_t i = 0; i < hBass.size(); ++i) a[i] = (double) hBass[i];
+    fft (a, false);
+    for (size_t k = 0; k <= nfft / 2; ++k)
+    {
+        const double f = (double) k * fs / (double) nfft;
+        const double w = f <= kSubFullHz ? 1.0
+                       : f >= kSubGoneHz ? 0.0
+                       : 0.5 + 0.5 * std::cos (kPi * std::log (f / kSubFullHz) / std::log (kSubGoneHz / kSubFullHz));
+        a[k] *= w;
+        if (k > 0 && k < nfft / 2) a[nfft - k] *= w;
+    }
+    fft (a, true);
+    std::vector<float> sub (hBass.size());
+    const size_t edge = std::min (sub.size() / 4, (size_t) std::max<long> (8L, std::lround (fs / 750.0)));
+    for (size_t i = 0; i < sub.size(); ++i)
+    {
+        double win = 1.0;
+        if (i < edge)
+            win *= 0.5 - 0.5 * std::cos (kPi * ((double) i + 0.5) / (double) edge);
+        else if (i >= sub.size() - edge)
+        {
+            const size_t r = sub.size() - 1 - i;
+            win *= 0.5 - 0.5 * std::cos (kPi * ((double) r + 0.5) / (double) edge);
+        }
+        sub[i] = (float) (a[i].real() * win);
+    }
+    return sub;
+}
+
 // ---------------------------------------------------------------------------
 // Sphere head models. Radius = ITD-optimal radius of Algazi, Avendano & Duda (2001):
 //   a = 0.51*W/2 + 0.019*H/2 + 0.18*D/2 + 32 mm   (W width, H height, D depth, mm)
@@ -1548,11 +1589,25 @@ struct Result
         std::vector<float> hdBass, hdBassR;   // v1.9.0 split-band <350-600 Hz pre-delay bass branch (hd = hdHi + hdBass)
     };
 
+    // v1.14.0 Zero-Latency Dynamic High-Band (1.3-5.2 kHz) Phase Lock Table:
+    // Parallel smooth-POCS delta FIRs H_delta(dTau) = H_base * (H_rel(dTau) - 1) spanning +-360 us in 12 us steps.
+    // Center slot [halfSpan] is empty (exact 0.000000 dB bit-identical v1.13.2 Front); cCap=0.36 (< sqrt(2)-1)
+    // guarantees zero phase singularities, <0.05 dB 1/3-oct timbre error, and 0.000 ms added latency.
+    struct HighPhaseTable
+    {
+        int stepUs   = 12;
+        int halfSpan = 30;   // 2*halfSpan + 1 = 61 slots covering [-360 .. +360 us]
+        int tapLen   = 0;    // 1024*scale (Normal) or 1280*scale (Deep Bass)
+        int peakTap  = 0;    // alignment tap matching dynamicConvolver's shifted hHi peak (latency - borrowedLookahead)
+        std::vector<std::vector<float>> deltaL, deltaR;
+    };
+
     // hd: side filter (the left speaker's when per ear); hdR: the right speaker's, empty = same as hd
     // hdBass/hdBassR (v1.9.0): when non-empty, exact <350-600 Hz bass branch with full 8/12 ms pre-delay so
     // hHi = hd - hdBass is strictly zero on [0..128*scale-1] and loses 0.00e+00 to lowAlignLookahead!
     std::vector<float> hs, hd, hdR, hdBass, hdBassR;
     std::vector<OffCenterPoseFir> poseBank;   // delay-normalized off-center pose FIRs for real-time head tracking
+    HighPhaseTable highPhaseTable;            // v1.14.0 dynamic 1.3-5.2 kHz all-pass phase-lock delta table
     std::vector<float> spkDR;   // |hR| in dB for the display, empty when symmetric
     int latency = 0;
     int numPlants = 0;
@@ -2681,8 +2736,9 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                 }
 
                 const int offB = std::max (2, (int) std::lround (3.75e-3 * fb));
-                const int LnB  = std::min (Nb, (int) ((kLongBassTailMs + 10.0) * fb / 1e3) + Tb);
+                int LnB = std::min (Nb, (int) ((kLongBassTailMs + 10.0) * fb / 1e3) + Tb);
                 std::vector<double> w2B ((size_t) LnB, 0.0);
+                int lastNzB = 0;
                 for (int n = 0; n < LnB; ++n)
                 {
                     const double tMs = (double (n) - offB - Db) / fb * 1e3 - 2.5;
@@ -2690,7 +2746,10 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                     const double gate = ug * ug * (3.0 - 2.0 * ug);
                     const double w = (0.35 + 0.65 * std::exp (-std::max (tMs - 4.2, 0.0) / 38.0)) * gate;
                     w2B[(size_t) n] = w * w;
+                    if (w2B[(size_t) n] > 0.0) lastNzB = n;
                 }
+                LnB = std::max (1, lastNzB + 1);
+                w2B.resize ((size_t) LnB);
                 const int pre1B = std::max (1, (int) std::lround (1.0e-3 * fb));
                 std::vector<double> ridgeB ((size_t) Tb);
                 for (int i = 0; i < Tb; ++i)
@@ -2766,9 +2825,10 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                         for (int k = d; k < lim; ++k) s += wp[k] * qp[k];
                         return s;
                     };
+                    const int maxDB = std::min (Tb, LnB);
                     auto addSymB = [&] (const std::vector<std::vector<double>>& X, int offR)
                     {
-                        for (int d = 0; d < Tb; ++d)
+                        for (int d = 0; d < maxDB; ++d)
                         {
                             std::fill (qDiagB.begin() + d, qDiagB.begin() + LnB, 0.0);
                             for (size_t e = 0; e < Eb; ++e)
@@ -2777,7 +2837,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                                 double* __restrict qp = qDiagB.data();
                                 for (int k = d; k < LnB; ++k) qp[k] += xp[k] * xp[k - d];
                             }
-                            const int maxI = Tb - d;
+                            const int maxI = std::min (Tb - d, LnB - d);
                             for (int i = 0; i < maxI; ++i)
                             {
                                 const double s = dotWB (i, d);
@@ -2788,7 +2848,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                     };
                     addSymB (urB, 0);
                     addSymB (vrB, Tb);
-                    for (int d = 0; d < Tb; ++d)
+                    for (int d = 0; d < maxDB; ++d)
                     {
                         std::fill (qDiagB.begin() + d, qDiagB.begin() + LnB, 0.0);
                         for (size_t e = 0; e < Eb; ++e)
@@ -2797,14 +2857,15 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                             double* __restrict qp = qDiagB.data();
                             for (int k = d; k < LnB; ++k) qp[k] += up[k] * vp[k - d];
                         }
-                        for (int i = 0; i < Tb - d; ++i)
+                        const int maxI = std::min (Tb - d, LnB - d);
+                        for (int i = 0; i < maxI; ++i)
                         {
                             const double s = dotWB (i, d);
                             Ab[(size_t) i * (size_t) nVarB + (size_t) (Tb + i + d)] += s;
                             Ab[(size_t) (Tb + i + d) * (size_t) nVarB + (size_t) i] += s;
                         }
                     }
-                    for (int d = 1; d < Tb; ++d)
+                    for (int d = 1; d < maxDB; ++d)
                     {
                         std::fill (qDiagB.begin() + d, qDiagB.begin() + LnB, 0.0);
                         for (size_t e = 0; e < Eb; ++e)
@@ -2813,7 +2874,8 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
                             double* __restrict qp = qDiagB.data();
                             for (int k = d; k < LnB; ++k) qp[k] += vp[k] * up[k - d];
                         }
-                        for (int j = 0; j < Tb - d; ++j)
+                        const int maxJ = std::min (Tb - d, LnB - d);
+                        for (int j = 0; j < maxJ; ++j)
                         {
                             const double s = dotWB (j, d);
                             Ab[(size_t) (j + d) * (size_t) nVarB + (size_t) (Tb + j)] += s;
@@ -4223,13 +4285,21 @@ inline Result design (const Params& p)
                     }
                     std::vector<cd> pHL, pHR;
                     resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR, cp.kind, cp.preLF05);
+                    const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
+                    // For 45s Continuous Scan poses (kind >= 16) that have no discrete MyEars-N zone subject,
+                    // apply Front's calibrated side-tone compensation so off-center 1.0-1.56 kHz timbre never drops -1.5..-3 dB.
+                    if (sideTone && ! willMatchTone)
+                        for (int k = 1; k < Hn; ++k)
+                        {
+                            pHL[(size_t) k] *= frontSideToneGain[(size_t) k];
+                            pHR[(size_t) k] *= frontSideToneGain[(size_t) k];
+                        }
                     applyXtcrCascade (pHL, pHR);   // apply XTCR once BEFORE crossToNatural (HfrontRealL/R already carry 1x XTCR)
                     if (naturalTop)
                     {
                         crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
                         crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                     }
-                    const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
                     const int posePrePasses = willMatchTone ? 2 : -1;
                     pf.hd  = firFrom (pHL, apCone, posePrePasses, &pf.hdBass);
                     pf.hdR = firFrom (pHR, apCone, posePrePasses, &pf.hdBassR);
@@ -4482,6 +4552,222 @@ inline Result design (const Params& p)
                 trCenter.hdR  = firFromBand (tHR, hiStart, hiEnd, false, -1, &trCenter.hdBassR);
                 res.poseBank.push_back (std::move (trCenter));
             }
+        }
+    }
+
+    // v1.14.0 Upgrade #1: Synthesize Zero-Latency Parallel Dynamic High-Band (1.4-5.2 kHz) Phase Lock Table
+    // Realizes H_delta(dTau) = H_base * (H_rel(dTau) - 1) via 8-pass smooth-POCS across +-600 us in 12 us steps
+    // (matching kLowAlignMaxUs = 625 us). Runs POCS at 24 kHz radix-2 subband (-90.2 dB upsample accuracy, 2-16x faster).
+    // Skipped in curvesOnly (GUI preview) and whenever highBandAllPass is OFF.
+    if (naturalTop && apCone && ! p.curvesOnly && p.measured != nullptr
+        && p.measured->longFront.size() >= 2 && ! HfrontRealL.empty() && ! frontAllPassCohL.empty())
+    {
+        const int Nhp = 4096 * scale;
+        const int Hhp = Nhp / 2 + 1;
+        const double hpBin = fs / (double) Nhp;
+        const int borrowedStd = 128 * scale;   // matches SpeakerWavefrontTracker::lowAlignLookahead(fs) exactly (shiftSamples = 0)
+        const int Dfir = std::max (128 * scale, res.latency - borrowedStd);
+        const int Lfir = (Dfir <= 256 * scale)
+                       ? (1024 * scale)
+                       : (((Dfir + 768 * scale + 255) / 256) * 256);
+
+        // Decimate POCS inner loop to 24 kHz (Nyquist 12 kHz >> 6.4 kHz band edge -> -88.7 dB out-of-band, -90.2 dB exact)
+        int dec = (fs >= 44100.0) ? (2 * scale) : 1;
+        if (dec > 1 && (Nhp % dec != 0 || Lfir % dec != 0 || Dfir % dec != 0 || Nhp / dec < 1024))
+            dec = 1;
+        const int Nsub = Nhp / dec;
+        const int Hsub = Nsub / 2 + 1;
+        const int Lsub = Lfir / dec;
+        const int Dsub = Dfir / dec;
+
+        // Compute pooled 6 ms direct crosstalk ratios C_L = RL/LL and C_R = LR/RR at Nhp bin spacing (only up to Hsub!)
+        const auto sp6 = windowedFrontSpectra (p.measured->longFront, p.measured->gridFs, Nhp, 6.0);
+        const double sp6Bin = p.measured->gridFs / (double) Nhp;
+        std::vector<cd> CL ((size_t) Hsub, 0.0), CR ((size_t) Hsub, 0.0);
+        for (int k = 0; k < Hsub; ++k)
+        {
+            const double f = (double) k * hpBin;
+            const size_t b = (size_t) std::clamp ((int) std::lround (f / sp6Bin), 0, Hhp - 1);
+            cd nL (0.0), nR (0.0);
+            double dL = 1e-18, dR = 1e-18;
+            for (const auto& Psp : sp6)
+            {
+                nL += Psp[2][b] * std::conj (Psp[0][b]); dL += std::norm (Psp[0][b]);
+                nR += Psp[1][b] * std::conj (Psp[3][b]); dR += std::norm (Psp[3][b]);
+            }
+            CL[(size_t) k] = nL / dL;
+            CR[(size_t) k] = nR / dR;
+        }
+        // Sample realized base spectra HfrontRealL/R and coherence frontAllPassCohL/R onto Hsub bins (0..12 kHz)
+        auto sampleSpecN = [&] (const std::vector<cd>& src)
+        {
+            std::vector<cd> dst ((size_t) Hsub, cd (1.0));
+            const double srcBin = fs / (double) N;
+            for (int k = 0; k < Hsub; ++k)
+            {
+                const double pos = ((double) k * hpBin) / srcBin;
+                const size_t i0 = std::min (src.size() - 1, (size_t) std::max (0.0, pos));
+                const size_t i1 = std::min (src.size() - 1, i0 + 1);
+                const double fr = std::clamp (pos - (double) i0, 0.0, 1.0);
+                dst[(size_t) k] = (1.0 - fr) * src[i0] + fr * src[i1];
+            }
+            return dst;
+        };
+        auto sampleRealN = [&] (const std::vector<double>& src)
+        {
+            std::vector<double> dst ((size_t) Hsub, 0.0);
+            const double srcBin = fs / (double) N;
+            for (int k = 0; k < Hsub; ++k)
+            {
+                const double pos = ((double) k * hpBin) / srcBin;
+                const size_t i0 = std::min (src.size() - 1, (size_t) std::max (0.0, pos));
+                const size_t i1 = std::min (src.size() - 1, i0 + 1);
+                const double fr = std::clamp (pos - (double) i0, 0.0, 1.0);
+                dst[(size_t) k] = (1.0 - fr) * src[i0] + fr * src[i1];
+            }
+            return dst;
+        };
+        const auto HbL = sampleSpecN (HfrontRealL);
+        const auto HbR = sampleSpecN (HfrontRealR.empty() ? HfrontRealL : HfrontRealR);
+        const auto cL  = sampleRealN (frontAllPassCohL);
+        const auto cR  = sampleRealN (frontAllPassCohR);
+
+        // Precompute subband window, full-rate taper window, frequency masks, and alignment phase (Dsub)
+        const int edgeSub = std::min (std::max (8, (64 * scale) / dec), std::min (Dsub, Lsub - Dsub) / 2);
+        std::vector<double> winSub ((size_t) Lsub, 1.0);
+        for (int i = 0; i < edgeSub; ++i)
+        {
+            const double s = std::sin (0.5 * kPi * (double) i / (double) std::max (1, edgeSub));
+            winSub[(size_t) i] = winSub[(size_t) (Lsub - 1 - i)] = s * s;
+        }
+        const int edgeFull = std::min (64 * scale, std::min (Dfir, Lfir - Dfir) / 2);
+        std::vector<double> winFull ((size_t) Lfir, 1.0);
+        for (int i = 0; i < edgeFull; ++i)
+        {
+            const double s = std::sin (0.5 * kPi * (double) i / (double) std::max (1, edgeFull));
+            winFull[(size_t) i] = winFull[(size_t) (Lfir - 1 - i)] = s * s;
+        }
+        std::vector<double> wLo ((size_t) Hsub, 0.0), wHi ((size_t) Hsub, 0.0), bm ((size_t) Hsub, 0.0);
+        std::vector<cd> phD ((size_t) Hsub);
+        for (int k = 0; k < Hsub; ++k)
+        {
+            const double f = (double) k * hpBin;
+            wLo[(size_t) k] = octaveRamp (f, 1400.0, 1750.0);   // avoids 1.0-1.4 kHz XTPM overlap while keeping 1.6-5.2 kHz lock
+            wHi[(size_t) k] = 1.0 - octaveRamp (f, kAllPassHighHz[0], kAllPassHighHz[1]);
+            bm [(size_t) k] = octaveRamp (f, 1050.0, 1400.0) * (1.0 - octaveRamp (f, kAllPassHighHz[1], 6400.0));
+            phD[(size_t) k] = std::polar (1.0, -2.0 * kPi * (double) k * (double) Dsub / (double) Nsub);
+        }
+
+        // Precompute singularity-free capped direct ratios (cCap = 0.36 < sqrt(2) - 1 guarantees |1 + 2 c' + cL cR| >= 0.15 > 0)
+        static constexpr double kCapC = 0.36;
+        std::vector<cd> cLcap ((size_t) Hsub), cRcap ((size_t) Hsub), prodC ((size_t) Hsub), invDenC ((size_t) Hsub), uL0 ((size_t) Hsub), uR0 ((size_t) Hsub);
+        for (int k = 0; k < Hsub; ++k)
+        {
+            auto cap = [] (cd c) { const double m = std::abs (c); return m > kCapC ? c * (kCapC / m) : c; };
+            cLcap[(size_t) k]   = cap (CL[(size_t) k]);
+            cRcap[(size_t) k]   = cap (CR[(size_t) k]);
+            prodC[(size_t) k]   = cLcap[(size_t) k] * cRcap[(size_t) k];
+            invDenC[(size_t) k] = cd (1.0) / (cd (1.0) - prodC[(size_t) k] + cd (1e-9));
+            const cd hL0 = (cd (1.0) + 2.0 * cLcap[(size_t) k] + prodC[(size_t) k]) * invDenC[(size_t) k];
+            const cd hR0 = (cd (1.0) + 2.0 * cRcap[(size_t) k] + prodC[(size_t) k]) * invDenC[(size_t) k];
+            uL0[(size_t) k] = std::abs (hL0) > 1e-9 ? hL0 / std::abs (hL0) : cd (1.0);
+            uR0[(size_t) k] = std::abs (hR0) > 1e-9 ? hR0 / std::abs (hR0) : cd (1.0);
+        }
+
+        constexpr int kStepUs   = 12;
+        constexpr int kHalfSpan = 50;   // +-600 us (matches kLowAlignMaxUs = 625 us; +2.4..2.6 dB at x=12..16 cm)
+        const int numSlots = 2 * kHalfSpan + 1;
+        res.highPhaseTable.stepUs   = kStepUs;
+        res.highPhaseTable.halfSpan = kHalfSpan;
+        res.highPhaseTable.tapLen   = Lfir;
+        res.highPhaseTable.peakTap  = Dfir;
+        res.highPhaseTable.deltaL.resize ((size_t) numSlots);
+        res.highPhaseTable.deltaR.resize ((size_t) numSlots);
+
+        std::vector<cd> dSL ((size_t) Hsub), dSR ((size_t) Hsub), Xsub ((size_t) Nsub), Xup ((size_t) Nhp);
+        std::vector<double> tBuf ((size_t) Lsub);
+        auto runPocs = [&] (const std::vector<cd>& Hb, const std::vector<cd>& Hd)
+        {
+            Xsub.assign ((size_t) Nsub, 0.0);
+            for (int k = 0; k < Hsub; ++k) Xsub[(size_t) k] = Hd[(size_t) k] * phD[(size_t) k];
+            Xsub[(size_t) (Nsub / 2)] = Xsub[(size_t) (Nsub / 2)].real();
+            for (int k = 1; k < Nsub / 2; ++k) Xsub[(size_t) (Nsub - k)] = std::conj (Xsub[(size_t) k]);
+            fft (Xsub, true);
+            for (int i = 0; i < Lsub; ++i) tBuf[(size_t) i] = Xsub[(size_t) i].real() * winSub[(size_t) i];
+            for (int pass = 0; pass < 8; ++pass)
+            {
+                Xsub.assign ((size_t) Nsub, 0.0);
+                for (int i = 0; i < Lsub; ++i) Xsub[(size_t) i] = tBuf[(size_t) i];
+                fft (Xsub, false);
+                for (int k = 0; k < Hsub; ++k)
+                {
+                    const double m = bm[(size_t) k];
+                    if (m <= 0.0) { Xsub[(size_t) k] = 0.0; continue; }
+                    const cd hDel = (Xsub[(size_t) k] * std::conj (phD[(size_t) k])) * m;
+                    const cd hTot = Hb[(size_t) k] + hDel;
+                    const double mTot = std::abs (hTot);
+                    Xsub[(size_t) k] = mTot > 1e-9
+                                     ? ((hTot * (std::abs (Hb[(size_t) k]) / mTot) - Hb[(size_t) k]) * m) * phD[(size_t) k]
+                                     : cd (0.0);
+                }
+                Xsub[(size_t) (Nsub / 2)] = Xsub[(size_t) (Nsub / 2)].real();
+                for (int k = 1; k < Nsub / 2; ++k) Xsub[(size_t) (Nsub - k)] = std::conj (Xsub[(size_t) k]);
+                fft (Xsub, true);
+                for (int i = 0; i < Lsub; ++i) tBuf[(size_t) i] = Xsub[(size_t) i].real() * winSub[(size_t) i];
+            }
+            std::vector<float> out ((size_t) Lfir);
+            if (dec == 1)
+            {
+                for (int i = 0; i < Lfir; ++i) out[(size_t) i] = (float) tBuf[(size_t) i];
+                return out;
+            }
+            // Exact zero-padded frequency-domain upsampling from 24 kHz (Nsub) -> fs (Nhp), -90.2 dB accuracy
+            Xsub.assign ((size_t) Nsub, 0.0);
+            for (int i = 0; i < Lsub; ++i) Xsub[(size_t) i] = tBuf[(size_t) i];
+            fft (Xsub, false);
+            Xup.assign ((size_t) Nhp, 0.0);
+            Xup[0] = Xsub[0];
+            for (int k = 1; k < Nsub / 2; ++k)
+            {
+                Xup[(size_t) k]         = Xsub[(size_t) k];
+                Xup[(size_t) (Nhp - k)] = std::conj (Xsub[(size_t) k]);
+            }
+            fft (Xup, true);
+            for (int i = 0; i < Lfir; ++i) out[(size_t) i] = (float) (Xup[(size_t) i].real() * winFull[(size_t) i]);
+            return out;
+        };
+
+        for (int s = -kHalfSpan; s <= kHalfSpan; ++s)
+        {
+            const size_t idx = (size_t) (s + kHalfSpan);
+            if (s == 0) continue;   // center slot strictly empty -> exact 0.000000 dB bypass at Front!
+            const double dTau = (double) (s * kStepUs) * 1.0e-6;
+            std::fill (dSL.begin(), dSL.end(), cd (0.0));
+            std::fill (dSR.begin(), dSR.end(), cd (0.0));
+            for (int k = 1; k < Hsub; ++k)
+            {
+                const double wBase = wLo[(size_t) k] * wHi[(size_t) k];
+                if (wBase <= 0.0) continue;
+                const double f = (double) k * hpBin;
+                // SpeakerWavefrontTracker lowOnly already compensates lowAlignShare(f) * dTau below ~1.6 kHz;
+                // rotate only by the remaining (1 - lowAlignShare(f)) * dTau so low + high phase sums to exact 1.000 * dTau.
+                const double dTauRem = dTau * (1.0 - lowAlignShare (f));
+                const cd rot = std::polar (1.0, +2.0 * kPi * f * dTauRem);
+                const cd hLd = (cd (1.0) + 2.0 * cLcap[(size_t) k] * rot + prodC[(size_t) k]) * invDenC[(size_t) k];
+                const cd hRd = (cd (1.0) + 2.0 * cRcap[(size_t) k] * std::conj (rot) + prodC[(size_t) k]) * invDenC[(size_t) k];
+                auto mk = [&] (cd Hb, cd zN, cd u0, double coh)
+                {
+                    const double ap = wBase * coh;
+                    if (ap <= 0.0) return cd (0.0);
+                    const cd uN = std::abs (zN) > 1e-9 ? zN / std::abs (zN) : cd (1.0);
+                    const cd dU = uN * std::conj (u0);
+                    return Hb * (std::polar (1.0, ap * std::atan2 (dU.imag(), dU.real())) - cd (1.0));
+                };
+                dSL[(size_t) k] = mk (HbL[(size_t) k], hLd, uL0[(size_t) k], cL[(size_t) k]);
+                dSR[(size_t) k] = mk (HbR[(size_t) k], hRd, uR0[(size_t) k], cR[(size_t) k]);
+            }
+            res.highPhaseTable.deltaL[idx] = runPocs (HbL, dSL);
+            res.highPhaseTable.deltaR[idx] = runPocs (HbR, dSR);
         }
     }
 

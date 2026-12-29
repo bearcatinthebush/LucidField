@@ -1383,10 +1383,34 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         caps[(size_t) k].winL = (double) ((long) rl.seg + startL);
         caps[(size_t) k].winR = (double) ((long) rr.seg + startR);
 
-        double sigE = 0.0, noiE = 0.0;
+        double sigE = 0.0, noiE = 1.0e30;
         const size_t nWin = (size_t) (0.008 * fs);
-        for (size_t i = 0; i < nWin; ++i) sigE += rl.ear[0][rl.peak[0] - (size_t) pre + i] * rl.ear[0][rl.peak[0] - (size_t) pre + i];
-        for (size_t i = 0; i < nWin; ++i) noiE += rl.ear[0][rl.peak[0] - (size_t) (0.22 * fs) + i] * rl.ear[0][rl.peak[0] - (size_t) (0.22 * fs) + i];
+        const size_t sigSt = rl.peak[0] > (size_t) pre ? rl.peak[0] - (size_t) pre : 0;
+        for (size_t i = 0; i < nWin && sigSt + i < rl.ear[0].size(); ++i)
+            sigE += rl.ear[0][sigSt + i] * rl.ear[0][sigSt + i];
+        // Sample clean pre-direct noise strictly AFTER the 2nd harmonic (-220..-261 ms) and BEFORE C0 pre-ringing (-15 ms)
+        const size_t nOffHi = (size_t) (0.145 * fs);
+        const size_t nOffLo = (size_t) (0.055 * fs);
+        const size_t nStep  = std::max<size_t> (1, nWin / 2);
+        if (rl.peak[0] > nOffHi)
+        {
+            const size_t nStart = rl.peak[0] - nOffHi;
+            const size_t nEnd   = rl.peak[0] - nOffLo;
+            for (size_t st = nStart; st + nWin <= nEnd; st += nStep)
+            {
+                double e = 0.0;
+                for (size_t i = 0; i < nWin; ++i)
+                    e += rl.ear[0][st + i] * rl.ear[0][st + i];
+                if (e < noiE) noiE = e;
+            }
+        }
+        if (noiE >= 1.0e29)
+        {
+            noiE = 0.0;
+            const size_t fb = rl.peak[0] > (size_t) (0.10 * fs) ? rl.peak[0] - (size_t) (0.10 * fs) : 0;
+            for (size_t i = 0; i < nWin && fb + i < rl.ear[0].size(); ++i)
+                noiE += rl.ear[0][fb + i] * rl.ear[0][fb + i];
+        }
         const double snr = 10.0 * std::log10 ((sigE + 1e-30) / (noiE + 1e-30));
         rep.snrDb = k == 0 ? snr : std::min (rep.snrDb, snr);
         rep.peakDb = std::max (rep.peakDb, 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12));
@@ -1394,11 +1418,12 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
 
     if (s.pairs >= 2)
     {
-        const double maxLag = 0.002 * fs;
-        const double dL = caps[1].winL - caps[0].winL + meas::lagSamples (caps[0].anchorL, caps[1].anchorL, maxLag);
-        const double dR = caps[1].winR - caps[0].winR + meas::lagSamples (caps[0].anchorR, caps[1].anchorR, maxLag);
-        const double ratio = 0.5 * (dL + dR) / ((s.startL (1) - s.startL (0)) * fs);
-        if (std::abs (ratio - 1.0) < 1e-3)
+        const double maxLag  = 0.002 * fs;
+        const double dL      = caps[1].winL - caps[0].winL + meas::lagSamples (caps[0].anchorL, caps[1].anchorL, maxLag);
+        const double dR      = caps[1].winR - caps[0].winR + meas::lagSamples (caps[0].anchorR, caps[1].anchorR, maxLag);
+        const double apartMs = std::abs (dL - dR) / fs * 1.0e3;
+        const double ratio   = 0.5 * (dL + dR) / ((s.startL (1) - s.startL (0)) * fs);
+        if (std::abs (ratio - 1.0) < 3.5e-4 && apartMs <= 1.2)
         {
             rep.clockPpm = (ratio - 1.0) * 1e6;
             for (int k = 0; k < s.pairs; ++k)
@@ -1413,6 +1438,11 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     if (! rep.commonTime)
     {
         rep.error = "녹음기 시계 동기를 맞추지 못했어요. 정면을 본 채 움직이지 말고 다시 시도해 주세요.";
+        return rep;
+    }
+    if (rep.snrDb < 18.0)
+    {
+        rep.error = "2차 보정 녹음에 주변 소음이 너무 커요. 조용한 상태에서 스피커 볼륨을 조금 높여 다시 시도해 주세요.";
         return rep;
     }
 

@@ -289,6 +289,7 @@ private:
             const double fs = std::max (8000.0, sr);
             aLo = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 250.0 / fs));
             aHi = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 1600.0 / fs));
+            microLen = std::max (32, (int) std::lround (0.0025 * fs));   // ~2.5 ms sample-rate-invariant micro-window
             reset();
         }
         void reset() noexcept
@@ -310,19 +311,25 @@ private:
             for (int b = 0; b < 3; ++b) { eL[b] = eR[b] = eLR[b] = 0.0; }
             for (int s = 0; s < 9; ++s) arcAcc[s] = 0.0f;
             uL2 = uR2 = uLR = 0.0f;
-            uCnt = nMicro = 0;
+            uCnt = 0;
+            arcWeightSum = 0.0f;
         }
         void flushMicro() noexcept
         {
             if (uCnt <= 0) return;
+            const float wSamples = (float) uCnt;
             const float tot = uL2 + uR2;
-            if (tot > 1.0e-10f)
+            if (tot > 1.0e-12f)
             {
-                const float amp = std::sqrt (tot / (2.0f * (float) uCnt));
+                const float amp = std::sqrt (tot / (2.0f * wSamples));
                 const float pan = std::clamp ((uR2 - uL2) / tot, -1.0f, 1.0f);
                 const float r   = std::clamp (uLR / std::sqrt (uL2 * uR2 + 1.0e-24f), -1.0f, 1.0f);
                 const float coh = std::max (0.0f, r);
-                const float wid = 1.0f - coh;
+                // Overlap decomposition: overlap == 0 on hard-pan (L=1,R=0) and == 1 on balanced L/R.
+                // Prevents hard-panned sources from spawning a 34% false center ghost lobe!
+                const float overlap      = std::clamp ((2.0f * std::sqrt (std::max (0.0f, uL2 * uR2))) / (tot + 1.0e-24f), 0.0f, 1.0f);
+                const float diffuseShare = overlap * (1.0f - coh);
+                const float pointShare   = 1.0f - 0.65f * diffuseShare;
                 auto deposit = [this] (float pos, float val) noexcept
                 {
                     pos = std::clamp (pos, 0.0f, 8.0f);
@@ -332,18 +339,19 @@ private:
                     arcAcc[i0] += val * (1.0f - f);
                     arcAcc[i1] += val * f;
                 };
-                deposit ((pan + 1.0f) * 4.0f, coh * amp);
-                if (wid > 1.0e-3f)
+                deposit ((pan + 1.0f) * 4.0f, pointShare * amp * wSamples);
+                if (diffuseShare > 1.0e-3f)
                 {
-                    const float spread = std::clamp (1.2f + 2.6f * wid, 0.5f, 3.8f);
+                    const float spread = std::clamp (1.2f + 2.6f * diffuseShare, 0.5f, 3.8f);
                     const float center = 4.0f + pan * 1.4f;
-                    deposit (center - spread, 0.55f * wid * amp);
-                    deposit (center + spread, 0.55f * wid * amp);
+                    const float wing   = 0.55f * diffuseShare * amp * wSamples;
+                    deposit (center - spread, wing);
+                    deposit (center + spread, wing);
                 }
             }
             uL2 = uR2 = uLR = 0.0f;
+            arcWeightSum += wSamples;
             uCnt = 0;
-            ++nMicro;
         }
         void accumulate (const float* L, const float* R, int m) noexcept
         {
@@ -360,13 +368,15 @@ private:
                 eL[2] += (double) b2L * b2L; eR[2] += (double) b2R * b2R; eLR[2] += (double) b2L * b2R;
                 const float ml = b1L + b2L, mr = b1R + b2R;
                 uL2 += ml * ml; uR2 += mr * mr; uLR += ml * mr;
-                if (++uCnt >= 16) flushMicro();
+                if (++uCnt >= microLen) flushMicro();
             }
         }
         void commit (int totalN, float sr, bool sleeping) noexcept
         {
             if (totalN <= 0) return;
-            const float rel = 1.0f - std::exp (-(float) totalN / (0.14f * std::max (8000.0f, sr)));
+            const float safeSr = std::max (8000.0f, sr);
+            const float rel    = 1.0f - std::exp (-(float) totalN / (0.14f  * safeSr));
+            const float riseA  = 1.0f - std::exp (-(float) totalN / (0.025f * safeSr));
             if (sleeping)
             {
                 lp1L = lp1R = lp2L = lp2R = 0.0f;
@@ -385,11 +395,11 @@ private:
             }
             flushMicro();
             const double invN = 1.0 / (double) totalN;
-            const float dirA = 1.0f - std::exp (-(float) totalN / (0.055f * std::max (8000.0f, sr)));
-            auto sm = [rel] (std::atomic<float>& st, float cur, bool fastRise = true) noexcept
+            const float dirA  = 1.0f - std::exp (-(float) totalN / (0.055f * safeSr));
+            auto sm = [rel, riseA] (std::atomic<float>& st, float cur, bool fastRise = true) noexcept
             {
                 const float prev = st.load (std::memory_order_relaxed);
-                const float a = (fastRise && cur > prev) ? 0.48f : rel;
+                const float a = (fastRise && cur > prev) ? riseA : rel;
                 st.store (prev + a * (cur - prev), std::memory_order_relaxed);
             };
             auto smDir = [dirA] (std::atomic<float>& st, float cur) noexcept
@@ -422,20 +432,23 @@ private:
                     bandCorr[b].store (pCr + rel * (1.0f - pCr), std::memory_order_relaxed);
                 }
             }
-            const float invM = nMicro > 0 ? (1.0f / (float) nMicro) : 0.0f;
+            const float invW = arcWeightSum > 0.0f ? (1.0f / arcWeightSum) : 0.0f;
             for (int s = 0; s < 9; ++s)
             {
-                const float avgA = arcAcc[s] * invM;
-                const float norm = avgA <= 1.0e-5f ? 0.0f : std::clamp ((20.0f * std::log10 (avgA) + 48.0f) / 42.0f, 0.0f, 1.0f);
+                const float avgA = arcAcc[s] * invW;
+                // Softer -58..-8 dBFS normalization window keeps quiet passages & dynamic classical recordings visible
+                const float norm = avgA <= 1.0e-6f ? 0.0f : std::clamp ((20.0f * std::log10 (avgA) + 58.0f) / 50.0f, 0.0f, 1.0f);
                 sm (stageArc[s], norm, true);
             }
         }
         float aLo = 0.032f, aHi = 0.19f;
+        int   microLen = 120;
         float lp1L = 0.0f, lp1R = 0.0f, lp2L = 0.0f, lp2R = 0.0f;
         double eL[3] = {}, eR[3] = {}, eLR[3] = {};
         float arcAcc[9] = {};
         float uL2 = 0.0f, uR2 = 0.0f, uLR = 0.0f;
-        int   uCnt = 0, nMicro = 0;
+        int   uCnt = 0;
+        float arcWeightSum = 0.0f;
         std::atomic<float> bandDb[3]    { -96.0f, -96.0f, -96.0f };
         std::atomic<float> bandPan[3]   { 0.0f, 0.0f, 0.0f };
         std::atomic<float> bandWidth[3] { 0.0f, 0.0f, 0.0f };
@@ -499,7 +512,7 @@ private:
     xtc::ht::ControlBlock cachedAudioCtrl {};
     bool    hasCachedAudioCtrl = false;
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldYVel = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
-    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentRoomEqTrack = false;
+    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentHpOn = false, sentRoomEqTrack = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;
     float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;
@@ -511,16 +524,23 @@ private:
     int64_t lastHabitSampleMs = 0, lastHabitSaveMs = 0;
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
+    xtc::dyn::DynamicHighPhaseConvolver highPhaseConvolver; // v1.14.0 zero-latency 1.3-5.2 kHz dynamic phase-lock delta
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
-    xtc::dyn::DynamicSideConvolver bassConvolver;       // the bass XTC adds, alone: the limiter takes it back first (Limiter.h)
+    xtc::dyn::DynamicSideConvolver bassConvolver;           // v1.14.0 directional 90-350 Hz upper bass branch
     xtc::dyn::SpeakerWavefrontTracker bassTracker;
-    xtc::roomeq::DynamicRoomConvolver roomEqConvolver;  // v1.10.0 zero-latency common-mode 3D dynamic room EQ (W_L == W_R, D = 0)
+    xtc::dyn::DynamicSideConvolver subConvolver;            // v1.14.0 omnidirectional <90 Hz sub-bass branch (yields first in limiter)
+    xtc::dyn::SpeakerWavefrontTracker subTracker;
+    xtc::roomeq::DynamicRoomConvolver roomEqConvolver;      // v1.10.0 zero-latency common-mode 3D dynamic room EQ (W_L == W_R, D = 0)
     juce::AudioBuffer<float> bassBuf;
+    juce::AudioBuffer<float> subBuf;
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     std::atomic<bool> splitBassPreDelay { false };   // v1.9.0: true when bassConvolver runs full-pre-delay hLo -> causal bassTracker
+    std::atomic<bool> subBandEnabled { false };      // v1.14.0: true in live audio engine (2-band Sub-First limiter); false in Editor.exe AnalysisThread
     std::atomic<int> pendingXtcDelaySamples { 0 };
     int appliedXtcDelaySamples = 0;
+    int delayXfadeRem = 0, delayXfadeFrom = 0, delayXfadeTo = 0;
+    int dryDelayApplied = 0, dryDelayXfadeRem = 0, dryDelayXfadeFrom = 0, dryDelayXfadeTo = 0;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> centreDelay { 1 << 13 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> sideRefDelay { 1 << 13 };
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> bypassDelay { 1 << 16 };

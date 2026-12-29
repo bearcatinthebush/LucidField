@@ -32,11 +32,6 @@ ResponseView::ResponseView()
     ui::style (filterTab, Kind::tab);
     ui::style (roomTab, Kind::tab);
 
-    detailButton.getProperties().set ("px", 11.5);
-    detailButton.getProperties().set ("subdued", true);
-    ui::style (detailButton, Kind::text);
-    detailButton.onClick = [this] { setDetail (! detail); };
-
     const char* simNames[3] = { "측면 반사 흡음 (−10 dB)", "천장·책상 억제 (−10 dB)", "좌석 중앙 정렬 (0 cm)" };
     for (int i = 0; i < 3; ++i)
     {
@@ -79,7 +74,7 @@ ResponseView::ResponseView()
     ui::style (measureButton, Kind::filled);
     measureButton.onClick = [this] { if (onMeasure) onMeasure(); };
 
-    for (auto* b : { &separationTab, &filterTab, &roomTab, &detailButton, &measureButton })
+    for (auto* b : { &separationTab, &filterTab, &roomTab, &measureButton })
         addChildComponent (*b);
     measureButton.setVisible (true);
     setTab (0);
@@ -171,11 +166,20 @@ void ResponseView::refreshRoomXRay (bool force)
     simButtons[0].setEnabled (roomReport.valid && roomReport.hasSideReflector);
     simButtons[1].setEnabled (roomReport.valid && roomReport.hasSymReflector);
     simButtons[2].setEnabled (roomReport.valid && roomReport.hasSeatOffset);
+    const bool hasEqMaps = ! roomEqPreview.empty();
+    roomEqButtons[1].setEnabled (hasEqMaps);
+    roomEqButtons[2].setEnabled (hasEqMaps);
     if (! simButtons[0].isEnabled()) roomSimMask &= ~1;
     if (! simButtons[1].isEnabled()) roomSimMask &= ~2;
     if (! simButtons[2].isEnabled()) roomSimMask &= ~4;
     for (int i = 0; i < 3; ++i)
         simButtons[i].setToggleState ((roomSimMask & (1 << i)) != 0, juce::dontSendNotification);
+}
+
+void ResponseView::setPoseAnchors (std::vector<ClearXtcProcessor::PoseAnchorPoint> anchors)
+{
+    poseAnchors = std::move (anchors);
+    stageDrawn.clear();
 }
 
 void ResponseView::setTab (int t)
@@ -185,8 +189,6 @@ void ResponseView::setTab (int t)
     separationTab.setToggleState (tab == 0, juce::dontSendNotification);
     filterTab.setToggleState (tab == 1, juce::dontSendNotification);
     roomTab.setToggleState (tab == 2, juce::dontSendNotification);
-    detailButton.setVisible (hasFile && tab == 0);
-    detailButton.setButtonText (detail ? K ("간단히") : K ("상세"));
     if (tab == 2)
         refreshRoomXRay (false);
     const bool showRoom = (hasFile && tab == 2 && roomReport.valid);
@@ -199,15 +201,10 @@ void ResponseView::setTab (int t)
         simButtons[i].setVisible (showRoom && roomSubView == 0);
         roomEqButtons[i].setVisible (showRoom);
     }
+    stageDrawn.clear();
     fitRange();
     resized();
     repaint();
-}
-
-void ResponseView::setDetail (bool on)
-{
-    detail = on;
-    setTab (tab);
 }
 
 void ResponseView::setHasFile (bool b)
@@ -218,7 +215,7 @@ void ResponseView::setHasFile (bool b)
     filterTab.setVisible (b);
     roomTab.setVisible (b);
     measureButton.setVisible (! b);
-    if (! b) { roomReport = {}; roomEqPreview.load ({}); roomEqSnap = {}; roomSimMask = 0; }
+    if (! b) { roomReport = {}; roomEqPreview.load ({}); roomEqSnap = {}; roomSimMask = 0; hasCurveSep = false; poseAnchors.clear(); }
     setTab (tab);
 }
 
@@ -270,39 +267,95 @@ void ResponseView::setCurves (ClearXtcProcessor::Curves c)
         limitHigh.push_back (hiBase * taper);
         limitLow.push_back  (loBase * taper);
     }
+
+    // Live soundstage 3-band separation baselines (60-250 / 250-1.6k / 1.6-5.2k Hz, positive dB)
+    if (curves.f.empty() || curves.sep.size() != curves.f.size())
+    {
+        hasCurveSep = false;
+    }
+    else
+    {
+        const float loHz[3] = { 60.0f, 250.0f, 1600.0f };
+        const float hiHz[3] = { 250.0f, 1600.0f, 5200.0f };
+        for (int b = 0; b < 3; ++b)
+        {
+            std::vector<float> vOn, vOff;
+            for (size_t i = 0; i < curves.f.size(); ++i)
+            {
+                if (curves.f[i] < loHz[b] || curves.f[i] >= hiHz[b]) continue;
+                if (std::isfinite (curves.sep[i])) vOn.push_back (-curves.sep[i]);
+                if (i < curves.ref.size() && std::isfinite (curves.ref[i])) vOff.push_back (-curves.ref[i]);
+            }
+            auto med = [] (std::vector<float>& v, float defVal)
+            {
+                if (v.empty()) return defVal;
+                const auto mid = v.begin() + (ptrdiff_t) (v.size() / 2);
+                std::nth_element (v.begin(), mid, v.end());
+                return juce::jlimit (0.0f, 30.0f, *mid);
+            };
+            curveOnSep[b]  = med (vOn,  curveOnSep[b]);
+            curveOffSep[b] = med (vOff, curveOffSep[b]);
+        }
+        hasCurveSep = true;
+    }
+    stageDrawn.clear();
     fitRange();
     repaint();
 }
 
+void ResponseView::updateStageHud (const StageHudInput& in)
+{
+    stageIn = in;
+    auto glide = [] (float& now, float target) { now += (target > now ? 0.55f : 0.28f) * (target - now); };
+    glide (midDb,  in.tel.midRmsDb);
+    glide (sideDb, in.tel.sideInRmsDb);
+    for (int b = 0; b < 3; ++b)
+    {
+        glide (hudBandDb[b], in.tel.bandDb[b]);
+        hudBandPan[b]   += 0.42f * (in.tel.bandPan[b]   - hudBandPan[b]);
+        hudBandWidth[b] += 0.35f * (in.tel.bandWidth[b] - hudBandWidth[b]);
+        hudBandCorr[b]  += 0.35f * (in.tel.bandCorr[b]  - hudBandCorr[b]);
+    }
+    for (int s = 0; s < 9; ++s)
+        glide (hudStageArc[s], in.tel.stageArc[s]);
+
+    if (! hasFile || tab != 0)
+        return;
+
+    juce::String look;
+    auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
+    for (int b = 0; b < 3; ++b)
+    {
+        add (hudBandDb[b], 0.4f); add (hudBandPan[b], 0.02f); add (hudBandWidth[b], 0.02f); add (hudBandCorr[b], 0.02f);
+    }
+    for (int s = 0; s < 9; ++s) add (hudStageArc[s], 0.015f);
+    add (midDb, 0.5f); add (sideDb, 0.5f);
+    add (stageIn.xCm, 0.2f); add (stageIn.yCm, 0.3f); add (stageIn.zCm, 0.2f); add (stageIn.yawDeg, 1.0f);
+    add (stageIn.speakerHalfAngle, 0.2f);
+    add (stageIn.tel.limiterGrDb, 0.25f); add (stageIn.tel.phaseGuardShare, 0.02f);
+    look << (int) stageIn.compareIsOff << (int) stageIn.measureBypassed << (int) stageIn.trackingOn
+         << (int) stageIn.headSeen << (int) stageIn.seatOff << ' ' << (int) stageIn.tel.flags << ' '
+         << (int) stageIn.tel.poseBins << ' ' << (int) stageIn.tel.activeTaps << ' '
+         << (int) hasCurveSep << ' ' << (int) stageIn.tel.earsPositions << ' ' << (int) poseAnchors.size();
+    if (look != stageDrawn)
+    {
+        stageDrawn = look;
+        repaint();
+    }
+}
+
 void ResponseView::fitRange()
 {
-    topDb    = tab == 1 ? 15.0f : detail ? 10.0f : 6.0f;
-    bottomDb = tab == 1 ? -15.0f : -30.0f;
-    if (tab == 1) return;
-    float low = 0.0f, high = 0.0f;
-    for (const auto& l : linesShown())
-        for (const float v : *l.v)
-            if (std::isfinite (v)) { low = juce::jmin (low, v); high = juce::jmax (high, v); }
-    while (low < bottomDb - 0.5f && bottomDb > -60.0f) bottomDb -= 10.0f;
-    while (high > topDb + 0.5f && topDb < 30.0f) topDb += 5.0f;
+    topDb    = 15.0f;
+    bottomDb = -15.0f;
 }
 
 std::vector<ResponseView::Line> ResponseView::linesShown() const
 {
-    if (tab == 1)
-    {
-        const bool both = curves.spkDR.empty();
-        std::vector<Line> l { { both ? K ("두 스피커") : K ("왼쪽 스피커"), &curves.spkD, ui::ink(), 2.0f, false } };
-        if (! both) l.push_back ({ K ("오른쪽 스피커"), &curves.spkDR, ui::accent(), 2.0f, false });
-        l.push_back ({ K ("한도"), &limitHigh, ui::sub(), 1.2f, true });
-        return l;
-    }
-    std::vector<Line> l { { K ("켬"), &curves.sep, ui::ink(), 2.0f, false }, { K ("끔"), &curves.ref, ui::off(), 1.5f, false } };
-    if (detail)
-    {
-        l.push_back ({ K ("나쁜 자세"), &curves.sepWorst, ui::sub(), 1.0f, false });
-        l.push_back ({ K ("옆 소리"), &curves.match, ui::accent(), 1.5f, false });
-    }
+    const bool both = curves.spkDR.empty();
+    std::vector<Line> l { { both ? K ("두 스피커") : K ("왼쪽 스피커"), &curves.spkD, ui::ink(), 2.0f, false } };
+    if (! both) l.push_back ({ K ("오른쪽 스피커"), &curves.spkDR, ui::accent(), 2.0f, false });
+    l.push_back ({ K ("한도"), &limitHigh, ui::sub(), 1.2f, true });
     return l;
 }
 
@@ -345,7 +398,6 @@ void ResponseView::resized()
     const int xSep  = ui::placeWords (filterTab, xFlt, 19, true) - 16;
     const int left  = ui::placeWords (separationTab, xSep, 19, true);
     column = juce::jlimit (76, 132, (left - 18 - ui::kReach) / 3);
-    ui::placeWords (detailButton, right, 82, true);
     const int xEtc = ui::placeWords (eqSubTab, right, 82, true) - 18;
     ui::placeWords (etcSubTab, xEtc, 82, true);
     measureButton.setBounds (ui::kReach, 152, 132, 36);
@@ -382,7 +434,7 @@ void ResponseView::mouseMove (const juce::MouseEvent& e)
         const double binF = 12.0 * std::log2 (std::max (fHz, 25.0) / xtc::kRoomEqF0Hz);
         now = juce::jlimit (0, xtc::kRoomEqBins - 1, (int) std::lround (binF));
     }
-    else if (hasFile && tab != 2 && curves.f.size() > 1 && plotArea().expanded (4.0f).contains (e.position))
+    else if (hasFile && tab == 1 && curves.f.size() > 1 && plotArea().expanded (4.0f).contains (e.position))
     {
         const float hz = 20.0f * std::pow (1000.0f, (e.position.x - plotArea().getX()) / plotArea().getWidth());
         now = (int) (std::lower_bound (curves.f.begin(), curves.f.end(), hz) - curves.f.begin());
@@ -414,6 +466,8 @@ juce::String ResponseView::getTooltip()
             {
                 if (b == 0)
                 {
+                    if (roomEqMode == 0)
+                        return K ("현재 3D 룸보정이 꺼져 있어요. 아래에서 전체 저역 또는 ART 공존을 선택하면 지연 0 ms 최소위상 보정이 적용돼요.");
                     juce::String tip = K ("현재 위치에서 적용 중인 룸보정 필터: 최대 컷 ") + ui::number (roomEqSnap.maxCutDb, 1)
                                      + " dB (" + juce::String ((int) std::lround (roomEqSnap.maxCutHz)) + " Hz) · "
                                      + K ("최대 보강 ") + ui::number (roomEqSnap.maxBoostDb, 1, true)
@@ -458,10 +512,50 @@ juce::String ResponseView::getTooltip()
             return K ("지연 0 ms 최소위상 3D 룸보정이에요. 전체 저역은 32–380 Hz를, ART 공존은 150 Hz 미만을 Dirac ART에 맡기고 150–420 Hz만 보정해요.");
         return {};
     }
-    if (at.y > 94) return {};
-    if (at.y > 68)
-        return tab == 1 ? K ("옆에서 나는 소리에만 거는 필터예요. 가운데 소리는 두 스피커에서 그대로 나와요.")
-             : detail   ? K ("나쁜 자세는 잰 자세 가운데 가장 많이 새는 자세예요. 옆 소리는 한쪽에서 난 소리가 가운데 소리에 견줘 얼마나 크게 들리는지예요.") : juce::String();
+    if (tab == 0)
+    {
+        if (at.y > 68)
+        {
+            const float x0 = (float) ui::kReach, totalW = (float) (getWidth() - 2 * ui::kReach);
+            const float splitX = x0 + totalW * 0.47f + 10.0f;
+            if ((float) at.x < splitX)
+                return K ("실시간 음장 레이더예요. 점선 안쪽이 실제 스피커 각도이며, XTC가 켜지면 음상이 좌우 끝(±90°)까지 넓어져요.");
+            const float hudBottom = (float) getHeight() - 6.0f;
+            const float kpiLineY  = hudBottom - 54.0f;
+            if ((float) at.y >= kpiLineY)
+                return K ("음장 폭은 실제 스피커 각도 대비 음상이 넓어진 비율, 위상 상관은 좌우 신호 일치도(+1 모노 · 0 스테레오 · −1 역위상), 실효 분리는 지금 음악 기준 체감 좌우 분리도예요.");
+            float liveSep[3] {}, offSep[3] {};
+            bool xtcActive = false;
+            computeLiveBandSep (liveSep, offSep, xtcActive);
+            const float barHdrY  = 102.0f + 16.0f;
+            const float barAvail = juce::jmax (72.0f, kpiLineY - 12.0f - (barHdrY + 12.0f));
+            const float barStep  = juce::jlimit (24.0f, 44.0f, barAvail / 3.0f);
+            const float barTop   = barHdrY + 12.0f + juce::jmax (0.0f, 0.5f * (barAvail - 3.0f * barStep));
+            if ((float) at.y < barTop || (float) at.y >= barTop + 3.0f * barStep)
+                return {};
+            const int b = juce::jlimit (0, 2, (int) std::floor (((float) at.y - barTop) / juce::jmax (1.0f, barStep)));
+            const char* bLabels[3] = { "저음(60–250 Hz)", "중음(250–1.6 kHz)", "고음(1.6–5.2 kHz)" };
+            auto timesStr = [] (float db)
+            {
+                const float x = std::pow (10.0f, juce::jmax (0.0f, db) / 20.0f);
+                return x >= 10.0f ? juce::String ((int) std::lround (x)) : juce::String (x, 1);
+            };
+            if (! xtcActive)
+                return K (bLabels[b]) + K (" 좌우 분리: 현재 XTC 꺼짐 — 원래 ") + ui::number (offSep[b], 1)
+                     + K (" dB (반대 귀 소리 약 ") + timesStr (offSep[b]) + K ("배 감소)");
+            return K (bLabels[b]) + K (" 좌우 분리: 원래 ") + ui::number (offSep[b], 1) + K (" dB (") + timesStr (offSep[b])
+                 + K ("배) → 지금 ") + ui::number (liveSep[b], 1) + K (" dB (반대 귀 소리 약 ") + timesStr (liveSep[b])
+                 + K ("배 감소). 회색이 원래 상태, 청록색이 XTC로 늘어난 효과예요.");
+        }
+    }
+    else if (at.y > 94)
+    {
+        return {};
+    }
+    else if (at.y > 68)
+    {
+        return K ("옆에서 나는 소리에만 거는 필터예요. 가운데 소리는 두 스피커에서 그대로 나와요.");
+    }
     const char* range[] = { "125–400 Hz", "400–1600 Hz", "1.6–3.5 kHz" };
     const int b = (at.x - ui::kReach) / juce::jmax (1, column);
     if (at.x < ui::kReach || b > 2) return {};
@@ -730,10 +824,12 @@ void ResponseView::paintRoomEqView (juce::Graphics& g)
     if (hovering)
     {
         const int hz = (int) std::lround (snap.freqHz[(size_t) pointed]);
-        const juce::String cap = juce::String (hz) + " Hz · "
-                               + K ("측정 ") + ui::number (snap.rawDb[(size_t) pointed], 1, true)
-                               + K (" · 필터 ") + ui::number (snap.eqDb[(size_t) pointed], 1, true)
-                               + K (" · 후 ") + ui::number (snap.afterDb[(size_t) pointed], 1, true) + " dB";
+        juce::String cap = juce::String (hz) + " Hz · ";
+        if (snap.hasTargetRef)
+            cap += K ("타겟 ") + ui::number (snap.targetDb[(size_t) pointed], 1, true) + " · ";
+        cap += K ("측정 ") + ui::number (snap.rawDb[(size_t) pointed], 1, true)
+             + K (" · 필터 ") + ui::number (snap.eqDb[(size_t) pointed], 1, true)
+             + K (" · 후 ") + ui::number (snap.afterDb[(size_t) pointed], 1, true) + " dB";
         ui::sayIn (g, tiny, ui::ink(), cap, x0, 84.0f, capRight - x0);
     }
     else
@@ -938,7 +1034,7 @@ void ResponseView::paintRoomEqView (juce::Graphics& g)
                 + ui::number (snap.rawStdLoDb, 1) + K ("→") + ui::number (snap.eqStdLoDb, 1)
                 + K (" · 중저역 ") + ui::number (snap.rawStdHiDb, 1) + K ("→") + ui::number (snap.eqStdHiDb, 1) + " dB";
         if (snap.tracking3D && snap.frontWeight < 0.98f)
-            sumLine += K (" · 3D 추적 (") + ui::number (snap.poseXCm, 0, true) + ", " + ui::number (snap.poseZCm, 0, true) + " cm)";
+            sumLine += K (" · 3D 추적 (가로 ") + ui::number (snap.poseXCm, 0, true) + K (", 앞뒤 ") + ui::number (snap.poseZCm, 0, true) + " cm)";
         else if (snap.numPoses >= 2)
             sumLine += K (" · 3D 위치: 정면");
         else
@@ -947,6 +1043,367 @@ void ResponseView::paintRoomEqView (juce::Graphics& g)
     ui::sayIn (g, ui::font (11.0f), ui::sub(), sumLine, x0, sumY, x1 - x0);
 
     paintRoomEqBar (g);
+}
+
+void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept
+{
+    using namespace xtc::bridge;
+    const auto f = stageIn.tel.flags;
+    const bool blocked = stageIn.measureBypassed
+                      || stageIn.compareIsOff
+                      || (f & (kFlagMeasuring | kFlagFileReadError | kFlagHostBypassed | kFlagEngineNotRunning | kFlagCompareOff)) != 0u;
+    const bool xtcActive = hasCurveSep && stageIn.tel.earsPositions > 0 && stageIn.tel.activeTaps > 0 && ! blocked;
+    outActiveXtc = xtcActive;
+
+    const float seatX = stageIn.seatOff ? -stageIn.seatOffsetXCm : 0.0f;
+    const float seatY = stageIn.seatOff ? -stageIn.seatOffsetYCm : 0.0f;
+    const float seatZ = stageIn.seatOff ? -stageIn.seatOffsetZCm : 0.0f;
+    const float relX  = stageIn.xCm - seatX;
+    const float relY  = stageIn.yCm - seatY;
+    const float relZ  = stageIn.zCm - seatZ;
+    const float dSeat3D = std::sqrt (relX * relX + 0.65f * relY * relY + relZ * relZ);
+
+    const bool headLive  = stageIn.trackingOn && stageIn.headSeen;
+    const bool multiPose = headLive && stageIn.tel.poseBins > 1;
+    const bool apHighOn  = ! stageIn.fromEngine || (f & kFlagAllPassHighOn) != 0u;
+    const bool guardOn   = (f & kFlagPhaseGuardOn) != 0u;
+    const float guardShare = guardOn ? juce::jlimit (0.15f, 1.0f, stageIn.tel.phaseGuardShare) : 1.0f;
+
+    // Distance to nearest measured/synthetic pose anchor when multi-pose tracking is live
+    float dAnchor = dSeat3D;
+    if (multiPose && ! poseAnchors.empty())
+    {
+        for (const auto& a : poseAnchors)
+        {
+            const float dx = relX - a.xCm, dz = relZ - a.zCm;
+            const float d  = std::sqrt (dx * dx + 0.65f * relY * relY + dz * dz) + (a.synthetic ? 2.5f : 0.0f);
+            dAnchor = juce::jmin (dAnchor, d);
+        }
+    }
+
+    // Sweet-spot radii: untracked static vs Quick-Front wavefront tracking vs multi-pose + dynamic high-band phase lock
+    const float rOff[3]   = { 18.0f, 8.5f, 4.2f };
+    const float rWave[3]  = { 34.0f, 18.0f, apHighOn ? 14.0f : 5.5f };
+    const float rMulti[3] = { 44.0f, 30.0f, apHighOn ? 18.0f : 8.0f };
+
+    for (int b = 0; b < 3; ++b)
+    {
+        outOff[b] = curveOffSep[b];
+        if (! xtcActive)
+        {
+            outSep[b] = curveOffSep[b];
+            continue;
+        }
+        const float dEff = multiPose ? dAnchor : dSeat3D;
+        const float rad  = multiPose ? rMulti[b] : (headLive ? rWave[b] : rOff[b]);
+        const float distFactor = std::exp (-0.5f * (dEff / rad) * (dEff / rad));
+        // Even with multi-pose tracking, yaw beyond +-20 deg exceeds measured yaw anchors
+        const float yawExcess  = multiPose ? juce::jmax (0.0f, std::abs (stageIn.yawDeg) - 18.0f) : std::abs (stageIn.yawDeg);
+        const float yawScale   = (b == 2) ? 10.0f : 18.0f;
+        const float yawPenalty = std::exp (-0.5f * (yawExcess / yawScale) * (yawExcess / yawScale));
+        float keep = juce::jlimit (0.0f, 1.0f, distFactor * yawPenalty);
+        if (b < 2 && guardShare < 0.99f)
+            keep *= guardShare;
+        if (b == 2 && ! apHighOn)
+            keep *= 0.25f;
+        outSep[b] = curveOffSep[b] + keep * juce::jmax (0.0f, curveOnSep[b] - curveOffSep[b]);
+    }
+}
+
+void ResponseView::paintStageHud (juce::Graphics& g)
+{
+    const float x0 = (float) ui::kReach, x1 = (float) (getWidth() - ui::kReach);
+    const float totalW = x1 - x0;
+    const float hudBottom = (float) getHeight() - 6.0f;
+    if (totalW < 180.0f || hudBottom - 98.0f < 120.0f)
+        return;
+
+    float liveSep[3] {}, offSep[3] {};
+    bool xtcActive = false;
+    computeLiveBandSep (liveSep, offSep, xtcActive);
+
+    const auto flg = stageIn.tel.flags;
+    const bool limAct   = xtcActive && stageIn.tel.limiterGrDb < -0.5f;
+    const bool guardAct = xtcActive && (flg & xtc::bridge::kFlagPhaseGuardOn) != 0u && stageIn.tel.phaseGuardShare < 0.92f;
+    const bool roomEqOn = (flg & (xtc::bridge::kFlagRoomEqFullOn | xtc::bridge::kFlagRoomEqAboveArtOn)) != 0u;
+    const bool monoAudio = midDb > -56.0f && (midDb - sideDb > 18.0f);
+    juce::String statusTxt = curves.sep.empty() ? K ("필터를 계산하고 있어요")
+                           : ! xtcActive        ? K ("원본 (XTC 꺼짐)")
+                           : limAct             ? (K ("리미터 ") + ui::number (stageIn.tel.limiterGrDb, 1) + " dB")
+                           : guardAct           ? K ("역위상 보호 작동")
+                           : monoAudio          ? K ("모노 구간 (센터 순수 통과)")
+                           : (stageIn.trackingOn && stageIn.headSeen && stageIn.tel.poseBins > 1)
+                                                ? K ("헤드트래킹 보정 중")
+                                                : K ("XTC 확장 중");
+    if (xtcActive && roomEqOn && ! limAct && ! guardAct)
+        statusTxt += K (" · 3D 룸보정");
+    const auto statusCol = (limAct || guardAct) ? ui::warn()
+                         : (xtcActive && ! monoAudio) ? ui::accent() : ui::mute();
+
+    // Caption bar (matches y = 86 rhythm of Filter & Room tabs)
+    const auto capFont = ui::font (11.5f);
+    const float stW = ui::say (g, capFont, statusCol, statusTxt, x1, 86.0f, 1.0f);
+    ui::sayIn (g, capFont, ui::sub(), K ("실시간 음장 · ±90°"), x0, 86.0f, juce::jmax (60.0f, totalW - stW - 10.0f));
+    g.setColour (ui::line());
+    g.fillRect (x0, 95.0f, totalW, 1.0f);
+
+    if (curves.sep.empty())
+    {
+        ui::say (g, ui::font (12.5f), ui::sub(), K ("필터를 계산하고 있어요"), x0 + 0.5f * totalW, 96.0f + 0.5f * (hudBottom - 96.0f), 0.5f);
+        return;
+    }
+
+    const float halfAngDeg  = juce::jlimit (10.0f, 45.0f, stageIn.speakerHalfAngle);
+    const float gainMid     = juce::jmax (0.0f, liveSep[1] - offSep[1]);
+    const float maxStageDeg = xtcActive ? juce::jlimit (halfAngDeg, 84.0f, halfAngDeg + gainMid * 3.8f) : halfAngDeg;
+    const float maxStageRad = juce::degreesToRadians (maxStageDeg);
+    const float spkRad      = juce::degreesToRadians (halfAngDeg);
+
+    // Responsive 2-column split inside ResponseView:
+    //   Left (47%):  Spacious +-90 deg Binaural Soundstage Arc Radar + marker legend
+    //   Right (53%): Live 3-Band Pose-Compensated Separation Bars + Bottom 3-Stat KPI Strip
+    const float colGap  = 20.0f;
+    const float radarW  = std::round (totalW * 0.47f);
+    const float infoX   = x0 + radarW + colGap;
+    const float infoW   = x1 - infoX;
+    const float hudTop  = 102.0f;
+    const float hudH    = hudBottom - hudTop;
+
+    // 1) Left half: +-90 deg Binaural Soundstage Arc Radar
+    const float arcR  = juce::jlimit (56.0f, 134.0f, juce::jmin (radarW * 0.44f, (hudH - 54.0f) * 0.88f));
+    const float cx    = x0 + 0.5f * radarW;
+    const float baseY = hudTop + 0.5f * (hudH - (arcR + 48.0f)) + 16.0f + arcR;
+
+    for (const float frac : { 0.5f, 1.0f })
+    {
+        const float rr = arcR * frac;
+        juce::Path semi;
+        semi.addCentredArc (cx, baseY, rr, rr, 0.0f, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+        g.setColour (ui::line());
+        g.strokePath (semi, juce::PathStrokeType (1.0f));
+    }
+    g.setColour (ui::line());
+    g.fillRect (cx - arcR, baseY, 2.0f * arcR, 1.0f);
+    for (const float deg : { -60.0f, -30.0f, 0.0f, 30.0f, 60.0f })
+    {
+        const float a = juce::degreesToRadians (deg);
+        g.setColour (ui::grid());
+        g.drawLine (cx, baseY, cx + arcR * std::sin (a), baseY - arcR * std::cos (a), 1.0f);
+    }
+    const auto tiny = ui::font (10.5f);
+    ui::say (g, tiny, ui::mute(), K ("−90°"), cx - arcR - 2.0f, baseY + 13.0f, 0.0f);
+    ui::say (g, tiny, ui::mute(), K ("0°"), cx, baseY - arcR - 6.0f, 0.5f);
+    ui::say (g, tiny, ui::mute(), K ("+90°"), cx + arcR + 2.0f, baseY + 13.0f, 1.0f);
+
+    // Subtle reachable soundstage envelope arc (+-maxStageDeg) so XTC ON/OFF span is visible even while paused
+    {
+        juce::Path spanArc;
+        spanArc.addCentredArc (cx, baseY, arcR, arcR, 0.0f, -maxStageRad, maxStageRad, true);
+        g.setColour (xtcActive ? ui::accent().withAlpha (0.48f) : ui::off().withAlpha (0.45f));
+        g.strokePath (spanArc, juce::PathStrokeType (2.0f));
+    }
+
+    // Physical speaker angle wedge (dashed) + speaker markers
+    for (const float s : { -1.0f, 1.0f })
+    {
+        const float a = spkRad * s;
+        const float sx = cx + arcR * std::sin (a), sy = baseY - arcR * std::cos (a);
+        juce::Path ray, dashed;
+        ray.startNewSubPath (cx, baseY); ray.lineTo (sx, sy);
+        const float dashes[] = { 3.0f, 3.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ray, dashes, 2);
+        g.setColour (ui::off());
+        g.fillPath (dashed);
+
+        juce::Path box;
+        box.addRoundedRectangle (-6.5f, -3.5f, 13.0f, 7.0f, 1.2f);
+        g.setColour (ui::ink());
+        g.strokePath (box, juce::PathStrokeType (1.2f), juce::AffineTransform::rotation (a).translated (cx + (arcR + 7.0f) * std::sin (a), baseY - (arcR + 7.0f) * std::cos (a)));
+    }
+
+    // Live 9-sector angular soundstage fan (zero-energy bins collapse cleanly toward origin)
+    float peakArc = 0.0f;
+    for (float v : hudStageArc) peakArc = juce::jmax (peakArc, v);
+    if (peakArc > 0.015f)
+    {
+        juce::Path fan, rim;
+        fan.startNewSubPath (cx, baseY);
+        const int steps = 32;
+        for (int k = 0; k <= steps; ++k)
+        {
+            const float u = -1.0f + 2.0f * (float) k / (float) steps;
+            const float pos = (u + 1.0f) * 4.0f;
+            const int i0 = juce::jlimit (0, 8, (int) std::floor (pos));
+            const int i1 = juce::jlimit (0, 8, i0 + 1);
+            const float f = pos - (float) i0;
+            const float mag = hudStageArc[i0] * (1.0f - f) + hudStageArc[i1] * f;
+            const float rad = arcR * juce::jlimit (0.03f, 0.98f, 0.03f + 0.95f * mag);
+            const float ang = u * maxStageRad;
+            const float px = cx + rad * std::sin (ang);
+            const float py = baseY - rad * std::cos (ang);
+            fan.lineTo (px, py);
+            if (k == 0) rim.startNewSubPath (px, py); else rim.lineTo (px, py);
+        }
+        fan.closeSubPath();
+        const auto col = xtcActive ? ui::accent() : ui::off();
+        g.setColour (col.withAlpha (0.18f));
+        g.fillPath (fan);
+        g.setColour (col);
+        g.strokePath (rim, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
+    // 3 frequency-band centroid markers on the arc (Low ring, Mid accent dot, High ink diamond)
+    for (int b = 0; b < 3; ++b)
+    {
+        if (hudBandDb[b] <= -58.0f) continue;
+        const float lvl = juce::jlimit (0.28f, 0.94f, (hudBandDb[b] + 58.0f) / 48.0f);
+        const float ang = juce::jlimit (-1.0f, 1.0f, hudBandPan[b]) * maxStageRad;
+        const float px = cx + (arcR * lvl) * std::sin (ang);
+        const float py = baseY - (arcR * lvl) * std::cos (ang);
+        if (b == 0)
+        {
+            g.setColour (ui::sub());
+            g.drawEllipse (px - 4.5f, py - 4.5f, 9.0f, 9.0f, 1.4f);
+        }
+        else if (b == 1)
+        {
+            g.setColour (ui::bg());
+            g.fillEllipse (px - 5.5f, py - 5.5f, 11.0f, 11.0f);
+            g.setColour (xtcActive ? ui::accent() : ui::ink());
+            g.fillEllipse (px - 4.2f, py - 4.2f, 8.4f, 8.4f);
+        }
+        else
+        {
+            juce::Path dia;
+            dia.startNewSubPath (px, py - 4.6f); dia.lineTo (px + 4.6f, py);
+            dia.lineTo (px, py + 4.6f); dia.lineTo (px - 4.6f, py); dia.closeSubPath();
+            g.setColour (ui::ink());
+            g.fillPath (dia);
+        }
+    }
+    // Listener center head dot
+    g.setColour (ui::ink());
+    g.fillEllipse (cx - 3.5f, baseY - 3.5f, 7.0f, 7.0f);
+
+    // Compact legend centered beneath the radar baseline
+    const float legY = baseY + 29.0f;
+    const juce::String lLow = K ("저음"), lMid = K ("중음"), lHi = K ("고음");
+    const float wLow = ui::textWidth (tiny, lLow), wMid = ui::textWidth (tiny, lMid), wHi = ui::textWidth (tiny, lHi);
+    const float legTotal = (10.0f + wLow) + 14.0f + (10.0f + wMid) + 14.0f + (10.0f + wHi);
+    float lx = cx - 0.5f * legTotal;
+    g.setColour (ui::sub());
+    g.drawEllipse (lx, legY - 6.5f, 6.0f, 6.0f, 1.2f);
+    ui::say (g, tiny, ui::sub(), lLow, lx + 10.0f, legY);
+    lx += 10.0f + wLow + 14.0f;
+    g.setColour (xtcActive ? ui::accent() : ui::ink());
+    g.fillEllipse (lx, legY - 6.5f, 6.0f, 6.0f);
+    ui::say (g, tiny, ui::sub(), lMid, lx + 10.0f, legY);
+    lx += 10.0f + wMid + 14.0f;
+    juce::Path ld;
+    ld.startNewSubPath (lx + 3.0f, legY - 7.0f); ld.lineTo (lx + 6.5f, legY - 3.5f);
+    ld.lineTo (lx + 3.0f, legY); ld.lineTo (lx - 0.5f, legY - 3.5f); ld.closeSubPath();
+    g.setColour (ui::ink());
+    g.fillPath (ld);
+    ui::say (g, tiny, ui::sub(), lHi, lx + 10.0f, legY);
+
+    // 2) Right half: Live 3-Band Pose-Compensated Separation Bars + Bottom 3-Stat KPI Strip
+    const float kpiLineY = hudBottom - 54.0f;
+    const float barHdrY  = hudTop + 16.0f;
+    ui::say (g, ui::font (11.5f), ui::sub(), K ("실시간 좌우 분리"), infoX, barHdrY);
+    ui::say (g, tiny, ui::mute(), infoW >= 235.0f ? K ("원래 → 지금 · 클수록 또렷") : K ("원래 → 지금"), x1, barHdrY, 1.0f);
+
+    const float barAvail = juce::jmax (72.0f, kpiLineY - 12.0f - (barHdrY + 12.0f));
+    const float barStep  = juce::jlimit (24.0f, 44.0f, barAvail / 3.0f);
+    const float barTop   = barHdrY + 12.0f + juce::jmax (0.0f, 0.5f * (barAvail - 3.0f * barStep));
+    const bool compactLbl = infoW < 245.0f;
+    const char* bNamesFull[3] = { "저음 60–250 Hz", "중음 250–1.6 kHz", "고음 1.6–5.2 kHz" };
+    const char* bNamesSlim[3] = { "저음 60–250",    "중음 250–1.6k",    "고음 1.6–5.2k" };
+    const auto f115 = ui::font (11.5f);
+    for (int b = 0; b < 3; ++b)
+    {
+        const float y = barTop + (float) b * barStep;
+        const float base = y + 10.5f;
+        const float barY = y + juce::jmin (19.0f, barStep - 8.0f);
+        const bool activeBand = hudBandDb[b] > -56.0f;
+        g.setColour (activeBand ? (b == 1 ? ui::accent() : ui::ink()) : ui::line());
+        g.fillEllipse (infoX, base - 6.5f, 5.0f, 5.0f);
+
+        const float gain = liveSep[b] - offSep[b];
+        const juce::String dbStr = ui::number (liveSep[b], 1) + " dB";
+        const float dbW = ui::say (g, f115, xtcActive ? ui::ink() : ui::sub(), dbStr, x1, base, 1.0f);
+        float rightEdge = x1 - dbW - 6.0f;
+        if (xtcActive && gain >= 0.25f)
+        {
+            const float offW = ui::say (g, tiny, ui::mute(), ui::number (offSep[b], 1) + K (" →"), x1 - dbW - 4.0f, base, 1.0f);
+            rightEdge = x1 - dbW - 4.0f - offW - 6.0f;
+        }
+        const float maxLblW = juce::jmax (40.0f, rightEdge - (infoX + 10.0f));
+        ui::sayIn (g, f115, activeBand ? ui::ink() : ui::sub(), K (compactLbl ? bNamesSlim[b] : bNamesFull[b]), infoX + 10.0f, base, maxLblW);
+
+        // Two-tone bar (0..30 dB full scale): neutral gray = natural XTC-OFF baseline, teal = extra separation gained by XTC
+        const float baseW = infoW * juce::jlimit (0.0f, 1.0f, offSep[b] / 30.0f);
+        const float curW  = infoW * juce::jlimit (0.0f, 1.0f, liveSep[b] / 30.0f);
+        g.setColour (ui::line());
+        g.fillRect (infoX, barY, infoW, 3.5f);
+        g.setColour (ui::off());
+        g.fillRect (infoX, barY, juce::jmin (baseW, curW), 3.5f);
+        if (xtcActive && curW > baseW)
+        {
+            g.setColour (ui::accent());
+            g.fillRect (infoX + baseW, barY, curW - baseW, 3.5f);
+        }
+        // Natural XTC-OFF baseline tick
+        const float offX = infoX + baseW;
+        g.setColour (ui::sub());
+        g.fillRect (offX - 0.5f, barY - 1.5f, 1.0f, 6.5f);
+    }
+
+    // 3) Bottom Right KPI Strip: Soundstage Width %, Phase Correlation r, Energy-Weighted Effective Separation dB
+    const bool silent = (hudBandDb[0] <= -62.0f && hudBandDb[1] <= -62.0f && hudBandDb[2] <= -62.0f);
+    const float avgWidth = silent ? 0.0f : (0.20f * hudBandWidth[0] + 0.50f * hudBandWidth[1] + 0.30f * hudBandWidth[2]);
+    // Hard-pan (L=1, R=0) has side/sqrt(mid^2+side^2) == 1/sqrt(2) ~= 0.7071 -> normalize so full speaker span == 100%
+    const float spanFill = juce::jlimit (0.0f, 1.0f, avgWidth / 0.7071f);
+    const float stagePct = silent ? 0.0f : (spanFill * (maxStageDeg / halfAngDeg) * 100.0f);
+    // Use worst active band correlation when any band goes anti-phase (< -0.2), otherwise energy-weighted average across active bands
+    float corrVal = 1.0f;
+    float wSum = 0.0f, sepWeighted = 0.0f, corrWeighted = 0.0f, worstCorr = 1.0f;
+    bool hasAnyActiveBand = false;
+    for (int b = 0; b < 3; ++b)
+    {
+        const float e = hudBandDb[b] <= -62.0f ? 0.0f : std::pow (10.0f, hudBandDb[b] / 20.0f);
+        if (e > 0.0f)
+        {
+            hasAnyActiveBand = true;
+            wSum += e;
+            sepWeighted  += e * liveSep[b];
+            corrWeighted += e * hudBandCorr[b];
+            worstCorr     = juce::jmin (worstCorr, hudBandCorr[b]);
+        }
+    }
+    if (hasAnyActiveBand && wSum > 1.0e-5f)
+        corrVal = (worstCorr < -0.20f) ? worstCorr : (corrWeighted / wSum);
+    const float effSep = (hasAnyActiveBand && wSum > 1.0e-5f) ? (sepWeighted / wSum) : liveSep[1];
+
+    g.setColour (ui::line());
+    g.fillRect (infoX, kpiLineY, infoW, 1.0f);
+    struct HudStat { const char* name; juce::String val; const char* unit; bool warn; };
+    const HudStat stats[3] = {
+        { "음장 폭",   silent ? K ("—") : juce::String ((int) std::lround (stagePct)), silent ? "" : "%", false },
+        { "위상 상관", silent ? K ("—") : ui::number (corrVal, 2, true),               "",                ! silent && corrVal < -0.35f },
+        { "실효 분리", silent ? K ("—") : ui::number (effSep, 1),                      silent ? "" : "dB", false }
+    };
+    const float colStep = infoW / 3.0f;
+    const float valPx   = infoW < 220.0f ? 14.5f : 16.0f;
+    for (int i = 0; i < 3; ++i)
+    {
+        const float sx = infoX + (float) i * colStep;
+        if (stats[i].warn)
+            ui::warnDot (g, sx - 9.0f, hudBottom - 36.0f, 10.0f);
+        ui::say (g, ui::font (11.5f), ui::sub(), K (stats[i].name), sx, hudBottom - 36.0f);
+        const float vw = ui::say (g, ui::font (valPx), silent ? ui::mute() : ui::ink(), stats[i].val, sx, hudBottom - 14.0f);
+        if (*stats[i].unit != 0)
+            ui::say (g, ui::font (10.5f), ui::sub(), stats[i].unit, sx + vw + 3.0f, hudBottom - 14.0f);
+    }
 }
 
 void ResponseView::paint (juce::Graphics& g)
@@ -976,11 +1433,17 @@ void ResponseView::paint (juce::Graphics& g)
         ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + w + 4.0f, 59.0f);
     }
 
-    // What the lines are. Under the mouse also what they are worth there
+    if (tab == 0)
+    {
+        paintStageHud (g);
+        return;
+    }
+
+    // Filter tab (tab == 1): what the lines are, and under the mouse what they are worth there
     const auto shown = linesShown();
     const auto tiny = ui::font (11.5f);
     const bool pointing = pointed >= 0 && pointed < (int) curves.f.size();
-    const float y = 86.0f, legendRight = detailButton.isVisible() ? (float) (detailButton.getX() + ui::kReach) - 18.0f : x1;
+    const float y = 86.0f, legendRight = x1;
     const float value = pointing ? 33.0f : 0.0f;
     float need = 0.0f;
     for (const auto& l : shown) need += 22.0f + ui::textWidth (tiny, l.name) + value + 16.0f;
@@ -1001,7 +1464,7 @@ void ResponseView::paint (juce::Graphics& g)
             g.fillRect (x - mark, y - 4.0f - 0.5f * l.width, mark, l.width);
         x -= mark + (tight ? 10.0f : 16.0f);
     }
-    const auto caption = pointing ? frequency (curves.f[(size_t) pointed]) : tab == 1 ? K ("옆 소리에 거는 필터, 가운데 소리는 그대로예요") : K ("반대쪽 귀로 새는 소리, 낮을수록 좋아요");
+    const auto caption = pointing ? frequency (curves.f[(size_t) pointed]) : K ("옆 소리에 거는 필터, 가운데 소리는 그대로예요");
     if (ui::textWidth (tiny, caption) < x - x0)
         ui::say (g, tiny, pointing ? ui::ink() : ui::sub(), caption, x0, y);
 
@@ -1009,7 +1472,7 @@ void ResponseView::paint (juce::Graphics& g)
     if (plot.getWidth() < 40.0f || plot.getHeight() < 40.0f)
         return;
     const auto axis = ui::font (10.5f);
-    for (float d = tab == 1 ? 12.0f : 10.0f * std::floor (topDb / 10.0f); d >= bottomDb; d -= tab == 1 ? 6.0f : 10.0f)
+    for (float d = 12.0f; d >= bottomDb; d -= 6.0f)
     {
         const int line = (int) yOf (d);
         g.setColour (std::abs (d) < 0.1f ? ui::off() : ui::grid());
@@ -1056,19 +1519,9 @@ void ResponseView::paint (juce::Graphics& g)
     {
         juce::Graphics::ScopedSaveState state (g);
         g.reduceClipRegion (plot.expanded (0.0f, 1.0f).getSmallestIntegerContainer());
-        if (tab == 0 && ! curves.sep.empty() && curves.sep.size() == curves.f.size() && curves.ref.size() == curves.f.size())
-        {
-            auto between = pathOf (curves.sep);
-            for (size_t i = curves.ref.size(); i-- > 0;)
-                between.lineTo (xOf (curves.f[i]), yOf (curves.ref[i]));
-            between.closeSubPath();
-            g.setColour (ui::wash());
-            g.fillPath (between);
-        }
         for (size_t k = shown.size(); k-- > 0;)            // the first one last: on top
             draw (*shown[k].v, shown[k]);
-        if (tab == 1)
-            draw (limitLow, shown.back());
+        draw (limitLow, shown.back());
         if (pointing)
         {
             const float px = xOf (curves.f[(size_t) pointed]);
@@ -1091,8 +1544,8 @@ void ResponseView::paint (juce::Graphics& g)
 SidePanel::SidePanel (ClearXtcProcessor& processor)
     : proc (processor), aimPanel (processor)
 {
-    const char* names[] = { "위치", "음장", "카메라" };
-    for (int i = 0; i < 3; ++i)
+    const char* names[] = { "위치", "카메라" };
+    for (int i = 0; i < 2; ++i)
     {
         tabs[i].setButtonText (K (names[i]));
         ui::style (tabs[i], Kind::tab);
@@ -1138,43 +1591,11 @@ void SidePanel::setTab (Tab t)
     if (tab != Tab::camera)
         cameraView.clear();                                    // not the old picture when it is opened again
     stopAim();
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 2; ++i)
         tabs[i].setToggleState (i == (int) tab, juce::dontSendNotification);
     resized();
     drawn.clear();
     repaint();
-}
-
-void SidePanel::setSeparationCurves (const ClearXtcProcessor::Curves& c)
-{
-    if (c.f.empty() || c.sep.size() != c.f.size())
-    {
-        hasCurveSep = false;
-        return;
-    }
-    const float loHz[3] = { 60.0f, 250.0f, 1600.0f };
-    const float hiHz[3] = { 250.0f, 1600.0f, 5200.0f };
-    for (int b = 0; b < 3; ++b)
-    {
-        std::vector<float> vOn, vOff;
-        for (size_t i = 0; i < c.f.size(); ++i)
-        {
-            if (c.f[i] < loHz[b] || c.f[i] >= hiHz[b]) continue;
-            if (std::isfinite (c.sep[i])) vOn.push_back (-c.sep[i]);
-            if (i < c.ref.size() && std::isfinite (c.ref[i])) vOff.push_back (-c.ref[i]);
-        }
-        auto med = [] (std::vector<float>& v, float defVal)
-        {
-            if (v.empty()) return defVal;
-            const auto mid = v.begin() + (ptrdiff_t) (v.size() / 2);
-            std::nth_element (v.begin(), mid, v.end());
-            return juce::jlimit (0.0f, 30.0f, *mid);
-        };
-        curveOnSep[b]  = med (vOn,  curveOnSep[b]);
-        curveOffSep[b] = med (vOff, curveOffSep[b]);
-    }
-    hasCurveSep = true;
-    if (tab == Tab::stage) { drawn.clear(); repaint(); }
 }
 
 void SidePanel::startAim()
@@ -1268,16 +1689,29 @@ void SidePanel::syncCameraList()
             fresh.add (juce::String::fromUTF8 (pose.cameras[i]));
 
    #if JUCE_WINDOWS
-    // The tracker is off: ask Windows for the names, which does not switch a webcam on
+    // The tracker is off: enumerate DirectShow/MF cameras asynchronously so the message thread never stalls
     if (fresh.isEmpty() && tab == Tab::camera && isShowing())
     {
+        {
+            const std::lock_guard<std::mutex> lk (camProbe->mtx);
+            probedCameras = camProbe->names;
+        }
         const int64_t now = juce::Time::currentTimeMillis();
-        if (now - lastProbeMs > 3500)
+        if (now - lastProbeMs > 3500 && ! camProbe->busy.exchange (true, std::memory_order_acq_rel))
         {
             lastProbeMs = now;
-            probedCameras.clear();
-            for (const auto& name : xtc::ht::listSystemVideoCameraNames())
-                probedCameras.add (juce::String::fromUTF8 (name.c_str()));
+            auto st = camProbe;
+            std::thread ([st]
+            {
+                juce::StringArray found;
+                for (const auto& name : xtc::ht::listSystemVideoCameraNames())
+                    found.add (juce::String::fromUTF8 (name.c_str()));
+                {
+                    const std::lock_guard<std::mutex> lk (st->mtx);
+                    st->names = std::move (found);
+                }
+                st->busy.store (false, std::memory_order_release);
+            }).detach();
         }
         fresh = probedCameras;
     }
@@ -1313,19 +1747,6 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     ctrl = htCtrl;
     pose = htPose;
     syncCameraList();
-
-    auto glide = [] (float& now, float target) { now += (target > now ? 0.55f : 0.28f) * (target - now); };
-    glide (midDb,  t.midRmsDb);
-    glide (sideDb, t.sideInRmsDb);
-    for (int b = 0; b < 3; ++b)
-    {
-        glide (hudBandDb[b], t.bandDb[b]);
-        hudBandPan[b]   += 0.42f * (t.bandPan[b]   - hudBandPan[b]);
-        hudBandWidth[b] += 0.35f * (t.bandWidth[b] - hudBandWidth[b]);
-        hudBandCorr[b]  += 0.35f * (t.bandCorr[b]  - hudBandCorr[b]);
-    }
-    for (int s = 0; s < 9; ++s)
-        glide (hudStageArc[s], t.stageArc[s]);
 
     const int64_t now = xtc::ht::nowEpochMs();
     const bool face = ctrl.enabled != 0 && pose.status == xtc::ht::kStatusTracking && now - pose.frameMs < 700;
@@ -1473,24 +1894,13 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     juce::String look;
     auto add = [&look] (float v, float step) { look << (int) std::lround (v / step) << ' '; };
     look << (int) trackingOn << (int) headSeen << (int) seat.off << ' ';
-    if (tab == Tab::stage)
-    {
-        for (int b = 0; b < 3; ++b)
-        {
-            add (hudBandDb[b], 0.4f); add (hudBandPan[b], 0.02f); add (hudBandWidth[b], 0.02f); add (hudBandCorr[b], 0.02f);
-        }
-        for (int s = 0; s < 9; ++s) add (hudStageArc[s], 0.015f);
-        add (xCm, 0.2f); add (zCm, 0.2f); add (yawDeg, 1.0f);
-        add (proc.getSpeakerHalfAngleDeg(), 0.2f);
-        look << (int) engineState() << ' ' << (int) tel.poseBins << ' ' << (int) hasCurveSep << ' ' << (int) tel.earsPositions;
-    }
-    else if (tab == Tab::position)
+    if (tab == Tab::position)
     {
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
         add (proc.getSpeakerHalfAngleDeg(), 0.2f); add (proc.getSpeakerDistCm(), 2.0f);
         look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60)
-             << ' ' << (int) seat.hasZero << ' ' << (int) tel.earsPositions;
+             << ' ' << (int) seat.hasZero << ' ' << (int) tel.earsPositions << ' ' << proc.getCurveVersion();
     }
     else
     {
@@ -1592,14 +2002,14 @@ juce::String SidePanel::getTooltip()
     if (aimPanel.isVisible() || at.y < 40) return {};
     if (tab == Tab::position)
     {
-        if (at.y >= 40 && at.y <= 92)
+        if ((float) at.y >= spkTipTop && (float) at.y <= spkTipBottom)
         {
             const float ang = proc.getSpeakerHalfAngleDeg();
             const float dist = proc.getSpeakerDistCm();
             return K ("귀 측정으로 자동 인식된 스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1)
                  + K ("°) · 거리 ") + juce::String ((int) std::lround (dist)) + K (" cm");
         }
-        if (habits.totalSec >= 60 && at.y >= bottom - 108)
+        if (habits.totalSec >= 60 && habitsTipY > 0.0f && (float) at.y >= habitsTipY - 12.0f && (float) at.y <= habitsTipY + 6.0f)
         {
             const int mins = (int) (habits.totalSec / 60);
             juce::String tip = K ("누적 청취 자세 (") + juce::String (mins) + K ("분): 정면 ") + juce::String (habits.sweetPct())
@@ -1610,12 +2020,6 @@ juce::String SidePanel::getTooltip()
         }
         return {};
     }
-    if (tab == Tab::stage)
-    {
-        if (at.y >= 40 && at.y <= bottom - 150)
-            return K ("실시간 음장 레이더예요. 점선 안쪽이 실제 스피커 각도이며, XTC가 켜지면 음상이 좌우 끝(±90°)까지 넓어져요.");
-        return K ("현재 음악과 머리 위치(헤드트래킹 보정 포함)를 반영한 대역별 실효 분리도예요.");
-    }
     return {};
 }
 
@@ -1624,237 +2028,8 @@ void SidePanel::paint (juce::Graphics& g)
 {
     if (aimPanel.isVisible())
         return;
-    if (tab == Tab::stage)         paintStage (g);
-    else if (tab == Tab::position) paintPosition (g);
-    else                           paintCamera (g);
-}
-
-void SidePanel::computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept
-{
-    const auto st = engineState();
-    const bool xtcActive = hasCurveSep && tel.earsPositions > 0 && tel.activeTaps > 0
-                        && (st == Engine::working || st == Engine::waiting || st == Engine::candidate);
-    outActiveXtc = xtcActive;
-
-    const float seatX = seat.off ? -seat.xCm : 0.0f;
-    const float seatZ = seat.off ? -seat.zCm : 0.0f;
-    const float dSeat = std::hypot (xCm - seatX, zCm - seatZ);
-    const bool tracked = trackingOn && headSeen && tel.poseBins > 1;
-    const float rOff[3] = { 18.0f, 8.5f, 4.2f };    // natural sweet-spot radius without head tracking
-    const float rTrk[3] = { 42.0f, 28.0f, 11.0f };  // extended tracked sweet-spot radius with multi-pose bank
-
-    for (int b = 0; b < 3; ++b)
-    {
-        outOff[b] = curveOffSep[b];
-        if (! xtcActive)
-        {
-            outSep[b] = curveOffSep[b];
-            continue;
-        }
-        const float rad = tracked ? rTrk[b] : rOff[b];
-        const float distFactor = std::exp (-0.5f * (dSeat / rad) * (dSeat / rad));
-        const float yawPenalty = tracked ? 1.0f : std::exp (-0.5f * (yawDeg / (b == 2 ? 10.0f : 18.0f)) * (yawDeg / (b == 2 ? 10.0f : 18.0f)));
-        const float keep = juce::jlimit (0.0f, 1.0f, distFactor * yawPenalty);
-        outSep[b] = curveOffSep[b] + keep * juce::jmax (0.0f, curveOnSep[b] - curveOffSep[b]);
-    }
-}
-
-void SidePanel::paintStage (juce::Graphics& g)
-{
-    const float x0 = (float) left, x1 = (float) right, width = x1 - x0;
-    float liveSep[3] {}, offSep[3] {};
-    bool xtcActive = false;
-    computeLiveBandSep (liveSep, offSep, xtcActive);
-
-    const float halfAngDeg = juce::jlimit (10.0f, 45.0f, proc.getSpeakerHalfAngleDeg());
-    const float gainMid = juce::jmax (0.0f, liveSep[1] - offSep[1]);
-    const float maxStageDeg = xtcActive ? juce::jlimit (halfAngDeg, 84.0f, halfAngDeg + gainMid * 3.8f) : halfAngDeg;
-    const float maxStageRad = juce::degreesToRadians (maxStageDeg);
-    const float spkRad      = juce::degreesToRadians (halfAngDeg);
-
-    // 1) Top: +-90 deg Binaural Soundstage Arc Radar (scales cleanly down to 820x510 min window)
-    const float availH = (float) bottom - 40.0f;
-    const float arcR = juce::jlimit (52.0f, 118.0f, juce::jmin (width * 0.44f, (availH - 178.0f) * 0.88f));
-    const float cx = x0 + 0.5f * width;
-    const float baseY = 46.0f + arcR + 4.0f;
-
-    // Semicircle rings (50% & 100%) and radial angle hairlines
-    for (const float frac : { 0.5f, 1.0f })
-    {
-        const float rr = arcR * frac;
-        juce::Path semi;
-        semi.addCentredArc (cx, baseY, rr, rr, 0.0f, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
-        g.setColour (ui::line());
-        g.strokePath (semi, juce::PathStrokeType (1.0f));
-    }
-    g.setColour (ui::line());
-    g.fillRect (cx - arcR, baseY, 2.0f * arcR, 1.0f);
-    for (const float deg : { -60.0f, -30.0f, 0.0f, 30.0f, 60.0f })
-    {
-        const float a = juce::degreesToRadians (deg);
-        g.setColour (ui::grid());
-        g.drawLine (cx, baseY, cx + arcR * std::sin (a), baseY - arcR * std::cos (a), 1.0f);
-    }
-    const auto tiny = ui::font (10.5f);
-    ui::say (g, tiny, ui::mute(), K ("−90°"), cx - arcR - 2.0f, baseY + 12.0f, 0.0f);
-    ui::say (g, tiny, ui::mute(), "0°", cx, baseY - arcR - 5.0f, 0.5f);
-    ui::say (g, tiny, ui::mute(), "+90°", cx + arcR + 2.0f, baseY + 12.0f, 1.0f);
-
-    // Physical speaker angle wedge (dashed) + speaker markers
-    for (const float s : { -1.0f, 1.0f })
-    {
-        const float a = spkRad * s;
-        const float sx = cx + arcR * std::sin (a), sy = baseY - arcR * std::cos (a);
-        juce::Path ray, dashed;
-        ray.startNewSubPath (cx, baseY); ray.lineTo (sx, sy);
-        const float dashes[] = { 3.0f, 3.0f };
-        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ray, dashes, 2);
-        g.setColour (ui::off());
-        g.fillPath (dashed);
-
-        juce::Path box;
-        box.addRoundedRectangle (-6.5f, -3.5f, 13.0f, 7.0f, 1.2f);
-        g.setColour (ui::ink());
-        g.strokePath (box, juce::PathStrokeType (1.2f), juce::AffineTransform::rotation (a).translated (cx + (arcR + 7.0f) * std::sin (a), baseY - (arcR + 7.0f) * std::cos (a)));
-    }
-
-    // Live 9-sector angular soundstage fan (expands beyond physical speakers when XTC is active!)
-    float peakArc = 0.0f;
-    for (float v : hudStageArc) peakArc = juce::jmax (peakArc, v);
-    if (peakArc > 0.015f)
-    {
-        juce::Path fan, rim;
-        fan.startNewSubPath (cx, baseY);
-        const int steps = 32;
-        for (int k = 0; k <= steps; ++k)
-        {
-            const float u = -1.0f + 2.0f * (float) k / (float) steps;   // -1..+1
-            const float pos = (u + 1.0f) * 4.0f;                        // 0..8
-            const int i0 = juce::jlimit (0, 8, (int) std::floor (pos));
-            const int i1 = juce::jlimit (0, 8, i0 + 1);
-            const float f = pos - (float) i0;
-            const float mag = hudStageArc[i0] * (1.0f - f) + hudStageArc[i1] * f;
-            const float rad = arcR * juce::jlimit (0.06f, 0.98f, 0.14f + 0.84f * mag);
-            const float ang = u * maxStageRad;
-            const float px = cx + rad * std::sin (ang);
-            const float py = baseY - rad * std::cos (ang);
-            fan.lineTo (px, py);
-            if (k == 0) rim.startNewSubPath (px, py); else rim.lineTo (px, py);
-        }
-        fan.closeSubPath();
-        const auto col = xtcActive ? ui::accent() : ui::off();
-        g.setColour (col.withAlpha (0.18f));
-        g.fillPath (fan);
-        g.setColour (col);
-        g.strokePath (rim, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    }
-
-    // 3 frequency-band centroid markers on the arc (Low ring, Mid accent dot, High ink diamond)
-    for (int b = 0; b < 3; ++b)
-    {
-        if (hudBandDb[b] <= -58.0f) continue;
-        const float lvl = juce::jlimit (0.28f, 0.94f, (hudBandDb[b] + 58.0f) / 48.0f);
-        const float ang = juce::jlimit (-1.0f, 1.0f, hudBandPan[b]) * maxStageRad;
-        const float px = cx + (arcR * lvl) * std::sin (ang);
-        const float py = baseY - (arcR * lvl) * std::cos (ang);
-        if (b == 0)
-        {
-            g.setColour (ui::sub());
-            g.drawEllipse (px - 4.5f, py - 4.5f, 9.0f, 9.0f, 1.4f);
-        }
-        else if (b == 1)
-        {
-            g.setColour (ui::bg());
-            g.fillEllipse (px - 5.5f, py - 5.5f, 11.0f, 11.0f);
-            g.setColour (xtcActive ? ui::accent() : ui::ink());
-            g.fillEllipse (px - 4.2f, py - 4.2f, 8.4f, 8.4f);
-        }
-        else
-        {
-            juce::Path dia;
-            dia.startNewSubPath (px, py - 4.6f); dia.lineTo (px + 4.6f, py);
-            dia.lineTo (px, py + 4.6f); dia.lineTo (px - 4.6f, py); dia.closeSubPath();
-            g.setColour (ui::ink());
-            g.fillPath (dia);
-        }
-    }
-    // Listener center head dot
-    g.setColour (ui::ink());
-    g.fillEllipse (cx - 3.5f, baseY - 3.5f, 7.0f, 7.0f);
-
-    // 2) Middle: Live 3-Band Pose-Compensated Separation Bars
-    const float secY = baseY + 28.0f;
-    const bool monoAudio = midDb > -56.0f && (midDb - sideDb > 18.0f);
-    const juce::String statusTxt = ! xtcActive ? K ("원본 (XTC 꺼짐)")
-                                 : monoAudio   ? K ("모노 구간 (센터 순수 통과)")
-                                 : (trackingOn && headSeen && tel.poseBins > 1) ? K ("헤드트래킹 보정 중")
-                                                                                : K ("XTC 확장 중");
-    ui::say (g, ui::font (11.5f), ui::sub(), K ("실시간 대역 분리도"), x0, secY);
-    ui::say (g, ui::font (11.0f), xtcActive && ! monoAudio ? ui::accent() : ui::mute(), statusTxt, x1, secY, 1.0f);
-
-    const float barTop = secY + 12.0f;
-    const float barStep = juce::jlimit (24.0f, 32.0f, ((float) bottom - 68.0f - barTop) / 3.0f);
-    const char* bNames[3] = { "저음 60–250 Hz", "중음 250–1.6 kHz", "고음 1.6–5.2 kHz" };
-    const auto f115 = ui::font (11.5f);
-    for (int b = 0; b < 3; ++b)
-    {
-        const float y = barTop + (float) b * barStep;
-        const float base = y + 10.5f;
-        const float barY = y + juce::jmin (18.0f, barStep - 7.0f);
-        const bool activeBand = hudBandDb[b] > -56.0f;
-        g.setColour (activeBand ? (b == 1 ? ui::accent() : ui::ink()) : ui::line());
-        g.fillEllipse (x0, base - 6.5f, 5.0f, 5.0f);
-        ui::say (g, f115, activeBand ? ui::ink() : ui::sub(), K (bNames[b]), x0 + 10.0f, base);
-
-        const float gain = liveSep[b] - offSep[b];
-        const juce::String dbStr = ui::number (liveSep[b], 1) + " dB";
-        const float dbW = ui::say (g, f115, ui::ink(), dbStr, x1, base, 1.0f);
-        if (xtcActive && gain >= 0.25f)
-            ui::say (g, ui::font (10.5f), ui::accent(), ui::number (gain, 1, true), x1 - dbW - 6.0f, base, 1.0f);
-
-        g.setColour (ui::line());
-        g.fillRect (x0, barY, width, 3.0f);
-        g.setColour (xtcActive ? (b == 1 ? ui::accent() : ui::ink()) : ui::off());
-        g.fillRect (x0, barY, width * juce::jlimit (0.0f, 1.0f, liveSep[b] / 24.0f), 3.0f);
-        // Natural XTC-OFF baseline tick
-        const float offX = x0 + width * juce::jlimit (0.0f, 1.0f, offSep[b] / 24.0f);
-        g.setColour (ui::sub());
-        g.fillRect (offX - 0.5f, barY - 2.0f, 1.0f, 7.0f);
-    }
-
-    // 3) Bottom KPI Strip: Soundstage Width %, Phase Correlation r, Energy-Weighted Effective Separation dB
-    const bool silent = (hudBandDb[0] <= -62.0f && hudBandDb[1] <= -62.0f && hudBandDb[2] <= -62.0f);
-    const float avgWidth = silent ? 0.0f : (0.20f * hudBandWidth[0] + 0.50f * hudBandWidth[1] + 0.30f * hudBandWidth[2]);
-    const float stagePct = silent ? 0.0f : (avgWidth * (maxStageDeg / halfAngDeg) * 100.0f);
-    const float corrVal  = silent ? 1.0f : hudBandCorr[1];
-    float wSum = 0.0f, sepWeighted = 0.0f;
-    for (int b = 0; b < 3; ++b)
-    {
-        const float e = hudBandDb[b] <= -64.0f ? 0.0f : std::pow (10.0f, hudBandDb[b] / 20.0f);
-        wSum += e;
-        sepWeighted += e * liveSep[b];
-    }
-    const float effSep = wSum > 1.0e-5f ? (sepWeighted / wSum) : liveSep[1];
-
-    g.setColour (ui::line());
-    g.fillRect (x0, (float) bottom - 60.0f, width, 1.0f);
-    struct HudStat { const char* name; juce::String val; const char* unit; bool warn; };
-    const HudStat stats[3] = {
-        { "음장 폭",   juce::String ((int) std::lround (stagePct)), "%", false },
-        { "위상 상관", ui::number (corrVal, 2, true), "", ! silent && corrVal < -0.35f },
-        { "실효 분리", ui::number (effSep, 1), "dB", false }
-    };
-    const float colStep = width / 3.0f;
-    for (int i = 0; i < 3; ++i)
-    {
-        const float sx = x0 + (float) i * colStep;
-        if (stats[i].warn)
-            ui::warnDot (g, sx - 9.0f, (float) bottom - 42.0f, 10.0f);
-        ui::say (g, ui::font (11.5f), ui::sub(), K (stats[i].name), sx, (float) bottom - 42.0f);
-        const float vw = ui::say (g, ui::font (16.0f), ui::ink(), stats[i].val, sx, (float) bottom - 20.0f);
-        if (*stats[i].unit != 0)
-            ui::say (g, ui::font (11.0f), ui::sub(), stats[i].unit, sx + vw + 3.0f, (float) bottom - 20.0f);
-    }
+    if (tab == Tab::position) paintPosition (g);
+    else                      paintCamera (g);
 }
 
 void SidePanel::paintMessage (juce::Graphics& g, const Message& m, float baseline)
@@ -1887,6 +2062,8 @@ void SidePanel::paintPosition (juce::Graphics& g)
     const float drawDeg = juce::jlimit (10.0f, 44.0f, proc.getSpeakerHalfAngleDeg());
     const float spkRad  = juce::degreesToRadians (drawDeg);
     const float spkDx   = juce::jmin (0.45f * width - 16.0f, juce::jlimit (0.34f * r, 1.45f * r, 1.42f * r * std::tan (spkRad)));
+    spkTipTop    = c.y - 1.42f * r - 14.0f;
+    spkTipBottom = c.y - 1.42f * r + 14.0f;
     for (const float s : { -1.0f, 1.0f })
     {
         juce::Path box, front;
@@ -2008,11 +2185,21 @@ void SidePanel::paintPosition (juce::Graphics& g)
     }
     if (habits.totalSec >= 60)
     {
-        const juce::String summary = K ("평소 평균: 가로 ") + ui::number (habits.meanXCm(), 1, true)
-                                   + K (", 위아래 ") + ui::number (habits.meanYCm(), 1, true)
-                                   + K (", 앞뒤 ") + ui::number (habits.meanZCm(), 1, true)
-                                   + K (" cm · 정면 ") + juce::String (habits.sweetPct()) + "%";
-        ui::sayIn (g, ui::font (10.5f), ui::mute(), summary, (float) left, (float) bottom - 95.0f, width);
+        habitsTipY = (float) bottom - 95.0f;
+        const juce::String summary = width < 290.0f
+            ? (K ("평소: 가로 ") + ui::number (habits.meanXCm(), 1, true)
+               + K (", 위 ") + ui::number (habits.meanYCm(), 1, true)
+               + K (", 앞 ") + ui::number (habits.meanZCm(), 1, true)
+               + K (" · 정면 ") + juce::String (habits.sweetPct()) + "%")
+            : (K ("평소 평균: 가로 ") + ui::number (habits.meanXCm(), 1, true)
+               + K (", 위아래 ") + ui::number (habits.meanYCm(), 1, true)
+               + K (", 앞뒤 ") + ui::number (habits.meanZCm(), 1, true)
+               + K (" cm · 정면 ") + juce::String (habits.sweetPct()) + "%");
+        ui::sayIn (g, ui::font (10.5f), ui::mute(), summary, (float) left, habitsTipY, width);
+    }
+    else
+    {
+        habitsTipY = 0.0f;
     }
     struct Value { const char* name; float v; int decimals; const char* unit; };
     std::vector<Value> values { { "가로", xCm, 1, "cm" }, { "앞뒤", zCm, 1, "cm" } };
@@ -2244,10 +2431,15 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     };
 
     auditionButton.setButtonText (K ("입체 체감음"));
+    auditionButton.setTooltip (K ("좌·중앙·우 및 360° 회전 체감음을 재생해 XTC 효과를 바로 비교해요."));
     auditionButton.onClick = [this] { toggleAudition(); };
     measureButton.setButtonText (K ("귀 측정"));
+    measureButton.setTooltip (K ("내 귀와 방을 측정해 맞춤 XTC·룸보정 필터를 만들어요."));
     measureButton.onClick = [this] { showMeasurement (! measurePanel.isVisible()); };
+    themeButton.setTooltip (K ("밝은 화면 / 어두운 화면 전환"));
     themeButton.onClick = [this] { setDarkTheme (! ui::isDark()); };
+    compareSwitch.setTooltip (K ("크로스토크 상쇄(XTC) 켜기/끄기 비교"));
+    trackingSwitch.setTooltip (K ("웹캠 120 Hz 헤드트래킹 켜기/끄기"));
     profileButton.onClick = [this] { openProfileMenu(); };
     profileButton.setTooltip (K ("측정 프로필을 바꾸거나 관리해요."));
     profileConfirmButton.setButtonText (K ("저장"));
@@ -2910,6 +3102,10 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
             {
                 st.status = "waiting_editor_close";
                 xtc::updater::saveUpdateState (sig, st);
+                // Ensure tracker daemon is alive so the user can trigger UAC install from the tray once Editor.exe closes
+                xtc::ht::HeadTrackSharedMap tmpShm;
+                tmpShm.open (mapPath, false);
+                xtc::ht::ensureTrackerProcessState (true, tmpShm, true, false);
                 postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫은 뒤 트레이에서 설치해 주세요."), false);
                 return;
             }
@@ -3011,15 +3207,25 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
         xtc::updater::saveUpdateState (sig, cachedUpdateState);
         tell (K ("LucidField v") + justVer + K ("으로 자동 업데이트되었어요."));
     }
-    else if (! notifiedAvailableVersion && cachedUpdateState.status == "available"
-             && ! xtc::updater::isAutoUpdateEnabled (sig)
+    else if (! notifiedAvailableVersion
+             && (cachedUpdateState.status == "available" || cachedUpdateState.status == "ready_admin" || cachedUpdateState.status == "waiting_editor_close")
              && ! cachedUpdateState.latestVersion.empty()
              && xtc::ver::isNewerStable (cachedUpdateState.latestVersion, LUCIDFIELD_VERSION_STR)
              && helperText.isEmpty())
     {
-        notifiedAvailableVersion = true;
-        tell (K ("새 버전 v") + juce::String::fromUTF8 (cachedUpdateState.latestVersion.c_str())
-              + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."));
+        if (cachedUpdateState.status == "available" && xtc::updater::isAutoUpdateEnabled (sig))
+            ; // background auto-update will download shortly
+        else
+        {
+            notifiedAvailableVersion = true;
+            const juce::String vStr = "v" + juce::String::fromUTF8 (cachedUpdateState.latestVersion.c_str());
+            if (cachedUpdateState.status == "ready_admin")
+                tell (vStr + K (" 업데이트가 준비되었어요. 프로필 메뉴에서 관리자 승인으로 설치할 수 있어요."));
+            else if (cachedUpdateState.status == "waiting_editor_close")
+                tell (vStr + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫으면 적용돼요."));
+            else
+                tell (K ("새 버전 ") + vStr + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."));
+        }
     }
 
     if (! startupUpdateCheckDone && ! xtc::updater::isNetworkUpdateDisabled())
@@ -3158,6 +3364,26 @@ void ClearXtcEditor::timerCallback()
         }
     }
     side.update (tel, fromEngine, compareOffState, control, pose, havePrec ? &prec : nullptr, compareOwnedByEditor);
+    {
+        const auto& seatSt = side.getSeatState();
+        ResponseView::StageHudInput sh {};
+        sh.tel              = tel;
+        sh.fromEngine       = fromEngine;
+        sh.compareIsOff     = compareOffState;
+        sh.measureBypassed  = proc.isMeasureBypassed();
+        sh.trackingOn       = side.isTrackingOn();
+        sh.headSeen         = side.isHeadSeen();
+        sh.seatOff          = seatSt.off;
+        sh.xCm              = side.getDisplayedXCm();
+        sh.yCm              = side.getDisplayedYCm();
+        sh.zCm              = side.getDisplayedZCm();
+        sh.yawDeg           = side.getDisplayedYawDeg();
+        sh.seatOffsetXCm    = seatSt.xCm;
+        sh.seatOffsetYCm    = seatSt.yCm;
+        sh.seatOffsetZCm    = seatSt.zCm;
+        sh.speakerHalfAngle = proc.getSpeakerHalfAngleDeg();
+        view.updateStageHud (sh);
+    }
     updateProfileTooltip (tel);
     const bool trackerDaemonAlive = (pose.heartbeatMs > 0 && (xtc::ht::nowEpochMs() - pose.heartbeatMs) < 2000 && pose.trackerPid != 0);
     pollUpdateState (trackerDaemonAlive);
@@ -3206,9 +3432,8 @@ void ClearXtcEditor::timerCallback()
     if (const int v = proc.getCurveVersion(); v != lastVersion)
     {
         lastVersion = v;
-        const auto curCurves = proc.getCurves();
-        view.setCurves (curCurves);
-        side.setSeparationCurves (curCurves);
+        view.setCurves (proc.getCurves());
+        view.setPoseAnchors (proc.getActivePoseAnchors());
     }
 }
 
@@ -3234,9 +3459,13 @@ void ClearXtcEditor::paint (juce::Graphics& g)
     }
     else if (noticeText.isNotEmpty())
     {
-        const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.5f);
-        const float top = (float) kHeader - 0.5f * l.getHeight();
-        l.draw (g, noticeArea.toFloat().withY (top).withHeight (l.getHeight() + 2.0f));
+        juce::Graphics::ScopedSaveState clipSt (g);
+        g.reduceClipRegion (noticeArea.expanded (18, 0).withY (4).withHeight (2 * kHeader - 8));
+        const auto l = ui::lines (ui::font (12.5f), 12.5f, ui::ink(), noticeText, (float) noticeArea.getWidth(), 1.35f);
+        const float maxH = (float) (2 * kHeader - 10);
+        const float drawH = juce::jmin (l.getHeight(), maxH);
+        const float top = juce::jmax (5.0f, (float) kHeader - 0.5f * drawH);
+        l.draw (g, noticeArea.toFloat().withY (top).withHeight (drawH + 2.0f));
         if (noticeWarns)
             ui::warnDot (g, (float) noticeArea.getX() - 13.0f, top + 12.5f, 12.5f);
     }
@@ -3307,7 +3536,8 @@ void ClearXtcEditor::resized()
 
     const int middle = h - kFooter / 2;
     compareSwitch.setBounds (kEdge, middle - 14, compareSwitch.idealWidth(), 28);
-    trackingSwitch.setBounds (kEdge + view.columnWidth(), middle - 14, trackingSwitch.idealWidth(), 28);
+    const int trackX = juce::jmax (compareSwitch.getRight() + 18, kEdge + view.columnWidth());
+    trackingSwitch.setBounds (trackX, middle - 14, trackingSwitch.idealWidth(), 28);
     output->setBounds (w - kEdge - 196 + 9, middle - 15, 196, 30);
 
     measurePanel.setBounds (0, 2 * kHeader, w, h - 2 * kHeader);

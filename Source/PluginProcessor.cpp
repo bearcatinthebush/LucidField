@@ -100,6 +100,27 @@ inline float ampToDb (float a) noexcept
 {
     return a > 1.0e-5f ? 20.0f * std::log10 (a) : -96.0f;
 }
+
+bool moveSharedCacheFileOver (const std::string& fromUtf8, const std::string& toUtf8)
+{
+    std::error_code ec;
+    const auto src = std::filesystem::u8path (fromUtf8);
+    const auto dst = std::filesystem::u8path (toUtf8);
+    std::ifstream in (src, std::ios::binary);
+    if (in)
+    {
+        std::vector<char> bytes ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (! bytes.empty() && xtc::ht::writeBytesResilient (dst, bytes.data(), bytes.size()))
+        {
+            std::filesystem::remove (src, ec);
+            return true;
+        }
+    }
+    const bool moved = xtc::meas::moveFileOver (fromUtf8, toUtf8);
+    std::filesystem::remove (src, ec);
+    return moved;
+}
 } // namespace
 
 juce::AudioProcessorValueTreeState::ParameterLayout ClearXtcProcessor::createLayout()
@@ -219,7 +240,7 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.synthAnalyticZ      = true;
     p.curvesOnly          = eqApoGuiHost;
     p.fitCachePathUtf8    = getFitCacheFile().getFullPathName().toStdString();
-    p.fitCacheMoveFn      = &xtc::meas::moveFileOver;
+    p.fitCacheMoveFn      = &moveSharedCacheFileOver;
     return p;
 }
 
@@ -328,31 +349,51 @@ void ClearXtcProcessor::redesign (bool loadNow)
             }
             return hHi;
         };
-        std::vector<xtc::dyn::PoseFilterTapSet> bank, bassBank;
+        std::vector<xtc::dyn::PoseFilterTapSet> bank, bassBank, subBank;
         bank.reserve (1 + r.poseBank.size());
         bassBank.reserve (1 + r.poseBank.size());
+        subBank.reserve (1 + r.poseBank.size());
+        auto splitSubAndUpper = [designRate] (const std::vector<float>& bFullL, const std::vector<float>& bFullR,
+                                              xtc::dyn::PoseFilterTapSet& outUp, xtc::dyn::PoseFilterTapSet& outSub)
+        {
+            const bool same = (&bFullL == &bFullR) || (bFullL == bFullR);
+            outSub.hd  = xtc::splitSubBassFilter (bFullL, designRate);
+            outSub.hdR = same ? outSub.hd : xtc::splitSubBassFilter (bFullR, designRate);
+            outUp.hd.resize (bFullL.size());
+            for (size_t i = 0; i < bFullL.size(); ++i)
+                outUp.hd[i] = bFullL[i] - (i < outSub.hd.size() ? outSub.hd[i] : 0.0f);
+            if (same)
+                outUp.hdR = outUp.hd;
+            else
+            {
+                outUp.hdR.resize (bFullR.size());
+                for (size_t i = 0; i < bFullR.size(); ++i)
+                    outUp.hdR[i] = bFullR[i] - (i < outSub.hdR.size() ? outSub.hdR[i] : 0.0f);
+            }
+        };
         {
             const auto& rHdR     = r.hdR.empty()     ? r.hd     : r.hdR;
             const auto& rHdBassR = r.hdBassR.empty() ? r.hdBass : r.hdBassR;
-            xtc::dyn::PoseFilterTapSet center, bCenter;
-            center.kind = bCenter.kind = xtc::dyn::kPoseCenter;
+            xtc::dyn::PoseFilterTapSet center, bCenter, sCenter;
+            center.kind = bCenter.kind = sCenter.kind = xtc::dyn::kPoseCenter;
             if (useSplit)
             {
                 center.hd   = shiftHi (r.hd,  r.hdBass);
                 center.hdR  = shiftHi (rHdR,  rHdBassR);
-                bCenter.hd  = r.hdBass;
-                bCenter.hdR = rHdBassR;
+                splitSubAndUpper (r.hdBass, rHdBassR, bCenter, sCenter);
             }
             else
             {
                 center.hd   = earlyLegacy (r.hd);
                 center.hdR  = earlyLegacy (rHdR);
                 // Non-split fallback: bassTracker runs at wfBaseDelay (no borrowedLookahead), so keep unshifted r.latency!
-                bCenter.hd  = xtc::addedBassFilter (r.hd,  r.latency, designRate);
-                bCenter.hdR = xtc::addedBassFilter (rHdR,  r.latency, designRate);
+                const auto bFullL = xtc::addedBassFilter (r.hd, r.latency, designRate);
+                const auto bFullR = (&rHdR == &r.hd) ? bFullL : xtc::addedBassFilter (rHdR, r.latency, designRate);
+                splitSubAndUpper (bFullL, bFullR, bCenter, sCenter);
             }
             bank.push_back (std::move (center));
             bassBank.push_back (std::move (bCenter));
+            subBank.push_back (std::move (sCenter));
         }
         for (const auto& pf : r.poseBank)
         {
@@ -360,34 +401,48 @@ void ClearXtcProcessor::redesign (bool loadNow)
             if (pf.hd.empty()) continue;
             const auto& pHdR     = pf.hdR.empty()     ? pf.hd     : pf.hdR;
             const auto& pHdBassR = pf.hdBassR.empty() ? pf.hdBass : pf.hdBassR;
-            xtc::dyn::PoseFilterTapSet item, bItem;
-            item.kind = bItem.kind = pf.kind;
-            item.xCm  = bItem.xCm  = pf.xCm;
-            item.yCm  = bItem.yCm  = pf.yCm;
-            item.zCm  = bItem.zCm  = pf.zCm;
-            item.yawDeg = bItem.yawDeg = pf.yawDeg;
-            item.truePose = bItem.truePose = pf.truePose;
+            xtc::dyn::PoseFilterTapSet item, bItem, sItem;
+            item.kind = bItem.kind = sItem.kind = pf.kind;
+            item.xCm  = bItem.xCm  = sItem.xCm  = pf.xCm;
+            item.yCm  = bItem.yCm  = sItem.yCm  = pf.yCm;
+            item.zCm  = bItem.zCm  = sItem.zCm  = pf.zCm;
+            item.yawDeg = bItem.yawDeg = sItem.yawDeg = pf.yawDeg;
+            item.truePose = bItem.truePose = sItem.truePose = pf.truePose;
             if (useSplit && pf.hdBass.size() == pf.hd.size())
             {
                 item.hd   = shiftHi (pf.hd, pf.hdBass);
                 item.hdR  = shiftHi (pHdR,  pHdBassR);
-                bItem.hd  = pf.hdBass;
-                bItem.hdR = pHdBassR;
+                splitSubAndUpper (pf.hdBass, pHdBassR, bItem, sItem);
             }
             else
             {
                 item.hd   = earlyLegacy (pf.hd);
                 item.hdR  = earlyLegacy (pHdR);
-                bItem.hd  = xtc::addedBassFilter (pf.hd, r.latency, designRate);
-                bItem.hdR = xtc::addedBassFilter (pHdR,  r.latency, designRate);
+                const auto bFullL = xtc::addedBassFilter (pf.hd, r.latency, designRate);
+                const auto bFullR = (&pHdR == &pf.hd) ? bFullL : xtc::addedBassFilter (pHdR, r.latency, designRate);
+                splitSubAndUpper (bFullL, bFullR, bItem, sItem);
             }
             bank.push_back (std::move (item));
             bassBank.push_back (std::move (bItem));
+            subBank.push_back (std::move (sItem));
         }
-        // Commit side bank, bass bank, split flag, and delay target back-to-back with zero heavy FFT work in between
-        dynamicConvolver.loadPoseBank (bank);
-        bassConvolver.loadPoseBank (bassBank, &dynamicConvolver);
+        // Commit side bank (with atomic latencySamples), upper-bass bank, sub-bass bank, dynamic high-phase delta table, split flag, and delay target back-to-back
+        dynamicConvolver.loadPoseBank (bank, nullptr, r.latency);
+        bassConvolver.loadPoseBank (bassBank, &dynamicConvolver, r.latency);
+        subConvolver.loadPoseBank (subBank, &dynamicConvolver, r.latency);
+        if (r.highPhaseTable.tapLen > 0 && ! r.highPhaseTable.deltaL.empty())
+        {
+            const int wantPeak = std::max (0, r.latency - borrowedLookahead);
+            highPhaseConvolver.loadTable (r.highPhaseTable.stepUs, r.highPhaseTable.halfSpan,
+                                          r.highPhaseTable.deltaL, r.highPhaseTable.deltaR,
+                                          wantPeak - r.highPhaseTable.peakTap);
+        }
+        else
+        {
+            highPhaseConvolver.clearTable();
+        }
         splitBassPreDelay.store (useSplit, std::memory_order_release);
+        subBandEnabled.store (true, std::memory_order_release);
         pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
         reloadRoomEqBankLocked (activeSet, liveRate);
     }
@@ -447,7 +502,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
                                  ? (int) std::lround (20.0 * (double) std::clamp (roomInvariantMixVal.load (std::memory_order_relaxed), 0.0f, 1.0f))
                                  : 0;
     const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
-    if (cacheStaticKey != 0 && ! (eqApoGuiHost && useExtForCurves))
+    if (cacheStaticKey != 0)
         saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors,
                             r.hd, r.hdR, r.hdBass, r.hdBassR, activeSet.roomEqPoses);
 
@@ -536,10 +591,8 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 {
     if (file == juce::File() || ! file.getParentDirectory().createDirectory())
         return false;
-    const auto tmp = file.getSiblingFile (file.getFileName() + "." + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".new");
-    const bool ok = tmp.replaceWithText (text) && xtc::meas::moveFileOver (tmp.getFullPathName().toStdString(), file.getFullPathName().toStdString());
-    tmp.deleteFile();
-    return ok;
+    return xtc::ht::writeBytesResilient (std::filesystem::u8path (file.getFullPathName().toStdString()),
+                                         text.toRawUTF8(), text.getNumBytesAsUTF8());
 }
 
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
@@ -735,10 +788,8 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
 
     const auto dst = getGuiCurvesCacheFile();
     dst.getParentDirectory().createDirectory();
-    const auto tmp = dst.getSiblingFile (dst.getFileName() + "." + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()) + ".new");
-    if (tmp.replaceWithData (mb.getData(), mb.getSize()))
-        xtc::meas::moveFileOver (tmp.getFullPathName().toStdString(), dst.getFullPathName().toStdString());
-    tmp.deleteFile();
+    xtc::ht::writeBytesResilient (std::filesystem::u8path (dst.getFullPathName().toStdString()),
+                                  mb.getData(), mb.getSize());
 }
 
 bool ClearXtcProcessor::tryLoadGuiCurvesCache()
@@ -1887,6 +1938,7 @@ void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool 
         sentXCm = xCm; sentYCm = yCm; sentZCm = zCm; sentYawDeg = yawDeg;
         dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
         bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
+        subConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
         roomEqConvolver.setTargetPose (xCm, yCm, zCm, roomEqTrack);
     }
 
@@ -1898,15 +1950,20 @@ void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool 
     const float spkDist  = useCandGeom ? candDistCm.load (std::memory_order_relaxed)
                                        : cfgSpeakerDistCm.load (std::memory_order_relaxed);
     const bool spkChanged = std::abs (spkAngle - sentSpkHalfAngle) > 0.05f || std::abs (spkDist - sentSpkDistCm) > 0.5f;
-    const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign || returningToZero || spkChanged
+    const bool hpOn = align && allPassHighEnabled.load (std::memory_order_relaxed);
+    const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign || hpOn != sentHpOn
+                         || returningToZero || spkChanged
                          || std::abs (xCm - sentWaveXCm) > 0.025f || std::abs (zCm - sentWaveZCm) > 0.08f;
     if (updateWave)
     {
-        hasSentWavefront = true; sentAlign = align;
+        hasSentWavefront = true; sentAlign = align; sentHpOn = hpOn;
         sentWaveXCm = xCm; sentWaveZCm = zCm;
         sentSpkHalfAngle = spkAngle; sentSpkDistCm = spkDist;
         wavefrontTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
         bassTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
+        subTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
+        const float hpUs = hpOn ? (float) (xtc::headDelaySeconds ((double) xCm, (double) zCm, (double) spkDist, (double) spkAngle) * 1.0e6) : 0.0f;
+        highPhaseConvolver.setTargetDelayUs (hpOn, hpUs);
     }
 }
 
@@ -2492,6 +2549,7 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
 
 void ClearXtcProcessor::checkAllPassHighFlag()
 {
+    const juce::ScopedLock sl (roomEqFlagLock);
     const auto f = getAllPassHighFile();
     if (f == juce::File()) return;
     bool want = true;
@@ -2508,15 +2566,19 @@ void ClearXtcProcessor::checkAllPassHighFlag()
         else
             return;
     }
-    if (allPassHighEnabled.exchange (want, std::memory_order_relaxed) != want)
+    if (allPassHighEnabled.exchange (want, std::memory_order_acq_rel) != want)
         dirty = true;
 }
 
 void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
 {
-    const bool prev = allPassHighEnabled.exchange (enable, std::memory_order_relaxed);
-    if (persist)
-        writeSignalFile (getAllPassHighFile(), enable ? "1" : "0");
+    bool prev = enable;
+    {
+        const juce::ScopedLock sl (roomEqFlagLock);
+        if (persist)
+            writeSignalFile (getAllPassHighFile(), enable ? "1" : "0");
+        prev = allPassHighEnabled.exchange (enable, std::memory_order_acq_rel);
+    }
     if (prev != enable)
     {
         dirty = true;
@@ -2526,6 +2588,7 @@ void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
 
 void ClearXtcProcessor::checkDeepBassFlag()
 {
+    const juce::ScopedLock sl (roomEqFlagLock);
     const auto f = getDeepBassFile();
     if (f == juce::File()) return;
     bool want = false;
@@ -2542,15 +2605,19 @@ void ClearXtcProcessor::checkDeepBassFlag()
         else
             return;
     }
-    if (deepBassEnabled.exchange (want, std::memory_order_relaxed) != want)
+    if (deepBassEnabled.exchange (want, std::memory_order_acq_rel) != want)
         dirty = true;
 }
 
 void ClearXtcProcessor::setDeepBassEnabled (bool enable, bool persist)
 {
-    const bool prev = deepBassEnabled.exchange (enable, std::memory_order_relaxed);
-    if (persist)
-        writeSignalFile (getDeepBassFile(), enable ? "1" : "0");
+    bool prev = enable;
+    {
+        const juce::ScopedLock sl (roomEqFlagLock);
+        if (persist)
+            writeSignalFile (getDeepBassFile(), enable ? "1" : "0");
+        prev = deepBassEnabled.exchange (enable, std::memory_order_acq_rel);
+    }
     if (prev != enable)
     {
         dirty = true;
@@ -3134,11 +3201,14 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     dynamicConvolver.prepare (sampleRate);
+    highPhaseConvolver.prepare (sampleRate);
     bassConvolver.prepare (sampleRate);
+    subConvolver.prepare (sampleRate);
     roomEqConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
     wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
+    subTracker.prepare       (sampleRate, wfBaseDelay, false, true);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
@@ -3150,7 +3220,9 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     audioChainPrepared = true;
     redesign (true);
     dynamicConvolver.reset();
+    highPhaseConvolver.reset();
     bassConvolver.reset();
+    subConvolver.reset();
     roomEqConvolver.clearSignalHistory();
     hasSentPose = false;
 
@@ -3158,6 +3230,9 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     const int actualXtcDelay     = (pendingAfterDesign >= borrowedLookahead && pendingAfterDesign <= maxXtcDelay)
                                  ? pendingAfterDesign : xtcDelay;
     appliedXtcDelaySamples = actualXtcDelay;
+    delayXfadeRem = 0; delayXfadeFrom = delayXfadeTo = actualXtcDelay;
+    dryDelayApplied = actualXtcDelay;
+    dryDelayXfadeRem = 0; dryDelayXfadeFrom = dryDelayXfadeTo = actualXtcDelay;
     pendingXtcDelaySamples.store (actualXtcDelay, std::memory_order_release);
 
     centreDelay.prepare (mono);
@@ -3172,6 +3247,7 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     scratch.setSize (2, maxBlock);
     sideBuf.setSize (2, maxBlock);
     bassBuf.setSize (2, maxBlock);
+    subBuf.setSize (2, maxBlock);
 
     const int latency = actualXtcDelay + wfBaseDelay + limiter.getLatency();
     jassert (latency == actualXtcDelay - borrowedLookahead + wavefrontTracker.getBaseLatency() + limiter.getLatency());
@@ -3217,7 +3293,10 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     dynamicConvolver.prepare (sampleRate);
+    highPhaseConvolver.prepare (sampleRate);
+    highPhaseConvolver.clearTable();
     bassConvolver.prepare (sampleRate);
+    subConvolver.prepare (sampleRate);
     roomEqConvolver.prepare (sampleRate);
     const auto fastRoomMode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
     if (fastRoomMode != xtc::roomeq::Mode::Off)
@@ -3236,6 +3315,7 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
     wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
+    subTracker.prepare       (sampleRate, wfBaseDelay, false, true);
     maxBlockProcUs.store (0u, std::memory_order_relaxed);
     blockOverruns.store (0u, std::memory_order_relaxed);
     sideMonoIn.assign ((size_t) maxBlock, 0.0f);
@@ -3285,20 +3365,26 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
         bank[0].hd      = early (cachedGuiCenterHd);
         bank[0].hdR     = early (cHdR);
         bassBank[0].hd  = xtc::addedBassFilter (cachedGuiCenterHd, xtcDelay, sampleRate);
-        bassBank[0].hdR = xtc::addedBassFilter (cHdR,              xtcDelay, sampleRate);
+        bassBank[0].hdR = (&cHdR == &cachedGuiCenterHd) ? bassBank[0].hd : xtc::addedBassFilter (cHdR, xtcDelay, sampleRate);
     }
 
-    dynamicConvolver.loadPoseBank (bank);
-    bassConvolver.loadPoseBank (bassBank, &dynamicConvolver);
+    dynamicConvolver.loadPoseBank (bank, nullptr, xtcDelay);
+    bassConvolver.loadPoseBank (bassBank, &dynamicConvolver, xtcDelay);
     splitBassPreDelay.store (useSplit, std::memory_order_release);
+    subBandEnabled.store (false, std::memory_order_release);
     dynamicConvolver.reset();
+    highPhaseConvolver.reset();
     bassConvolver.reset();
+    subConvolver.reset();
     activeFilterTaps.store ((int) cachedGuiCenterHd.size(), std::memory_order_relaxed);
     tailSeconds = (double) cachedGuiCenterHd.size() / sampleRate;
     audioChainPrepared = true;
     hasSentPose = false;
 
     appliedXtcDelaySamples = xtcDelay;
+    delayXfadeRem = 0; delayXfadeFrom = delayXfadeTo = xtcDelay;
+    dryDelayApplied = xtcDelay;
+    dryDelayXfadeRem = 0; dryDelayXfadeFrom = dryDelayXfadeTo = xtcDelay;
     pendingXtcDelaySamples.store (xtcDelay, std::memory_order_release);
 
     centreDelay.prepare (mono);
@@ -3313,6 +3399,7 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     scratch.setSize (2, maxBlock);
     sideBuf.setSize (2, maxBlock);
     bassBuf.setSize (2, maxBlock);
+    subBuf.setSize (2, maxBlock);
 
     const int latency = xtcDelay + wfBaseDelay + limiter.getLatency();
     jassert (latency == xtcDelay - borrowedLookahead + wavefrontTracker.getBaseLatency() + limiter.getLatency());
@@ -3383,13 +3470,45 @@ void ClearXtcProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 float ClearXtcProcessor::processDry (const float* inL, const float* inR, float* outL, float* outR, int n, bool limit)
 {
+    const int wantDryDelay = appliedXtcDelaySamples > 0 ? appliedXtcDelaySamples : pendingXtcDelaySamples.load (std::memory_order_acquire);
+    if (wantDryDelay > 0 && wantDryDelay != dryDelayApplied && dryDelayXfadeRem == 0)
+    {
+        if (wetMix >= 0.9999f)
+        {
+            bypassDelay.setDelay ((float) wantDryDelay);
+            dryDelayApplied = wantDryDelay;
+        }
+        else
+        {
+            dryDelayXfadeFrom = dryDelayApplied > 0 ? dryDelayApplied : wantDryDelay;
+            dryDelayXfadeTo   = wantDryDelay;
+            dryDelayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB2;
+            dryDelayApplied   = wantDryDelay;
+        }
+    }
     for (int i = 0; i < n; ++i)
     {
         const float g = dryGain.getNextValue();
         bypassDelay.pushSample (0, inL[i]);
         bypassDelay.pushSample (1, inR[i]);
-        outL[i] = bypassDelay.popSample (0) * g;
-        outR[i] = bypassDelay.popSample (1) * g;
+        if (dryDelayXfadeRem > 0)
+        {
+            const float a = (float) (xtc::dyn::DynamicSideConvolver::kB2 - dryDelayXfadeRem)
+                          * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB2);
+            const float lOld = bypassDelay.popSample (0, (float) dryDelayXfadeFrom, false);
+            const float lNew = bypassDelay.popSample (0, (float) dryDelayXfadeTo,   true);
+            const float rOld = bypassDelay.popSample (1, (float) dryDelayXfadeFrom, false);
+            const float rNew = bypassDelay.popSample (1, (float) dryDelayXfadeTo,   true);
+            outL[i] = (lOld + a * (lNew - lOld)) * g;
+            outR[i] = (rOld + a * (rNew - rOld)) * g;
+            if (--dryDelayXfadeRem == 0)
+                bypassDelay.setDelay ((float) dryDelayXfadeTo);
+        }
+        else
+        {
+            outL[i] = bypassDelay.popSample (0) * g;
+            outR[i] = bypassDelay.popSample (1) * g;
+        }
     }
     dryLimiter.setCeiling (limit ? juce::Decibels::decibelsToGain (-0.3f) : 1.0e6f);
     return dryLimiter.process (outL, outR, n);
@@ -3412,15 +3531,8 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     const int n = buffer.getNumSamples();
     const int64_t nowMs = juce::Time::currentTimeMillis();
-    const int wantXtcDelay = pendingXtcDelaySamples.load (std::memory_order_acquire);
-    if (wantXtcDelay > 0 && wantXtcDelay != appliedXtcDelaySamples)
-    {
-        centreDelay.setDelay ((float) std::max (0, wantXtcDelay - borrowedLookahead));
-        sideRefDelay.setDelay ((float) std::max (0, wantXtcDelay - borrowedLookahead));
-        bypassDelay.setDelay ((float) wantXtcDelay);
-        appliedXtcDelaySamples = wantXtcDelay;
-    }
-
+    // Note: live Deep Bass (8 <-> 12 ms) delay transitions are latched & 512-sample crossfaded inside
+    // processChain() synchronously with dynamicConvolver's Stage-2 bank swap (zero click, zero Mid/Side tear).
     const bool measuring = measureBypass.load();
     const float target = measuring || isCompareOff() ? 0.0f : 1.0f;
     const float wantOutGain = juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("output")->load());
@@ -3442,6 +3554,18 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         fullSilentSamples = 0;
         engineSleeping    = false;
     }
+    if (wasEngineSleeping || engineSleeping)
+    {
+        const int wantXtcDelay = pendingXtcDelaySamples.load (std::memory_order_acquire);
+        if (wantXtcDelay > 0 && wantXtcDelay != appliedXtcDelaySamples)
+        {
+            centreDelay.setDelay  ((float) std::max (0, wantXtcDelay - borrowedLookahead));
+            sideRefDelay.setDelay ((float) std::max (0, wantXtcDelay - borrowedLookahead));
+            bypassDelay.setDelay  ((float) wantXtcDelay);
+            appliedXtcDelaySamples = dryDelayApplied = wantXtcDelay;
+            delayXfadeRem = dryDelayXfadeRem = 0;
+        }
+    }
 
     // Always poll lock-free SHM (~15 ns) so simulated poses, candidate geometry switches, and UI delay readout stay 100% live even on silence
     updateAudioHeadPose (nowMs, n);
@@ -3451,8 +3575,11 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     {
         wavefrontTracker.snapToTarget();
         bassTracker.snapToTarget();
+        subTracker.snapToTarget();
         dynamicConvolver.snapWeightsToTarget();
         bassConvolver.snapWeightsToTarget();
+        subConvolver.snapWeightsToTarget();
+        highPhaseConvolver.snapToTarget();
         roomEqConvolver.snapWeightsToTarget();
     }
 
@@ -3476,6 +3603,8 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         // Keep tracked delay & live telemetry readout locked to target while rings are zeroed.
         wavefrontTracker.snapToTarget();
         bassTracker.snapToTarget();
+        subTracker.snapToTarget();
+        highPhaseConvolver.snapToTarget();
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
         outGain.setCurrentAndTargetValue (wantOutGain);
         dryGain.setCurrentAndTargetValue (dryGain.getTargetValue());
@@ -3491,8 +3620,11 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             float* ioR = buffer.getWritePointer (1, pos);
             float* dL  = dryBuf.getWritePointer (0);
             float* dR  = dryBuf.getWritePointer (1);
-            processDry (ioL, ioR, dL, dR, m, true);
-            liveStageMeter.accumulate (dL, dR, m);
+            // Tap pre-outGain input so the soundstage radar stays alive regardless of Output trim (-3..-12 dB).
+            liveStageMeter.accumulate (ioL, ioR, m);
+            // Keep dry bypassDelay & dryLimiter rings/tpHist primed for clickless Compare A/B,
+            // but disable 4x true-peak limiting on the discarded dry buffer during 100% wet playback!
+            processDry (ioL, ioR, dL, dR, m, false);
             double chainDelta2 = 0.0;
             blkMinGain = juce::jmin (blkMinGain, processChain (ioL, ioR, m, chainDelta2));
             sumDelta2 += chainDelta2;
@@ -3516,10 +3648,13 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                 sideRefDelay.reset();
                 bypassDelay.reset();
                 dynamicConvolver.clearSignalHistory();
+                highPhaseConvolver.clearSignalHistory();
                 bassConvolver.clearSignalHistory();
+                subConvolver.clearSignalHistory();
                 roomEqConvolver.clearSignalHistory();
                 wavefrontTracker.clearSignalHistory();
                 bassTracker.clearSignalHistory();
+                subTracker.clearSignalHistory();
                 liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
                 limiter.reset();
                 dryLimiter.reset();
@@ -3542,8 +3677,8 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             double chainDelta2 = 0.0;
             const float gWet = processChain (scratch.getWritePointer (0), scratch.getWritePointer (1), m, chainDelta2);
             float* io[] = { buffer.getWritePointer (0, pos), buffer.getWritePointer (1, pos) };
+            liveStageMeter.accumulate (io[0], io[1], m);
             const float gDry = processDry (io[0], io[1], dryBuf.getWritePointer (0), dryBuf.getWritePointer (1), m, ! measuring);
-            liveStageMeter.accumulate (dryBuf.getReadPointer (0), dryBuf.getReadPointer (1), m);
             blkMinGain = juce::jmin (blkMinGain, wetMix >= 0.5f ? gWet : gDry);
             const float* wet[] = { scratch.getReadPointer (0), scratch.getReadPointer (1) };
             const float* dry[] = { dryBuf.getReadPointer (0), dryBuf.getReadPointer (1) };
@@ -3624,14 +3759,51 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         // into LookaheadLimiter::process (bassFirst) and ContentPhaseGuard sees room-corrected bass levels!
         roomEqConvolver.processInPlace (L + pos, R + pos, m);
 
-        float* dIn = sideMonoIn.data();
-        float* sbL = sideBuf.getWritePointer (0);
-        float* sbR = sideBuf.getWritePointer (1);
-        float* addL = bassBuf.getWritePointer (0);
-        float* addR = bassBuf.getWritePointer (1);
+        float* dIn  = sideMonoIn.data();
+        float* sbL  = sideBuf.getWritePointer (0);
+        float* sbR  = sideBuf.getWritePointer (1);
+        float* upL  = bassBuf.getWritePointer (0);
+        float* upR  = bassBuf.getWritePointer (1);
+        float* subL = subBuf.getWritePointer (0);
+        float* subR = subBuf.getWritePointer (1);
+        // Synchronize live Deep Bass (8 <-> 12 ms) delay transitions with dynamicConvolver's exact bank swap sample!
+        int delaySwapAt = -1, delaySwapLat = 0;
+        const int curBankLat  = dynamicConvolver.getCurrentBankLatency();
+        const int pendBankLat = dynamicConvolver.getPendingBankLatency();
+        if (convolverSleeping || dynamicConvolver.isCold())
+        {
+            const int wantLat = pendBankLat > 0 ? pendBankLat : pendingXtcDelaySamples.load (std::memory_order_acquire);
+            if (wantLat > 0 && wantLat != appliedXtcDelaySamples && delayXfadeRem == 0)
+            {
+                delaySwapAt  = 0;
+                delaySwapLat = wantLat;
+            }
+        }
+        else if (dynamicConvolver.hasPendingBankSwap() && pendBankLat > 0 && pendBankLat != appliedXtcDelaySamples && delayXfadeRem == 0)
+        {
+            const int at = xtc::dyn::DynamicSideConvolver::kB2 - dynamicConvolver.getPos2();
+            if (at >= 0 && at < m)
+            {
+                delaySwapAt  = at;
+                delaySwapLat = pendBankLat;
+            }
+        }
+        else if (curBankLat > 0 && curBankLat != appliedXtcDelaySamples && delayXfadeRem == 0)
+        {
+            delaySwapAt  = 0;
+            delaySwapLat = curBankLat;
+        }
+
         float maxAbsSide = 0.0f;
         for (int i = 0; i < m; ++i)
         {
+            if (i == delaySwapAt && delaySwapLat > 0 && delaySwapLat != appliedXtcDelaySamples)
+            {
+                delayXfadeFrom = appliedXtcDelaySamples > 0 ? appliedXtcDelaySamples : delaySwapLat;
+                delayXfadeTo   = delaySwapLat;
+                delayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB2;
+                appliedXtcDelaySamples = delaySwapLat;
+            }
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
             phaseGuard.step (rawL, rawR, guardOn, guardLo[(size_t) i], guardMd[(size_t) i]);
@@ -3639,20 +3811,48 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);
             sideRefDelay.pushSample (0, d);
-            L[pos + i] = centreDelay.popSample (0);
-            R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
+            if (delayXfadeRem > 0)
+            {
+                const float oldD = (float) std::max (0, delayXfadeFrom - borrowedLookahead);
+                const float newD = (float) std::max (0, delayXfadeTo   - borrowedLookahead);
+                const float a    = (float) (xtc::dyn::DynamicSideConvolver::kB2 - delayXfadeRem)
+                                 * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB2);
+                const float sOld = centreDelay.popSample  (0, oldD, false);
+                const float sNew = centreDelay.popSample  (0, newD, true);
+                const float dOld = sideRefDelay.popSample (0, oldD, false);
+                const float dNew = sideRefDelay.popSample (0, newD, true);
+                L[pos + i] = sOld + a * (sNew - sOld);
+                R[pos + i] = dOld + a * (dNew - dOld);
+                if (--delayXfadeRem == 0)
+                {
+                    centreDelay.setDelay  (newD);
+                    sideRefDelay.setDelay (newD);
+                }
+            }
+            else
+            {
+                L[pos + i] = centreDelay.popSample (0);
+                R[pos + i] = sideRefDelay.popSample (0);   // exact xtcDelay-aligned dry side reference
+            }
             dIn[i]     = d;
             maxAbsSide = std::max (maxAbsSide, std::abs (d));
         }
         const int sideDrainNeed = std::max ({ 1024, activeFilterTaps.load (std::memory_order_relaxed),
                                               (int) std::ceil (tailSeconds.load (std::memory_order_relaxed)
                                                                * std::max (8000.0, currentSampleRate.load (std::memory_order_relaxed))) }) + 1024;
-        if (maxAbsSide <= 1.0e-15f && convolverSleeping)
+        const bool useSub = subBandEnabled.load (std::memory_order_acquire);
+        const bool sideAsleepThisSub = (maxAbsSide <= 1.0e-15f && convolverSleeping);
+        if (sideAsleepThisSub)
         {
             std::memset (sbL,  0, (size_t) m * sizeof (float));
             std::memset (sbR,  0, (size_t) m * sizeof (float));
-            std::memset (addL, 0, (size_t) m * sizeof (float));
-            std::memset (addR, 0, (size_t) m * sizeof (float));
+            std::memset (upL,  0, (size_t) m * sizeof (float));
+            std::memset (upR,  0, (size_t) m * sizeof (float));
+            if (useSub)
+            {
+                std::memset (subL, 0, (size_t) m * sizeof (float));
+                std::memset (subR, 0, (size_t) m * sizeof (float));
+            }
         }
         else
         {
@@ -3661,15 +3861,29 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
                 convolverSleeping = false;
                 dynamicConvolver.snapWeightsToTarget();
                 bassConvolver.snapWeightsToTarget();
+                if (useSub) subConvolver.snapWeightsToTarget();
+                highPhaseConvolver.snapToTarget();
+                bassTracker.snapToTarget();
+                if (useSub) subTracker.snapToTarget();
             }
-            dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, addL, addR, m);
+            if (useSub)
+                dynamicConvolver.processTriple (dIn, sbL, sbR, bassConvolver, upL, upR, subConvolver, subL, subR, m, &highPhaseConvolver);
+            else
+                dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, upL, upR, m, &highPhaseConvolver);
             if (maxAbsSide <= 1.0e-15f)
             {
                 sideSilentSamples += m;
                 if (sideSilentSamples >= sideDrainNeed)
                 {
                     dynamicConvolver.clearSignalHistory();
+                    highPhaseConvolver.clearSignalHistory();
                     bassConvolver.clearSignalHistory();
+                    bassTracker.clearSignalHistory();
+                    if (useSub)
+                    {
+                        subConvolver.clearSignalHistory();
+                        subTracker.clearSignalHistory();
+                    }
                     convolverSleeping = true;
                 }
             }
@@ -3679,38 +3893,123 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             }
         }
         const bool useSplit = splitBassPreDelay.load (std::memory_order_acquire);
-        for (int i = 0; i < m; ++i)
-        {
-            const float g    = outGain.getNextValue();
-            const float s    = L[pos + i];
-            const float dRef = R[pos + i];
-            const float aLo  = guardLo[(size_t) i];
-            const float aMd  = guardMd[(size_t) i];
-            const float dLoL = addL[i];
-            const float dLoR = -addR[i];
-            const float dMdL = useSplit ? (sbL[i] - dRef) : ((sbL[i] - dRef) - dLoL);
-            const float dMdR = useSplit ? (dRef - sbR[i]) : ((dRef - sbR[i]) - dLoR);
-            const float dlTot = aLo * dLoL + aMd * dMdL;
-            const float drTot = aLo * dLoR + aMd * dMdR;
-            outDeltaSum2 += 0.5 * ((double) (dlTot * g) * (double) (dlTot * g) + (double) (drTot * g) * (double) (drTot * g));
-            L[pos + i] = (s + dRef + (useSplit ? (aMd * dMdL) : dlTot)) * g;
-            R[pos + i] = (s - dRef + (useSplit ? (aMd * dMdR) : drTot)) * g;
-            addL[i]    = aLo * dLoL * g;
-            addR[i]    = aLo * dLoR * g;
-            minGuard   = std::min (minGuard, std::min (aLo, aMd));
-        }
-        wavefrontTracker.processInPlace (L + pos, R + pos, m);
-        bassTracker.processInPlace (addL, addR, m);
-        if (useSplit)
+        if (useSub)
         {
             for (int i = 0; i < m; ++i)
             {
-                L[pos + i] += addL[i];
-                R[pos + i] += addR[i];
+                const float g     = outGain.getNextValue();
+                const float s     = L[pos + i];
+                const float dRef  = R[pos + i];
+                const float aLo   = guardLo[(size_t) i];
+                const float aMd   = guardMd[(size_t) i];
+                const float dSubL = subL[i];
+                const float dSubR = -subR[i];
+                const float dUpL  = upL[i];
+                const float dUpR  = -upR[i];
+                const float dMdL  = sbL[i] - dRef;
+                const float dMdR  = dRef - sbR[i];
+                const float dlTot = useSplit ? (aLo * (dSubL + dUpL) + aMd * dMdL) : (aMd * dMdL + (aLo - aMd) * (dSubL + dUpL));
+                const float drTot = useSplit ? (aLo * (dSubR + dUpR) + aMd * dMdR) : (aMd * dMdR + (aLo - aMd) * (dSubR + dUpR));
+                outDeltaSum2 += 0.5 * ((double) (dlTot * g) * (double) (dlTot * g) + (double) (drTot * g) * (double) (drTot * g));
+                // In both split & non-split modes, keep (sbL - dRef) free of unaligned dLoL before wavefrontTracker
+                // (eliminates 2.67 ms bass comb echo when useSplit == false && aLo != aMd!).
+                L[pos + i] = (s + dRef + aMd * dMdL) * g;
+                R[pos + i] = (s - dRef + aMd * dMdR) * g;
+                upL[i]     = dUpL  * g;
+                upR[i]     = dUpR  * g;
+                subL[i]    = dSubL * g;
+                subR[i]    = dSubR * g;
+                minGuard   = std::min (minGuard, std::min (aLo, aMd));
             }
+            wavefrontTracker.processInPlace (L + pos, R + pos, m);
+            if (! sideAsleepThisSub)
+            {
+                bassTracker.processInPlace (upL, upR, m);
+                subTracker.processInPlace (subL, subR, m);
+            }
+            if (useSplit)
+            {
+                for (int i = 0; i < m; ++i)
+                {
+                    const float aLo = guardLo[(size_t) i];
+                    upL[i]  *= aLo; upR[i]  *= aLo;
+                    subL[i] *= aLo; subR[i] *= aLo;
+                    L[pos + i] += upL[i] + subL[i];
+                    R[pos + i] += upR[i] + subR[i];
+                }
+            }
+            else
+            {
+                for (int i = 0; i < m; ++i)
+                {
+                    const float aLo = guardLo[(size_t) i];
+                    const float aMd = guardMd[(size_t) i];
+                    const float diff = aLo - aMd;
+                    if (diff != 0.0f)
+                    {
+                        L[pos + i] += diff * (upL[i] + subL[i]);
+                        R[pos + i] += diff * (upR[i] + subR[i]);
+                    }
+                    upL[i]  *= aLo; upR[i]  *= aLo;
+                    subL[i] *= aLo; subR[i] *= aLo;
+                }
+            }
+            liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+            minGain  = std::min (minGain, limiter.process (L + pos, R + pos, subL, subR, upL, upR, m));
         }
-        liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
-        minGain  = std::min (minGain, limiter.process (L + pos, R + pos, addL, addR, m));
+        else
+        {
+            for (int i = 0; i < m; ++i)
+            {
+                const float g     = outGain.getNextValue();
+                const float s     = L[pos + i];
+                const float dRef  = R[pos + i];
+                const float aLo   = guardLo[(size_t) i];
+                const float aMd   = guardMd[(size_t) i];
+                const float dLoL  = upL[i];
+                const float dLoR  = -upR[i];
+                const float dMdL  = sbL[i] - dRef;
+                const float dMdR  = dRef - sbR[i];
+                const float dlTot = useSplit ? (aLo * dLoL + aMd * dMdL) : (aMd * dMdL + (aLo - aMd) * dLoL);
+                const float drTot = useSplit ? (aLo * dLoR + aMd * dMdR) : (aMd * dMdR + (aLo - aMd) * dLoR);
+                outDeltaSum2 += 0.5 * ((double) (dlTot * g) * (double) (dlTot * g) + (double) (drTot * g) * (double) (drTot * g));
+                L[pos + i] = (s + dRef + aMd * dMdL) * g;
+                R[pos + i] = (s - dRef + aMd * dMdR) * g;
+                upL[i]     = dLoL * g;
+                upR[i]     = dLoR * g;
+                minGuard   = std::min (minGuard, std::min (aLo, aMd));
+            }
+            wavefrontTracker.processInPlace (L + pos, R + pos, m);
+            if (! sideAsleepThisSub)
+                bassTracker.processInPlace (upL, upR, m);
+            if (useSplit)
+            {
+                for (int i = 0; i < m; ++i)
+                {
+                    const float aLo = guardLo[(size_t) i];
+                    upL[i] *= aLo; upR[i] *= aLo;
+                    L[pos + i] += upL[i];
+                    R[pos + i] += upR[i];
+                }
+            }
+            else
+            {
+                for (int i = 0; i < m; ++i)
+                {
+                    const float aLo  = guardLo[(size_t) i];
+                    const float aMd  = guardMd[(size_t) i];
+                    const float diff = aLo - aMd;
+                    if (diff != 0.0f)
+                    {
+                        L[pos + i] += diff * upL[i];
+                        R[pos + i] += diff * upR[i];
+                    }
+                    upL[i] *= aLo; upR[i] *= aLo;
+                }
+            }
+            liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+            minGain  = std::min (minGain, limiter.process (L + pos, R + pos, upL, upR, m));
+        }
         minShare = std::min (minShare, limiter.getLowestBassShare());
     }
     bassShare.store (minShare, std::memory_order_relaxed);
@@ -3764,9 +4063,11 @@ void ClearXtcProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, 
     }
     if (n > 0)
     {
+        const float sr = (float) juce::jmax (8000.0, currentSampleRate.load (std::memory_order_relaxed));
         meterMidLin2.store   ((float) (sumMid2 / (double) n), std::memory_order_relaxed);
         meterSideLin2.store  ((float) (sumSide2 / (double) n), std::memory_order_relaxed);
         meterOutPeak.store   (blkPeak, std::memory_order_relaxed);
+        liveStageMeter.commit (n, sr, true);
     }
     meterDeltaLin2.store (0.0f, std::memory_order_relaxed);
     limiterGainDb.store (0.0f, std::memory_order_relaxed);

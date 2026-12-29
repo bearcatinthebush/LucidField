@@ -261,8 +261,13 @@ private:
 };
 
 //------------------------------------------------------------------------------
-// Raw webcam readings (PoseBlock::raw...) of the head
-struct HeadReading { double cx = 0.5, cy = 0.5, width = 0.18, yaw = 0.0; };
+// Raw webcam readings (PoseBlock::raw... + optional 3-ruler depth concordance diagnostics) of the head
+struct HeadReading
+{
+    double cx = 0.5, cy = 0.5, width = 0.18, yaw = 0.0;
+    float  nodDeg = 0.0f, picBoxRatio = 0.0f, zeroPicBoxRatio = 0.0f, upperScaleRatio = 0.0f;
+    bool   has3dTemplateLock = false, lowerOccluded = false;
+};
 
 inline xtc::ht::PersistedConfig zeroAt (const HeadReading& r,
                                         float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2,
@@ -292,7 +297,11 @@ inline double movedUs (const HeadReading& from, const HeadReading& now, bool mir
                                 zeroAt (from, lensT, lensK1), mirrorX, cameraDistCm, scale,
                                 x, z, yaw, (float) now.cy, frameAspect);
     const float roomYaw = yaw + (float) xtc::lookingAtCameraDeg (x, z, cameraDistCm);
-    const float tz      = xtc::ht::trustedDepthCm (z, cameraDistCm, roomYaw);
+    const float tz      = now.has3dTemplateLock
+                        ? xtc::ht::trustedDepthConcordantCm (z, cameraDistCm, roomYaw,
+                                                             now.nodDeg, now.picBoxRatio, now.zeroPicBoxRatio,
+                                                             true, now.upperScaleRatio, now.lowerOccluded)
+                        : xtc::ht::trustedDepthCm (z, cameraDistCm, roomYaw);
     float uNowCx = (float) now.cx, uNowCy = (float) now.cy, uNowW = (float) now.width;
     if (std::abs (lensK1) >= 1.0e-5f)
         xtc::ht::undistortNormPose (uNowCx, uNowCy, uNowW, lensT, lensK1, frameAspect, uNowCx, uNowCy, uNowW);
@@ -317,9 +326,10 @@ inline xtc::ht::PersistedConfig zeroFor (const HeadReading& ref, double offsetUs
     const double cmPerWidth = (mirrorX ? 1.0 : -1.0) * (double) lensT
                             * (double) xtc::ht::asDistanceCm (cameraDistCm) * (double) std::clamp (scale, 0.35f, 2.8f);
     const float uZeroCx = (float) ((double) uRefCx - want / cmPerWidth);
-    c.zeroCx = (std::abs (lensK1) >= 1.0e-5f)
-             ? xtc::ht::distortNormX (uZeroCx, uRefCy, lensT, lensK1, frameAspect)
-             : uZeroCx;
+    if (std::abs (lensK1) >= 1.0e-5f)
+        xtc::ht::distortNormPose (uZeroCx, uRefCy, uRefW, lensT, lensK1, frameAspect, c.zeroCx, c.zeroCy, c.zeroFaceW);
+    else
+        c.zeroCx = std::clamp (uZeroCx, 0.05f, 0.95f);
     return c;
 }
 

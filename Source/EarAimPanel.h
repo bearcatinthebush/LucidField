@@ -24,6 +24,7 @@ public:
     bool isRunning() const { return worker.joinable(); }
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress& key) override;
     std::function<void()> onClose, onAgain;
 
     // tests: what plays instead of the output device, and the timer's work on demand

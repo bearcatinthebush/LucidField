@@ -27,13 +27,23 @@ struct Webcam
         if (p.frameWidth > 0 && p.frameHeight > 0)
             aspect = std::clamp ((float) p.frameHeight / (float) p.frameWidth, 0.35f, 1.5f);
         xtc::ht::PosePrecisionBlock prec {};
-        if (proc.getHeadTrackPrecision (prec) && prec.lensTanHalfHfov2 > 0.5f)
+        const bool havePrec = proc.getHeadTrackPrecision (prec);
+        if (havePrec && prec.lensTanHalfHfov2 > 0.5f)
         {
             lensT  = xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2);
             lensK1 = xtc::ht::clampRadialK1 (prec.lensRadialK1);
         }
         distCm = xtc::ht::webcamDistanceCm (p, ctrl);
         out = { p.rawCx, p.rawCy, p.rawFaceW, p.rawYawDeg };
+        if (havePrec && (prec.flags & 1u) != 0u)
+        {
+            out.has3dTemplateLock = true;
+            out.nodDeg            = prec.nodDeg;
+            out.picBoxRatio       = prec.picBoxRatio;
+            out.zeroPicBoxRatio   = prec.zeroPicBoxRatio;
+            out.upperScaleRatio   = (prec.flags & 4u) != 0u ? prec.upperScaleRatio : 0.0f;
+            out.lowerOccluded     = (prec.flags & 2u) != 0u;
+        }
         return true;
     }
 };
@@ -41,6 +51,7 @@ struct Webcam
 
 EarAimPanel::EarAimPanel (ClearXtcProcessor& p) : proc (p)
 {
+    setWantsKeyboardFocus (true);
     sameButton.setButtonText (K ("비슷해요"));
     againButton.setButtonText (K ("다시 하기"));
     ui::style (closeButton, ui::Kind::text);
@@ -303,7 +314,28 @@ void EarAimPanel::resized()
     const int top = juce::jmin (128, bottom - 86 - 118), room = bottom - 86 - 14 - top;
     firstButton.setBounds (left, top, width / 2 - 4, room);
     secondButton.setBounds (left + width / 2 + 4, top, width / 2 - 4, room);
-    againButton.setBounds (left, 150, 110, 32);
+    // Keep "다시 하기" cleanly anchored at the bottom so long multi-line error messages never collide with it
+    againButton.setBounds (left, bottom - 32, 110, 32);
+}
+
+bool EarAimPanel::keyPressed (const juce::KeyPress& key)
+{
+    const auto p = (Phase) phase.load();
+    if (key == juce::KeyPress::escapeKey)
+    {
+        stop();
+        setVisible (false);
+        if (onClose) onClose();
+        return true;
+    }
+    if (p == Phase::listening && ask)
+    {
+        const auto ch = key.getTextCharacter();
+        if (ch == '1') { answer (0); return true; }
+        if (ch == '2') { answer (1); return true; }
+        if (key == juce::KeyPress::spaceKey || ch == '3') { answer (2); return true; }
+    }
+    return false;
 }
 
 void EarAimPanel::Answer::paintButton (juce::Graphics& g, bool over, bool down)
@@ -350,6 +382,9 @@ void EarAimPanel::paint (juce::Graphics& g)
         g.fillRect (x, y, w, 2.0f);
         g.setColour (ui::accent());
         g.fillRect (x, y, w * juce::jmin (1.0f, (float) answers / 16.0f), 2.0f);
-        ui::say (g, ui::font (11.5f), ui::sub(), juce::String (answers + 1) + K ("번째, 보통 16번이면 끝나요"), x, y + 21.0f);
+        const juce::String progTxt = answers >= 16
+            ? K ("거의 끝났어요 (") + juce::String (answers + 1) + K ("번째 · 정밀도 확인 중)")
+            : juce::String (answers + 1) + K ("번째, 보통 16번이면 끝나요");
+        ui::say (g, ui::font (11.5f), ui::sub(), progTxt, x, y + 21.0f);
     }
 }

@@ -297,21 +297,41 @@ inline float calibratedDistanceCm (float cx, float cy, float faceW,
     return distanceByFaceCm (uW, tanHalfHfov2);
 }
 
+// Forward Brown-Conrady radial distortion for normalized (uCx, uCy, uFaceW) — exact inverse of undistortNormPose
+inline void distortNormPose (float uCx, float uCy, float uFaceW,
+                             float tanHalfHfov2, float radialK1, float frameAspect,
+                             float& outCx, float& outCy, float& outFaceW) noexcept
+{
+    if (std::abs (radialK1) < 1.0e-5f)
+    {
+        outCx    = std::clamp (uCx, 0.05f, 0.95f);
+        outCy    = std::clamp (uCy, 0.05f, 0.95f);
+        outFaceW = std::clamp (uFaceW, 0.02f, 0.85f);
+        return;
+    }
+    const float T     = clampTanHalfHfov2 (tanHalfHfov2);
+    const float k1    = clampRadialK1 (radialK1);
+    const float asp   = std::clamp (frameAspect, 0.35f, 1.5f);
+    const float xu    = (uCx - 0.5f) * T;
+    const float yu    = (uCy - 0.5f) * T * asp;
+    const float ru    = std::hypot (xu, yu);
+    const float ruMax = (k1 < -1.0e-5f) ? (0.92f / std::sqrt (-3.0f * k1)) : 4.0f;
+    const float r     = std::min (ru, ruMax);
+    const float mul   = 1.0f + k1 * r * r;
+    const float xd    = xu * mul;
+    const float yd    = yu * mul;
+    const float jacX  = std::max (0.55f, 1.0f + k1 * (3.0f * xu * xu + yu * yu));
+    outCx    = std::clamp (0.5f + xd / T, 0.05f, 0.95f);
+    outCy    = std::clamp (0.5f + yd / (T * asp), 0.05f, 0.95f);
+    outFaceW = std::clamp (uFaceW * jacX, 0.02f, 0.85f);
+}
+
 // Forward Brown-Conrady radial distortion for normalized horizontal coordinate uCx at uCy (exact inverse of undistortNormPose)
 inline float distortNormX (float uCx, float uCy, float tanHalfHfov2, float radialK1, float frameAspect = 9.0f / 16.0f) noexcept
 {
-    if (std::abs (radialK1) < 1.0e-5f)
-        return std::clamp (uCx, 0.05f, 0.95f);
-    const float T   = clampTanHalfHfov2 (tanHalfHfov2);
-    const float k1  = clampRadialK1 (radialK1);
-    const float asp = std::clamp (frameAspect, 0.35f, 1.5f);
-    const float xu  = (uCx - 0.5f) * T;
-    const float yu  = (uCy - 0.5f) * T * asp;
-    const float ru  = std::hypot (xu, yu);
-    const float ruMax = (k1 < -1.0e-5f) ? (0.92f / std::sqrt (-3.0f * k1)) : 4.0f;
-    const float r   = std::min (ru, ruMax);
-    const float xd  = xu * (1.0f + k1 * r * r);
-    return std::clamp (0.5f + xd / T, 0.05f, 0.95f);
+    float ox = uCx, oy = uCy, ow = 0.18f;
+    distortNormPose (uCx, uCy, ow, tanHalfHfov2, radialK1, frameAspect, ox, oy, ow);
+    return ox;
 }
 
 inline float webcamDistanceCm (const PoseBlock& pose, const ControlBlock& ctrl) noexcept
@@ -744,6 +764,7 @@ struct MeasurePoseSession
     float   faceDepthScaleAtCapture = 1.0f;
     float   lensTanHalfHfov2AtCapture = kDefaultTanHalfHfov2;
     float   lensRadialK1AtCapture     = 0.0f;
+    float   frameAspectAtCapture      = 9.0f / 16.0f;
     double  sweepSec         = 2.4;
     double  gapLRSec         = 1.15;
     double  heardAfterSec    = -1.0;  // the recording has its sweeps so much later than they were played. < 0: not known
@@ -771,6 +792,7 @@ inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::stri
           << "face_depth_scale=" << std::clamp (s.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
           << "lens_tan_hfov2=" << clampTanHalfHfov2 (s.lensTanHalfHfov2AtCapture) << "\n"
           << "lens_k1=" << clampRadialK1 (s.lensRadialK1AtCapture) << "\n"
+          << "frame_aspect=" << std::clamp (s.frameAspectAtCapture, 0.35f, 1.5f) << "\n"
           << "sweep_sec=" << s.sweepSec << "\n"
           << "gap_lr_sec=" << s.gapLRSec << "\n"
           << "heard_after_sec=" << s.heardAfterSec << "\n"
@@ -822,6 +844,7 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         else if (k == "face_depth_scale") out.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
         else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
         else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
+        else if (k == "frame_aspect")     out.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
         else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
         else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
         else if (k == "heard_after_sec") out.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
@@ -875,6 +898,7 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
                     else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
                     else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
                     else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
+                    else if (k == "frame_aspect")     cur.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
                     else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                     else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
                     else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
@@ -927,6 +951,7 @@ inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::st
               << "face_depth_scale=" << std::clamp (it.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
               << "lens_tan_hfov2=" << clampTanHalfHfov2 (it.lensTanHalfHfov2AtCapture) << "\n"
               << "lens_k1=" << clampRadialK1 (it.lensRadialK1AtCapture) << "\n"
+              << "frame_aspect=" << std::clamp (it.frameAspectAtCapture, 0.35f, 1.5f) << "\n"
               << "sweep_sec=" << it.sweepSec << "\n"
               << "gap_lr_sec=" << it.gapLRSec << "\n"
               << "heard_after_sec=" << it.heardAfterSec << "\n"
@@ -985,6 +1010,7 @@ inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string
                 else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
                 else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
                 else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
+                else if (k == "frame_aspect")     cur.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
                 else if (k == "sweep_sec")        cur.sweepSec                  = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
                 else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
                 else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
@@ -1095,6 +1121,39 @@ inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::st
     return all;
 }
 
+// Returns true when `target` lives inside the cross-session Windows signal folder (%ProgramData%\LucidField or ClearXTC)
+// shared between Session-0 audiodg.exe (LOCAL SERVICE) and Session-1 Editor.exe / LucidFieldTracker.exe (Interactive User).
+inline bool isCrossSessionSignalPath (const std::filesystem::path& target) noexcept
+{
+   #ifdef _WIN32
+    wchar_t pdBuf[MAX_PATH] = {};
+    const DWORD pdLen = GetEnvironmentVariableW (L"ProgramData", pdBuf, MAX_PATH);
+    std::wstring low = target.wstring();
+    for (auto& ch : low)
+    {
+        if (ch == L'/') ch = L'\\';
+        else if (ch >= L'A' && ch <= L'Z') ch = (wchar_t) (ch - L'A' + L'a');
+    }
+    if (pdLen > 0 && pdLen < MAX_PATH)
+    {
+        std::wstring pd (pdBuf, pdLen);
+        for (auto& ch : pd)
+        {
+            if (ch == L'/') ch = L'\\';
+            else if (ch >= L'A' && ch <= L'Z') ch = (wchar_t) (ch - L'A' + L'a');
+        }
+        if (! pd.empty() && pd.back() != L'\\') pd.push_back (L'\\');
+        if (low.rfind (pd + L"lucidfield\\", 0) == 0 || low.rfind (pd + L"clearxtc\\", 0) == 0)
+            return true;
+    }
+    return low.find (L"\\programdata\\lucidfield\\") != std::wstring::npos
+        || low.find (L"\\programdata\\clearxtc\\") != std::wstring::npos;
+   #else
+    (void) target;
+    return false;
+   #endif
+}
+
 // Replaces `target` with `data[0..size)` atomically via MoveFileExW (retrying across transient Windows
 // Defender / indexer locks), falling back to a shared in-place write + FlushFileBuffers when an external
 // scanner holds `target` without FILE_SHARE_DELETE.
@@ -1110,20 +1169,46 @@ inline bool writeBytesResilient (const std::filesystem::path& target, const void
                                               + std::to_string ((unsigned) nowEpochMs()) + "."
                                               + std::to_string ((unsigned) GetCurrentThreadId()) + "."
                                               + std::to_string (seq) + ".tmp");
-   #else
-    const auto tmp = std::filesystem::u8path (target.u8string() + "."
-                                              + std::to_string ((unsigned) nowEpochMs()) + "."
-                                              + std::to_string (seq) + ".tmp");
-   #endif
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        if (size > 0) o.write (static_cast<const char*> (data), (std::streamsize) size);
-        o.flush();
-        if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
-    }
-   #ifdef _WIN32
     const auto tw = tmp.wstring(), dw = target.wstring();
+    SECURITY_DESCRIPTOR sd {};
+    SECURITY_ATTRIBUTES sa {};
+    SECURITY_ATTRIBUTES* psa = nullptr;
+    if (isCrossSessionSignalPath (target)
+        && InitializeSecurityDescriptor (&sd, SECURITY_DESCRIPTOR_REVISION)
+        && SetSecurityDescriptorDacl (&sd, TRUE, nullptr, FALSE))
+    {
+        sa.nLength = sizeof (sa);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+        psa = &sa;
+    }
+    {
+        HANDLE hTmp = CreateFileW (tw.c_str(), GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   psa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hTmp == INVALID_HANDLE_VALUE)
+            return false;
+        const auto* srcBytes = static_cast<const char*> (data);
+        size_t done = 0;
+        bool wrOk = true;
+        while (done < size)
+        {
+            const DWORD chunk = (DWORD) std::min<size_t> (size - done, 1u << 20);
+            DWORD written = 0;
+            if (! WriteFile (hTmp, srcBytes + done, chunk, &written, nullptr) || written == 0)
+            {
+                wrOk = false;
+                break;
+            }
+            done += (size_t) written;
+        }
+        CloseHandle (hTmp);
+        if (! wrOk)
+        {
+            DeleteFileW (tw.c_str());
+            return false;
+        }
+    }
     const int maxMoveAttempts = (size <= 65536u) ? 12 : 60;
     for (int attempt = 0; attempt < maxMoveAttempts; ++attempt)
     {
@@ -1138,7 +1223,7 @@ inline bool writeBytesResilient (const std::filesystem::path& target, const void
     {
         HANDLE h = CreateFileW (dw.c_str(), GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                psa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE)
         {
             const auto* srcBytes = static_cast<const char*> (data);
@@ -1160,6 +1245,16 @@ inline bool writeBytesResilient (const std::filesystem::path& target, const void
     }
     return false;
    #else
+    const auto tmp = std::filesystem::u8path (target.u8string() + "."
+                                              + std::to_string ((unsigned) nowEpochMs()) + "."
+                                              + std::to_string (seq) + ".tmp");
+    {
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return false;
+        if (size > 0) o.write (static_cast<const char*> (data), (std::streamsize) size);
+        o.flush();
+        if (! o.good()) { o.close(); std::filesystem::remove (tmp, ec); return false; }
+    }
     std::filesystem::rename (tmp, target, ec);
     if (! ec) return true;
     std::filesystem::remove (tmp, ec);

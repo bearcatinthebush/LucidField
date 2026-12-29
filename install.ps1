@@ -19,6 +19,9 @@ if (-not (Test-Path (Join-Path $Source 'Contents\x86_64-win\LucidField.vst3'))) 
 }
 
 function Reset-StaleUpdateState {
+    $progLucid = Join-Path $env:ProgramData 'LucidField'
+    New-Item -ItemType Directory -Force $progLucid -ErrorAction SilentlyContinue | Out-Null
+    try { & icacls.exe $progLucid /grant '*S-1-5-19:(OI)(CI)(M)' '*S-1-5-32-545:(OI)(CI)(M)' /T /C /Q 2>$null | Out-Null } catch {}
     $updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
     if (Test-Path $updStateFile) {
         try {

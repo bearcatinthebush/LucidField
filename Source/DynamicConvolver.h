@@ -507,6 +507,7 @@ public:
         int tapCount = 0;
         std::array<PoseFilterTapSet, kMaxPoseBins> meta;
         // Reversed 64-tap head for contiguous dot-product: headRev[m][k] = h[63 - k]
+        int      latencySamples = 0;
         float headRevL[kMaxPoseBins][kB0] = {};
         float headRevR[kMaxPoseBins][kB0] = {};
         // Stage 1 spectra: [pose][part 0..6][bin 0..64]
@@ -538,7 +539,8 @@ public:
         float in1024[kN2] = {}, td2[kN2] = {};
         float oldL[kB2] = {}, oldR[kB2] = {}, newL[kB2] = {}, newR[kB2] = {};
         cf    accL[kK2] = {}, accR[kK2] = {};
-        // Ping-pong pre-blended Stage-2 spectra: reuse previous block's blended spectra on xfade (0 re-blending!)
+        // Ping-pong pre-blended Stage-1 & Stage-2 spectra (heap-resident to keep DynamicSideConvolver/ClearXtcProcessor stack-friendly)
+        std::array<cf, kP1 * kK1> blendedH1L[2] {}, blendedH1R[2] {};
         cf    blendedH2L[2][kMaxP2 * kK2] = {};
         cf    blendedH2R[2][kMaxP2 * kK2] = {};
         int      curH2Slot   = 0;
@@ -656,7 +658,7 @@ public:
 
     // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
     // mixLike: a convolver holding filters for the same poses; its corner limits are taken over, so both always mix alike
-    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr)
+    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr, int latencySamples = 0)
     {
         std::lock_guard<std::mutex> writeLk (writerMutex);
         int nextIdx = -1;
@@ -682,6 +684,7 @@ public:
 
         const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
         b.numPoses = M;
+        b.latencySamples = latencySamples;
         int maxLen = 0;
         for (int m = 0; m < M; ++m)
             maxLen = std::max ({ maxLen, (int) poses[(size_t) m].hd.size(), (int) poses[(size_t) m].hdR.size() });
@@ -756,7 +759,7 @@ public:
             const auto& like = *mixLike->banks[(size_t) mixLike->activeBank.load (std::memory_order_acquire)];
             std::copy (std::begin (like.cornerGamma), std::end (like.cornerGamma), std::begin (b.cornerGamma));
         }
-        else if (M > 2 && maxLen > 0)
+        else if (b.blend.points <= 0 && M > 2 && maxLen > 0)
         {
             int envN = 4096;
             while (envN < maxLen && envN < 65536) envN <<= 1;
@@ -887,6 +890,12 @@ public:
         return banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses;
     }
 
+    int  getPos2() const noexcept                { return pos2; }
+    bool isCold() const noexcept                 { return cachedH1Gen == 0; }
+    int  getCurrentBankLatency() const noexcept  { return banks[(size_t) curAudioBank]->latencySamples; }
+    int  getPendingBankLatency() const noexcept  { return banks[(size_t) activeBank.load (std::memory_order_acquire)]->latencySamples; }
+    bool hasPendingBankSwap() const noexcept     { return activeBank.load (std::memory_order_acquire) != curAudioBank; }
+
     // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
     void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f, float yCm = 0.0f) noexcept
     {
@@ -984,10 +993,12 @@ public:
     }
 
     // Lockstep dual-convolver processing on identical mono side input `inSide`:
-    // computes forward rfft<128> and rfft<1024> ONCE per block and shares x1Ring/x2Ring/xHist0 directly with `companion`,
-    // eliminating 50% of forward FFTs with 0.000000e+00 1-bit exact output at any host block size.
+    // computes forward rfft<128> and rfft<1024> ONCE per block and shares x1Ring/x2Ring/xHist0 directly with `companion`
+    // (and optional lockstep HighPhaseT*, eliminating its forward FFT-128 & synchronizing bank swaps at pos2 == kB2).
+    template <typename HighPhaseT = std::nullptr_t>
     void processPair (const float* inSide, float* outL, float* outR,
-                      DynamicSideConvolver& companion, float* compL, float* compR, int n) noexcept
+                      DynamicSideConvolver& companion, float* compL, float* compR, int n,
+                      HighPhaseT* highPhase = nullptr) noexcept
     {
         if (n <= 0) return;
         const int reqIdx  = activeBank.load (std::memory_order_acquire);
@@ -1026,7 +1037,8 @@ public:
 
         for (int i = 0; i < n; ++i)
         {
-            if (pos2 == kB2)
+            const bool atStage2Boundary = (pos2 == kB2);
+            if (atStage2Boundary)
             {
                 if (curAudioBank != reqIdx)
                 {
@@ -1048,10 +1060,15 @@ public:
                 stepStage1 (b);
                 if (hasComp)
                     companion.stepStage1WithSharedRing (cb, x1Ring, w1);
+                if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
+                {
+                    if (highPhase != nullptr)
+                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary);
+                }
                 pos1 = 0;
                 companion.pos1 = 0;
             }
-            if (pos2 == kB2)
+            if (atStage2Boundary)
             {
                 stepStage2 (b);
                 if (hasComp)
@@ -1074,6 +1091,11 @@ public:
                 evalDirectHead (xp, pos1, dirL, dirR);
                 outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
                 outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+                if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
+                {
+                    if (highPhase != nullptr)
+                        highPhase->addSample (xp, pos1, outL[i], outR[i]);
+                }
             }
             else
             {
@@ -1098,6 +1120,157 @@ public:
             ++pos2;
             companion.pos1 = pos1;
             companion.pos2 = pos2;
+        }
+    }
+
+    // v1.14.0 Lockstep triple-convolver processing on identical mono side input `inSide`:
+    // computes forward rfft<128> and rfft<1024> ONCE per block and shares x1Ring/x2Ring/xHist0 directly across
+    // primary (high XTC), companion1 (90-350 Hz upper bass), companion2 (<90 Hz sub-bass), and optional HighPhaseT*.
+    template <typename HighPhaseT = std::nullptr_t>
+    void processTriple (const float* inSide, float* outL, float* outR,
+                        DynamicSideConvolver& comp1, float* c1L, float* c1R,
+                        DynamicSideConvolver& comp2, float* c2L, float* c2R, int n,
+                        HighPhaseT* highPhase = nullptr) noexcept
+    {
+        if (n <= 0) return;
+        auto prime = [] (DynamicSideConvolver& c) noexcept -> int
+        {
+            const int rIdx = c.activeBank.load (std::memory_order_acquire);
+            if (c.cachedH1Gen == 0)
+            {
+                c.curAudioBank = rIdx;
+                c.audioReadingBank.store (c.curAudioBank, std::memory_order_release);
+                const auto& b0 = *c.banks[(size_t) c.curAudioBank];
+                if (b0.numPoses > 0) c.coldStartBank (b0);
+            }
+            else
+            {
+                c.audioReadingBank.store (c.curAudioBank, std::memory_order_release);
+            }
+            return rIdx;
+        };
+        const int reqIdx   = prime (*this);
+        const int c1ReqIdx = prime (comp1);
+        const int c2ReqIdx = prime (comp2);
+
+        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
+        {
+            std::memset (outL, 0, (size_t) n * sizeof (float));
+            std::memset (outR, 0, (size_t) n * sizeof (float));
+            std::memset (c1L,  0, (size_t) n * sizeof (float));
+            std::memset (c1R,  0, (size_t) n * sizeof (float));
+            std::memset (c2L,  0, (size_t) n * sizeof (float));
+            std::memset (c2R,  0, (size_t) n * sizeof (float));
+            return;
+        }
+
+        for (int i = 0; i < n; ++i)
+        {
+            const bool atStage2Boundary = (pos2 == kB2);
+            if (atStage2Boundary)
+            {
+                if (curAudioBank != reqIdx)
+                {
+                    curAudioBank = reqIdx;
+                    audioReadingBank.store (curAudioBank, std::memory_order_release);
+                }
+                if (comp1.curAudioBank != c1ReqIdx)
+                {
+                    comp1.curAudioBank = c1ReqIdx;
+                    comp1.audioReadingBank.store (comp1.curAudioBank, std::memory_order_release);
+                }
+                if (comp2.curAudioBank != c2ReqIdx)
+                {
+                    comp2.curAudioBank = c2ReqIdx;
+                    comp2.audioReadingBank.store (comp2.curAudioBank, std::memory_order_release);
+                }
+            }
+            const auto& b   = *banks[(size_t) curAudioBank];
+            const auto& cb1 = *comp1.banks[(size_t) comp1.curAudioBank];
+            const auto& cb2 = *comp2.banks[(size_t) comp2.curAudioBank];
+            const bool has1 = (cb1.numPoses > 0);
+            const bool has2 = (cb2.numPoses > 0);
+
+            if (pos1 == kB1)
+            {
+                stepStage1 (b);
+                if (has1) comp1.stepStage1WithSharedRing (cb1, x1Ring, w1);
+                if (has2) comp2.stepStage1WithSharedRing (cb2, x1Ring, w1);
+                if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
+                {
+                    if (highPhase != nullptr)
+                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary);
+                }
+                pos1 = 0;
+                comp1.pos1 = 0;
+                comp2.pos1 = 0;
+            }
+            if (atStage2Boundary)
+            {
+                stepStage2 (b);
+                if (has1) comp1.stepStage2WithSharedRing (cb1, x2Ring, w2);
+                if (has2) comp2.stepStage2WithSharedRing (cb2, x2Ring, w2);
+                pos2 = 0;
+                comp1.pos2 = 0;
+                comp2.pos2 = 0;
+            }
+
+            const float x = inSide[i];
+            xHist0[pos0]        = x;
+            xHist0[pos0 + kB0]  = x;
+            const float* xp = &xHist0[pos0 + 1];
+            pos0 = (pos0 + 1) & (kB0 - 1);
+
+            curBlk1[pos1] = x;
+            s2->curBlk2[pos2] = x;
+            if (b.numPoses > 0)
+            {
+                float dirL = 0.0f, dirR = 0.0f;
+                evalDirectHead (xp, pos1, dirL, dirR);
+                outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
+                outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+                if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
+                {
+                    if (highPhase != nullptr)
+                        highPhase->addSample (xp, pos1, outL[i], outR[i]);
+                }
+            }
+            else
+            {
+                outL[i] = 0.0f;
+                outR[i] = 0.0f;
+            }
+
+            if (has1)
+            {
+                float dL = 0.0f, dR = 0.0f;
+                comp1.evalDirectHead (xp, pos1, dL, dR);
+                c1L[i] = dL + comp1.outStage1L[pos1] + comp1.s2->outStage2L[pos2];
+                c1R[i] = dR + comp1.outStage1R[pos1] + comp1.s2->outStage2R[pos2];
+            }
+            else
+            {
+                c1L[i] = 0.0f;
+                c1R[i] = 0.0f;
+            }
+
+            if (has2)
+            {
+                float dL = 0.0f, dR = 0.0f;
+                comp2.evalDirectHead (xp, pos1, dL, dR);
+                c2L[i] = dL + comp2.outStage1L[pos1] + comp2.s2->outStage2L[pos2];
+                c2R[i] = dR + comp2.outStage1R[pos1] + comp2.s2->outStage2R[pos2];
+            }
+            else
+            {
+                c2L[i] = 0.0f;
+                c2R[i] = 0.0f;
+            }
+
+            ++pos1;
+            ++pos2;
+            comp1.pos1 = pos1; comp1.pos2 = pos2;
+            comp2.pos1 = pos1; comp2.pos2 = pos2;
         }
     }
 
@@ -1157,7 +1330,7 @@ private:
         prevHeadRevL = curHeadRevL;
         prevHeadRevR = curHeadRevR;
         headCrossfading = false;
-        blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+        blendStage1Spectra (b, curWeights, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data());
         cachedH1Gen = b.generation;
         blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
         s2->cachedNumP2 = b.numP2;
@@ -1366,7 +1539,7 @@ private:
                 prevHeadRevR = curHeadRevR;
                 refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
                 curH1Slot ^= 1;   // previous slot still holds old bank's Stage-1 spectra!
-                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                blendStage1Spectra (b, curWeights, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data());
                 cachedH1Weights = curWeights;
                 cachedH1Gen = b.generation;
                 headCrossfading = true;
@@ -1376,7 +1549,7 @@ private:
                 refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
                 prevHeadRevL = curHeadRevL;
                 prevHeadRevR = curHeadRevR;
-                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                blendStage1Spectra (b, curWeights, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data());
                 cachedH1Weights = curWeights;
                 cachedH1Gen = b.generation;
                 headCrossfading = false;
@@ -1409,21 +1582,21 @@ private:
                 prevHeadRevR = curHeadRevR;
                 refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
                 curH1Slot ^= 1;
-                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                blendStage1Spectra (b, curWeights, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data());
                 cachedH1Weights = curWeights;
             }
         }
 
         if (! headCrossfading)
         {
-            evalStage1Cached (ring1, ringW1, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data(), outStage1L, outStage1R);
+            evalStage1Cached (ring1, ringW1, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data(), outStage1L, outStage1R);
         }
         else
         {
             const int prevSlot = curH1Slot ^ 1;
             float oldL[kB1], oldR[kB1], newL[kB1], newR[kB1];
-            evalStage1Cached (ring1, ringW1, blendedH1L[prevSlot].data(),  blendedH1R[prevSlot].data(),  oldL, oldR);
-            evalStage1Cached (ring1, ringW1, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data(), newL, newR);
+            evalStage1Cached (ring1, ringW1, s2->blendedH1L[prevSlot].data(),  s2->blendedH1R[prevSlot].data(),  oldL, oldR);
+            evalStage1Cached (ring1, ringW1, s2->blendedH1L[curH1Slot].data(), s2->blendedH1R[curH1Slot].data(), newL, newR);
             for (int r = 0; r < kB1; ++r)
             {
                 const float mix = ((float) r + 0.5f) * (1.0f / (float) kB1);
@@ -1605,7 +1778,6 @@ private:
 
     WeightArr curWeights {}, cachedH1Weights {}, cachedH2Weights {};
     std::array<float, kB0> curHeadRevL {}, curHeadRevR {}, prevHeadRevL {}, prevHeadRevR {};
-    std::array<cf, kP1 * kK1> blendedH1L[2] {}, blendedH1R[2] {};
     int      curH1Slot   = 0;
     uint64_t cachedH1Gen = 0;
 
@@ -2039,7 +2211,7 @@ private:
                 curDiffSmp = 0.0f;
                 continue;
             }
-            if (absDiff != cachedAbsDiff)
+            if (cachedAbsDiff < 0.0f || std::abs (absDiff - cachedAbsDiff) >= (float) (0.002 * lowStepSmp))
             {
                 cachedAbsDiff  = absDiff;
                 const float at = std::clamp (absDiff * toSteps, 0.0f, (float) kLowAlignSteps);
@@ -2102,6 +2274,567 @@ private:
     float curDiffSmp = 0.0f, tgtDiffSmp = 0.0f;
     float curGainL = 1.0f, curGainR = 1.0f;
     float tgtGainL = 1.0f, tgtGainR = 1.0f;
+};
+
+//------------------------------------------------------------------------------
+// v1.14.0 Upgrade #1: Zero-Latency Parallel Dynamic High-Band (1.4-5.2 kHz) Phase Lock Convolver.
+//
+// Runs in lockstep with DynamicSideConvolver on the identical mono side feed `dIn` (sharing its forward
+// FFT-128 & xHist0 with 0 duplicate forward FFTs and lockstep bank swap at pos2 == 512), adding the
+// smooth-POCS relative all-pass delta H_delta(dTau) = H_base * (H_rel(dTau) - 1) to (sbL, sbR):
+//   - Exact 0 samples added latency (64 direct taps + sparse SSE2 overlap-save FFT-128 tail partitions)
+//   - Continuous adjacent-slot linear interpolation across +-600 us (eliminates +-9.5 us quantization & fade lockout)
+//   - Smooth cosine taper past +-600 us -> 0 at +-740 us (prevents out-of-span phase inversion)
+//   - Center (dTau == 0 or head tracking OFF) is exact 0.000000 dB bypass (0 MACs, 0 IFFTs)
+//   - Lock-free 3-bank atomic swap with 64-sample block crossfade (zero bank-swap pop, zero stale xRing burst)
+class DynamicHighPhaseConvolver
+{
+public:
+    static constexpr int kB        = 64;
+    static constexpr int kN        = 128;
+    static constexpr int kK        = kN / 2 + 1;   // 65 complex bins
+    static constexpr int kMaxParts = 160;          // up to 10240 taps (covers up to 384 kHz Deep Bass)
+    static constexpr int kMaxSlots = 105;          // up to 101 slots (+-600 us @ 12 us step)
+    using cf = std::complex<float>;
+
+    struct SlotFilter
+    {
+        bool active    = false;
+        int  tailParts = 0;   // total tail partitions allocated
+        int  firstPart = 0;   // first non-negligible tail partition (sparse SSE2 loop bound)
+        int  lastPart  = 0;   // exclusive last non-negligible tail partition
+        std::array<float, kB> h0RevL {};
+        std::array<float, kB> h0RevR {};
+        std::vector<std::array<cf, kK>> hSpecL;   // [tailParts]
+        std::vector<std::array<cf, kK>> hSpecR;   // [tailParts]
+    };
+
+    struct PhaseBank
+    {
+        int stepUs     = 12;
+        int halfSpan   = 0;
+        int numSlots   = 0;
+        int maxTail    = 0;
+        std::vector<SlotFilter> slots;
+    };
+
+    DynamicHighPhaseConvolver()
+    {
+        for (auto& b : banks) b = std::make_unique<PhaseBank>();
+        xRing.resize (kMaxParts);
+        reset();
+    }
+
+    void prepare (double sampleRate)
+    {
+        sr = std::max (8000.0, sampleRate);
+        // 14 ms smooth block-rate glide for continuous delay & wet-gain transitions (clickless enable/disable & taper)
+        glideAlpha = 1.0f - std::exp (-(float) kB / (0.014f * (float) sr));
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        xHist0.fill (0.0f);
+        prevBlk.fill (0.0f);
+        curBlk.fill (0.0f);
+        for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+        curH0RevL.fill (0.0f); curH0RevR.fill (0.0f);
+        prevH0RevL.fill (0.0f); prevH0RevR.fill (0.0f);
+        outCurL.fill (0.0f); outCurR.fill (0.0f);
+        outPrevL.fill (0.0f); outPrevR.fill (0.0f);
+        pos0 = 0; pos = 0; ringW = 0;
+        curDelayUs = 0.0f; curWetGain = 0.0f;
+        curMixActive = false; bankXfading = false; prevMixActive = false;
+        curS0 = curS1 = -1; curW0 = curW1 = 0.0f;
+        targetActive.store (false, std::memory_order_relaxed);
+        targetDelayUs.store (0.0f, std::memory_order_relaxed);
+    }
+
+    void clearSignalHistory() noexcept
+    {
+        xHist0.fill (0.0f);
+        prevBlk.fill (0.0f);
+        curBlk.fill (0.0f);
+        for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+        outCurL.fill (0.0f); outCurR.fill (0.0f);
+        outPrevL.fill (0.0f); outPrevR.fill (0.0f);
+        pos0 = 0; pos = 0; ringW = 0;
+        snapToTarget();
+    }
+
+    void snapToTarget() noexcept
+    {
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        curAudioBank = reqIdx;
+        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        const auto& b = *banks[(size_t) curAudioBank];
+        bankXfading = false;
+        prevMixActive = false;
+        if (b.numSlots <= 0)
+        {
+            curDelayUs = 0.0f; curWetGain = 0.0f;
+            curMixActive = false;
+            curS0 = curS1 = -1; curW0 = curW1 = 0.0f;
+            return;
+        }
+        float tgtUs = 0.0f, wantWet = 0.0f;
+        computeTargetState (b, tgtUs, wantWet);
+        curDelayUs = tgtUs;
+        curWetGain = wantWet;
+        refreshCurrentWeights (b);
+    }
+
+    // Background designer thread: pre-partitions all deltaL/deltaR slots with sparse active bounds and publishes atomically
+    void loadTable (int stepUs, int halfSpan,
+                    const std::vector<std::vector<float>>& deltaL,
+                    const std::vector<std::vector<float>>& deltaR,
+                    int shiftSamples = 0)
+    {
+        const std::lock_guard<std::mutex> lock (loadMutex);
+        const int cur     = activeBank.load (std::memory_order_relaxed);
+        const int reading = audioReadingBank.load (std::memory_order_acquire);
+        int nextIdx = (cur + 1) % 3;
+        for (int c = 0; c < 3; ++c)
+            if (c != cur && c != reading) { nextIdx = c; break; }
+
+        auto& b = *banks[(size_t) nextIdx];
+        const int nSlots = (stepUs > 0 && halfSpan >= 0 && (int) deltaL.size() == 2 * halfSpan + 1
+                            && deltaR.size() == deltaL.size() && (int) deltaL.size() <= kMaxSlots)
+                         ? (int) deltaL.size() : 0;
+        b.stepUs   = std::max (1, stepUs);
+        b.halfSpan = nSlots > 0 ? halfSpan : 0;
+        b.numSlots = nSlots;
+        b.maxTail  = 0;
+        b.slots.assign ((size_t) nSlots, SlotFilter{});
+
+        std::array<float, kN> pad {};
+        auto shiftVec = [shiftSamples] (const std::vector<float>& src)
+        {
+            if (shiftSamples == 0 || src.empty()) return src;
+            std::vector<float> out (src.size(), 0.0f);
+            for (size_t i = 0; i < src.size(); ++i)
+            {
+                const int j = (int) i - shiftSamples;
+                if (j >= 0 && j < (int) src.size()) out[i] = src[(size_t) j];
+            }
+            return out;
+        };
+
+        for (int s = 0; s < nSlots; ++s)
+        {
+            if (s == halfSpan || deltaL[(size_t) s].empty() || deltaR[(size_t) s].empty())
+                continue;
+            const auto dL = shiftVec (deltaL[(size_t) s]);
+            const auto dR = shiftVec (deltaR[(size_t) s]);
+            const int len = std::min ((int) std::max (dL.size(), dR.size()), kMaxParts * kB);
+            if (len <= 0) continue;
+            auto& sl = b.slots[(size_t) s];
+            sl.active = true;
+            sl.h0RevL.fill (0.0f);
+            sl.h0RevR.fill (0.0f);
+            for (int k = 0; k < kB; ++k)
+            {
+                if (k < (int) dL.size()) sl.h0RevL[(size_t) (kB - 1 - k)] = dL[(size_t) k];
+                if (k < (int) dR.size()) sl.h0RevR[(size_t) (kB - 1 - k)] = dR[(size_t) k];
+            }
+            const int totalParts = (len + kB - 1) / kB;
+            sl.tailParts = std::clamp (totalParts - 1, 0, kMaxParts - 1);
+            sl.hSpecL.resize ((size_t) sl.tailParts);
+            sl.hSpecR.resize ((size_t) sl.tailParts);
+            int firstNz = sl.tailParts, lastNz = 0;
+            for (int p = 0; p < sl.tailParts; ++p)
+            {
+                const int base = (p + 1) * kB;
+                float partPeak = 0.0f;
+                pad.fill (0.0f);
+                for (int k = 0; k < kB && base + k < (int) dL.size(); ++k)
+                {
+                    pad[(size_t) k] = dL[(size_t) (base + k)];
+                    partPeak = std::max (partPeak, std::abs (pad[(size_t) k]));
+                }
+                FastRealFft<kN>::rfft (pad.data(), sl.hSpecL[(size_t) p].data());
+                pad.fill (0.0f);
+                for (int k = 0; k < kB && base + k < (int) dR.size(); ++k)
+                {
+                    pad[(size_t) k] = dR[(size_t) (base + k)];
+                    partPeak = std::max (partPeak, std::abs (pad[(size_t) k]));
+                }
+                FastRealFft<kN>::rfft (pad.data(), sl.hSpecR[(size_t) p].data());
+                if (partPeak > 1.0e-6f)
+                {
+                    firstNz = std::min (firstNz, p);
+                    lastNz  = p + 1;
+                }
+            }
+            sl.firstPart = firstNz;
+            sl.lastPart  = lastNz;
+            b.maxTail = std::max (b.maxTail, sl.lastPart);
+        }
+        activeBank.store (nextIdx, std::memory_order_release);
+    }
+
+    void clearTable()
+    {
+        loadTable (12, 0, {}, {});
+    }
+
+    // Audio-thread lock-free pose update (dTauUs > 0 when head shifted right, matching headDelaySeconds * 1e6)
+    void setTargetDelayUs (bool active, float dTauUs) noexcept
+    {
+        targetActive.store (active && std::isfinite (dTauUs), std::memory_order_relaxed);
+        targetDelayUs.store (std::isfinite (dTauUs) ? dTauUs : 0.0f, std::memory_order_relaxed);
+    }
+
+    // Lockstep 64-sample block step sharing DynamicSideConvolver's already-computed rfft<128> spectrum `newX1Spec65`
+    // (0 forward FFTs, exact lockstep bank swap at pos2 == 512 with clickless 64-sample crossfade).
+    void stepSharedBlock64 (const cf* newX1Spec65, bool allowBankSwap) noexcept
+    {
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        const bool curHas = (banks[(size_t) curAudioBank]->numSlots > 0);
+        const bool reqHas = (banks[(size_t) reqIdx]->numSlots > 0);
+        if (! curHas && ! reqHas)
+        {
+            curMixActive = prevMixActive = bankXfading = false;
+            return;
+        }
+        // Always push into xRing (~40 ns memcpy) so re-enabling after center/off never replays stale ring history!
+        std::memcpy (xRing[(size_t) ringW].data(), newX1Spec65, (size_t) kK * sizeof (cf));
+        ringW = (ringW + 1) % kMaxParts;
+
+        bankXfading = false;
+        prevMixActive = false;
+
+        if (curAudioBank != reqIdx && (allowBankSwap || ! curHas))
+        {
+            // Seamless 64-sample crossfade across live bank swap (e.g. Deep Bass or All-Pass toggle)
+            if (curHas && curMixActive)
+            {
+                const auto& bOld = *banks[(size_t) curAudioBank];
+                prevH0RevL = curH0RevL;
+                prevH0RevR = curH0RevR;
+                evalTailMix (bOld, curS0, curW0, curS1, curW1, outPrevL, outPrevR);
+                prevMixActive = true;
+                bankXfading   = true;
+            }
+            curAudioBank = reqIdx;
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            if (! reqHas)
+            {
+                curMixActive = false;
+                curS0 = curS1 = -1; curW0 = curW1 = 0.0f;
+                outCurL.fill (0.0f); outCurR.fill (0.0f);
+                return;
+            }
+            if (! curHas)
+            {
+                // Coming from empty bank: snap delay immediately to target and glide wet 0 -> wantWet
+                float tgtUs = 0.0f, wantWet = 0.0f;
+                computeTargetState (*banks[(size_t) curAudioBank], tgtUs, wantWet);
+                curDelayUs = tgtUs;
+                curWetGain = 0.0f;
+            }
+        }
+        else
+        {
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+        }
+
+        const auto& b = *banks[(size_t) curAudioBank];
+        if (b.numSlots <= 0)
+        {
+            curMixActive = false;
+            return;
+        }
+
+        float tgtUs = 0.0f, wantWet = 0.0f;
+        computeTargetState (b, tgtUs, wantWet);
+        // If re-entering from zero wet gain, snap delay directly to target so enabling off-center never chirps!
+        if (curWetGain <= 1.0e-5f && wantWet > 1.0e-5f)
+            curDelayUs = tgtUs;
+        else
+            curDelayUs += glideAlpha * (tgtUs - curDelayUs);
+        curWetGain += glideAlpha * (wantWet - curWetGain);
+        if (std::abs (curWetGain - wantWet) < 1.0e-4f) curWetGain = wantWet;
+        if (std::abs (curDelayUs - tgtUs)   < 0.05f)   curDelayUs = tgtUs;
+
+        refreshCurrentWeights (b);
+        if (curMixActive)
+            evalTailMix (b, curS0, curW0, curS1, curW1, outCurL, outCurR);
+        else if (bankXfading)
+        {
+            outCurL.fill (0.0f);
+            outCurR.fill (0.0f);
+        }
+    }
+
+    // Per-sample direct head + precomputed tail addition (shares DynamicSideConvolver's xHist0 pointer `xp64`)
+    inline void addSample (const float* xp64, int posIn64, float& outL, float& outR) noexcept
+    {
+        if (! curMixActive && ! bankXfading)
+            return;
+        float yCL = 0.0f, yCR = 0.0f;
+        if (curMixActive)
+        {
+            evalDirectArr (curH0RevL.data(), curH0RevR.data(), xp64, yCL, yCR);
+            yCL += outCurL[(size_t) posIn64];
+            yCR += outCurR[(size_t) posIn64];
+        }
+        if (bankXfading)
+        {
+            float yPL = 0.0f, yPR = 0.0f;
+            if (prevMixActive)
+            {
+                evalDirectArr (prevH0RevL.data(), prevH0RevR.data(), xp64, yPL, yPR);
+                yPL += outPrevL[(size_t) posIn64];
+                yPR += outPrevR[(size_t) posIn64];
+            }
+            const float a = ((float) posIn64 + 0.5f) * (1.0f / (float) kB);
+            outL += yPL + a * (yCL - yPL);
+            outR += yPR + a * (yCR - yPR);
+        }
+        else
+        {
+            outL += yCL;
+            outR += yCR;
+        }
+    }
+
+    // Standalone processing path (for unit tests without a parent DynamicSideConvolver)
+    void processAdd (const float* inSide, float* outL, float* outR, int n) noexcept
+    {
+        if (n <= 0) return;
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        if (banks[(size_t) curAudioBank]->numSlots <= 0 && banks[(size_t) reqIdx]->numSlots <= 0)
+            return;
+
+        for (int i = 0; i < n; ++i)
+        {
+            if (pos == kB)
+            {
+                std::array<float, kN> in128 {};
+                std::memcpy (in128.data(),      prevBlk.data(), (size_t) kB * sizeof (float));
+                std::memcpy (in128.data() + kB, curBlk.data(),  (size_t) kB * sizeof (float));
+                prevBlk = curBlk;
+                std::array<cf, kK> spec65 {};
+                FastRealFft<kN>::rfft (in128.data(), spec65.data());
+                stepSharedBlock64 (spec65.data(), true);
+                pos = 0;
+            }
+            const float x = inSide[i];
+            xHist0[(size_t) pos0]        = x;
+            xHist0[(size_t) (pos0 + kB)] = x;
+            const float* xp = &xHist0[(size_t) (pos0 + 1)];
+            pos0 = (pos0 + 1) & (kB - 1);
+            curBlk[(size_t) pos] = x;
+
+            addSample (xp, pos, outL[i], outR[i]);
+            ++pos;
+        }
+    }
+
+private:
+    void computeTargetState (const PhaseBank& b, float& outTgtUs, float& outWantWet) const noexcept
+    {
+        const float maxUs = (float) (b.halfSpan * b.stepUs);
+        const bool  act   = targetActive.load (std::memory_order_relaxed);
+        const float rawUs = targetDelayUs.load (std::memory_order_relaxed);
+        if (! act || maxUs <= 0.0f)
+        {
+            outTgtUs   = 0.0f;
+            outWantWet = 0.0f;
+            return;
+        }
+        const float absUs = std::abs (rawUs);
+        // Smooth cosine taper beyond +-maxUs (600..740 us) prevents holding a stale wrong phase when far off-axis
+        if (absUs <= maxUs)
+            outWantWet = 1.0f;
+        else if (absUs < maxUs + 140.0f)
+            outWantWet = 0.5f + 0.5f * std::cos (3.14159265f * ((absUs - maxUs) / 140.0f));
+        else
+            outWantWet = 0.0f;
+        outTgtUs = std::clamp (rawUs, -maxUs, maxUs);
+    }
+
+    void refreshCurrentWeights (const PhaseBank& b) noexcept
+    {
+        if (b.numSlots <= 0 || curWetGain <= 1.0e-5f)
+        {
+            curMixActive = false;
+            curS0 = curS1 = -1; curW0 = curW1 = 0.0f;
+            return;
+        }
+        const float fPos = std::clamp (curDelayUs / (float) b.stepUs + (float) b.halfSpan, 0.0f, (float) (b.numSlots - 1));
+        const int   s0   = std::clamp ((int) std::floor (fPos), 0, b.numSlots - 1);
+        const int   s1   = std::min (b.numSlots - 1, s0 + 1);
+        const float fr   = (s1 != s0) ? std::clamp (fPos - (float) s0, 0.0f, 1.0f) : 0.0f;
+        const float w0   = b.slots[(size_t) s0].active ? (curWetGain * (1.0f - fr)) : 0.0f;
+        const float w1   = (s1 != s0 && b.slots[(size_t) s1].active) ? (curWetGain * fr) : 0.0f;
+        curS0 = s0; curS1 = s1;
+        curW0 = w0; curW1 = w1;
+        curMixActive = (w0 > 1.0e-6f || w1 > 1.0e-6f);
+        if (! curMixActive) return;
+
+        if (w0 > 1.0e-6f && w1 > 1.0e-6f)
+        {
+            const auto& sl0 = b.slots[(size_t) s0];
+            const auto& sl1 = b.slots[(size_t) s1];
+            for (int k = 0; k < kB; ++k)
+            {
+                curH0RevL[(size_t) k] = w0 * sl0.h0RevL[(size_t) k] + w1 * sl1.h0RevL[(size_t) k];
+                curH0RevR[(size_t) k] = w0 * sl0.h0RevR[(size_t) k] + w1 * sl1.h0RevR[(size_t) k];
+            }
+        }
+        else
+        {
+            const auto& sl = (w0 > 1.0e-6f) ? b.slots[(size_t) s0] : b.slots[(size_t) s1];
+            const float w  = (w0 > 1.0e-6f) ? w0 : w1;
+            for (int k = 0; k < kB; ++k)
+            {
+                curH0RevL[(size_t) k] = w * sl.h0RevL[(size_t) k];
+                curH0RevR[(size_t) k] = w * sl.h0RevR[(size_t) k];
+            }
+        }
+    }
+
+    static void evalDirectArr (const float* hL, const float* hR, const float* xp, float& outL, float& outR) noexcept
+    {
+        float sL = 0.0f, sR = 0.0f;
+        int k = 0;
+       #if defined (_M_X64) || defined (__SSE2__)
+        __m128 aL = _mm_setzero_ps(), aR = _mm_setzero_ps();
+        for (; k + 4 <= kB; k += 4)
+        {
+            const __m128 xv = _mm_loadu_ps (xp + k);
+            aL = _mm_add_ps (aL, _mm_mul_ps (_mm_loadu_ps (hL + k), xv));
+            aR = _mm_add_ps (aR, _mm_mul_ps (_mm_loadu_ps (hR + k), xv));
+        }
+        alignas (16) float tL[4], tR[4];
+        _mm_store_ps (tL, aL); _mm_store_ps (tR, aR);
+        sL = (tL[0] + tL[1]) + (tL[2] + tL[3]);
+        sR = (tR[0] + tR[1]) + (tR[2] + tR[3]);
+       #endif
+        for (; k < kB; ++k) { sL += hL[k] * xp[k]; sR += hR[k] * xp[k]; }
+        outL = sL; outR = sR;
+    }
+
+    void evalTailMix (const PhaseBank& b, int s0, float w0, int s1, float w1,
+                      std::array<float, kB>& dstL, std::array<float, kB>& dstR) const noexcept
+    {
+        const bool a0 = (w0 > 1.0e-6f && s0 >= 0 && s0 < b.numSlots && b.slots[(size_t) s0].active);
+        const bool a1 = (w1 > 1.0e-6f && s1 >= 0 && s1 < b.numSlots && b.slots[(size_t) s1].active);
+        if (! a0 && ! a1)
+        {
+            dstL.fill (0.0f);
+            dstR.fill (0.0f);
+            return;
+        }
+        int pFirst = kMaxParts, pLast = 0;
+        if (a0) { pFirst = std::min (pFirst, b.slots[(size_t) s0].firstPart); pLast = std::max (pLast, b.slots[(size_t) s0].lastPart); }
+        if (a1) { pFirst = std::min (pFirst, b.slots[(size_t) s1].firstPart); pLast = std::max (pLast, b.slots[(size_t) s1].lastPart); }
+        if (pFirst >= pLast)
+        {
+            dstL.fill (0.0f);
+            dstR.fill (0.0f);
+            return;
+        }
+
+        std::array<cf, kK> accL {}, accR {};
+        const SlotFilter* sl0 = a0 ? &b.slots[(size_t) s0] : nullptr;
+        const SlotFilter* sl1 = a1 ? &b.slots[(size_t) s1] : nullptr;
+
+        for (int p = pFirst; p < pLast; ++p)
+        {
+            const bool p0 = (sl0 != nullptr && p >= sl0->firstPart && p < sl0->lastPart);
+            const bool p1 = (sl1 != nullptr && p >= sl1->firstPart && p < sl1->lastPart);
+            if (! p0 && ! p1) continue;
+            const int rIdx = (ringW - 1 - p + kMaxParts) % kMaxParts;
+            const cf* X    = xRing[(size_t) rIdx].data();
+            int k = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 negRe = _mm_setr_ps (-0.0f, 0.0f, -0.0f, 0.0f);
+            float* alF = reinterpret_cast<float*> (accL.data());
+            float* arF = reinterpret_cast<float*> (accR.data());
+            const float* xf = reinterpret_cast<const float*> (X);
+            if (p0 && p1)
+            {
+                const __m128 vw0 = _mm_set1_ps (w0);
+                const __m128 vw1 = _mm_set1_ps (w1);
+                const float* hl0 = reinterpret_cast<const float*> (sl0->hSpecL[(size_t) p].data());
+                const float* hr0 = reinterpret_cast<const float*> (sl0->hSpecR[(size_t) p].data());
+                const float* hl1 = reinterpret_cast<const float*> (sl1->hSpecL[(size_t) p].data());
+                const float* hr1 = reinterpret_cast<const float*> (sl1->hSpecR[(size_t) p].data());
+                for (; k + 2 <= kK; k += 2)
+                {
+                    const __m128 xv  = _mm_loadu_ps (xf + 2 * k);
+                    const __m128 xr  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                    const __m128 xi  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                    const __m128 hL  = _mm_add_ps (_mm_mul_ps (vw0, _mm_loadu_ps (hl0 + 2 * k)), _mm_mul_ps (vw1, _mm_loadu_ps (hl1 + 2 * k)));
+                    const __m128 hR  = _mm_add_ps (_mm_mul_ps (vw0, _mm_loadu_ps (hr0 + 2 * k)), _mm_mul_ps (vw1, _mm_loadu_ps (hr1 + 2 * k)));
+                    const __m128 hL2 = _mm_shuffle_ps (hL, hL, _MM_SHUFFLE (2, 3, 0, 1));
+                    const __m128 hR2 = _mm_shuffle_ps (hR, hR, _MM_SHUFFLE (2, 3, 0, 1));
+                    _mm_storeu_ps (alF + 2 * k, _mm_add_ps (_mm_loadu_ps (alF + 2 * k), _mm_add_ps (_mm_mul_ps (xr, hL), _mm_xor_ps (_mm_mul_ps (xi, hL2), negRe))));
+                    _mm_storeu_ps (arF + 2 * k, _mm_add_ps (_mm_loadu_ps (arF + 2 * k), _mm_add_ps (_mm_mul_ps (xr, hR), _mm_xor_ps (_mm_mul_ps (xi, hR2), negRe))));
+                }
+            }
+            else
+            {
+                const SlotFilter* sl = p0 ? sl0 : sl1;
+                const __m128 vw      = _mm_set1_ps (p0 ? w0 : w1);
+                const float* hlf     = reinterpret_cast<const float*> (sl->hSpecL[(size_t) p].data());
+                const float* hrf     = reinterpret_cast<const float*> (sl->hSpecR[(size_t) p].data());
+                for (; k + 2 <= kK; k += 2)
+                {
+                    const __m128 xv  = _mm_loadu_ps (xf + 2 * k);
+                    const __m128 xr  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                    const __m128 xi  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                    const __m128 hL  = _mm_mul_ps (vw, _mm_loadu_ps (hlf + 2 * k));
+                    const __m128 hR  = _mm_mul_ps (vw, _mm_loadu_ps (hrf + 2 * k));
+                    const __m128 hL2 = _mm_shuffle_ps (hL, hL, _MM_SHUFFLE (2, 3, 0, 1));
+                    const __m128 hR2 = _mm_shuffle_ps (hR, hR, _MM_SHUFFLE (2, 3, 0, 1));
+                    _mm_storeu_ps (alF + 2 * k, _mm_add_ps (_mm_loadu_ps (alF + 2 * k), _mm_add_ps (_mm_mul_ps (xr, hL), _mm_xor_ps (_mm_mul_ps (xi, hL2), negRe))));
+                    _mm_storeu_ps (arF + 2 * k, _mm_add_ps (_mm_loadu_ps (arF + 2 * k), _mm_add_ps (_mm_mul_ps (xr, hR), _mm_xor_ps (_mm_mul_ps (xi, hR2), negRe))));
+                }
+            }
+           #endif
+            for (; k < kK; ++k)
+            {
+                const cf xk = X[k];
+                cf hL (0.0f, 0.0f), hR (0.0f, 0.0f);
+                if (p0) { hL += w0 * sl0->hSpecL[(size_t) p][(size_t) k]; hR += w0 * sl0->hSpecR[(size_t) p][(size_t) k]; }
+                if (p1) { hL += w1 * sl1->hSpecL[(size_t) p][(size_t) k]; hR += w1 * sl1->hSpecR[(size_t) p][(size_t) k]; }
+                accL[(size_t) k] += xk * hL;
+                accR[(size_t) k] += xk * hR;
+            }
+        }
+        std::array<float, kN> tdL {}, tdR {};
+        FastRealFft<kN>::irfft (accL.data(), tdL.data());
+        FastRealFft<kN>::irfft (accR.data(), tdR.data());
+        std::memcpy (dstL.data(), tdL.data() + kB, (size_t) kB * sizeof (float));
+        std::memcpy (dstR.data(), tdR.data() + kB, (size_t) kB * sizeof (float));
+    }
+
+    double sr = 48000.0;
+    float  glideAlpha = 0.09f;
+    std::mutex loadMutex;
+    std::array<std::unique_ptr<PhaseBank>, 3> banks;
+    std::atomic<int> activeBank { 0 };
+    std::atomic<int> audioReadingBank { 0 };
+    int curAudioBank = 0;
+
+    std::atomic<bool>  targetActive { false };
+    std::atomic<float> targetDelayUs { 0.0f };
+    float curDelayUs = 0.0f, curWetGain = 0.0f;
+    bool  curMixActive = false, bankXfading = false, prevMixActive = false;
+    int   curS0 = -1, curS1 = -1;
+    float curW0 = 0.0f, curW1 = 0.0f;
+
+    std::array<float, 2 * kB> xHist0 {};
+    std::array<float, kB>     prevBlk {}, curBlk {};
+    std::vector<std::array<cf, kK>> xRing;
+    alignas (16) std::array<float, kB> curH0RevL {}, curH0RevR {}, prevH0RevL {}, prevH0RevR {};
+    std::array<float, kB>     outCurL {}, outCurR {}, outPrevL {}, outPrevR {};
+    int pos0 = 0, pos = 0, ringW = 0;
 };
 
 } // namespace xtc::dyn

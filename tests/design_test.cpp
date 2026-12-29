@@ -4678,6 +4678,245 @@ int main (int argc, char** argv)
         std::filesystem::remove_all (dir);
     }
 
+    // ---- 4j. v1.14.0 Regression Suite (Dynamic High-Band Phase Lock, Zero-Phase Sub Split, Thermal Alpha) ----
+    {
+        std::printf ("\n[v1.14.0 next-gen XTC verification]\n");
+        const double fs = 48000.0;
+        // Build a synthetic 2-front room MeasuredSet via writeXtch/loadMeasuredSet so subjects/front/longFront are fully populated
+        const auto dir14 = std::filesystem::temp_directory_path() / "clearxtc_v1140_test";
+        std::filesystem::remove_all (dir14);
+        std::filesystem::create_directories (dir14);
+        const std::string p14Path = (dir14 / "ears14.xtch").u8string();
+        meas::RawFile rf14;
+        rf14.version = 2; rf14.fs = 48000; rf14.taps = 1024; rf14.longTaps = 8192;
+        for (int idx = 0; idx < 2; ++idx)
+        {
+            meas::RawSubject q;
+            q.name = (idx == 0) ? "MyEars-1" : "MyEars-5";
+            q.az = { 30.0f, -30.0f };
+            q.l.assign (2, std::vector<float> (1024, 0.0f));
+            q.r = q.l;
+            FrontResponses lf;
+            for (int path4 = 0; path4 < 4; ++path4)
+            {
+                lf.h[(size_t) path4].assign (8192, 0.0f);
+                const bool contra = (path4 == 1 || path4 == 2);
+                const int dPk = contra ? 132 : 120;
+                auto addPulse = [&] (double at, double g, double w)
+                {
+                    for (int i = std::max (0, (int) at - 32); i < std::min (8192, (int) at + 33); ++i)
+                    {
+                        const double u = ((double) i - at) / w;
+                        lf.h[(size_t) path4][(size_t) i] += (float) (g * std::exp (-u * u));
+                    }
+                };
+                addPulse ((double) dPk, contra ? 0.42 : 1.0, contra ? 2.6 : 1.4);
+                addPulse ((double) dPk + 380.0 + 1.5 * idx, (contra ? -0.20 : 0.24), 4.0);
+                addPulse ((double) dPk + 720.0 - 1.0 * idx, (contra ?  0.18 : -0.19), 5.5);
+                addPulse ((double) dPk + 1250.0 + 1.0 * idx, (contra ? -0.14 : 0.16), 7.0);
+                auto& hs = (path4 == 0) ? q.l[0] : (path4 == 1) ? q.r[0] : (path4 == 2) ? q.l[1] : q.r[1];
+                std::vector<double> hd (lf.h[(size_t) path4].begin(), lf.h[(size_t) path4].end());
+                hs = meas::windowIR (hd, 0, 1.0, fs, 6.0, 1024);
+            }
+            rf14.longFront.push_back (std::move (lf));
+            rf14.subjects.push_back (std::move (q));
+        }
+        meas::writeXtch (p14Path, rf14);
+        MeasuredSet ms14;
+        {
+            std::ifstream ifs14 (meas::pathOf (p14Path), std::ios::binary);
+            std::vector<char> blob14 ((std::istreambuf_iterator<char> (ifs14)), std::istreambuf_iterator<char>());
+            loadMeasuredSet (blob14.data(), blob14.size(), ms14, true);
+        }
+        std::filesystem::remove_all (dir14);
+
+        // 1) Upgrade #5: Speed-of-sound alpha thermal drift recovery (+5 degC = +0.9% c -> alpha = 1.009)
+        {
+            auto warped = ms14.longFront;
+            for (auto& fr : warped)
+                for (int q = 0; q < 4; ++q)
+                    meas::warpIrTimeScale (fr.h[(size_t) q], 1.0 / 1.009, fs);
+            const auto mSame  = meas::matchSetups (ms14.longFront, ms14.longFront, fs);
+            const auto mDrift = meas::matchSetups (ms14.longFront, warped, fs);
+            const bool alphaOk = (std::abs (mSame.tempAlpha - 1.0) < 1e-9)
+                              && (std::abs (mDrift.tempAlpha - 1.009) < 0.0015)
+                              && (mDrift.similarity > 0.975);
+            std::printf ("  [v1.14.0 ThermalAlpha] sameAlpha=%.4f driftAlpha=%.4f (want ~1.0090) driftSim=%.4f ok=%d\n",
+                         mSame.tempAlpha, mDrift.tempAlpha, mDrift.similarity, alphaOk ? 1 : 0);
+            check (alphaOk, "v1.14.0: speed-of-sound alpha thermal drift estimator recovers +5 degC warp cleanly");
+        }
+
+        // 2) Upgrade #1 + #4: HighPhaseTable and Zero-Phase Sub-Bass Split
+        {
+            Params p14;
+            p14.sampleRate      = fs;
+            p14.headModel       = kMeasuredOriginalIndex;
+            p14.halfAngleDeg    = 30.0;
+            p14.distanceM       = 1.85;
+            p14.fitIterations   = kOwnEarsFitIterations;
+            p14.maxBoostDb      = 6.0;
+            p14.minGainDb       = kFineFloorDb;
+            p14.bassEnvelopeDb  = 12.0;
+            p14.finePerEar      = true;
+            p14.sideToneMatch   = kSideToneMatch;
+            p14.sideNaturalHz   = kSideNaturalHz;
+            p14.highBandAllPass = true;
+            p14.measured        = &ms14;
+            const auto rBase = design (p14);
+
+            Params pCurves = p14; pCurves.curvesOnly = true;
+            const auto rCurves = design (pCurves);
+
+            // Check HighPhaseTable invariants (v1.14.1: +-600 us / 101 slots, peakTap=256, 24 kHz subband POCS)
+            const auto& hpt = rBase.highPhaseTable;
+            bool hptOk = (hpt.stepUs == 12 && hpt.halfSpan == 50 && hpt.tapLen == 1024 && hpt.peakTap == 256
+                       && hpt.deltaL.size() == 101 && hpt.deltaR.size() == 101
+                       && hpt.deltaL[50].empty() && hpt.deltaR[50].empty()
+                       && ! hpt.deltaL[60].empty() && ! hpt.deltaR[60].empty()
+                       && ! hpt.deltaL[95].empty() && ! hpt.deltaR[95].empty()
+                       && rCurves.highPhaseTable.deltaL.empty());
+            double maxOct3Err = 0.0, maxLowLeakDb = -200.0;
+            if (hptOk)
+            {
+                const int Nv = 8192, Hv = Nv / 2 + 1;
+                const double vBin = fs / (double) Nv;
+                auto specSh = [&] (const std::vector<float>& h, int sh)
+                {
+                    std::vector<cd> X ((size_t) Nv, 0.0);
+                    for (size_t i = 0; i < h.size() && i < (size_t) Nv; ++i)
+                        X[(size_t) (((int) i - sh + Nv) % Nv)] = (double) h[i];
+                    fft (X, false);
+                    return X;
+                };
+                const auto HbL = specSh (rBase.hd, rBase.latency);
+                for (int sl : { 20, 40, 60, 80, 95 })
+                {
+                    const auto DL = specSh (hpt.deltaL[(size_t) sl], hpt.peakTap);
+                    std::vector<double> pTot ((size_t) Hv), pBas ((size_t) Hv);
+                    for (int k = 0; k < Hv; ++k)
+                    {
+                        pTot[(size_t) k] = std::norm (HbL[(size_t) k] + DL[(size_t) k]);
+                        pBas[(size_t) k] = std::norm (HbL[(size_t) k]);
+                        const double f = (double) k * vBin;
+                        if (k >= 1 && f <= 900.0)
+                            maxLowLeakDb = std::max (maxLowLeakDb, 20.0 * std::log10 (std::max (std::abs (DL[(size_t) k]), 1e-12)));
+                    }
+                    octaveMean (pTot, 1.0 / 3.0);
+                    octaveMean (pBas, 1.0 / 3.0);
+                    for (int k = 1; k < Hv; ++k)
+                    {
+                        const double f = (double) k * vBin;
+                        if (f >= 1562.5 && f <= 5200.0)
+                            maxOct3Err = std::max (maxOct3Err, std::abs (10.0 * std::log10 (std::max (pTot[(size_t) k], 1e-18) / std::max (pBas[(size_t) k], 1e-18))));
+                    }
+                }
+                hptOk = (maxOct3Err < 0.25 && maxLowLeakDb < -35.0);
+            }
+            std::printf ("  [v1.14.0 HighPhase] slots=%zu tapLen=%d peak=%d oct3Err=%.3fdB lowLeak=%+.1fdB ok=%d\n",
+                         hpt.deltaL.size(), hpt.tapLen, hpt.peakTap, maxOct3Err, maxLowLeakDb, hptOk ? 1 : 0);
+            check (hptOk, "v1.14.0: Dynamic High-Band Phase Lock table (+-600 us / 101 slots) meets <0.25 dB 1/3-oct timbre & <-35 dB low-band isolation");
+
+            // Check Upgrade #4: Zero-phase splitSubBassFilter
+            const auto hSub = splitSubBassFilter (rBase.hdBass, fs);
+            bool subOk = (hSub.size() == rBase.hdBass.size() && ! hSub.empty());
+            double sub50Ratio = 0.0, sub220Ratio = 0.0;
+            if (subOk)
+            {
+                auto magAt = [&] (const std::vector<float>& h, double hz)
+                {
+                    cd acc (0.0);
+                    for (size_t i = 0; i < h.size(); ++i) acc += (double) h[i] * std::polar (1.0, -2.0 * kPi * hz * (double) i / fs);
+                    return std::abs (acc);
+                };
+                sub50Ratio  = magAt (hSub, 50.0)  / std::max (magAt (rBase.hdBass, 50.0),  1e-9);
+                sub220Ratio = magAt (hSub, 220.0) / std::max (magAt (rBase.hdBass, 220.0), 1e-9);
+                subOk = (sub50Ratio > 0.85 && sub220Ratio < 0.06);
+            }
+            std::printf ("  [v1.14.0 SubSplit] sub50Ratio=%.3f sub220Ratio=%.4f ok=%d\n", sub50Ratio, sub220Ratio, subOk ? 1 : 0);
+            check (subOk, "v1.14.0: splitSubBassFilter cleanly separates <80 Hz sub-bass from 120-350 Hz upper bass");
+
+            // Full-audit regressions:
+            //   (a) Exact 2-circle trilateration & exact closed-form d0 (zero curved-wavefront bias at Shift-R & Desk)
+            //   (b) 4x zero-padded warpSpectrumFreqScale eliminates Cartesian scalloping on sharp notches
+            //   (c) RoomEqEngine 192 kHz full 32768-tap synthesis & convolution (no 16384 cap truncation)
+            {
+                meas::Analysis anEx;
+                anEx.protocol = meas::Protocol::tracking7; anEx.commonTime = true;
+                anEx.frontIdx0 = 0; anEx.frontIdx1 = 4;
+                const double angEx = 30.0, d0Ex = 180.0, radEx = angEx * kPi / 180.0;
+                const double sxEx = d0Ex * std::sin (radEx), szEx = d0Ex * std::cos (radEx);
+                const double woodUs = (8.9 / 34300.0) * 1.0e6;
+                anEx.frontMeanItdUs = woodUs * (radEx + std::sin (radEx));
+                anEx.pos.resize (9);
+                for (auto& pr : anEx.pos) pr.ok = true;
+                // Exact Desk (0, +30 cm) and exact Shift-R (+18, 0 cm)
+                const double rDesk = std::hypot (sxEx, szEx - 30.0);
+                anEx.pos[7].acSumCm = 2.0 * (d0Ex - rDesk);
+                const double thDesk = std::atan2 (sxEx, szEx - 30.0);
+                anEx.pos[7].itdL = anEx.pos[7].itdR = woodUs * (thDesk + std::sin (thDesk));
+                const double rLsh = std::hypot (sxEx + 18.0, szEx), rRsh = std::hypot (sxEx - 18.0, szEx);
+                anEx.pos[6].acDiffCm = rLsh - rRsh;
+                anEx.pos[6].acSumCm  = 2.0 * d0Ex - (rLsh + rRsh);
+                double outA = 30.0, outD = 200.0; bool gotD = false;
+                meas::estimateSpeakerGeometry (anEx, {}, 30.0, 200.0, outA, outD, 1.0, &gotD);
+                meas::recomputeAcousticPoses (anEx, 30.0, 180.0);
+                const bool exactGeomOk = gotD && std::abs (outD - 180.0) < 0.05
+                                      && std::abs (anEx.pos[6].estXCm - 18.0f) < 0.02f
+                                      && std::abs (anEx.pos[6].estZCm) < 0.02f
+                                      && std::abs (anEx.pos[7].estZCm - 30.0f) < 0.02f;
+
+                // 4x zero-pad warpSpectrumFreqScale exactness on a delayed comb filter H(f) = 1 + 0.85*exp(-j*2pi*f*45ms)
+                const size_t Nw = 8192, Hw = Nw / 2 + 1;
+                CachedPoseSpectrum cpW;
+                cpW.binHz = 48000.0 / (double) Nw;
+                cpW.hL.resize (Hw); cpW.hR.resize (Hw);
+                const double tauS = 0.045;
+                auto combAt = [tauS] (double f) { return cd (1.0, 0.0) + 0.85 * std::polar (1.0, -2.0 * kPi * f * tauS); };
+                for (size_t k = 0; k < Hw; ++k)
+                    cpW.hL[k] = cpW.hR[k] = combAt ((double) k * cpW.binHz);
+                const double alphaW = 1.0069;
+                meas::warpSpectrumFreqScale (cpW, alphaW);
+                double maxWarpErrDb = 0.0;
+                for (size_t k = 15; k < 260; ++k)
+                {
+                    const double f = (double) k * cpW.binHz;
+                    const double wantDb = 20.0 * std::log10 (std::max (std::abs (combAt (f * alphaW)), 1e-9));
+                    const double gotDb  = 20.0 * std::log10 (std::max (std::abs (cpW.hL[k]), 1e-9));
+                    maxWarpErrDb = std::max (maxWarpErrDb, std::abs (gotDb - wantDb));
+                }
+                const bool warp4xOk = maxWarpErrDb < 0.25;
+
+                // RoomEqEngine 192 kHz full 32768-tap synthesis & DynamicRoomConvolver parity
+                RoomEqPoseMap rm192;
+                rm192.kind = 0u; rm192.validLoHz = 32.0f;
+                for (int b = 0; b < kRoomEqBins; ++b)
+                {
+                    const double fb = roomEqBinFreqHz (b);
+                    rm192.midErrDb[(size_t) b] = (fb >= 45.0 && fb <= 85.0) ? 5.0f : 0.0f;
+                }
+                const auto hRm192 = roomeq::synthesizePoseFir (rm192, nullptr, 192000.0, roomeq::Mode::FullBand);
+                const bool syn192Ok = (hRm192.size() == 32768u);
+                auto rConvPtr = std::make_unique<roomeq::DynamicRoomConvolver>();
+                rConvPtr->prepare (192000.0);
+                rConvPtr->loadFromMaps ({ rm192 }, 192000.0, roomeq::Mode::FullBand);
+                rConvPtr->snapWeightsToTarget();
+                std::vector<float> impL (1024, 0.0f), impR (1024, 0.0f);
+                impL[0] = impR[0] = 1.0f;
+                rConvPtr->processInPlace (impL.data(), impR.data(), 1024);
+                double maxRmErr = 0.0;
+                for (int i = 0; i < 1024; ++i)
+                    maxRmErr = std::max (maxRmErr, (double) std::abs (impL[(size_t) i] - hRm192[(size_t) i]));
+                const bool rm192Ok = syn192Ok && rConvPtr->getTapCount() == 32768 && maxRmErr < 1.0e-5;
+
+                std::printf ("  [Audit Regressions] exactGeom=(d0=%.2f,shX=%.2f,shZ=%.3f,ok=%d) warp4xErr=%.3fdB(ok=%d) rm192=(len=%zu,err=%.1e,ok=%d)\n",
+                             outD, anEx.pos[6].estXCm, anEx.pos[6].estZCm, exactGeomOk ? 1 : 0,
+                             maxWarpErrDb, warp4xOk ? 1 : 0, hRm192.size(), maxRmErr, rm192Ok ? 1 : 0);
+                check (exactGeomOk && warp4xOk && rm192Ok,
+                       "Audit regressions: exact 2-circle geometry & d0, 4x zero-pad warpSpectrumFreqScale, and 192 kHz 32768-tap RoomEqEngine");
+            }
+        }
+    }
+
     // ---- 5. transparency at amount 0 ------------------------------------------------
     {
         Params p0; p0.amount = 0.0; p0.measured = &ms;

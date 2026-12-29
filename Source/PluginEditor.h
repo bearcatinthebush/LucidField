@@ -14,16 +14,35 @@
 #include <mutex>
 #include <thread>
 
-// Left column: how much of one speaker still reaches the far ear, as three numbers and as a curve; or the filters behind it
+// Left column: top separation KPIs + live soundstage HUD (tab 0), side filters (tab 1), or Room X-Ray / 3D Room EQ (tab 2)
 class ResponseView : public juce::Component, public juce::TooltipClient
 {
 public:
+    struct StageHudInput
+    {
+        xtc::bridge::EngineTelemetry tel {};
+        bool  fromEngine       = false;
+        bool  compareIsOff     = false;
+        bool  measureBypassed  = false;
+        bool  trackingOn       = false;
+        bool  headSeen         = false;
+        bool  seatOff          = false;
+        float xCm              = 0.0f;
+        float yCm              = 0.0f;
+        float zCm              = 0.0f;
+        float yawDeg           = 0.0f;
+        float seatOffsetXCm    = 0.0f;
+        float seatOffsetYCm    = 0.0f;
+        float seatOffsetZCm    = 0.0f;
+        float speakerHalfAngle = 30.0f;
+    };
+
     ResponseView();
     void setCurves (ClearXtcProcessor::Curves c);
+    void setPoseAnchors (std::vector<ClearXtcProcessor::PoseAnchorPoint> anchors);
     void setHasFile (bool b);
     int  getTab() const { return tab; }
-    void setTab (int t);                       // 0 = 분리도, 1 = 필터, 2 = 방 진단
-    void setDetail (bool on);                  // also the worst pose and how loud a side sound arrives
+    void setTab (int t);                       // 0 = 분리도 (실시간 음장), 1 = 필터, 2 = 방 진단
     int  columnWidth() const { return column; }   // from one number to the next; the switches below stand in the same columns
     int  getRoomSimMask() const noexcept { return roomSimMask; }
     void setRoomSimMask (int mask);
@@ -32,6 +51,7 @@ public:
     int  getRoomSubView() const noexcept { return roomSubView; }
     void setRoomSubView (int sub);             // 0 = 반사 ETC, 1 = 룸보정 곡선
     void updateRoomEqPose (float xCm, float yCm, float zCm, bool trackingLocked);
+    void updateStageHud (const StageHudInput& in);
     const xtc::roomeq::CurveSnapshot& getRoomEqSnapshot() const noexcept { return roomEqSnap; }
     const xtc::xray::Report& getRoomReport() const noexcept { return roomReport; }
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
@@ -54,6 +74,8 @@ private:
     juce::Rectangle<float> roomEqPlotArea() const;
     void refreshRoomXRay (bool force = false);
     void refreshRoomEqSnapshot();
+    void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
+    void paintStageHud (juce::Graphics&);
     void paintRoomXRay (juce::Graphics&);
     void paintRoomEqView (juce::Graphics&);
     void paintRoomEqBar (juce::Graphics&);
@@ -63,9 +85,22 @@ private:
 
     ClearXtcProcessor::Curves curves;
     std::vector<float> limitHigh, limitLow;    // what the filter may do at most, over curves.f
-    float band[3] = {}, topDb = 6.0f, bottomDb = -30.0f;
-    int  tab = 0, column = 132, pointed = -1;  // pointed: frequency index (tab 0/1) or ETC bin (tab 2)
-    bool hasFile = false, detail = false;
+    float band[3] = {}, topDb = 15.0f, bottomDb = -15.0f;
+    int  tab = 0, column = 132, pointed = -1;  // pointed: frequency index (tab 1) or ETC/RoomEQ bin (tab 2)
+    bool hasFile = false;
+    // Live soundstage HUD state (rendered inside tab 0 below the 3 separation numbers)
+    StageHudInput stageIn {};
+    float midDb = -96.0f, sideDb = -96.0f;
+    float hudBandDb[3]    = { -96.0f, -96.0f, -96.0f };
+    float hudBandPan[3]   = { 0.0f, 0.0f, 0.0f };
+    float hudBandWidth[3] = { 0.0f, 0.0f, 0.0f };
+    float hudBandCorr[3]  = { 1.0f, 1.0f, 1.0f };
+    float hudStageArc[9]  = {};
+    float curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // median XTC-ON separation (positive dB) for 60-250 / 250-1.6k / 1.6-5.2k
+    float curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // median XTC-OFF natural separation (positive dB)
+    bool  hasCurveSep     = false;
+    std::vector<ClearXtcProcessor::PoseAnchorPoint> poseAnchors;
+    juce::String stageDrawn;
     xtc::xray::Report roomReport;
     xtc::roomeq::PreviewModel roomEqPreview;
     xtc::roomeq::CurveSnapshot roomEqSnap;
@@ -74,7 +109,7 @@ private:
     int  roomSubView = 0;                      // 0=반사 ETC, 1=룸보정 곡선
     float livePoseXCm = 0.0f, livePoseYCm = 0.0f, livePoseZCm = 0.0f;
     bool  livePoseLocked = false;
-    juce::TextButton separationTab, filterTab, roomTab, detailButton, measureButton;
+    juce::TextButton separationTab, filterTab, roomTab, measureButton;
     juce::TextButton etcSubTab, eqSubTab;
     juce::TextButton simButtons[3];
     juce::TextButton roomEqButtons[3];
@@ -82,17 +117,16 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
 
-// Right column, one of three: where the head is (opens here), live soundstage HUD, webcam picture and settings
+// Right column, one of two: where the head is (opens here) and webcam picture & settings
 class SidePanel : public juce::Component, public juce::TooltipClient
 {
 public:
-    enum class Tab { position, stage, camera };
+    enum class Tab { position, camera };
     explicit SidePanel (ClearXtcProcessor& processor);
 
     void update (const xtc::bridge::EngineTelemetry& t, bool externalEngine, bool localCompareOff,
                  const xtc::ht::ControlBlock& htCtrl, const xtc::ht::PoseBlock& htPose,
                  const xtc::ht::PosePrecisionBlock* htPrec = nullptr, bool editorOwnsCompareOff = true);
-    void setSeparationCurves (const ClearXtcProcessor::Curves& c);
     Tab  getTab() const noexcept { return tab; }
     bool showsPicture() const noexcept { return cameraRuns(); }     // of the webcam
     float getDisplayedZCm() const noexcept { return zCm; }
@@ -118,7 +152,11 @@ public:
     std::function<juce::String()> beforeAim;                        // makes room for the probe sound, returns the output device
     float getDisplayedXCm() const noexcept { return xCm; }
     float getDisplayedYCm() const noexcept { return upCm; }
+    float getDisplayedYawDeg() const noexcept { return yawDeg; }
+    bool  isTrackingOn() const noexcept { return trackingOn; }
+    bool  isHeadSeen() const noexcept { return headSeen; }
     bool  isHeadTrackedLive() const noexcept { return trackingOn && headSeen; }
+    const ClearXtcProcessor::SeatZeroState& getSeatState() const noexcept { return seat; }
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -133,15 +171,13 @@ private:
     void updateChildren();
     void startAim();
     bool cameraRuns() const noexcept;
-    void paintStage (juce::Graphics&);
     void paintPosition (juce::Graphics&);
     void paintCamera (juce::Graphics&);
     void paintMessage (juce::Graphics&, const Message&, float baseline);
-    void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
 
     ClearXtcProcessor& proc;
     Tab tab = Tab::position;
-    juce::TextButton tabs[3];
+    juce::TextButton tabs[2];
     juce::TextButton zeroButton, aimButton;
     juce::ComboBox   cameraCombo;
     ui::Switch       mirrorSwitch { juce::String::fromUTF8 ("좌우 반전"), false };
@@ -162,15 +198,6 @@ private:
     bool   zeroMissing = false;                                     // this profile has no calibrated webcam zero yet
     bool   zeroOutOfReach = false;                                  // the webcam was moved: the zero does not fit what it sees
     bool   fromEngine = false, compareIsOff = false, compareOwnedByEd = true, trackingOn = false, headSeen = false, trackerAlive = false;
-    float  midDb = -96.0f, sideDb = -96.0f;
-    float  hudBandDb[3]    = { -96.0f, -96.0f, -96.0f };
-    float  hudBandPan[3]   = { 0.0f, 0.0f, 0.0f };
-    float  hudBandWidth[3] = { 0.0f, 0.0f, 0.0f };
-    float  hudBandCorr[3]  = { 1.0f, 1.0f, 1.0f };
-    float  hudStageArc[9]  = {};
-    float  curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // median XTC-ON separation (positive dB) for 60-250 / 250-1.6k / 1.6-5.2k
-    float  curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // median XTC-OFF natural separation (positive dB)
-    bool   hasCurveSep     = false;
     xtc::habits::ListeningHabits habits {};
     int64_t lastHabitsReadMs = 0;
     float  xCm = 0.0f, zCm = 0.0f, yawDeg = 0.0f, upCm = 0.0f;
@@ -184,6 +211,14 @@ private:
     juce::StringArray cameras, probedCameras;
     int64_t lastProbeMs = 0;
     bool fillingCombo = false;
+    float spkTipTop = 40.0f, spkTipBottom = 92.0f, habitsTipY = 0.0f;
+    struct CameraProbeState
+    {
+        std::atomic<bool> busy { false };
+        std::mutex mtx;
+        juce::StringArray names;
+    };
+    std::shared_ptr<CameraProbeState> camProbe = std::make_shared<CameraProbeState>();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SidePanel)
 };

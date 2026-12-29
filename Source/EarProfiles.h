@@ -108,9 +108,18 @@ inline void applyProfileHeadTrackToConfig (const ProfileHeadTrack& ht, xtc::ht::
     pcfg.speakerDistCm          = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
     pcfg.speakerGeometryManual  = ht.speakerGeometryManual;
     pcfg.faceDepthScale         = std::clamp (ht.faceDepthScale, 0.72f, 1.32f);
-    pcfg.lensAcousticCalibrated = ht.lensAcousticCalibrated;
-    pcfg.lensTanHalfHfov2       = ht.lensAcousticCalibrated ? xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
-    pcfg.lensRadialK1           = ht.lensAcousticCalibrated ? xtc::ht::clampRadialK1 (ht.lensRadialK1) : 0.0f;
+    // Preserve physical webcam's acoustic lens calibration when switching to a profile that hasn't calibrated its own yet
+    if (ht.lensAcousticCalibrated)
+    {
+        pcfg.lensAcousticCalibrated = true;
+        pcfg.lensTanHalfHfov2       = xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2);
+        pcfg.lensRadialK1           = xtc::ht::clampRadialK1 (ht.lensRadialK1);
+    }
+    else if (! pcfg.lensAcousticCalibrated)
+    {
+        pcfg.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
+        pcfg.lensRadialK1           = 0.0f;
+    }
     if (ht.hasZero)
     {
         pcfg.zeroCx       = std::clamp (ht.zeroCx, 0.05f, 0.95f);
@@ -764,15 +773,18 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
             if (std::abs (outHt.roomTurn.m[k] - liveTurn.m[k]) > 1.0e-5f) sameTurn = false;
         if (! sameTurn)
         {
-            const float lensT  = outHt.lensAcousticCalibrated ? outHt.lensTanHalfHfov2 : xtc::ht::kDefaultTanHalfHfov2;
-            const float lensK1 = outHt.lensAcousticCalibrated ? outHt.lensRadialK1 : 0.0f;
+            const float lensT   = outHt.lensAcousticCalibrated ? outHt.lensTanHalfHfov2 : xtc::ht::kDefaultTanHalfHfov2;
+            const float lensK1  = outHt.lensAcousticCalibrated ? outHt.lensRadialK1 : 0.0f;
+            const float liveAsp = (liveTurn.roomW > 0 && liveTurn.roomH > 0)
+                                ? std::clamp ((float) liveTurn.roomH / (float) liveTurn.roomW, 0.35f, 1.5f)
+                                : (9.0f / 16.0f);
             reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW);
-            outHt.cameraDistCm = xtc::ht::calibratedDistanceCm (outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW, lensT, lensK1);
+            outHt.cameraDistCm = xtc::ht::calibratedDistanceCm (outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW, lensT, lensK1, liveAsp);
             auto seat = xtc::ht::loadSeatZero (sigFolder);
             if (seat.valid)
             {
                 reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
-                seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW, lensT, lensK1);
+                seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW, lensT, lensK1, liveAsp);
                 xtc::ht::saveSeatZero (seat, sigFolder);
                 copyFileAtomic (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), targetDir / "seat-zero.txt", false);
             }

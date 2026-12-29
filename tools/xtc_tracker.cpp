@@ -182,16 +182,25 @@ struct OneEuroFilter
             const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
             const float gate = u * u * (3.0f - 2.0f * u);
             const float leadScale = r >= 0.999f ? 1.0f : std::clamp ((r - 0.65f) / 0.30f, 0.0f, 1.0f);
-            lastVel = gate * vEff * leadScale;
-            tgt = std::clamp (leadSec * lastVel, -maxLead, maxLead);
+            const float tgtVel = gate * vEff * leadScale;
+            tgt = std::clamp (leadSec * tgtVel, -maxLead, maxLead);
             const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
             const bool reversedNow = (v1 * leadPrev < 0.0f) && (std::abs (v1) > vDead);
             if (std::abs (tgt) < std::abs (leadPrev))
                 tau = (reversedNow || ! notSpikeJump || r < 0.72f) ? 0.015f : std::max (0.042f, 1.25f * tauX);
             else
                 tau = 0.025f;
+            const float aLead = 1.0f - std::exp (-dt / tau);
+            // Smoothly brake published velocity with the exact same tau as leadPrev so audio-buffer lookahead never step-jumps on decel
+            lastVel += aLead * (tgtVel - lastVel);
+            if (tgtVel == 0.0f && std::abs (lastVel) < 1.0e-4f)
+                lastVel = 0.0f;
+            leadPrev += aLead * (tgt - leadPrev);
         }
-        leadPrev += (1.0f - std::exp (-dt / tau)) * (tgt - leadPrev);
+        else
+        {
+            leadPrev += (1.0f - std::exp (-dt / tau)) * (tgt - leadPrev);
+        }
         float out = xHat + leadPrev;
         // Strict monotonic non-retreat only while predictive lead is active; ignore sub-vDead pixel jitter reversals
         if (std::abs (leadPrev) > 1.0e-5f && (v1 * dxHat >= 0.0f || std::abs (v1) <= vDead))
@@ -2146,7 +2155,8 @@ public:
         int                  w = 0, h = 0;
         float                scaleX = 1.0f, scaleY = 1.0f;
         Window               win {};
-        float                reqCxPx = 0.0f, reqCyPx = 0.0f;
+        float                reqCxPx = 0.0f, reqCyPx = 0.0f, reqEarCyPx = 0.0f;
+        bool                 reqUsedLaidCy = false;
     };
 
     struct AnchorResult
@@ -2154,7 +2164,8 @@ public:
         uint64_t             gen = 0;
         std::vector<FaceBox> faces;
         Window               win {};
-        float                reqCxPx = 0.0f, reqCyPx = 0.0f;
+        float                reqCxPx = 0.0f, reqCyPx = 0.0f, reqEarCyPx = 0.0f;
+        bool                 reqUsedLaidCy = false;
     };
 
     struct OthersJob
@@ -2339,7 +2350,7 @@ private:
                 std::lock_guard<std::mutex> lk (mtx);
                 if (! stopping && aJob.gen == epochGen)
                 {
-                    latestAnchorResult = { aJob.gen, std::move (found), aJob.win, aJob.reqCxPx, aJob.reqCyPx };
+                    latestAnchorResult = { aJob.gen, std::move (found), aJob.win, aJob.reqCxPx, aJob.reqCyPx, aJob.reqEarCyPx, aJob.reqUsedLaidCy };
                     hasAnchorResult    = true;
                 }
             }
@@ -2638,7 +2649,7 @@ private:
         const float mx = b.x + 0.5f * b.w, my = b.y + 0.5f * b.h;
         const Window before = window;
         window = window.follow (mx, my, b.w);
-        look (pic);
+        look (pic, false);
         FaceBox best;
         float   nearest = 0.5f * b.w / window.pointW();
         bool    found   = false;
@@ -2656,7 +2667,7 @@ private:
             return true;
         }
         window = before;
-        look (pic);
+        look (pic, false);
         return false;
     }
 
@@ -2692,11 +2703,12 @@ private:
         AsyncFaceWorker::AnchorResult res;
         if (! asyncAnchor.pollAnchor (res) || ! vision.trackingLocked || ! (res.win == window))
             return;
-        // Compensate 2D facial-surface ZNCC motion (not 3D ear-axis cxPx/cyPx!) during background FaceDetector latency
+        // Compensate 2D facial-surface ZNCC motion during background FaceDetector latency using matching Y frame
         const float curFeatCx = vision.featCxPx;
-        const float curFeatCy = vision.onFace() ? vision.laid().cy : vision.cyPx;
         const float dxSince   = curFeatCx - res.reqCxPx;
-        const float dySince   = curFeatCy - res.reqCyPx;
+        const float dySince   = (res.reqUsedLaidCy && vision.onFace())
+                              ? (vision.laid().cy - res.reqCyPx)
+                              : (vision.cyPx - res.reqEarCyPx);
         FaceBox best;
         float bestScore = -1.0e9f;
         for (const auto& f : res.faces)
@@ -2727,9 +2739,11 @@ private:
         static constexpr float kShown[6] = { 1.0f, 0.84f, 1.12f, 0.92f, 1.06f, 0.88f };
         const float k = kShown[shown++ % 6];
         AsyncFaceWorker::AnchorJob job;
-        job.win     = window;
-        job.reqCxPx = vision.featCxPx;
-        job.reqCyPx = vision.onFace() ? vision.laid().cy : vision.cyPx;
+        job.win           = window;
+        job.reqCxPx       = vision.featCxPx;
+        job.reqUsedLaidCy = vision.onFace();
+        job.reqCyPx       = job.reqUsedLaidCy ? vision.laid().cy : vision.cyPx;
+        job.reqEarCyPx    = vision.cyPx;
         if (k == 1.0f)
         {
             job.gray   = prepared;
@@ -3435,9 +3449,9 @@ struct TrayActions
 {
     static int64_t readLeaseFile (const std::filesystem::path& p)
     {
-        std::ifstream in (p, std::ios::binary);
-        if (! in) return 0;
-        std::string s ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        std::string s;
+        if (! xtc::ht::readTextFileResilient (p.u8string(), s))
+            return 0;
         while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
         size_t start = 0;
         while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
@@ -3459,9 +3473,9 @@ struct TrayActions
 
     static bool readBoolFlag (const std::string& sigFolder, const char* fileName, bool defaultVal)
     {
-        std::ifstream in (std::filesystem::u8path (sigFolder) / fileName, std::ios::binary);
-        if (! in) return defaultVal;
-        std::string s ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+        std::string s;
+        if (! xtc::ht::readTextFileResilient ((std::filesystem::u8path (sigFolder) / fileName).u8string(), s))
+            return defaultVal;
         for (char ch : s)
         {
             if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') return true;
@@ -3474,6 +3488,26 @@ struct TrayActions
     {
         return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / fileName,
                                                enabled ? "1" : "0");
+    }
+
+    static int getRoomEqMode (const std::string& sigFolder)
+    {
+        std::string s;
+        if (! xtc::ht::readTextFileResilient ((std::filesystem::u8path (sigFolder) / "LucidField-roomeq.flag").u8string(), s))
+            return 0;
+        while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t a = 0; while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) ++a;
+        const std::string t = s.substr (a);
+        if (t == "1" || t == "full" || t == "fullband") return 1;
+        if (t == "2" || t == "art"  || t == "aboveart") return 2;
+        return 0;
+    }
+
+    static bool setRoomEqMode (const std::string& sigFolder, int mode)
+    {
+        const int clean = (mode == 1 || mode == 2) ? mode : 0;
+        return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / "LucidField-roomeq.flag",
+                                               std::to_string (clean));
     }
 
     static bool isAllPassHighEnabled (const std::string& sigFolder)
@@ -4868,6 +4902,14 @@ int runSelfTest()
             TrayActions::setPhaseGuardEnabled (sig, false);
             const bool pgFlagOk = ! pgDef && pgOn && ! TrayActions::isPhaseGuardEnabled (sig);
 
+            const int reqDef = TrayActions::getRoomEqMode (sig);
+            TrayActions::setRoomEqMode (sig, 2);
+            const int reqArt = TrayActions::getRoomEqMode (sig);
+            TrayActions::setRoomEqMode (sig, 1);
+            const int reqFull = TrayActions::getRoomEqMode (sig);
+            TrayActions::setRoomEqMode (sig, 0);
+            const bool roomEqTrayOk = (reqDef == 0 && reqArt == 2 && reqFull == 1 && TrayActions::getRoomEqMode (sig) == 0);
+
             // 29-4: 6 deg nod false depth jump (+11.23 cm raw at 192.3 cm cam) gated to sweet spot, and 8 cm off-seat SeatZero nudges back
             xtc::ht::PersistedConfig c29 {};
             c29.hasZero = true; c29.zeroCx = 0.50f; c29.zeroCy = 0.50f; c29.zeroFaceW = 0.0569f; c29.cameraDistCm = 192.3f; c29.acousticScaleFactor = 1.0f;
@@ -4909,7 +4951,7 @@ int runSelfTest()
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && coach29_4Ok);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && roomEqTrayOk && coach29_4Ok);
         }
 
         // 6. v1.12.0 Native AppUpdater offline verification (SemVer, JSON/SHA256SUMS, BCrypt tamper reject, atomic config.txt hot-swap, idle daemon heartbeat)
@@ -5297,10 +5339,24 @@ int runSelfTest()
                 for (int k = 0; k < 20; ++k)
                     yMid = fMid.filter ((float) k * 0.45f, 1.0f / 60.0f, 0.50f);
                 const bool midRelMoveOk = (yMid > 5.0f) && (std::abs (fMid.lastVel) < 1.0e-5f);
-                std::printf ("     v1.13.2 HT: fitDiagCarried=%d (occ=%d,uScale=%.3f) midRelMove=(y=%.2f/8.55,leadVel=%.3f)\n",
-                             fitDiagCarriedOk ? 1 : 0, fo.lowerOccluded ? 1 : 0, fo.upperScaleRatio, yMid, fMid.lastVel);
-                check ("v1.13.2 headTracking: PictureFit carries occlusion diagnostics and OneEuro decouples 2-frame bypass from predictive lead",
-                       fitDiagCarriedOk && midRelMoveOk);
+
+                // Audit: OneEuroFilter smoothly brakes lastVel on sudden stop (no 1-frame velocity step drop to 0)
+                OneEuroFilter fBrake { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
+                for (int k = 0; k < 25; ++k)
+                    fBrake.filter ((float) k * 0.40f, 1.0f / 60.0f, 1.0f);
+                const float vCruise = fBrake.lastVel;
+                fBrake.filter (24.0f * 0.40f, 1.0f / 60.0f, 1.0f); // 1st stationary frame (held by oneDupHold)
+                fBrake.filter (24.0f * 0.40f, 1.0f / 60.0f, 1.0f); // 2nd stationary frame (braking begins)
+                const float vDecel1 = fBrake.lastVel;
+                for (int k = 0; k < 30; ++k)
+                    fBrake.filter (24.0f * 0.40f, 1.0f / 60.0f, 1.0f);
+                const bool smoothBrakeOk = (vCruise > 10.0f) && (vDecel1 > 0.25f * vCruise) && (vDecel1 < 0.95f * vCruise)
+                                        && (std::abs (fBrake.lastVel) < 0.2f);
+                std::printf ("     v1.13.2 HT: fitDiagCarried=%d (occ=%d,uScale=%.3f) midRelMove=(y=%.2f/8.55,leadVel=%.3f) smoothBrake=(v=%.1f->%.1f->%.3f,ok=%d)\n",
+                             fitDiagCarriedOk ? 1 : 0, fo.lowerOccluded ? 1 : 0, fo.upperScaleRatio, yMid, fMid.lastVel,
+                             vCruise, vDecel1, fBrake.lastVel, smoothBrakeOk ? 1 : 0);
+                check ("v1.13.2 headTracking: PictureFit carries occlusion diagnostics, OneEuro midRelMove & smooth velocity braking",
+                       fitDiagCarriedOk && midRelMoveOk && smoothBrakeOk);
             }
         }
     }
@@ -5373,7 +5429,10 @@ private:
     static constexpr UINT     kCmdTogglePhaseGuard = 105;
     static constexpr UINT     kCmdUpdateAction     = 106;
     static constexpr UINT     kCmdToggleAutoUpdate = 107;
-    static constexpr UINT     kCmdExit             = 109;
+    static constexpr UINT     kCmdExit             = 108;
+    static constexpr UINT     kCmdRoomEqOff        = 110;
+    static constexpr UINT     kCmdRoomEqFull       = 111;
+    static constexpr UINT     kCmdRoomEqArt        = 112;
     static constexpr UINT     kCmdProfBase         = 200;
 
     std::string resolveEarsPath()
@@ -5544,6 +5603,16 @@ private:
         const int64_t nowMs = xtc::ht::nowEpochMs();
         const bool hasEars  = hasMeasuredEars();
         const bool cmpOff   = TrayActions::isCompareOffActive (sigFolder);
+        const bool measNow  = TrayActions::isMeasuringActive (sigFolder);
+        if (lastUpdTipCheckMs == 0 || nowMs - lastUpdTipCheckMs >= 5000)
+        {
+            lastUpdTipCheckMs = nowMs;
+            const auto ust = xtc::updater::loadUpdateState (sigFolder);
+            const bool newer = ! ust.latestVersion.empty()
+                            && xtc::ver::isNewerStable (ust.latestVersion, LUCIDFIELD_VERSION_STR)
+                            && (ust.status == "available" || ust.status == "ready_admin" || ust.status == "waiting_editor_close");
+            cachedUpdReadyVer = newer ? ust.latestVersion : std::string();
+        }
         const uint32_t st   = liveStatus.load (std::memory_order_relaxed);
         const uint32_t zc   = liveZeroCal.load (std::memory_order_relaxed);
         const bool blank    = liveBlank.load (std::memory_order_relaxed);
@@ -5551,9 +5620,13 @@ private:
                            || (st == xtc::ht::kStatusSearchingFace && blank)
                            || (st == xtc::ht::kStatusTracking && (zc == xtc::ht::kZeroNone || zc == xtc::ht::kZeroOutOfReach));
 
-        const int iconKind = (! hasEars || cmpOff) ? ((st == xtc::ht::kStatusCameraError) ? 2 : 1) : (warn ? 2 : 0);
+        const int iconKind = (measNow || ! hasEars || cmpOff) ? ((st == xtc::ht::kStatusCameraError) ? 2 : 1) : (warn ? 2 : 0);
         std::string tip = "LucidField";
-        if (recenterDueMs > nowMs)
+        if (measNow)
+        {
+            tip += " · 귀 측정 중";
+        }
+        else if (recenterDueMs > nowMs)
         {
             const int sec = std::max (1, (int) ((recenterDueMs - nowMs + 999) / 1000));
             tip += " · 정면을 봐 주세요 (" + std::to_string (sec) + "초)";
@@ -5585,6 +5658,8 @@ private:
             else if (st == xtc::ht::kStatusCameraError)   tip += " · 카메라 오류";
             else                                          tip += " · 웹캠 기다리는 중";
         }
+        if (! cachedUpdReadyVer.empty() && ! measNow)
+            tip += " · v" + cachedUpdReadyVer + " 준비됨";
 
         if (iconKind == lastIconKind && tip == lastTip)
             return;
@@ -5644,9 +5719,9 @@ private:
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
         // v1.5.0 LF05 + v1.12.0 phase guard acoustic engine toggles
-        const bool apOn = TrayActions::isAllPassHighEnabled (sigFolder);
-        const bool dbOn = TrayActions::isDeepBassEnabled (sigFolder);
-        const bool pgOn = TrayActions::isPhaseGuardEnabled (sigFolder);
+        const bool apOn  = TrayActions::isAllPassHighEnabled (sigFolder);
+        const bool dbOn  = TrayActions::isDeepBassEnabled (sigFolder);
+        const bool pgOn  = TrayActions::isPhaseGuardEnabled (sigFolder);
         const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW (menu, MF_STRING | lf05Dis | (apOn ? MF_CHECKED : MF_UNCHECKED),
@@ -5655,6 +5730,18 @@ private:
                      kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
         AppendMenuW (menu, MF_STRING | lf05Dis | (pgOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdTogglePhaseGuard, utf8W ("역위상 보호 (인공 역위상 완화)").c_str());
+
+        // 3D Room EQ submenu (synced 1:1 with LucidField-roomeq.flag)
+        const int roomEqMode = TrayActions::getRoomEqMode (sigFolder);
+        HMENU roomEqMenu = CreatePopupMenu();
+        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 0 ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdRoomEqOff,  utf8W ("끔 (기본)").c_str());
+        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 1 ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdRoomEqFull, utf8W ("전체 저역 (32–380 Hz)").c_str());
+        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 2 ? MF_CHECKED : MF_UNCHECKED),
+                     kCmdRoomEqArt,  utf8W ("ART 공존 (150–420 Hz)").c_str());
+        const char* reqLbl = roomEqMode == 1 ? "3D 룸보정 (전체 저역)" : roomEqMode == 2 ? "3D 룸보정 (ART 공존)" : "3D 룸보정 (끔)";
+        AppendMenuW (menu, MF_POPUP | lf05Dis, reinterpret_cast<UINT_PTR> (roomEqMenu), utf8W (reqLbl).c_str());
 
         // Listener profile submenu
         HMENU profMenu = nullptr;
@@ -5756,6 +5843,12 @@ private:
         else if (cmd == kCmdTogglePhaseGuard && hasEars && ! measuring)
         {
             TrayActions::setPhaseGuardEnabled (sigFolder, ! pgOn);
+            refreshTrayVisuals (h);
+        }
+        else if ((cmd == kCmdRoomEqOff || cmd == kCmdRoomEqFull || cmd == kCmdRoomEqArt) && hasEars && ! measuring)
+        {
+            const int nextMode = (cmd == kCmdRoomEqFull) ? 1 : (cmd == kCmdRoomEqArt) ? 2 : 0;
+            TrayActions::setRoomEqMode (sigFolder, nextMode);
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdUpdateAction)
@@ -5991,6 +6084,8 @@ private:
     bool        coachHasDisp = false;
     bool        pendingRecenterAdoptsSeat = false;
     bool        menuOpen = false;
+    int64_t     lastUpdTipCheckMs = 0;
+    std::string cachedUpdReadyVer;
     std::function<void (bool installNow)> onUpdateAction;
 };
 
@@ -6316,7 +6411,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
 
     xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, true);
     bool cfgHealed = false;
-    xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder, &cfgHealed);
+    xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder, nullptr, &cfgHealed);
     PendingZeroSnapshot pending;
     auto saveDaemonConfig = [&] ()
     {
@@ -6724,12 +6819,12 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         idleOffTicks = 0;
 
-        // The webcam was moved near or away: another picture format may suit it better. 1080p at up to 150 fps does for both
+        // The webcam was moved near or away: another picture format may suit it better. 1080p > 61 fps does for both
         const bool farAway = pcfg.cameraDistCm >= 130.0f;
         if (cam.reader != nullptr && farAway != openedFar)
         {
             openedFar = farAway;
-            if (cam.height < 1080 || (cam.width < 1920 && cam.nominalFps > 61.0f))
+            if (! (cam.height >= 1080 && cam.nominalFps > 61.0f))
             {
                 cam.close();
                 follower.forget();

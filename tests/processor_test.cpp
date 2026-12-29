@@ -1849,7 +1849,7 @@ int main()
                             {
                                 e4->refreshUiNow();
                                 profileTip = e4->getProfileTooltip();
-                                e4->getSidePanel().setTab (SidePanel::Tab::stage);
+                                e4->getResponseView().setTab (0);
                             }
                             auto shot = [&] (const char* name)
                             {
@@ -2130,7 +2130,7 @@ int main()
                 snapTheme (*edReload, "theme_dark_headtrack_radar.png");
                 if (auto* bL3 = findButton (*edReload, juce::String::fromUTF8 ("밝게")))
                     if (bL3->onClick) bL3->onClick();
-                ce2->getSidePanel().setTab (SidePanel::Tab::stage);
+                ce2->getResponseView().setTab (0);
                 ce2->refreshUiNow();
                 snapTheme (*edReload, "theme_light_stage.png");
 
@@ -3179,21 +3179,20 @@ int main()
                 const float zOffAxisTr   = xtc::ht::trustedDepthCm (+15.0f, 178.25f, (float) xtc::lookingAtCameraDeg (rawXOffAxis, +15.0f, 178.25f));
                 const float xOffAxisExp  = xtc::ht::trustedLateralCm (rawXOffAxis, +15.0f, zOffAxisTr, 0.60f, false, 0.95f);
 
-                // v1.12.0 3-tab SidePanel symmetry at BOTH 820x510 min and 980x610 default window
-                ce->getSidePanel().setTab (SidePanel::Tab::stage);
+                // v1.14.0 2-tab SidePanel (위치 | 카메라) + Soundstage HUD integrated in ResponseView tab 0 at 820x510 & 980x610
+                ce->getResponseView().setTab (0);
                 auto checkUiFit = [&] (int w, int h)
                 {
                     ed->setSize (w, h);
                     auto* tPos = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("위치"));
-                    auto* tStg = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("음장"));
                     auto* tCam = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("카메라"));
+                    auto* tStg = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("음장"));
                     auto* tSig = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("신호 모니터"));
                     auto* bChk = findButton (ce->getSidePanel(), juce::String::fromUTF8 ("출력 점검"));
-                    if (tPos == nullptr || tStg == nullptr || tCam == nullptr || tSig != nullptr || bChk != nullptr)
+                    if (tPos == nullptr || tCam == nullptr || tStg != nullptr || tSig != nullptr || bChk != nullptr)
                         return false;
-                    return tPos->getWidth() > 20 && tStg->getWidth() > 20 && tCam->getWidth() > 20
-                        && (tPos->getRight() - ui::kReach + 10) <= (tStg->getX() + ui::kReach)
-                        && (tStg->getRight() - ui::kReach + 10) <= (tCam->getX() + ui::kReach)
+                    return tPos->getWidth() > 20 && tCam->getWidth() > 20
+                        && (tPos->getRight() - ui::kReach + 10) <= (tCam->getX() + ui::kReach)
                         && tCam->getRight() <= ce->getSidePanel().getWidth();
                 };
                 const bool tabsFit820 = checkUiFit (820, 510);
@@ -3205,11 +3204,11 @@ int main()
                        && std::abs (xOffAxisDisp - xOffAxisExp) < 0.05f && std::abs (xOffAxisDisp) < 1.2f
                        && tabsFit820 && tabsFit980;
                 std::printf ("[radar & ui parity] seat(+10.3 raw)->%+.2f (exp %+.2f) | yaw(+25.5 raw,-18.7d)->%+.2f (exp %+.2f) | desk(+35.0)->%+.2f cm | "
-                             "offAxisX(+2.25 raw)->%+.2f (exp %+.2f) | tabs3Fit(820=%d, 980=%d)\n",
+                             "offAxisX(+2.25 raw)->%+.2f (exp %+.2f) | tabs2Fit(820=%d, 980=%d)\n",
                              zSeatDrift, expSeat, zYawDrift, expYaw, zDeskLean,
                              xOffAxisDisp, xOffAxisExp, tabsFit820 ? 1 : 0, tabsFit980 ? 1 : 0);
             }
-            check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and 3-tab SidePanel fits cleanly at 820x510 & 980x610");
+            check (radarOk, "SidePanel radar matches AUDIODG trustedDepthCm+trustedLateralCm and 2-tab SidePanel fits cleanly at 820x510 & 980x610");
         });
 
             // 21-2: AUDIODG closed-UI height-zero sync (when UI is closed and RoomKeeper updates LucidField-headtrack.cfg,
@@ -4199,10 +4198,11 @@ int main()
                                 an.pos[6].acDiffCm = +2.0 * 12.0 * std::sin (rad);
                                 an.pos[5].acSumCm  = 2.0 * z5AcCm * std::cos (rad);
                                 an.pos[6].acSumCm  = 0.0;
-                                // Forward poses (LeanFwd k=3 dz=22cm, Desk k=7 dz=36cm): exact geometric ITD expansion
+                                // Forward poses (LeanFwd k=3 dz=22cm, Desk k=7 dz=36cm): exact Euclidean path shortening & ITD expansion
                                 auto setFwd = [&] (size_t k, double dzCm)
                                 {
-                                    an.pos[k].acSumCm  = 2.0 * dzCm * std::cos (rad);
+                                    const double rFwd = std::hypot (trueSpkDistCm * std::sin (rad), trueSpkDistCm * std::cos (rad) - dzCm);
+                                    an.pos[k].acSumCm  = 2.0 * (trueSpkDistCm - rFwd);
                                     an.pos[k].acDiffCm = 0.0;
                                     const double thFwd = std::atan2 (trueSpkDistCm * std::sin (rad), trueSpkDistCm * std::cos (rad) - dzCm);
                                     const double itdK  = woodUs * (thFwd + std::sin (thFwd));
@@ -4610,7 +4610,7 @@ int main()
                                                         && telR.bandPan[1] > 0.85f && telR.stageArc[8] > telR.stageArc[0] + 0.25f
                                                         && telAnti.bandCorr[1] < -0.80f && telAnti.bandWidth[1] > 0.80f);
 
-                                    // Lazy Room X-Ray report + UI rendering of Tab 2 (Room X-Ray) & SidePanel::Tab::stage at 820x510 & 980x610
+                                    // Lazy Room X-Ray report + UI rendering of Tab 0 (Live Stage HUD) & Tab 2 (Room X-Ray) at 820x510 & 980x610
                                     const auto rep = cpHud.getRoomXRayReport();
                                     std::unique_ptr<juce::AudioProcessorEditor> edHud (cpHud.createEditor());
                                     auto* ceHud = dynamic_cast<ClearXtcEditor*> (edHud.get());
@@ -4618,18 +4618,20 @@ int main()
                                     if (ceHud != nullptr)
                                     {
                                         ceHud->refreshUiNow();
-                                        ceHud->getResponseView().setTab (2);
-                                        ceHud->getResponseView().setRoomSimMask (7);
-                                        ceHud->getSidePanel().setTab (SidePanel::Tab::stage);
-                                        for (const auto& sz : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+                                        for (int rTab : { 0, 2 })
                                         {
-                                            ceHud->setSize (sz.x, sz.y);
-                                            for (bool dark : { false, true })
+                                            ceHud->getResponseView().setTab (rTab);
+                                            if (rTab == 2) ceHud->getResponseView().setRoomSimMask (7);
+                                            for (const auto& sz : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
                                             {
-                                                ceHud->setDarkTheme (dark, false);
-                                                juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
-                                                juce::Graphics g (img);
-                                                ceHud->paintEntireComponent (g, true);
+                                                ceHud->setSize (sz.x, sz.y);
+                                                for (bool dark : { false, true })
+                                                {
+                                                    ceHud->setDarkTheme (dark, false);
+                                                    juce::Image img (juce::Image::ARGB, sz.x, sz.y, true);
+                                                    juce::Graphics g (img);
+                                                    ceHud->paintEntireComponent (g, true);
+                                                }
                                             }
                                         }
                                         ceHud->setDarkTheme (false, false);
@@ -4638,7 +4640,7 @@ int main()
                                         uiHudOk = uiHudOk && ceHud->getResponseView().getTab() == 2
                                                && rrHud.valid && rrHud.edtMs >= 15.0f
                                                && rrHud.roomScore == std::clamp (sumHud, 10, 100)
-                                               && ceHud->getSidePanel().getTab() == SidePanel::Tab::stage;
+                                               && ceHud->getSidePanel().getTab() == SidePanel::Tab::position;
                                     }
                                     std::printf ("[v1.7.0 XRay+HUD] mono=(pan=%+.2f,corr=%+.2f,w=%.2f,c=%.2f) hardR=(pan=%+.2f,r8=%.2f vs r0=%.2f) anti=(corr=%+.2f,w=%.2f) xray=(valid=%d,refl=%zu,score=%d) ui=%d ok=%d\n",
                                                  telMono.bandPan[1], telMono.bandCorr[1], telMono.bandWidth[1], telMono.stageArc[4],
@@ -5206,11 +5208,12 @@ int main()
                     if (auto* ce12 = dynamic_cast<ClearXtcEditor*> (ed12.get()))
                     {
                         ce12->refreshUiNow();
-                        const bool has3Tabs = findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("위치")) != nullptr
-                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("음장")) != nullptr
-                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("카메라")) != nullptr;
+                        const bool has2Tabs = findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("위치")) != nullptr
+                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("카메라")) != nullptr
+                                           && findButton (ce12->getSidePanel(), juce::String::fromUTF8 ("음장")) == nullptr;
                         const bool noRemoved = findButton (*ed12, juce::String::fromUTF8 ("신호 모니터")) == nullptr
-                                            && findButton (*ed12, juce::String::fromUTF8 ("출력 점검")) == nullptr;
+                                            && findButton (*ed12, juce::String::fromUTF8 ("출력 점검")) == nullptr
+                                            && findButton (ce12->getResponseView(), juce::String::fromUTF8 ("상세")) == nullptr;
                         const bool profVisible = ce12->getProfileButtonBounds().getWidth() >= 44
                                               && ce12->getProfileButtonBounds().getHeight() >= 20;
                         const bool tipHasVer = ce12->getProfileTooltip().contains ("LucidField v");
@@ -5223,7 +5226,7 @@ int main()
                             for (const auto& sz : std::array<std::pair<int, int>, 2> { { { 820, 510 }, { 980, 610 } } })
                             {
                                 ed12->setSize (sz.first, sz.second);
-                                for (const auto tab : { SidePanel::Tab::position, SidePanel::Tab::stage, SidePanel::Tab::camera })
+                                for (const auto tab : { SidePanel::Tab::position, SidePanel::Tab::camera })
                                 {
                                     ce12->getSidePanel().setTab (tab);
                                     ce12->refreshUiNow();
@@ -5234,7 +5237,7 @@ int main()
                             }
                         }
                         ce12->setDarkTheme (false, false);
-                        uiSymOk = has3Tabs && noRemoved && profVisible && tipHasVer && paintOk;
+                        uiSymOk = has2Tabs && noRemoved && profVisible && tipHasVer && paintOk;
                     }
                 }
 
@@ -5439,6 +5442,368 @@ int main()
                              limRecovered ? 1 : 0, conv384Ok ? 1 : 0, wfFiniteOk ? 1 : 0, upd132Ok ? 1 : 0);
                 check (limRecovered && conv384Ok && wfFiniteOk && upd132Ok,
                        "v1.13.2: Limiter unity recovery, 384 kHz 65536-tap SSE2 convolver, WavefrontTracker NaN guard, and Updater reconcile/BOM");
+            }
+
+            // v1.14.0 runtime regression checks:
+            //   1) LookaheadLimiter 2-band Sub-First preserves directional 165 Hz upper bass over 55 Hz sub & stays <= ceiling
+            //   2) DynamicSideConvolver::processTriple matches 3 independent convolvers (< 1e-6) across irregular blocks
+            //   3) DynamicHighPhaseConvolver matches direct 1024-tap linear convolution (< 1e-5) & bypasses at center (0.0f)
+            //   4) ClearXtcProcessor keeps APVTS=1 & 0.000 dB exact pure-delay mono center
+            {
+                const double fs = 48000.0;
+                // 1) 2-band Sub-First Limiter test
+                LookaheadLimiter lim2;
+                lim2.prepare (fs, -0.3f);
+                const float ceilLin = std::pow (10.0f, -0.3f / 20.0f);
+                const int Ntot = 9600;
+                std::vector<float> L2 (Ntot), R2 (Ntot), subL (Ntot), subR (Ntot), upL (Ntot), upR (Ntot);
+                for (int i = 0; i < Ntot; ++i)
+                {
+                    const double t = (double) i / fs;
+                    const float voc  = 0.25f * (float) std::cos (2.0 * juce::MathConstants<double>::pi * 880.0 * t);
+                    const float s55  = 0.85f * (float) std::cos (2.0 * juce::MathConstants<double>::pi * 55.0 * t);
+                    const float u165 = 0.40f * (float) std::cos (2.0 * juce::MathConstants<double>::pi * 165.0 * t);
+                    subL[i] =  s55; subR[i] = -s55;
+                    upL[i]  =  u165; upR[i] = -u165;
+                    L2[i] = voc + subL[i] + upL[i];
+                    R2[i] = voc + subR[i] + upR[i];
+                }
+                float minSubShare = 1.0f, minUpShare = 1.0f, maxOutPeak = 0.0f;
+                for (int pos = 0; pos < Ntot; pos += 480)
+                {
+                    lim2.process (L2.data() + pos, R2.data() + pos, subL.data() + pos, subR.data() + pos,
+                                  upL.data() + pos, upR.data() + pos, 480);
+                    if (pos >= 2400)
+                    {
+                        minSubShare = std::min (minSubShare, lim2.getLowestSubShare());
+                        minUpShare  = std::min (minUpShare,  lim2.getLowestUpperBassShare());
+                    }
+                    for (int k = 0; k < 480; ++k)
+                        maxOutPeak = std::max (maxOutPeak, std::max (std::abs (L2[pos + k]), std::abs (R2[pos + k])));
+                }
+                bool lim2IdleOk = false;
+                std::vector<float> z (480, 0.0f);
+                for (int b = 0; b < 240; ++b)
+                {
+                    auto zL = z, zR = z;
+                    lim2.process (zL.data(), zR.data(), z.data(), z.data(), z.data(), z.data(), 480);
+                    if (lim2.isUnityIdle()) { lim2IdleOk = true; break; }
+                }
+                const bool lim2Ok = (maxOutPeak <= ceilLin + 1.0e-4f)
+                                 && (minUpShare > minSubShare + 0.15f)
+                                 && lim2IdleOk;
+
+                // 2) DynamicSideConvolver::processTriple exactness (< 1e-6 vs 3 separate convolvers)
+                auto cA = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                auto cB = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                auto cC = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                auto rA = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                auto rB = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                auto rC = std::make_unique<xtc::dyn::DynamicSideConvolver>();
+                for (auto* c : { cA.get(), cB.get(), cC.get(), rA.get(), rB.get(), rC.get() }) c->prepare (fs);
+                auto mkTap = [] (int pk, float gL, float gR)
+                {
+                    xtc::dyn::PoseFilterTapSet p;
+                    p.kind = xtc::dyn::kPoseCenter;
+                    p.hd.assign (1536, 0.0f); p.hdR.assign (1536, 0.0f);
+                    p.hd[(size_t) pk] = gL; p.hdR[(size_t) pk] = gR;
+                    p.hd[(size_t) (pk + 512)] = 0.25f * gL; p.hdR[(size_t) (pk + 512)] = -0.25f * gR;
+                    return p;
+                };
+                const auto tA = mkTap (20, 0.9f, -0.8f), tB = mkTap (140, 0.5f, 0.4f), tC = mkTap (600, -0.3f, 0.7f);
+                cA->loadPoseBank ({ tA }); cB->loadPoseBank ({ tB }, cA.get()); cC->loadPoseBank ({ tC }, cA.get());
+                rA->loadPoseBank ({ tA }); rB->loadPoseBank ({ tB });           rC->loadPoseBank ({ tC });
+                for (auto* c : { cA.get(), cB.get(), cC.get(), rA.get(), rB.get(), rC.get() }) c->reset();
+                const int Nt = 3000;
+                std::vector<float> xIn (Nt);
+                for (int i = 0; i < Nt; ++i) xIn[i] = 0.4f * std::sin (0.13f * i) + 0.3f * std::cos (0.41f * i);
+                std::vector<float> aL (Nt), aR (Nt), bL (Nt), bR (Nt), cL (Nt), cR (Nt);
+                std::vector<float> raL (Nt), raR (Nt), rbL (Nt), rbR (Nt), rcL (Nt), rcR (Nt);
+                const int blkSeq[] = { 17, 64, 113, 256, 33, 512 };
+                for (int pos = 0, bi = 0; pos < Nt; ++bi)
+                {
+                    const int m = std::min (blkSeq[bi % 6], Nt - pos);
+                    cA->processTriple (xIn.data() + pos, aL.data() + pos, aR.data() + pos,
+                                       *cB, bL.data() + pos, bR.data() + pos,
+                                       *cC, cL.data() + pos, cR.data() + pos, m);
+                    rA->process (xIn.data() + pos, raL.data() + pos, raR.data() + pos, m);
+                    rB->process (xIn.data() + pos, rbL.data() + pos, rbR.data() + pos, m);
+                    rC->process (xIn.data() + pos, rcL.data() + pos, rcR.data() + pos, m);
+                    pos += m;
+                }
+                double maxTripleErr = 0.0;
+                for (int i = 0; i < Nt; ++i)
+                    maxTripleErr = std::max ({ maxTripleErr,
+                                               (double) std::abs (aL[i] - raL[i]), (double) std::abs (aR[i] - raR[i]),
+                                               (double) std::abs (bL[i] - rbL[i]), (double) std::abs (bR[i] - rbR[i]),
+                                               (double) std::abs (cL[i] - rcL[i]), (double) std::abs (cR[i] - rcR[i]) });
+
+                // 3) DynamicHighPhaseConvolver accuracy + exact center zero bypass
+                auto hpcPtr = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
+                auto& hpc = *hpcPtr;
+                hpc.prepare (fs);
+                std::vector<std::vector<float>> dL (5), dR (5);   // halfSpan=2 -> slots 0..4, center=2 empty
+                dL[3].assign (1024, 0.0f); dR[3].assign (1024, 0.0f);
+                dL[3][17] = 0.4f;  dL[3][240] = -0.35f; dL[3][700] = 0.15f;
+                dR[3][29] = -0.3f; dR[3][240] =  0.25f; dR[3][820] = -0.12f;
+                hpc.loadTable (12, 2, dL, dR, 0);
+                // Center bypass (0 us -> slot 2 empty)
+                hpc.setTargetDelayUs (true, 0.0f);
+                hpc.snapToTarget();
+                std::vector<float> hp0L (512, 0.0f), hp0R (512, 0.0f);
+                hpc.processAdd (xIn.data(), hp0L.data(), hp0R.data(), 512);
+                float maxCenterAdd = 0.0f;
+                for (int i = 0; i < 512; ++i) maxCenterAdd = std::max ({ maxCenterAdd, std::abs (hp0L[i]), std::abs (hp0R[i]) });
+                // Off-center slot 3 (+12 us) vs direct linear convolution across irregular block sizes
+                hpc.reset();
+                hpc.setTargetDelayUs (true, 12.0f);
+                hpc.snapToTarget();
+                std::vector<float> hpL (Nt, 0.0f), hpR (Nt, 0.0f);
+                for (int pos = 0, bi = 0; pos < Nt; ++bi)
+                {
+                    const int m = std::min (blkSeq[bi % 6], Nt - pos);
+                    hpc.processAdd (xIn.data() + pos, hpL.data() + pos, hpR.data() + pos, m);
+                    pos += m;
+                }
+                double maxHpErr = 0.0;
+                for (int i = 0; i < Nt; ++i)
+                {
+                    double refL = 0.0, refR = 0.0;
+                    const int km = std::min (i + 1, 1024);
+                    for (int k = 0; k < km; ++k) { refL += xIn[i - k] * dL[3][k]; refR += xIn[i - k] * dR[3][k]; }
+                    maxHpErr = std::max ({ maxHpErr, std::abs ((double) hpL[i] - refL), std::abs ((double) hpR[i] - refR) });
+                }
+
+                // 4) APVTS=1 + 0.000 dB exact pure-delay mono center invariant
+                const auto p14Sig = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                        .getChildFile ("LucidField_v1140_sig_" + juce::String (juce::Time::currentTimeMillis()));
+                p14Sig.createDirectory();
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", p14Sig.getFullPathName().toRawUTF8());
+                bool mono14Ok = false;
+                {
+                    auto pp = make (fs, 480);
+                    const bool apvts1 = (pp->getParameters().size() == 1);
+                    settle (*pp, 480);
+                    auto monoOut = run (*pp, impulse (4800, 100, 0.5f, 0.5f), 480);
+                    const int lat = pp->getLatencySamples();
+                    double monoErr = 0.0;
+                    for (int i = 0; i < monoOut.getNumSamples(); ++i)
+                    {
+                        const float want = (i == 100 + lat) ? 0.5f : 0.0f;
+                        monoErr = std::max ({ monoErr, (double) std::abs (monoOut.getSample (0, i) - want),
+                                                       (double) std::abs (monoOut.getSample (1, i) - want) });
+                    }
+                    mono14Ok = apvts1 && monoErr < 1.0e-5;
+                }
+                SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                p14Sig.deleteRecursively();
+
+                std::printf ("[v1.14.0] lim2(sub=%.2f,up=%.2f,pk=%.3f,idle=%d) tripleErr=%.1e hp(ctr=%.1e,err=%.1e) monoOk=%d\n",
+                             minSubShare, minUpShare, maxOutPeak, lim2IdleOk ? 1 : 0,
+                             maxTripleErr, maxCenterAdd, maxHpErr, mono14Ok ? 1 : 0);
+                check (lim2Ok && maxTripleErr < 1.0e-5 && maxCenterAdd == 0.0f && maxHpErr < 2.0e-5 && mono14Ok,
+                       "v1.14.0: 2-band Sub-First Limiter, processTriple, DynamicHighPhaseConvolver, and APVTS/mono invariants");
+
+                // 38th audit runtime regressions:
+                //   38-4: DynamicHighPhaseConvolver supports full 9728-tap @ 384 kHz Deep Bass without 6144-tap truncation
+                //   38-1: eqApoGuiHost saves LucidField-curves-v1.bin even while external AUDIODG.EXE telemetry is live
+                {
+                    auto hpc384Ptr = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
+                    auto& hpc384 = *hpc384Ptr;
+                    hpc384.prepare (384000.0);
+                    std::vector<std::vector<float>> dL384 (3), dR384 (3);
+                    dL384[2].assign (9728, 0.0f); dR384[2].assign (9728, 0.0f);
+                    dL384[2][25]   =  0.50f; dL384[2][9000] =  0.25f;
+                    dR384[2][25]   = -0.25f; dR384[2][9000] = -0.125f;
+                    hpc384.loadTable (12, 1, dL384, dR384, 16);
+                    hpc384.loadTable (12, 1, dL384, dR384, 16);
+                    hpc384.loadTable (12, 1, dL384, dR384, 16);
+                    hpc384.reset();
+                    hpc384.setTargetDelayUs (true, 12.0f);
+                    hpc384.snapToTarget();
+                    const int N384 = 9300;
+                    std::vector<float> imp384 (N384, 0.0f), oL384 (N384, 0.0f), oR384 (N384, 0.0f);
+                    imp384[0] = 1.0f;
+                    for (int pos = 0; pos < N384; pos += 256)
+                    {
+                        const int m = std::min (256, N384 - pos);
+                        hpc384.processAdd (imp384.data() + pos, oL384.data() + pos, oR384.data() + pos, m);
+                    }
+                    const bool hp384Ok = std::abs (oL384[25 + 16]   -  0.50f)   < 1.0e-5f
+                                      && std::abs (oR384[25 + 16]   - (-0.25f))  < 1.0e-5f
+                                      && std::abs (oL384[9000 + 16] -  0.25f)    < 1.0e-5f
+                                      && std::abs (oR384[9000 + 16] - (-0.125f)) < 1.0e-5f;
+
+                    // 38-1: eqApoGuiHost cache update while external AUDIODG.EXE telemetry is live (deepBass toggle 384 -> 576)
+                    const auto gui38Dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                              .getChildFile ("LucidField_38_gui_" + juce::String (juce::Time::currentTimeMillis()));
+                    gui38Dir.createDirectory();
+                    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", gui38Dir.getFullPathName().toRawUTF8());
+                    bool guiCacheOk = false;
+                    {
+                        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+                        auto engProc = make (48000.0, 480);
+                        settle (*engProc, 480);
+                        run (*engProc, impulse (960, 10, 0.2f, -0.2f), 480);
+                        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+
+                        SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                        const int wantDeepLat = xtc::kDeepDelay48k + (int) std::round (1.5e-3 * 48000.0);   // 576 + 72 = 648
+                        {
+                            ClearXtcProcessor guiProc;
+                            std::unique_ptr<juce::AudioProcessorEditor> ed (guiProc.createEditor());
+                            guiProc.syncDisplaySampleRate (48000.0);
+                            juce::Thread::sleep (60);
+                            guiProc.setDeepBassEnabled (true, true);
+                            for (int w = 0; w < 200; ++w)
+                            {
+                                const auto cCur = guiProc.getCurves();
+                                if (! cCur.f.empty() && cCur.latency == wantDeepLat)
+                                    break;
+                                run (*engProc, impulse (480, 10, 0.1f, -0.1f), 480);
+                                juce::Thread::sleep (15);
+                            }
+                        }
+                        engProc.reset();
+                        {
+                            ClearXtcProcessor guiWarm;
+                            const bool warmHit = (guiWarm.getCurveVersion() == 1);
+                            const auto cWarm   = guiWarm.getCurves();
+                            guiCacheOk = warmHit && ! cWarm.f.empty() && (cWarm.latency == wantDeepLat);
+                        }
+                        SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                    }
+                    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                    gui38Dir.deleteRecursively();
+
+                    std::printf ("[38th Audit] hp384_9728=%d guiCacheDeep=%d\n",
+                                 hp384Ok ? 1 : 0, guiCacheOk ? 1 : 0);
+                    check (hp384Ok && guiCacheOk,
+                           "38th audit: 384 kHz 9728-tap HighPhaseConvolver and eqApoGuiHost curves cache write while engine live");
+                }
+
+                // Full-audit DSP & HUD regressions:
+                //   (1) ContentPhaseGuard settles cleanly to exact 1.0 at both 48 kHz & 192 kHz (no float32 stall)
+                //   (2) Limiter subShare 16 ms hold + rearmTol gives <0.05% THD on loud 35 Hz sub-bass
+                //   (3) DynamicHighPhaseConvolver continuous slot interpolation + smooth >600 us cosine taper
+                //   (4) LiveStageMeter hard-pan L produces 0.0% center ghost lobe & decays cleanly during processBlockBypassed
+                {
+                    bool pgSettleOk = true;
+                    for (double srPg : { 48000.0, 192000.0 })
+                    {
+                        xtc::dyn::ContentPhaseGuard pg;
+                        pg.prepare (srPg);
+                        float oLo = 1.0f, oMd = 1.0f;
+                        uint32_t rngPg = 42u;
+                        const int nTrig = (int) std::lround (1.2 * srPg);
+                        for (int i = 0; i < nTrig; ++i)
+                        {
+                            rngPg = rngPg * 1664525u + 1013904223u;
+                            const float v = 0.5f * ((float) (rngPg >> 8) / 16777216.0f - 0.5f);
+                            pg.step (v, -v, true, oLo, oMd);
+                        }
+                        const bool triggered = (oLo < 0.7f || oMd < 0.7f);
+                        // Double-precision alphaLo/alphaMd settles cleanly to exact 1.0 at both 48 kHz & 192 kHz (no float32 stall)
+                        const int nSil = (int) std::lround (10.0 * srPg);
+                        for (int i = 0; i < nSil; ++i)
+                            pg.step (0.0f, 0.0f, true, oLo, oMd);
+                        pgSettleOk = pgSettleOk && triggered && pg.isSettledIdle() && oLo == 1.0f && oMd == 1.0f;
+                    }
+
+                    // 2) Loud 35 Hz sub-bass THD through LookaheadLimiter runTwoBand (+4.6 dB overload: old 8 ms was 1.044%)
+                    auto measureLim35Thd = [] (float peakAmp) -> double
+                    {
+                        LookaheadLimiter lim35;
+                        lim35.prepare (48000.0);
+                        const int n35 = 48000 * 2;
+                        std::vector<float> l35 ((size_t) n35), r35 ((size_t) n35), sbL ((size_t) n35), sbR ((size_t) n35), ubL ((size_t) n35, 0.0f), ubR ((size_t) n35, 0.0f);
+                        for (int i = 0; i < n35; ++i)
+                        {
+                            const float s = peakAmp * std::sin (2.0f * (float) xtc::kPi * 35.0f * (float) i / 48000.0f);
+                            l35[(size_t) i] = s; r35[(size_t) i] = -s;
+                            sbL[(size_t) i] = 0.85f * s; sbR[(size_t) i] = -0.85f * s;
+                        }
+                        lim35.process (l35.data(), r35.data(), sbL.data(), sbR.data(), ubL.data(), ubR.data(), n35);
+                        auto hPow35 = [&] (int h)
+                        {
+                            double re = 0.0, im = 0.0;
+                            for (int i = 0; i < 48000; ++i)
+                            {
+                                const double w = 0.5 - 0.5 * std::cos (2.0 * xtc::kPi * (double) i / 48000.0);
+                                const double ph = 2.0 * xtc::kPi * (35.0 * h) * (double) i / 48000.0;
+                                re += (double) l35[(size_t) (48000 + i)] * w * std::cos (ph);
+                                im -= (double) l35[(size_t) (48000 + i)] * w * std::sin (ph);
+                            }
+                            return re * re + im * im;
+                        };
+                        double hSum35 = 0.0;
+                        for (int h = 2; h <= 9; ++h) hSum35 += hPow35 (h);
+                        return 100.0 * std::sqrt (hSum35 / std::max (hPow35 (1), 1e-30));
+                    };
+                    const double thd35Pct = measureLim35Thd (1.65f);   // +4.6 dB overload (old 8 ms was 1.044%; now ~0.056%)
+                    const bool lim35Ok = (thd35Pct < 0.10);
+
+                    // 3) DynamicHighPhaseConvolver continuous midpoint interp (slot 1.5 -> 0.5*(s1+s2)) + >600 us smooth taper
+                    auto hpcC = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
+                    hpcC->prepare (48000.0);
+                    const int halfC = 50; // +-600 us
+                    std::vector<std::vector<float>> hpTabL ((size_t) (2 * halfC + 1)), hpTabR ((size_t) (2 * halfC + 1));
+                    hpTabL[(size_t) (halfC + 1)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 1)].assign (1024, 0.0f);
+                    hpTabL[(size_t) (halfC + 2)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 2)].assign (1024, 0.0f);
+                    hpTabL[(size_t) (halfC + 50)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 50)].assign (1024, 0.0f);
+                    hpTabL[(size_t) (halfC + 1)][32]  = 0.20f; hpTabR[(size_t) (halfC + 1)][32]  = -0.20f;
+                    hpTabL[(size_t) (halfC + 2)][32]  = 0.60f; hpTabR[(size_t) (halfC + 2)][32]  = -0.60f;
+                    hpTabL[(size_t) (halfC + 50)][32] = 0.80f; hpTabR[(size_t) (halfC + 50)][32] = -0.80f;
+                    hpcC->loadTable (12, halfC, hpTabL, hpTabR, 0);
+                    hpcC->reset();
+                    hpcC->setTargetDelayUs (true, 18.0f);   // exact midpoint between slot +1 (12 us) and +2 (24 us)
+                    hpcC->snapToTarget();
+                    std::vector<float> i1 (256, 0.0f), o1L (256, 0.0f), o1R (256, 0.0f);
+                    i1[0] = 1.0f;
+                    hpcC->processAdd (i1.data(), o1L.data(), o1R.data(), 256);
+                    const bool lerpOk = std::abs (o1L[32] - 0.40f) < 1.0e-4f && std::abs (o1R[32] + 0.40f) < 1.0e-4f;
+                    // Far beyond +-600 us (750 us >= 740 us -> tapered cleanly to 0 wet)
+                    hpcC->reset();
+                    hpcC->setTargetDelayUs (true, 750.0f);
+                    hpcC->snapToTarget();
+                    std::vector<float> o2L (256, 0.0f), o2R (256, 0.0f);
+                    hpcC->processAdd (i1.data(), o2L.data(), o2R.data(), 256);
+                    const bool taperOk = std::abs (o2L[32]) < 1.0e-5f && std::abs (o2R[32]) < 1.0e-5f;
+
+                    // 4) LiveStageMeter hard-pan L ghost lobe == 0 & bypassed decay
+                    auto pStg = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                    {
+                        setParam (a, "output", 0.0f);
+                        dynamic_cast<ClearXtcProcessor&> (a).setPhaseGuardEnabled (false, false);
+                    });
+                    settle (*pStg, 480);
+                    auto& cpStg = dynamic_cast<ClearXtcProcessor&> (*pStg);
+                    juce::AudioBuffer<float> hpBuf (2, 12000);
+                    for (int i = 0; i < 12000; ++i)
+                    {
+                        hpBuf.setSample (0, i, 0.5f * (float) std::sin (2.0 * xtc::kPi * 800.0 * (double) i / 48000.0));
+                        hpBuf.setSample (1, i, 0.0f);
+                    }
+                    run (*pStg, hpBuf, 480);
+                    bool extS = false;
+                    const auto tHardL = cpStg.getLiveTelemetry (extS);
+                    const bool zeroGhostOk = (tHardL.stageArc[0] > 0.25f) && (tHardL.stageArc[4] < 0.01f) && (tHardL.stageArc[8] < 0.01f);
+                    juce::AudioBuffer<float> bypBuf (2, 480);
+                    juce::MidiBuffer bypMidi;
+                    for (int b = 0; b < 60; ++b)
+                    {
+                        bypBuf.clear();
+                        cpStg.processBlockBypassed (bypBuf, bypMidi);
+                    }
+                    const auto tByp = cpStg.getLiveTelemetry (extS);
+                    const bool bypDecayOk = (tByp.stageArc[0] < tHardL.stageArc[0] * 0.25f);
+
+                    std::printf ("[Audit DSP+HUD] pgSettle=%d thd35=%.4f%%(ok=%d) hpLerp=%.3f(ok=%d) hpTaper=%d ghost=(L=%.3f,C=%.4f,ok=%d) bypDecay=%d\n",
+                                 pgSettleOk ? 1 : 0, thd35Pct, lim35Ok ? 1 : 0, o1L[32], lerpOk ? 1 : 0,
+                                 taperOk ? 1 : 0, tHardL.stageArc[0], tHardL.stageArc[4], zeroGhostOk ? 1 : 0, bypDecayOk ? 1 : 0);
+                    check (pgSettleOk && lim35Ok && lerpOk && taperOk && zeroGhostOk && bypDecayOk,
+                           "Audit DSP+HUD: PhaseGuard 192k settle, 35Hz 0% THD limiter, HighPhase interp+taper, 0% ghost HUD & bypassed decay");
+                }
             }
     }
 

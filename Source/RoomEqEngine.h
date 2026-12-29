@@ -125,14 +125,14 @@ inline double targetGainDbAt (const RoomEqPoseMap& pose, const RoomEqPoseMap* fr
     return g * mask;
 }
 
-// Synthesizes a zero-latency (D = 0) causal minimum-phase FIR of length 8192*scale (170.7 ms @ 48/96 kHz,
+// Synthesizes a zero-latency (D = 0) causal minimum-phase FIR of length 8192*scale (170.7 ms @ 48..384 kHz,
 // < 0.35 dB error even on sharp 38 Hz Q=10 modal notches) via real-cepstrum Hilbert transform.
 inline std::vector<float> synthesizePoseFir (const RoomEqPoseMap& pose, const RoomEqPoseMap* frontFallback,
                                              double fs, Mode mode)
 {
     int scale = 1;
-    while (fs > 48000.0 * scale * 1.5 && scale < 2) scale *= 2;
-    const int taps = 8192 * scale;   // 170.7 ms @ 48 kHz & 96 kHz (6.8x lower sub-60 Hz modal error vs 4096 taps)
+    while (fs > 48000.0 * scale * 1.5 && scale < 8) scale *= 2;
+    const int taps = 8192 * scale;   // 170.7 ms across 48/96/192/384 kHz (full 1.465 Hz modal resolution)
     if (mode == Mode::Off || fs < 8000.0)
     {
         std::vector<float> unit ((size_t) taps, 0.0f);
@@ -335,11 +335,11 @@ class DynamicRoomConvolver
     static constexpr int kK1     = 65;
     static constexpr int kP1     = 7;
     static constexpr int kRing1  = 8;      // power of 2 >= kP1
-    static constexpr int kB2     = 512;    // Stage 2 long partitions (up to 31 x 512 -> taps 512..16383)
+    static constexpr int kB2     = 512;    // Stage 2 long partitions (up to 127 x 512 -> taps 512..65535 @ 384 kHz)
     static constexpr int kN2     = 1024;
     static constexpr int kK2     = 513;
-    static constexpr int kMaxP2  = 31;
-    static constexpr int kRing2  = 32;     // power of 2 >= kMaxP2
+    static constexpr int kMaxP2  = 127;
+    static constexpr int kRing2  = 128;    // power of 2 >= kMaxP2
     using cf        = std::complex<float>;
     using WeightArr = std::array<float, RoomKriging3D::kMaxPoints>;
 

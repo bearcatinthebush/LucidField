@@ -623,11 +623,13 @@ private:
 
         __m128 a[U][2], b[2] = { _mm_setzero_ps(), _mm_setzero_ps() };
         for (auto& row : a) row[0] = row[1] = _mm_setzero_ps();
-        double err = 0.0;
+        double err = 0.0, sumEffSeen = 0.0;
         for (int k = 0; k < kN; ++k)
         {
             const float occW = (useUpper && points[(size_t) k].v >= 0.04f) ? 0.15f : 1.0f;
-            const float r = off[(size_t) k], rel = r * perScale, wt = occW * seen[(size_t) k] / (1.0f + rel * rel);
+            const float effSeen = occW * seen[(size_t) k];
+            sumEffSeen += (double) effSeen;
+            const float r = off[(size_t) k], rel = r * perScale, wt = effSeen / (1.0f + rel * rel);
             const __m128 weight = _mm_set1_ps (wt), c0 = read3[(size_t) (3 * k + 1)], c1 = read3[(size_t) (3 * k + 2)];
             const __m128 w0 = _mm_mul_ps (weight, c0), w1 = _mm_mul_ps (weight, c1), by = _mm_set1_ps (r);
             auto row = [&] (int i, __m128 ci)
@@ -656,7 +658,7 @@ private:
             for (int i = 0; i < U; ++i) q[i][U] = v[i];
         }
         // What is known of heads beforehand. Neighbouring points are alike, so the picture counts for less than its points
-        const double var = 12.0 * err / sumSeen;
+        const double var = 12.0 * err / std::max (1.0, sumEffSeen);
         auto hold = [&] (int i, double sigma, double at) { q[i][i] += var / (sigma * sigma); q[i][U] -= var / (sigma * sigma) * at; };
         hold (TILT, 0.26, f.rollRad);
         hold (SHAPE, shapeMayVary, f.shape - shape);
