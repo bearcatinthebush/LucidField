@@ -96,7 +96,11 @@ private:
         float refineMidBefore = 0.0f, refineMidAfter = 0.0f;
         int   scanAnchors = 0, scanAccepted = 0, scanTotal = 0;
         std::vector<std::pair<float, float>> scanPoints;   // captured (xCm, zCm) anchors for 2D coverage radar
-        float left[3] = {};                                // 효과 확인: what one speaker still leaves at the far ear, dB
+        float left[3] = {};                                // 효과 확인 (0-100 ms room-included leakage dB, neg): 125-400 / 400-1.6k / 1.6-3.5k
+        float left6[3] = {};                               // 효과 확인 (0-6 ms direct-sound leakage dB, neg):    125-400 / 400-1.6k / 1.6-3.5k
+        float core100 = 0.0f, core6 = 0.0f;                // 효과 확인 (250-1000 Hz core band leakage dB, neg)
+        bool  savedToMain = false;                         // true when this real-ear verify result was persisted to the main screen
+        uint32_t micCalMask = 0;
         xtc::meas::BeforeAfter depth;                      // the filter in use and the new one, at the ears just measured
         bool old = false;                                  // a recording from another time: the webcam keeps its zero
         juce::File tplFile;                                // archived frontal refTpl paired with calibration.zero*
@@ -119,6 +123,9 @@ private:
     void timerCallback() override;
     void watchWebcam();
     void chooseRecording();
+    void openMicCalMenu();
+    void chooseMicCalFile (bool isRight);
+    void updateMicCalButton();
     void setPreviewing (bool on);
     void useMeasurement();
     void clearRefinement();
@@ -140,7 +147,7 @@ private:
 
     ClearXtcProcessor& proc;
     juce::TextButton modeButtons[3];
-    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, clearRefineButton, refineOnlyButton, againButton, zeroButton, doneButton, logButton;
+    juce::TextButton startButton, usbButton, openButton, stopButton, useButton, newProfileButton, previewButton, clearRefineButton, refineOnlyButton, againButton, zeroButton, doneButton, logButton, micCalButton;
     juce::TextEditor profileNameEdit;
     juce::TextButton profileSaveButton, profileCancelButton;
     bool namingProfile = false;

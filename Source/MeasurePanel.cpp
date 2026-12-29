@@ -308,6 +308,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     zeroButton.setButtonText        (K ("이 자리를 영점으로"));
     doneButton.setButtonText        (K ("완료"));
     logButton.setButtonText         (K ("자세한 기록"));
+    micCalButton.setButtonText      (K ("마이크 보정"));
 
     startButton.onClick = [this] { start (mode == Mode::check ? Job::checkPlay : Job::play); };
     usbButton.onClick   = [this] { start (mode == Mode::check ? Job::checkUsb  : Job::live); };
@@ -324,6 +325,7 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     zeroButton.onClick          = [this] { if (onZeroHere) onZeroHere(); };
     doneButton.onClick          = [this] { if (onDone) onDone(); };
     logButton.onClick           = [this] { showLog (! log.isVisible()); };
+    micCalButton.onClick        = [this] { openMicCalMenu(); };
     camSwitch.onClick           = [this]
     {
         proc.setHeadTrackingEnabled (! camOn);
@@ -334,12 +336,16 @@ MeasurePanel::MeasurePanel (ClearXtcProcessor& p) : proc (p)
     for (auto* b : { &useButton, &zeroButton, &profileSaveButton }) ui::style (*b, Kind::filled);
     ui::style (logButton, Kind::text);
     logButton.getProperties().set ("subdued", true);
+    ui::style (micCalButton, Kind::text);
+    micCalButton.getProperties().set ("subdued", true);
     ui::style (refineOnlyButton, Kind::text);
     refineOnlyButton.getProperties().set ("subdued", true);
     for (auto* b : { &startButton, &usbButton, &openButton, &stopButton, &useButton, &newProfileButton, &previewButton, &clearRefineButton, &refineOnlyButton, &againButton, &zeroButton, &doneButton, &profileSaveButton, &profileCancelButton })
         addChildComponent (*b);
     addAndMakeVisible (logButton);
+    addAndMakeVisible (micCalButton);
     addAndMakeVisible (camSwitch);
+    updateMicCalButton();
 
     profileNameEdit.setMultiLine (false);
     profileNameEdit.setReturnKeyStartsNewLine (false);
@@ -678,7 +684,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     if (proc.hasClosedLoopRefinement())
                     {
                         const auto ci = proc.getClosedLoopInfo();
-                        say (K ("현재 2차 보정 적용 중 (중역 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
+                        say (K ("현재 2차 보정 적용 중 (중음 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
                     }
                     break;
                 }
@@ -690,7 +696,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 if (proc.hasClosedLoopRefinement())
                 {
                     const auto ci = proc.getClosedLoopInfo();
-                    say (K ("현재 2차 보정 적용 중 (중역 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
+                    say (K ("현재 2차 보정 적용 중 (중음 ") + ui::number (ci.measMidDb, 1) + " → " + ui::number (ci.postMidDb, 1) + K (" dB). 아래에서 원복할 수 있어요."));
                 }
                 else
                     say (K ("문, 커튼, 책상, 의자는 음악 들을 때처럼 두세요."));
@@ -713,8 +719,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     s.numberName[1] = K ("보정 후");
                     s.number[0] = (float) result.depth.before;
                     s.number[1] = (float) result.depth.now;
-                    say (K ("저역 ") + ui::number (result.refineLowBefore, 1) + " → " + ui::number (result.refineLowAfter, 1)
-                         + K (" dB · 교차 검증 이득 ") + ui::number ((float) result.refineGainDb, 2, true) + " dB");
+                    say (K ("중음(400–1.6k) 기준 · 저음(125–400) ") + ui::number (result.refineLowBefore, 1) + " → " + ui::number (result.refineLowAfter, 1)
+                         + K (" dB (낮을수록 또렷) · 교차 검증 개선 +") + ui::number (std::abs ((float) result.refineGainDb), 2) + K (" dB"));
                     say (previewing ? K ("지금은 2차 보정 소리로 들려요. 아직 저장하지 않았어요.")
                                     : K ("원본 측정과 다중 자세는 그대로 유지되며, 언제든 원복할 수 있어요."));
                     break;
@@ -745,7 +751,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     s.numberName[1] = K ("새 필터");
                     s.number[0] = (float) result.depth.before;
                     s.number[1] = (float) result.depth.now;
-                    say (K ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요."));
+                    say (K ("방금 잰 귀 기준 핵심 중음(250–1k Hz) 예측 크로스토크 캔슬이에요. 낮을수록 또렷해요."));
                 }
                 juce::StringArray l;
                 l.addLines (result.log);
@@ -754,7 +760,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     if (line.trimStart().startsWith (K ("주의:")) && ++shown <= 2)
                         say (line.fromFirstOccurrenceOf (":", false, false).trim(), true);
                 if (result.refineApplied)
-                    say (K ("2차 폐루프 정밀 보정 자동 적용 (중역 ") + ui::number (result.refineMidBefore, 1) + " → "
+                    say (K ("2차 폐루프 정밀 보정 자동 적용 (저음 ") + ui::number (result.refineLowBefore, 1) + " → "
+                         + ui::number (result.refineLowAfter, 1) + K (" · 중음 ") + ui::number (result.refineMidBefore, 1) + " → "
                          + ui::number (result.refineMidAfter, 1) + K (" dB, 교차검증 ")
                          + ui::number ((float) result.refineGainDb, 2, true) + K (" dB)"));
                 if (previewing)
@@ -779,10 +786,10 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             case Outcome::checked:
                 s.pose = s.poses = result.isRefinement ? 0 : 2;
                 s.numbers = 3;
-                s.numberName[0] = K ("저음");
-                s.numberName[1] = K ("중음");
-                s.numberName[2] = K ("중고음");
-                std::copy (std::begin (result.left), std::end (result.left), std::begin (s.number));
+                s.numberName[0] = K ("저음 125–400");
+                s.numberName[1] = K ("중음 400–1.6k");
+                s.numberName[2] = K ("중고음 1.6–3.5k");
+                for (int b = 0; b < 3; ++b) s.number[b] = result.left[b];
                 if (result.isRefinement)
                 {
                     s.head = K ("이미 1차 필터가 최적화되어 있어요");
@@ -790,7 +797,12 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     break;
                 }
                 s.head = ! result.xtcWasOn ? K ("XTC가 꺼진 채로 쟀어요") : result.good ? K ("잘 되고 있어요") : K ("생각보다 많이 새고 있어요");
-                say (K ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요."));
+                say (K ("실제 귀에서 녹음한 크로스토크 캔슬(방 포함 0–100 ms)이에요. 낮을수록 또렷해요."));
+                if (std::abs (result.core100) > 0.01f || std::abs (result.left6[1]) > 0.01f)
+                    say (K ("직접음(0–6 ms) ") + ui::number (result.left6[0], 1) + " / " + ui::number (result.left6[1], 1)
+                         + " / " + ui::number (result.left6[2], 1) + K (" dB · 핵심(250–1k) ") + ui::number (result.core100, 1) + " dB");
+                if (result.savedToMain)
+                    say (K ("이 실측 수치가 메인 화면에 바로 반영됐어요."));
                 if (result.xtcWasOn && ! result.good)
                     say (K ("잰 자리에 앉았는지, 웹캠의 영점이 맞는지 확인해 주세요."), true);
                 break;
@@ -1082,7 +1094,7 @@ void MeasurePanel::paint (juce::Graphics& g)
             for (int b = 0; b < s.numbers; ++b)
             {
                 const float x = x0 + (float) b * step;
-                ui::say (g, ui::font (12.0f), ui::sub(), s.numberName[b], x, base);
+                ui::sayIn (g, ui::font (12.0f), ui::sub(), s.numberName[b], x, base, step - 6.0f);
                 const float nw = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (s.number[b], 1), x, base + numOff);
                 ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + nw + 4.0f, base + numOff);
             }
@@ -1113,7 +1125,8 @@ void MeasurePanel::paint (juce::Graphics& g)
     }
 
     const float bottom = (float) getHeight() - 35.0f;
-    ui::sayIn (g, ui::font (12.5f), ui::sub(), statusLine(), x0, bottom, (float) logButton.getX() - x0 - 20.0f);
+    const int rightAnchorX = micCalButton.isVisible() ? micCalButton.getX() : logButton.getX();
+    ui::sayIn (g, ui::font (12.5f), ui::sub(), statusLine(), x0, bottom, (float) rightAnchorX - x0 - 16.0f);
     if (profileNameEdit.isVisible())
     {
         g.setColour (ui::line());
@@ -1239,6 +1252,7 @@ void MeasurePanel::resized()
     pictureArea = { (float) rightStart, 24.0f, (float) column, (float) column * 9.0f / 16.0f };
     camSwitch.setBounds (rightStart, (int) pictureArea.getBottom() + 14, camSwitch.idealWidth(), 28);
     ui::placeWords (logButton, getWidth() - kEdge, getHeight() - 40, true);
+    ui::placeWords (micCalButton, logButton.getX() - 16, getHeight() - 40, true);
 
     const int top = (int) down (100.0f) - 24, row = (int) down (336.0f);
     log.setBounds (kEdge, top, leftEnd - kEdge, row - 18 - top);
@@ -1309,6 +1323,8 @@ void MeasurePanel::updateButtons()
         modeButtons[i].setEnabled (! busy && (! needEars || hasEars));
     }
     camSwitch.setEnabled (! busy);
+    micCalButton.setEnabled (! busy);
+    updateMicCalButton();
     startButton.setVisible (atStart);
     usbButton.setVisible (atStart);
     startButton.setButtonText (usbReady() ? K ("따로 녹음해서 재기") : K ("시작"));
@@ -1349,6 +1365,87 @@ void MeasurePanel::chooseRecording()
                               if (safe != nullptr && fc.getResult() != juce::File())
                                   safe->analyzeFile (fc.getResult());
                           });
+}
+
+void MeasurePanel::updateMicCalButton()
+{
+    const auto mc = proc.getDualMicCal();
+    juce::String txt = K ("마이크 보정");
+    if (mc.bothValid())       txt = K ("마이크 보정 (L·R)");
+    else if (mc.left.valid)   txt = K ("마이크 보정 (L)");
+    else if (mc.right.valid)  txt = K ("마이크 보정 (R)");
+    if (micCalButton.getButtonText() != txt)
+    {
+        micCalButton.setButtonText (txt);
+        micCalButton.getProperties().set ("subdued", ! mc.anyValid());
+        resized();
+    }
+}
+
+void MeasurePanel::chooseMicCalFile (bool isRight)
+{
+    const auto startDir = juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Downloads");
+    const auto from = startDir.isDirectory() ? startDir : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    const auto title = isRight ? K ("오른쪽(R) 이어마이크 칼리브레이션 파일 선택")
+                               : K ("왼쪽(L) 이어마이크 칼리브레이션 파일 선택");
+    chooser = std::make_unique<juce::FileChooser> (title, from, "*.cal;*.txt;*.frd;*.csv;*.CAL;*.TXT;*.FRD;*.CSV");
+    juce::Component::SafePointer<MeasurePanel> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [safe, isRight] (const juce::FileChooser& fc)
+                          {
+                              if (safe == nullptr) return;
+                              const auto picked = fc.getResult();
+                              if (picked == juce::File()) return;
+                              juce::String err;
+                              if (safe->proc.setMicCalFile (isRight, picked, err))
+                              {
+                                  safe->updateMicCalButton();
+                                  const auto mc = safe->proc.getDualMicCal();
+                                  const auto& c = isRight ? mc.right : mc.left;
+                                  safe->addLog ((isRight ? K ("오른쪽(R) 마이크 보정 적용: ") : K ("왼쪽(L) 마이크 보정 적용: "))
+                                                + juce::String::fromUTF8 (c.name.c_str()) + " · "
+                                                + juce::String::fromUTF8 (c.rangeSummary().c_str()));
+                              }
+                              else if (err.isNotEmpty())
+                              {
+                                  safe->addLog (K ("마이크 보정 파일 읽기 실패: ") + err);
+                              }
+                          });
+}
+
+void MeasurePanel::openMicCalMenu()
+{
+    const auto mc = proc.getDualMicCal();
+    juce::PopupMenu menu;
+    const juce::String lLbl = mc.left.valid
+        ? (K ("왼쪽(L): ") + juce::String::fromUTF8 (mc.left.name.c_str()) + K (" · 변경..."))
+        : K ("왼쪽(L) 칼리브레이션 파일 불러오기...");
+    const juce::String rLbl = mc.right.valid
+        ? (K ("오른쪽(R): ") + juce::String::fromUTF8 (mc.right.name.c_str()) + K (" · 변경..."))
+        : K ("오른쪽(R) 칼리브레이션 파일 불러오기...");
+    menu.addItem (1, lLbl, true, mc.left.valid);
+    menu.addItem (2, K ("왼쪽(L) 보정 해제"), mc.left.valid, false);
+    menu.addSeparator();
+    menu.addItem (3, rLbl, true, mc.right.valid);
+    menu.addItem (4, K ("오른쪽(R) 보정 해제"), mc.right.valid, false);
+    if (mc.anyValid())
+    {
+        menu.addSeparator();
+        if (mc.left.valid)
+            menu.addItem (91, "L · " + juce::String::fromUTF8 (mc.left.rangeSummary().c_str()), false, false);
+        if (mc.right.valid)
+            menu.addItem (92, "R · " + juce::String::fromUTF8 (mc.right.rangeSummary().c_str()), false, false);
+    }
+    juce::Component::SafePointer<MeasurePanel> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&micCalButton).withMinimumWidth (250),
+                        [safe] (int choice)
+                        {
+                            if (safe == nullptr || choice == 0) return;
+                            if (choice == 1)      safe->chooseMicCalFile (false);
+                            else if (choice == 2) { safe->proc.clearMicCalChannel (false); safe->updateMicCalButton(); }
+                            else if (choice == 3) safe->chooseMicCalFile (true);
+                            else if (choice == 4) { safe->proc.clearMicCalChannel (true);  safe->updateMicCalButton(); }
+                        });
 }
 
 void MeasurePanel::analyzeFile (const juce::File& wav)
@@ -2224,6 +2321,18 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     else
         elapsed = -2.0;
     text << S (format ("녹음: %.1f초, %d채널, %.0f Hz\n", (double) rec[0].size() / fs, (int) rec.size(), fs));
+    const auto activeMicCal = proc.getDualMicCal();
+    const xtc::miccal::DualMicCal* micCalPtr = activeMicCal.anyValid() ? &activeMicCal : nullptr;
+    if (micCalPtr != nullptr)
+    {
+        juce::String mcLog = K ("이어마이크 칼리브레이션 적용: ");
+        if (activeMicCal.left.valid)
+            mcLog += K ("왼쪽 ") + juce::String::fromUTF8 (activeMicCal.left.name.c_str()) + " (" + juce::String::fromUTF8 (activeMicCal.left.rangeSummary().c_str()) + ")";
+        if (activeMicCal.bothValid()) mcLog += " · ";
+        if (activeMicCal.right.valid)
+            mcLog += K ("오른쪽 ") + juce::String::fromUTF8 (activeMicCal.right.name.c_str()) + " (" + juce::String::fromUTF8 (activeMicCal.right.rangeSummary().c_str()) + ")";
+        text << mcLog << "\n";
+    }
     const auto logFile  = recordDir.getChildFile (K ("분석 결과.txt"));
     const auto baseFile = ClearXtcProcessor::getMyEarsFile();
 
@@ -2270,7 +2379,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
         }
         xtc::closedloop::LiveVerifySpec vSpec;
-        const auto vRep = xtc::closedloop::analyzeLiveVerify (std::move (rec), fs, vSpec, verifyPosture, &cancel);
+        const auto vRep = xtc::closedloop::analyzeLiveVerify (std::move (rec), fs, vSpec, verifyPosture, &cancel, micCalPtr);
         if (! vRep.ok)
         {
             out.error = S (vRep.error);
@@ -2279,13 +2388,43 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             finish();
             return;
         }
-        const auto& left = vRep.sep100Db;            // 125-400, 400-1000, 1000-1600, 1600-2500, 2500-3500 Hz, ...
-        out.checked  = true;
-        out.good     = ! vRep.weak;
-        out.xtcWasOn = ! verifyPosture.valid || verifyPosture.xtcActive;
-        out.left[0]  = (float) left[0];               // 125-400 Hz (저음)
-        out.left[1]  = (float) vRep.sepCore100Db;     // 250-1000 Hz (중음, 귀 측정과 동일 핵심 대역)
-        out.left[2]  = (float) left[2];               // 1.0-1.6 kHz (중고음 전환 대역)
+        out.checked        = true;
+        out.good           = ! vRep.weak;
+        out.xtcWasOn       = ! verifyPosture.valid || verifyPosture.xtcActive;
+        out.left[0]        = (float) vRep.sep100Db[0];     // 125-400 Hz (저음)
+        out.left[1]        = (float) vRep.sepMid100Db;     // 400-1.6k Hz (중음)
+        out.left[2]        = (float) vRep.sepHi100Db;      // 1.6-3.5k Hz (중고음)
+        out.left6[0]       = (float) vRep.sep6Db[0];
+        out.left6[1]       = (float) vRep.sepMid6Db;
+        out.left6[2]       = (float) vRep.sepHi6Db;
+        out.core100        = (float) vRep.sepCore100Db;
+        out.core6          = (float) vRep.sepCore6Db;
+        out.micCalMask     = vRep.micCalMask;
+
+        // 39-2: Persist real-ear measured XTC cancellation ONLY when verification passed (!vRep.weak),
+        // webcam zero is not displaced from the measured seat (!seatSt.off), and tracked posture is within front sweet spot.
+        const auto seatSt      = proc.getSeatZeroState();
+        const bool zeroAtSeat  = ! seatSt.off;
+        const bool onFrontSeat = zeroAtSeat
+                              && (! verifyPosture.valid || ! verifyPosture.htOn
+                                  || (verifyPosture.htLocked && std::abs (verifyPosture.xCm) < 5.0f && std::abs (verifyPosture.zCm) < 18.0f));
+        const bool freshForEars = (job != Job::analyze) || (wavModMs == 0) || ! baseFile.existsAsFile()
+                               || (wavModMs >= baseFile.getLastModificationTime().toMilliseconds() - 300000LL);
+        if (out.xtcWasOn && out.good && onFrontSeat && freshForEars && baseFile.existsAsFile())
+        {
+            ClearXtcProcessor::LiveVerifyRecord lvr;
+            lvr.valid           = true;
+            lvr.measuredMs      = (wavModMs > 0) ? wavModMs : juce::Time::currentTimeMillis();
+            lvr.activeTaps      = (verifyPosture.valid && verifyPosture.activeTaps > 0) ? verifyPosture.activeTaps : proc.getActiveTaps();
+            for (int b = 0; b < 3; ++b)
+            {
+                lvr.band100[b] = -out.left[b];
+                lvr.band6[b]   = -out.left6[b];
+            }
+            lvr.core100         = -out.core100;
+            lvr.core6           = -out.core6;
+            out.savedToMain     = proc.saveLiveVerifyRecord (lvr);
+        }
         text << S (vRep.summaryText) << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
         logFile.replaceWithText (text);
         finish();
@@ -2311,7 +2450,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
             const xtc::closedloop::ClosedLoopSpec clSpec = isInlineCl ? clInlineSp : xtc::closedloop::ClosedLoopSpec {};
             const auto clOpts = makeLiveClosedLoopOpts (baseFile);
-            const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel, clOpts);
+            const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (rec), fs, clSpec, baseRaw, refinedRaw, &cancel, clOpts, micCalPtr);
             if (! clRep.ok)
             {
                 out.error = S (clRep.error);
@@ -2377,7 +2516,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         const double spkDistCm = (double) proc.getSpeakerDistCm();
         const auto sSpec = ContinuousScanSpec::make (juce::jmin (waitSec, 6.0), false);
         RawFile scanRaw;
-        const auto sRep = analyzeContinuousScan (std::move (rec), fs, sSpec, liveScanTraj, spkAngle, spkDistCm, scanRaw, &cancel);
+        const auto sRep = analyzeContinuousScan (std::move (rec), fs, sSpec, liveScanTraj, spkAngle, spkDistCm, scanRaw, &cancel, micCalPtr);
         if (! sRep.ok)
         {
             out.error = S (sRep.error);
@@ -2409,7 +2548,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             out.file  = file;
             out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);
             if (out.depth.ok)
-                text << S (format ("정면 기준 반대쪽 귀 잔류음(250–1000 Hz): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", out.depth.before, out.depth.now));
+                text << S (format ("정면 기준 크로스토크 캔슬(250–1000 Hz, 예측): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", out.depth.before, out.depth.now));
             text << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
         }
         else
@@ -2428,7 +2567,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     Analysis a;
     if (job == Job::live)
     {
-        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel, true, spkAngle, spkDistCm);
+        a = analyze (std::move (rec), fs, runSeq, 6.0, &cancel, true, spkAngle, spkDistCm, micCalPtr);
     }
     else
     {
@@ -2461,7 +2600,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 candSeq.customStartL.push_back (z.actualStartL);
                 candSeq.customStartR.push_back (z.actualStartR);
             }
-            return analyze (rec, fs, candSeq, 6.0, &cancel, partly, spkAngle, spkDistCm);
+            return analyze (rec, fs, candSeq, 6.0, &cancel, partly, spkAngle, spkDistCm, micCalPtr);
         };
         const auto takeIt = [&] (Analysis&& found, const xtc::ht::MeasurePoseSession& s)
         {
@@ -2499,7 +2638,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
 
         if (! matchedVarHist)
         {
-            a = analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, nullptr, spkAngle, spkDistCm);
+            a = analyzeAutoOpenLoop (rec, fs, 6.0, &cancel, nullptr, spkAngle, spkDistCm, micCalPtr);
             if (a.error.empty())
             {
                 // For fixed-cadence recordings, match only a same-protocol webcam session within +-15 min of WAV mtime
@@ -2827,7 +2966,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 {
                     writeWav (U (recordDir.getChildFile (K ("녹음_2차폐루프.wav")).getFullPathName()), fsCl, recCl);
                     RawFile refinedRaw;
-                    const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (recCl), fsCl, clInline, stage1Raw, refinedRaw, &cancel, inlineClOpts);
+                    const auto clRep = xtc::closedloop::analyzeClosedLoopIlc (std::move (recCl), fsCl, clInline, stage1Raw, refinedRaw, &cancel, inlineClOpts, micCalPtr);
                     if (clRep.ok && clRep.applied && writeXtch (U (file.getFullPathName()), refinedRaw))
                     {
                         mergedXtcr = true;
@@ -2837,8 +2976,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         out.refineLowAfter  = (float) clRep.postLowDb;
                         out.refineMidBefore = (float) clRep.measMidDb;
                         out.refineMidAfter  = (float) clRep.postMidDb;
-                        text << S (format ("2차 폐루프 정밀 보정 자동 적용 (중역 %+.1f → %+.1f dB, 저역 %+.1f → %+.1f dB, 교차검증 %+.2f dB)\n",
-                                           clRep.measMidDb, clRep.postMidDb, clRep.measLowDb, clRep.postLowDb, clRep.unseenGainDb));
+                        text << S (format ("2차 폐루프 정밀 보정 자동 적용 (저음 %.1f → %.1f dB, 중음 %.1f → %.1f dB, 교차검증 %+.2f dB)\n",
+                                           clRep.measLowDb, clRep.postLowDb, clRep.measMidDb, clRep.postMidDb, clRep.unseenGainDb));
                     }
                     else if (clRep.ok)
                     {
@@ -2869,7 +3008,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);
         if (out.depth.ok)
-            text << S (format ("방금 잰 귀에서 반대쪽 귀에 남는 소리(250–1000 Hz, 계산값): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", out.depth.before, out.depth.now));
+            text << S (format ("방금 잰 귀 기준 핵심 중음(250–1000 Hz, 예측 크로스토크 캔슬): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", out.depth.before, out.depth.now));
         text << "\n" << K ("기록 폴더: ") << recordDir.getFullPathName();
     }
     else

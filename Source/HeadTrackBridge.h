@@ -1396,6 +1396,25 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         if (wasDrifted && outHealed != nullptr)
             *outHealed = true;
     }
+    // 39-1: Auto-heal any legacy 0.72 hard-clamp floor slam caused by unregularized 2-point yaw regression
+    if (cfg.faceDepthScale <= 0.725f)
+    {
+        cfg.faceDepthScale = 1.0f;
+        if (outHealed != nullptr)
+            *outHealed = true;
+    }
+    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && lensTanHalfHfov2 < 1.26) configs
+    if (cfg.acousticScaleFactor > 0.1f && cfg.acousticScaleFactor < 0.74f && cfg.lensTanHalfHfov2 < 1.26f)
+    {
+        cfg.lensTanHalfHfov2       = kDefaultTanHalfHfov2;
+        cfg.lensRadialK1           = 0.0f;
+        cfg.lensAcousticCalibrated = false;
+        cfg.acousticScaleFactor    = 0.85f;
+        if (cfg.hasZero && cfg.zeroFaceW > 0.02f)
+            cfg.cameraDistCm = distanceByFaceCm (cfg.zeroFaceW, cfg.lensTanHalfHfov2);
+        if (outHealed != nullptr)
+            *outHealed = true;
+    }
     return cfg;
 }
 

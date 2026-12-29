@@ -2549,14 +2549,15 @@ public:
 
         float tgtUs = 0.0f, wantWet = 0.0f;
         computeTargetState (b, tgtUs, wantWet);
-        // If re-entering from zero wet gain, snap delay directly to target so enabling off-center never chirps!
+        // If re-entering from zero wet gain, snap delay directly to target so enabling off-center never chirps;
+        // 39-5: while fading out (wantWet -> 0), hold curDelayUs steady so disabling off-center never produces an exit Doppler chirp!
         if (curWetGain <= 1.0e-5f && wantWet > 1.0e-5f)
             curDelayUs = tgtUs;
-        else
+        else if (wantWet > 1.0e-5f)
             curDelayUs += glideAlpha * (tgtUs - curDelayUs);
         curWetGain += glideAlpha * (wantWet - curWetGain);
         if (std::abs (curWetGain - wantWet) < 1.0e-4f) curWetGain = wantWet;
-        if (std::abs (curDelayUs - tgtUs)   < 0.05f)   curDelayUs = tgtUs;
+        if (wantWet > 1.0e-5f && std::abs (curDelayUs - tgtUs) < 0.05f) curDelayUs = tgtUs;
 
         refreshCurrentWeights (b);
         if (curMixActive)

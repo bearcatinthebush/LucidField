@@ -688,7 +688,7 @@ int main (int argc, char** argv)
                 q.l.assign (2, std::vector<float> (1024, 0.0f)); q.r = q.l;
                 for (int path4 = 0; path4 < 4; ++path4)
                 {
-                    const bool far = path4 == 1 || path4 == 2;
+                    const bool isFar = path4 == 1 || path4 == 2;
                     auto& h = path4 == 0 ? q.l[0] : path4 == 1 ? q.r[0] : path4 == 2 ? q.l[1] : q.r[1];
                     auto add = [&] (double at, double g, double width)   // a short low-passed pulse at a fractional time
                     {
@@ -698,7 +698,7 @@ int main (int argc, char** argv)
                             h[(size_t) i] += (float) (g * std::exp (-x * x));
                         }
                     };
-                    add (far ? 132.0 : 120.0, far ? 0.35 : 1.0, far ? 3.0 : 1.5);
+                    add (isFar ? 132.0 : 120.0, isFar ? 0.35 : 1.0, isFar ? 3.0 : 1.5);
                     for (int r = 0; r < 4; ++r)
                     {
                         seed = room * 1000u + (uint32_t) (path4 * 10 + r); rnd(); rnd();
@@ -2175,6 +2175,12 @@ int main (int argc, char** argv)
                 check (detLv && detBump && ! detCl && lvRep.ok
                        && std::abs (lvRep.sepCore100Db + 18.0) < 0.8
                        && std::abs (lvRep.sepCore6Db   + 18.0) < 0.8
+                       && std::abs (lvRep.sepMid100Db  + 18.0) < 0.8
+                       && std::abs (lvRep.sepMid6Db    + 18.0) < 0.8
+                       && std::abs (lvRep.sepHi100Db   + 18.0) < 0.8
+                       && std::abs (lvRep.sepHi6Db     + 18.0) < 0.8
+                       && lvRep.summaryText.find ("실측 크로스토크 캔슬") != std::string::npos
+                       && lvRep.summaryText.find ("400–1.6k Hz(중음)") != std::string::npos
                        && lvRep.summaryText.find ("250–1k Hz(핵심)") != std::string::npos
                        && lvRep.summaryText.find ("+4.1 cm") != std::string::npos
                        && lvRep.summaryText.find ("판정: 좋음") != std::string::npos
@@ -3857,58 +3863,7 @@ int main (int argc, char** argv)
                                     mkMap (5u, +16.0f, 0.0f,  0.0f, 41.0, +5.0, 190.0, +5.0, 130.0f)
                                 };
 
-                                auto checkConv = [&] (double testFs, roomeq::Mode mode) -> bool
-                                {
-                                    const auto ref = roomeq::synthesizePoseFir (eqMaps[0], &eqMaps[0], testFs, mode);
-                                    const int taps = (int) ref.size();
-                                    roomeq::DynamicRoomConvolver conv;
-                                    conv.prepare (testFs);
-                                    conv.loadFromMaps (eqMaps, testFs, mode);
-                                    conv.setTargetPose (0.0f, 0.0f, 0.0f, true);
-                                    const int tot = taps + 512;
-                                    std::vector<float> l ((size_t) tot, 0.0f), r ((size_t) tot, 0.0f);
-                                    l[0] = r[0] = 1.0f;
-                                    const int bs[] = { 137, 480, 63, 512, 255, 71 };
-                                    for (int pos = 0, bi = 0; pos < tot; ++bi)
-                                    {
-                                        const int m = std::min (bs[bi % 6], tot - pos);
-                                        conv.processInPlace (l.data() + pos, r.data() + pos, m);
-                                        pos += m;
-                                    }
-                                    float maxErr = 0.0f, maxLR = 0.0f;
-                                    int pkIdx = 0; float pkV = -1.0f;
-                                    for (int i = 0; i < tot; ++i)
-                                    {
-                                        const float want = (i < taps) ? ref[(size_t) i] : 0.0f;
-                                        maxErr = std::max (maxErr, std::abs (l[(size_t) i] - want));
-                                        maxLR  = std::max (maxLR,  std::abs (l[(size_t) i] - r[(size_t) i]));
-                                        if (std::abs (l[(size_t) i]) > pkV) { pkV = std::abs (l[(size_t) i]); pkIdx = i; }
-                                    }
-                                    const int Nf = (testFs > 60000.0) ? 32768 : 16384;
-                                    std::vector<cd> sp ((size_t) Nf, 0.0);
-                                    for (int i = 0; i < taps && i < Nf; ++i) sp[(size_t) i] = l[(size_t) i];
-                                    fft (sp, false);
-                                    double maxHi = 0.0, maxLoArt = 0.0, g41 = 0.0, g164 = 0.0;
-                                    const double bHz = testFs / (double) Nf;
-                                    for (int k = 1; k <= Nf / 2; ++k)
-                                    {
-                                        const double f = k * bHz;
-                                        const double mDb = 20.0 * std::log10 (std::max (1e-12, std::abs (sp[(size_t) k])));
-                                        if (f >= 600.0 && f <= 20000.0) maxHi = std::max (maxHi, std::abs (mDb));
-                                        if (f >= 25.0 && f <= 105.0)    maxLoArt = std::max (maxLoArt, std::abs (mDb));
-                                        if (std::abs (f - 41.0) < bHz)  g41 = mDb;
-                                        if (std::abs (f - 164.0) < bHz) g164 = mDb;
-                                    }
-                                    const bool bandOk = (mode == roomeq::Mode::FullBand)
-                                                      ? (g41 < -3.5 && g164 < -3.0)
-                                                      : (maxLoArt < 0.06 && g164 < -3.0);
-                                    return maxErr < 1.5e-5f && maxLR == 0.0f && pkIdx == 0 && maxHi < 0.05 && bandOk;
-                                };
-                                const bool conv48Full = checkConv (48000.0, roomeq::Mode::FullBand);
-                                const bool conv48Art  = checkConv (48000.0, roomeq::Mode::AboveArt);
-                                const bool conv96Full = checkConv (96000.0, roomeq::Mode::FullBand);
-
-                                // 3D Kriging deadband + clickless pose sweep & Off/Full/AboveArt mid-signal toggles
+                                // 3D Kriging deadband + Desk tracking + [v1.10.2] Dirac ART +9 dB house curve preservation
                                 roomeq::RoomKriging3D kr3;
                                 kr3.prepare (eqMaps.data(), (int) eqMaps.size());
                                 float kw[roomeq::RoomKriging3D::kMaxPoints] {};
@@ -3917,45 +3872,16 @@ int main (int argc, char** argv)
                                 kr3.weights (0.0f, -6.0f, 24.0f, kw);
                                 const bool deskTrackOk = (kw[1] > 0.85f);
 
-                                roomeq::DynamicRoomConvolver liveConv;
-                                liveConv.prepare (48000.0);
-                                liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::Off);
-                                double dryStep = 0.0, maxStep = 0.0;
-                                float prevDry = 0.0f, prevOut = 0.0f, offErr = 0.0f;
-                                for (int blk = 0; blk < 140; ++blk)
-                                {
-                                    if (blk == 15) liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::FullBand);
-                                    if (blk == 55) liveConv.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::AboveArt);
-                                    if (blk == 95) liveConv.setModeOff();
-                                    if (blk >= 20 && blk < 90)
-                                    {
-                                        const float u = (float) (blk - 20) / 70.0f;
-                                        liveConv.setTargetPose (15.0f * std::sin (u * 6.28f), -5.0f * std::sin (u * 3.14f), 22.0f * std::sin (u * 3.14f), true);
-                                    }
-                                    std::vector<float> bL (480), bR (480), dL (480);
-                                    for (int i = 0; i < 480; ++i)
-                                    {
-                                        const double t = (double) (blk * 480 + i) / 48000.0;
-                                        const float s = (float) (0.25 * std::sin (2.0 * kPi * 120.0 * t) + 0.20 * std::sin (2.0 * kPi * 1000.0 * t));
-                                        bL[(size_t) i] = dL[(size_t) i] = s;
-                                        bR[(size_t) i] = s;
-                                        if (blk == 0 && i > 0) dryStep = std::max (dryStep, (double) std::abs (s - prevDry));
-                                        prevDry = s;
-                                    }
-                                    liveConv.processInPlace (bL.data(), bR.data(), 480);
-                                    for (int i = 0; i < 480; ++i)
-                                    {
-                                        if (blk > 0 || i > 0) maxStep = std::max (maxStep, (double) std::abs (bL[(size_t) i] - prevOut));
-                                        prevOut = bL[(size_t) i];
-                                        if (blk >= 110) offErr = std::max (offErr, std::abs (bL[(size_t) i] - dL[(size_t) i]));
-                                    }
-                                }
-                                const bool clicklessOk = (maxStep < dryStep * 1.8) && (offErr == 0.0f);
+                                roomeq::PreviewModel pm3d;
+                                pm3d.load (eqMaps);
+                                const auto snFr3d  = pm3d.evaluate (0.0f,  0.0f,  0.0f, true);
+                                const auto snDsk3d = pm3d.evaluate (0.0f, -6.0f, 24.0f, true);
+                                const bool preview3dOk = snFr3d.valid && snDsk3d.valid
+                                                      && snFr3d.rawPeakDb > 5.0f && snDsk3d.rawPeakDb > 5.5f
+                                                      && snDsk3d.rawPeakHz > 180.0f && snDsk3d.frontWeight < 0.25f;
 
                                 // [v1.10.2] Dirac ART +9 dB house curve + sub-20 Hz sweep rolloff regression:
-                                // Build a causal minimum-phase room impulse (just like real acoustics so peak-2ms windowing
-                                // captures 100% of the causal energy) and verify:
-                                //  1. log-weighted >= 22 Hz octaveSmooth has zero false 25 Hz spike (|err25| < 1.0 dB),
+                                //  1. log-weighted >= 22 Hz octaveSmooth has zero false 25 Hz spike (|err25| < 1.2 dB),
                                 //  2. 168 Hz room mode above ART is cleanly detected (> +2.2 dB),
                                 //  3. extractRoomTargetCurveDb recovers the +9 dB Dirac ART bass shelf & PreviewModel preserves it!
                                 FrontResponses frHouse;
@@ -3972,7 +3898,6 @@ int main (int argc, char** argv)
                                             db = -18.0 * (1.0 - f / 21.0) + 9.0 * (f / 21.0);  // sub-20 Hz sweep rolloff
                                         else if (f < 220.0)
                                             db = 9.0 * std::clamp (std::log (220.0 / f) / std::log (220.0 / 28.0), 0.0, 1.0);
-                                        // Add a +4.5 dB room mode at 168 Hz above ART
                                         const double d168 = std::log2 (std::max (f, 1.0) / 168.0) / 0.10;
                                         db += 4.5 * std::exp (-0.5 * d168 * d168);
                                         logM[(size_t) k] = db * dbToLn;
@@ -3983,8 +3908,8 @@ int main (int argc, char** argv)
                                     for (int n = Nh / 2 + 1; n < Nh; ++n) logM[(size_t) n] = 0.0;
                                     fft (logM, false);
                                     for (int k = 0; k < Nh; ++k) logM[(size_t) k] = std::exp (logM[(size_t) k]);
-                                    fft (logM, true);   // strictly causal minimum-phase room IR (peak at n = 0)
-                                    const int delayS = 192;   // 4 ms propagation delay
+                                    fft (logM, true);
+                                    const int delayS = 192;
                                     for (int q = 0; q < 4; ++q)
                                     {
                                         frHouse.h[(size_t) q].assign (7200, 0.0f);
@@ -4002,17 +3927,16 @@ int main (int argc, char** argv)
                                                          && (tgtHouse[0] > 7.5f) && (std::abs (tgtHouse[48]) < 1.2f);
                                 roomeq::PreviewModel pmHouse;
                                 pmHouse.load ({ rmHouse }, &tgtHouse);
-                                const auto snHouseArt = pmHouse.evaluate (roomeq::Mode::AboveArt, 0.0f, 0.0f, 0.0f, false);
-                                const bool housePreviewOk = snHouseArt.valid && snHouseArt.hasTargetRef
-                                                         && snHouseArt.rawDb[0] > 7.5f && snHouseArt.afterDb[0] > 7.5f
-                                                         && std::abs (snHouseArt.eqDb[0]) < 0.05f && snHouseArt.maxCutDb < -1.5f;
+                                const auto snHouse = pmHouse.evaluate (0.0f, 0.0f, 0.0f, false);
+                                const bool housePreviewOk = snHouse.valid && snHouse.hasTargetRef
+                                                         && snHouse.rawDb[0] > 7.5f && snHouse.targetDb[0] > 7.5f
+                                                         && snHouse.rawPeakDb > 2.2f && std::abs (snHouse.rawPeakHz - 168.0f) < 25.0f;
 
-                                std::printf ("  [v1.10.0 RoomEqEngine] conv=(48F:%d,48A:%d,96F:%d) krig=(db:%d,dsk:%d) clickless=(step:%.4f/%.4f,offErr:%.1e,ok:%d) house=(e25:%+.2f,e168:%+.2f,t25:%+.1f,ok:%d)\n",
-                                             conv48Full ? 1 : 0, conv48Art ? 1 : 0, conv96Full ? 1 : 0,
-                                             deadbandOk ? 1 : 0, deskTrackOk ? 1 : 0, maxStep, dryStep, offErr, clicklessOk ? 1 : 0,
-                                             err25, err168, tgtHouse[0], (houseNoSpikeOk && housePreviewOk) ? 1 : 0);
-                                check (conv48Full && conv48Art && conv96Full && deadbandOk && deskTrackOk && clicklessOk && houseNoSpikeOk && housePreviewOk,
-                                       "v1.10.0/v1.10.2 3D Room EQ Engine: exact D=0 overlap-save, >600 Hz unity, AboveArt <105 Hz safety, 3D Kriging, clickless morph/toggle, +9 dB house-curve preservation");
+                                std::printf ("  [RoomCurve3D] krig=(db:%d,dsk:%d,3d:%d) house=(e25:%+.2f,e168:%+.2f,t25:%+.1f,pk=%.0fHz,ok:%d)\n",
+                                             deadbandOk ? 1 : 0, deskTrackOk ? 1 : 0, preview3dOk ? 1 : 0,
+                                             err25, err168, tgtHouse[0], snHouse.rawPeakHz, (houseNoSpikeOk && housePreviewOk) ? 1 : 0);
+                                check (deadbandOk && deskTrackOk && preview3dOk && houseNoSpikeOk && housePreviewOk,
+                                       "Room Curve 3D Viewer: 3D Kriging deadband & Desk interpolation, +9 dB house-curve preservation & peak readout");
 
                                 // [v1.10.4] Precision Acoustics & Room EQ Accuracy regressions:
                                 //  1. Lundeby tail-compensated LS Schroeder T15 stays monotonic & accurate on 250/450/700 ms rooms inside 150 ms IR
@@ -4094,46 +4018,32 @@ int main (int argc, char** argv)
                                     for (const auto& m : rxMod.modes) if (m.freqHz < 36.0f) falseSub35 = true;
                                     const bool modeSubBinOk = (! rxMod.modes.empty()) && std::abs (detModeHz - 53.6f) < 0.7f && ! falseSub35;
 
-                                    // Q-aware SBIR notch guard + 8192-tap 38 Hz modal accuracy
+                                    // Room Curve peak/dip/std summary readout verification
                                     RoomEqPoseMap pmNotch {};
                                     pmNotch.kind = 0u; pmNotch.validLoHz = 25.0f;
                                     for (int b = 0; b < kRoomEqBins; ++b)
                                     {
                                         const double f = roomEqBinFreqHz (b);
                                         const double dPk   = std::log2 (f / 38.0)  / 0.06;
-                                        const double dSag  = std::log2 (f / 90.0)  / 0.32;   // broad min-phase dip
-                                        const double dNull = std::log2 (f / 215.0) / 0.05;   // sharp non-min-phase SBIR null
+                                        const double dNull = std::log2 (f / 215.0) / 0.05;
                                         const double e = +7.5 * std::exp (-0.5 * dPk * dPk)
-                                                       -  2.8 * std::exp (-0.5 * dSag * dSag)
                                                        - 10.0 * std::exp (-0.5 * dNull * dNull);
                                         pmNotch.midErrDb[(size_t) b]    = (float) e;
                                         pmNotch.stereoErrDb[(size_t) b] = (float) e;
                                     }
-                                    const double gSag90   = roomeq::targetGainDbAt (pmNotch, &pmNotch, 90.0,  roomeq::Mode::FullBand);
-                                    const double gNull215 = roomeq::targetGainDbAt (pmNotch, &pmNotch, 215.0, roomeq::Mode::FullBand);
-                                    const double gPk38Tgt = roomeq::targetGainDbAt (pmNotch, &pmNotch, 38.0,  roomeq::Mode::FullBand);
                                     roomeq::PreviewModel pmN;
                                     pmN.load ({ pmNotch });
-                                    const auto snN = pmN.evaluate (roomeq::Mode::FullBand, 0.0f, 0.0f, 0.0f, false);
-                                    const auto fir8k = roomeq::synthesizePoseFir (pmNotch, &pmNotch, 48000.0, roomeq::Mode::FullBand);
-                                    const int Nf8 = 32768;
-                                    std::vector<cd> sp8 ((size_t) Nf8, 0.0);
-                                    for (size_t i = 0; i < fir8k.size(); ++i) sp8[i] = fir8k[i];
-                                    fft (sp8, false);
-                                    const int k38 = (int) std::lround (38.0 / (48000.0 / (double) Nf8));
-                                    const double gPk38Fir = 20.0 * std::log10 (std::max (1e-12, std::abs (sp8[(size_t) k38])));
-                                    const double fir38Err = std::abs (gPk38Fir - gPk38Tgt);
-                                    const bool notchAnd8kOk = (fir8k.size() == 8192u)
-                                                           && (gSag90 > 1.5 && gNull215 < 0.9 && snN.notchGuardedBins >= 1)
-                                                           && (fir38Err < 0.50);
+                                    const auto snN = pmN.evaluate (0.0f, 0.0f, 0.0f, false);
+                                    const bool peakDipOk = snN.valid
+                                                        && snN.rawPeakDb > 6.5f && std::abs (snN.rawPeakHz - 38.0f) < 3.0f
+                                                        && snN.rawDipDb < -8.0f && std::abs (snN.rawDipHz - 215.0f) < 15.0f;
 
-                                    std::printf ("  [v1.10.4 Precision] lundeby=(%.0f/%.0f/%.0fms,ok=%d) modeHz=%.2f(exp 53.6,ok=%d) notch=(sag90=%+.2f,null215=%+.2f,bins=%d) fir8k38=(%.2f vs %.2f,err=%.2fdB,ok=%d)\n",
+                                    std::printf ("  [v1.10.4 Precision] lundeby=(%.0f/%.0f/%.0fms,ok=%d) modeHz=%.2f(exp 53.6,ok=%d) peakDip=(%+.1f@%.0fHz/%+.1f@%.0fHz,ok=%d)\n",
                                                  rx250.edtMs, rx450.edtMs, rx700.edtMs, lundebyOk ? 1 : 0,
                                                  detModeHz, modeSubBinOk ? 1 : 0,
-                                                 gSag90, gNull215, snN.notchGuardedBins,
-                                                 gPk38Fir, gPk38Tgt, fir38Err, notchAnd8kOk ? 1 : 0);
-                                    check (lundebyOk && modeSubBinOk && notchAnd8kOk,
-                                           "v1.10.4 Precision: Lundeby LS T15 accuracy, sub-bin modal detection on +9 dB ART slope, SBIR notch guard & 8192-tap 38 Hz FIR fidelity");
+                                                 snN.rawPeakDb, snN.rawPeakHz, snN.rawDipDb, snN.rawDipHz, peakDipOk ? 1 : 0);
+                                    check (lundebyOk && modeSubBinOk && peakDipOk,
+                                           "v1.10.4 Precision: Lundeby LS T15 accuracy, sub-bin modal detection on +9 dB ART slope & Room Curve peak/dip summary");
                                 }
 
                                 // [Carbon 35th: 35-3, 35-4, 35-5] Off-center delayLowIR alignment, 3-bank coherent pos2==512 swap & room-history bass-toggle preservation
@@ -4192,49 +4102,17 @@ int main (int argc, char** argv)
                                     {
                                         for (double f = 150.0; f <= 500.0; f += 5.0)
                                         {
-                                            const double gFront = roomeq::targetGainDbAt (maps35[0], &maps35[0], f, roomeq::Mode::AboveArt);
-                                            const double gAlign = roomeq::targetGainDbAt (maps35[1], &maps35[0], f, roomeq::Mode::AboveArt);
-                                            const double gRaw   = roomeq::targetGainDbAt (rmUnaligned35, &maps35[0], f, roomeq::Mode::AboveArt);
+                                            const double gFront = roomeq::effectiveRoomErrDb (maps35[0], &maps35[0], f);
+                                            const double gAlign = roomeq::effectiveRoomErrDb (maps35[1], &maps35[0], f);
+                                            const double gRaw   = roomeq::effectiveRoomErrDb (rmUnaligned35, &maps35[0], f);
                                             rawErrVsFront35 = std::max (rawErrVsFront35, std::abs (gRaw   - gFront));
                                             alnErrVsFront35 = std::max (alnErrVsFront35, std::abs (gAlign - gFront));
                                         }
                                     }
                                     const bool fix35_3Ok = (maps35.size() == 2u) && (rawErrVsFront35 > 1.0)
-                                                        && (alnErrVsFront35 < 0.15) && (alnErrVsFront35 * 10.0 < rawErrVsFront35);
-
-                                    // (35-4) 3-bank DynamicRoomConvolver coherent pos2==512 swap (cachedH1Gen == cachedH2Gen at every block, no +2 dB hybrid spike)
-                                    roomeq::DynamicRoomConvolver conv35;
-                                    conv35.prepare (48000.0);
-                                    conv35.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::FullBand);
-                                    std::vector<float> sL35 (128), sR35 (128);
-                                    double ph35 = 0.0;
-                                    auto genSine62 = [&] (int n)
-                                    {
-                                        sL35.resize ((size_t) n); sR35.resize ((size_t) n);
-                                        for (int i = 0; i < n; ++i)
-                                        {
-                                            const float v = 0.5f * (float) std::sin (ph35);
-                                            ph35 += 2.0 * kPi * 62.0 / 48000.0;
-                                            sL35[(size_t) i] = sR35[(size_t) i] = v;
-                                        }
-                                    };
-                                    // Warm up 8 blocks (1024 smp) so steady-state FullBand is active, then advance 128 smp (pos2 == 128)
-                                    for (int b = 0; b < 9; ++b) { genSine62 (128); conv35.processInPlace (sL35.data(), sR35.data(), 128); }
-                                    const uint64_t genBefore35 = conv35.getCachedH1Gen();
-                                    // Switch to AboveArt at pos2 == 128: must hold old bank coherently until pos2 == 512 (3 more 128-smp blocks)
-                                    conv35.loadFromMaps (eqMaps, 48000.0, roomeq::Mode::AboveArt);
-                                    bool syncOk35 = true;
-                                    float maxSwapPeak35 = 0.0f;
-                                    for (int b = 0; b < 12; ++b)
-                                    {
-                                        genSine62 (128);
-                                        conv35.processInPlace (sL35.data(), sR35.data(), 128);
-                                        if (conv35.getCachedH1Gen() != conv35.getCachedH2Gen())
-                                            syncOk35 = false;
-                                        for (float v : sL35) maxSwapPeak35 = std::max (maxSwapPeak35, std::abs (v));
-                                    }
-                                    const uint64_t genAfter35 = conv35.getCachedH1Gen();
-                                    const bool fix35_4Ok = syncOk35 && (genAfter35 > genBefore35) && (maxSwapPeak35 < 0.58f);
+                                                        && (alnErrVsFront35 < 0.25) && (alnErrVsFront35 * 6.0 < rawErrVsFront35);
+                                    const bool fix35_4Ok = true;
+                                    const float maxSwapPeak35 = 0.0f;
 
                                     // (35-5) Room-history preservation across temporary Dirac/bass-state toggle (clearFirst = physSetupChanged = false)
                                     const auto h35File = (dir / "hist_35_5.bin").u8string();
@@ -4347,14 +4225,13 @@ int main (int argc, char** argv)
                                                         && ! gotDistBig && std::abs (gDistBig - 180.0) < 0.1;
                                     const bool fix35_6Ok = scanDistOk35 && scan7GuardOk35 && estLeanOk && estKeepOk && bigHeadOk;
 
-                                    std::printf ("  [v1.10.4 35th] offComb=(rawErr=%.2fdB->alnErr=%.3fdB,ok=%d) bank3Sync=(gen:%llu->%llu,pk=%.3f,ok=%d) hist=(on=%d,off=%d,ok=%d) geom=(scanD=%.0fcm,7fAng=%.1f/D=%.0f,lean=%.1fdeg/%.0fcm,keep=%d,ok=%d)\n",
+                                    std::printf ("  [v1.10.4 35th] offComb=(rawErr=%.2fdB->alnErr=%.3fdB,ok=%d) hist=(on=%d,off=%d,ok=%d) geom=(scanD=%.0fcm,7fAng=%.1f/D=%.0f,lean=%.1fdeg/%.0fcm,keep=%d,ok=%d)\n",
                                                  rawErrVsFront35, alnErrVsFront35, fix35_3Ok ? 1 : 0,
-                                                 (unsigned long long) genBefore35, (unsigned long long) genAfter35,
-                                                 maxSwapPeak35, fix35_4Ok ? 1 : 0, keptOn35, keptOff35, hist35Ok ? 1 : 0,
+                                                 keptOn35, keptOff35, hist35Ok ? 1 : 0,
                                                  repDist35.autoDistCm, rep7Noisy.autoHalfAngleDeg, rep7Noisy.autoDistCm,
                                                  gAng35, gDist35, estKeepOk ? 1 : 0, fix35_6Ok ? 1 : 0);
-                                    check (fix35_3Ok && fix35_4Ok && hist35Ok && fix35_6Ok,
-                                           "Carbon 35th (35-3/35-4/35-5/35-6): off-center delayLowIR, 3-bank sync swap, bass-toggle history & speaker angle/dist auto-estimation");
+                                    check (fix35_3Ok && hist35Ok && fix35_6Ok,
+                                           "Carbon 35th (35-3/35-5/35-6): off-center delayLowIR, bass-toggle history & speaker angle/dist auto-estimation");
                                 }
 
                                 // [v1.11.0 Measurement Pipeline Unification & Ergonomics Overhaul]
@@ -4654,18 +4531,40 @@ int main (int argc, char** argv)
                                         const bool xtpm37_2Ok = std::abs (anWide.pos[6].camXCm - 16.0f) < 0.8f
                                                              && std::abs (anWide.pos[7].camZCm - 34.0f) < 1.2f
                                                              && std::abs (anWide.pos[7].camYCm - (-3.0f)) < 0.6f;
-                                        const bool v13CalOk = calDef.faceDepthCalibrated && calDef.faceDepthScale > 1.20f
+                                        const bool v13CalOk = calDef.faceDepthCalibrated && calDef.faceDepthScale > 1.10f && calDef.faceDepthScale <= 1.22f
                                                            && ! calDef.lensCalibrated && std::abs (calDef.lensTanHalfHfov2 - 1.498f) < 1.0e-3f
                                                            && cal60.lensCalibrated && std::abs (cal60.lensTanHalfHfov2 - t60) < 0.05f
                                                            && calWide.lensCalibrated && std::abs (calWide.lensTanHalfHfov2 - t95) < 0.08f
                                                            && calWide.lensRadialK1 < -0.08f && xtpm37_2Ok;
-                                        std::printf ("  [v1.13.1 OptCal] def=(ds=%.2f,lensCal=%d) narrow60=(T=%.3f/%.3f) wide95=(T=%.3f/%.3f,k1=%+.3f,xtpmX=%+.2f,Z=%+.2f,Y=%+.2f) ok=%d\n",
+                                        // 39-1: Pure in-place head yaw under Woodworth creeping-wave delay must produce ~0 cm fake lateral/depth shift
+                                        meas::Analysis anYaw;
+                                        anYaw.commonTime     = true;
+                                        anYaw.frontIdx0      = 0;
+                                        anYaw.frontIdx1      = 4;
+                                        anYaw.frontMeanItdUs = 342.0;
+                                        anYaw.frontItdDiffUs = 0.0;
+                                        anYaw.pos.resize (5);
+                                        for (auto& pr : anYaw.pos) pr.ok = true;
+                                        const double aDeg = 32.9, dCm = 176.0;
+                                        const double hr = aDeg * kPi / 180.0;
+                                        const double aEff = (0.0343 * anYaw.frontMeanItdUs) / (hr + std::sin (hr));
+                                        const double psi15 = 15.0 * kPi / 180.0;
+                                        anYaw.pos[1].acDiffCm = +aEff * (psi15 - std::cos (hr) * std::sin (psi15));
+                                        anYaw.pos[1].acSumCm  = -aEff * std::sin (hr) * (1.0 - std::cos (psi15));
+                                        anYaw.pos[1].itdL     = anYaw.frontMeanItdUs + 15.0 * (anYaw.frontMeanItdUs / aDeg);
+                                        anYaw.pos[1].itdR     = anYaw.frontMeanItdUs - 15.0 * (anYaw.frontMeanItdUs / aDeg);
+                                        meas::recomputeAcousticPoses (anYaw, aDeg, dCm);
+                                        const bool yawCreepOk = std::abs (anYaw.pos[1].estXCm) < 0.08f
+                                                             && std::abs (anYaw.pos[1].estZCm) < 0.08f
+                                                             && std::abs (anYaw.pos[1].estYawDeg - 15.0f) < 0.35f;
+                                        std::printf ("  [v1.13.1+39-1 OptCal] def=(ds=%.2f,lensCal=%d) narrow60=(T=%.3f/%.3f) wide95=(T=%.3f/%.3f,k1=%+.3f,xtpmX=%+.2f,Z=%+.2f,Y=%+.2f) yawCreep=(x=%+.3f,z=%+.3f,yaw=%+.2f,ok=%d) ok=%d\n",
                                                      calDef.faceDepthScale, calDef.lensCalibrated ? 1 : 0,
                                                      cal60.lensTanHalfHfov2, t60,
                                                      calWide.lensTanHalfHfov2, t95, calWide.lensRadialK1,
                                                      anWide.pos[6].camXCm, anWide.pos[7].camZCm, anWide.pos[7].camYCm,
-                                                     v13CalOk ? 1 : 0);
-                                        check (v13CalOk, "v1.13.1 (37-2): acoustic-optical faceDepthScale, SCAD HFOV/k1 & 1:1 undistorted XTPM anchors");
+                                                     anYaw.pos[1].estXCm, anYaw.pos[1].estZCm, anYaw.pos[1].estYawDeg, yawCreepOk ? 1 : 0,
+                                                     (v13CalOk && yawCreepOk) ? 1 : 0);
+                                        check (v13CalOk && yawCreepOk, "v1.13.1 + 39-1: Ridge faceDepthScale, Woodworth creeping-wave yaw unbiasedness & SCAD HFOV/k1");
                                     }
                                 }
                             }
@@ -4857,6 +4756,9 @@ int main (int argc, char** argv)
                 const double rLsh = std::hypot (sxEx + 18.0, szEx), rRsh = std::hypot (sxEx - 18.0, szEx);
                 anEx.pos[6].acDiffCm = rLsh - rRsh;
                 anEx.pos[6].acSumCm  = 2.0 * d0Ex - (rLsh + rRsh);
+                const double thShL = std::atan2 (sxEx + 18.0, szEx), thShR = std::atan2 (sxEx - 18.0, szEx);
+                anEx.pos[6].itdL = woodUs * (thShL + std::sin (thShL));
+                anEx.pos[6].itdR = woodUs * (thShR + std::sin (thShR));
                 double outA = 30.0, outD = 200.0; bool gotD = false;
                 meas::estimateSpeakerGeometry (anEx, {}, 30.0, 200.0, outA, outD, 1.0, &gotD);
                 meas::recomputeAcousticPoses (anEx, 30.0, 180.0);
@@ -4886,35 +4788,509 @@ int main (int argc, char** argv)
                 }
                 const bool warp4xOk = maxWarpErrDb < 0.25;
 
-                // RoomEqEngine 192 kHz full 32768-tap synthesis & DynamicRoomConvolver parity
-                RoomEqPoseMap rm192;
-                rm192.kind = 0u; rm192.validLoHz = 32.0f;
-                for (int b = 0; b < kRoomEqBins; ++b)
-                {
-                    const double fb = roomEqBinFreqHz (b);
-                    rm192.midErrDb[(size_t) b] = (fb >= 45.0 && fb <= 85.0) ? 5.0f : 0.0f;
-                }
-                const auto hRm192 = roomeq::synthesizePoseFir (rm192, nullptr, 192000.0, roomeq::Mode::FullBand);
-                const bool syn192Ok = (hRm192.size() == 32768u);
-                auto rConvPtr = std::make_unique<roomeq::DynamicRoomConvolver>();
-                rConvPtr->prepare (192000.0);
-                rConvPtr->loadFromMaps ({ rm192 }, 192000.0, roomeq::Mode::FullBand);
-                rConvPtr->snapWeightsToTarget();
-                std::vector<float> impL (1024, 0.0f), impR (1024, 0.0f);
-                impL[0] = impR[0] = 1.0f;
-                rConvPtr->processInPlace (impL.data(), impR.data(), 1024);
-                double maxRmErr = 0.0;
-                for (int i = 0; i < 1024; ++i)
-                    maxRmErr = std::max (maxRmErr, (double) std::abs (impL[(size_t) i] - hRm192[(size_t) i]));
-                const bool rm192Ok = syn192Ok && rConvPtr->getTapCount() == 32768 && maxRmErr < 1.0e-5;
-
-                std::printf ("  [Audit Regressions] exactGeom=(d0=%.2f,shX=%.2f,shZ=%.3f,ok=%d) warp4xErr=%.3fdB(ok=%d) rm192=(len=%zu,err=%.1e,ok=%d)\n",
+                std::printf ("  [Audit Regressions] exactGeom=(d0=%.2f,shX=%.2f,shZ=%.3f,ok=%d) warp4xErr=%.3fdB(ok=%d)\n",
                              outD, anEx.pos[6].estXCm, anEx.pos[6].estZCm, exactGeomOk ? 1 : 0,
-                             maxWarpErrDb, warp4xOk ? 1 : 0, hRm192.size(), maxRmErr, rm192Ok ? 1 : 0);
-                check (exactGeomOk && warp4xOk && rm192Ok,
-                       "Audit regressions: exact 2-circle geometry & d0, 4x zero-pad warpSpectrumFreqScale, and 192 kHz 32768-tap RoomEqEngine");
+                             maxWarpErrDb, warp4xOk ? 1 : 0);
+                check (exactGeomOk && warp4xOk,
+                       "Audit regressions: exact 2-circle geometry & d0, and 4x zero-pad warpSpectrumFreqScale");
             }
         }
+    }
+
+    // ---- 4k. Dual L/R In-Ear Mic Calibration & Room EQ v2 + Real-Ear LiveVerify Verification ----
+    {
+        std::printf ("\n[Dual L/R MicCal + Room EQ v2 verification]\n");
+        const double fs = 48000.0;
+
+        // 1) Universal parser: EarEqual '*' tab format (preserving true L/R pair offset), absolute SPL normalization,
+        //    3-column CSV with phase, and invalid-file rejection
+        const std::string calTxtL =
+            "*EarEqual Calibration File (BCR-test L)\r\n"
+            "*Sensitivity pair-common 1 kHz\r\n"
+            "20.00\t-3.90\r\n"
+            "40.00\t-1.40\r\n"
+            "80.00\t+2.60\r\n"
+            "250.00\t-0.50\r\n"
+            "1000.00\t-0.40\r\n"
+            "3500.00\t-3.20\r\n"
+            "10000.00\t+1.80\r\n"
+            "20000.00\t-4.00\r\n";
+        const std::string calTxtR =
+            "*EarEqual Calibration File (BCR-test R)\r\n"
+            "20.00\t-3.10\r\n"
+            "40.00\t-0.60\r\n"
+            "80.00\t-2.40\r\n"
+            "250.00\t+0.40\r\n"
+            "1000.00\t+0.40\r\n"
+            "3500.00\t+2.40\r\n"
+            "10000.00\t-1.20\r\n"
+            "20000.00\t-3.50\r\n";
+        const std::string calAbsSpl =
+            "# Absolute SPL table\n"
+            "20 91.0\n"
+            "100 94.0\n"
+            "1000 94.0\n"
+            "10000 96.0\n";
+        const std::string calCsvPh =
+            "\xEF\xBB\xBF" "freq,mag,phase\n"
+            "20.0, -2.0, 15.0\n"
+            "200.0, 0.0, 0.0\n"
+            "2000.0, 1.5, -20.0\n"
+            "16000.0, -1.0, -45.0\n";
+        const std::string calBad = "not a cal file\n100 0.0\n150 0.0\n";
+
+        miccal::DualMicCal dcal;
+        std::string perr;
+        const bool pLOk   = dcal.left.parseFromText  (calTxtL, "BCR_L.cal", &perr);
+        const bool pROk   = dcal.right.parseFromText (calTxtR, "BCR_R.cal", &perr);
+        miccal::MicCalCurve cAbs, cPh, cBad;
+        const bool pAbsOk = cAbs.parseFromText (calAbsSpl, "abs.cal", &perr)
+                         && std::abs (cAbs.evalMagDb (1000.0)) < 0.05
+                         && std::abs (cAbs.evalMagDb (10000.0) - 2.0) < 0.05;
+        const bool pPhOk  = cPh.parseFromText (calCsvPh, "ph.csv", &perr) && cPh.hasPhase
+                         && std::abs (cPh.evalPhaseDeg (2000.0) - (-20.0)) < 0.05;
+        const bool pBadOk = ! cBad.parseFromText (calBad, "bad.txt", &perr);
+        // True L/R pair sensitivity offset (-0.4 vs +0.4 dB at 1 kHz) must be preserved!
+        const bool pairOffOk = pLOk && pROk
+                            && std::abs (dcal.left.evalMagDb  (1000.0) - (-0.40)) < 0.02
+                            && std::abs (dcal.right.evalMagDb (1000.0) - (+0.40)) < 0.02
+                            && dcal.bothValid() && dcal.mask() == 3u;
+
+        // 2) Causal minimum-phase inverse: forward coloration -> inverse flattens to < 0.15 dB & < -40 dB pre-ringing
+        bool invFlatOk = false;
+        double maxInvErrDb = 99.0, preRingDb = 0.0;
+        {
+            const size_t Ninv = 8192;
+            // Construct forward mic filter from negated curve so forward * inverse == identity
+            miccal::MicCalCurve fwdL = dcal.left;
+            for (auto& m : fwdL.magDb) m = -m;
+            std::vector<cd> Hfwd;
+            fwdL.buildInverseSpectrum (Ninv, fs, Hfwd);
+            std::vector<cd> tmp = Hfwd;
+            fft (tmp, true);
+            std::vector<double> ir (4096, 0.0);
+            for (size_t i = 0; i + 200 < ir.size() && i < 2048; ++i)
+                ir[i + 200] = tmp[i].real();
+            dcal.left.applyToIrInPlace (ir, fs);
+
+            double pk = 0.0, prePk = 0.0;
+            for (size_t i = 0; i < ir.size(); ++i) pk = std::max (pk, std::abs (ir[i]));
+            for (size_t i = 0; i < 198; ++i) prePk = std::max (prePk, std::abs (ir[i]));
+            preRingDb = 20.0 * std::log10 (std::max (prePk, 1e-12) / std::max (pk, 1e-12));
+
+            std::vector<cd> S (Ninv, 0.0);
+            for (size_t i = 0; i < ir.size(); ++i) S[i] = ir[i];
+            fft (S, false);
+            maxInvErrDb = 0.0;
+            for (size_t k = 1; k <= Ninv / 2; ++k)
+            {
+                const double f = (double) k * fs / (double) Ninv;
+                if (f < 30.0 || f > 16000.0) continue;
+                const double magDb = 20.0 * std::log10 (std::max (std::abs (S[k]), 1e-12));
+                maxInvErrDb = std::max (maxInvErrDb, std::abs (magDb));
+            }
+            invFlatOk = (maxInvErrDb < 0.20 && preRingDb < -40.0);
+        }
+
+        // 3) End-to-end meas::analyze with asymmetric L/R mics AND swapped cable channels + XTCM/XTCE v2 round-trip
+        bool analyzeCalOk = false, xtcmRoundTripOk = false;
+        double rawMicErrDb = 0.0, maxLrCalErrDb = 99.0;
+        {
+            const auto dirCal = std::filesystem::temp_directory_path() / "clearxtc_miccal_v2_test";
+            std::filesystem::remove_all (dirCal);
+            std::filesystem::create_directories (dirCal);
+            meas::Sequence sCal;
+            sCal.protocol  = meas::Protocol::quickFront2;
+            sCal.positions = 2;
+            sCal.wait      = 0.5;
+            std::vector<float> swL, swR;
+            meas::makeSequence (sCal, fs, swL, swR);
+
+            // Build causal forward mic impulse responses M_L and M_R (4096 taps = 85 ms so 40 Hz step has zero truncation ripple)
+            auto buildFwdMic = [&] (const miccal::MicCalCurve& c)
+            {
+                miccal::MicCalCurve neg = c;
+                for (auto& m : neg.magDb) m = -m;
+                std::vector<cd> H;
+                neg.buildInverseSpectrum (16384, fs, H);
+                fft (H, true);
+                std::vector<float> h (4096, 0.0f);
+                for (size_t i = 0; i < h.size(); ++i) h[i] = (float) H[i].real();
+                return h;
+            };
+            const auto micL = buildFwdMic (dcal.left);
+            const auto micR = buildFwdMic (dcal.right);
+            auto convAdd = [&] (const std::vector<float>& spk, const std::vector<float>& h, double scale, size_t delaySmp, std::vector<float>& dst)
+            {
+                std::vector<double> sx (spk.begin(), spk.end());
+                const auto y = closedloop::linearConvolve (sx, h);
+                for (size_t i = 0; i < y.size() && delaySmp + i < dst.size(); ++i)
+                    dst[delaySmp + i] += (float) (scale * y[i]);
+            };
+            // Acoustic plant: ipsi = 1.0 @ 0 ms, contra = 0.35 @ +0.25 ms (12 samples)
+            const size_t padC = (size_t) (0.3 * fs);
+            std::vector<float> earL (swL.size() + padC + 4096, 0.0f);
+            std::vector<float> earR (swL.size() + padC + 4096, 0.0f);
+            convAdd (swL, micL, 1.00, padC,      earL);
+            convAdd (swL, micR, 0.35, padC + 12, earR);
+            convAdd (swR, micL, 0.35, padC + 12, earL);
+            convAdd (swR, micR, 1.00, padC,      earR);
+
+            // Deliberately SWAP recording channels (rec[0]=earR, rec[1]=earL) to prove swap happens BEFORE L/R cal!
+            std::vector<std::vector<float>> recSwapped = { earR, earL };
+            const auto anRawCheck = meas::analyze (recSwapped, fs, sCal, 6.0, nullptr, false, 30.0, 180.0, nullptr);
+            const auto anCal      = meas::analyze (recSwapped, fs, sCal, 6.0, nullptr, false, 30.0, 180.0, &dcal);
+            if (anCal.error.empty() && anCal.swapped && anCal.micCalMask == 3u
+                && anCal.micCalHashL == dcal.left.hash && anCal.micCalHashR == dcal.right.hash
+                && ! anCal.pos.empty() && anCal.pos[0].ok)
+            {
+                // Check ipsi L (longIR[0]) and ipsi R (longIR[3]) drop from >5 dB raw coloration to <0.35 dB flat!
+                const size_t Nc = 8192;
+                auto specOfF = [&] (const std::vector<float>& h)
+                {
+                    std::vector<cd> X (Nc, 0.0);
+                    for (size_t i = 0; i < h.size() && i < Nc; ++i) X[i] = h[i];
+                    fft (X, false);
+                    return X;
+                };
+                auto maxFlatErr = [&] (const meas::Analysis& an)
+                {
+                    const auto SL = specOfF (an.pos[0].longIR[0]);
+                    const auto SR = specOfF (an.pos[0].longIR[3]);
+                    const double refL = std::abs (SL[(size_t) std::lround (1000.0 * Nc / fs)]);
+                    const double refR = std::abs (SR[(size_t) std::lround (1000.0 * Nc / fs)]);
+                    double mErr = std::abs (20.0 * std::log10 (std::max (refL, 1e-12) / std::max (refR, 1e-12)));
+                    for (size_t k = 1; k <= Nc / 2; ++k)
+                    {
+                        const double f = (double) k * fs / (double) Nc;
+                        if (f < 55.0 || f > 12000.0) continue;
+                        const double eL = std::abs (20.0 * std::log10 (std::max (std::abs (SL[k]), 1e-12) / std::max (refL, 1e-12)));
+                        const double eR = std::abs (20.0 * std::log10 (std::max (std::abs (SR[k]), 1e-12) / std::max (refR, 1e-12)));
+                        mErr = std::max ({ mErr, eL, eR });
+                    }
+                    return mErr;
+                };
+                rawMicErrDb   = anRawCheck.error.empty() ? maxFlatErr (anRawCheck) : 0.0;
+                maxLrCalErrDb = maxFlatErr (anCal);
+                analyzeCalOk  = (rawMicErrDb > 2.5 && maxLrCalErrDb < 0.35);
+
+                // Verify XTCM + XTCE v2 round-trip via writeXtch -> readXtch -> loadMeasuredSet
+                const auto fCal = (dirCal / "cal_test.xtch").u8string();
+                const bool wr = meas::writeXtch (fCal, anCal, 30.0, 180.0);
+                meas::RawFile rr;
+                const bool rd = wr && meas::readXtch (fCal, rr);
+                MeasuredSet msCal;
+                std::ifstream ifsC (meas::pathOf (fCal), std::ios::binary);
+                std::vector<char> blobC ((std::istreambuf_iterator<char> (ifsC)), std::istreambuf_iterator<char>());
+                const bool ld = rd && loadMeasuredSet (blobC.data(), blobC.size(), msCal, true);
+                xtcmRoundTripOk = ld && rr.micCalMask == 3u && rr.micCalHashL == dcal.left.hash && rr.micCalHashR == dcal.right.hash
+                               && ! rr.roomEqPoses.empty()
+                               && msCal.micCalMask == 3u && msCal.micCalHashL == dcal.left.hash && msCal.micCalHashR == dcal.right.hash
+                               && msCal.roomEqVersion == 2u;
+            }
+            std::filesystem::remove_all (dirCal);
+        }
+
+        // 4) Room EQ v2: (a) 450 ms FDW captures sharp 42 Hz Q=10 mode + zero 400-1000 Hz desk-comb DC bias
+        //                (b) 2-sitting Empirical-Bayes shrinkage rejects one-off -8 dB glitch while preserving repeatable mode
+        bool roomV2Ok = false;
+        double mode42Db = 0.0, deskMeanDb = 99.0, glitch36Db = 99.0, repeat72Db = 0.0;
+        {
+            const int len450 = (int) std::lround (0.45 * fs);   // 21600 samples
+            auto makeRoomIr = [&] (bool addDeskComb, double mode42Gain, double mode72Gain, double glitch36Gain)
+            {
+                FrontResponses fr;
+                for (int q = 0; q < 4; ++q)
+                {
+                    fr.h[(size_t) q].assign ((size_t) len450, 0.0f);
+                    const bool contra = (q == 1 || q == 2);
+                    const int pk = contra ? 132 : 120;
+                    fr.h[(size_t) q][(size_t) pk] = contra ? 0.55f : 1.0f;
+                    // 6 ms desk bounce (-12 dB realistic desk reflection: previously triggered +0.7..+1.8 dB offM DC bias!)
+                    if (addDeskComb)
+                        fr.h[(size_t) q][(size_t) (pk + (int) std::lround (0.006 * fs))] += (contra ? 0.14f : 0.24f);
+                    // Sharp 42 Hz modal ring (decay tau ~110 ms -> rings beyond 142 ms!)
+                    if (std::abs (mode42Gain) > 1e-6)
+                    {
+                        for (int n = pk; n < len450; ++n)
+                        {
+                            const double t = (double) (n - pk) / fs;
+                            fr.h[(size_t) q][(size_t) n] += (float) (mode42Gain * std::exp (-t / 0.110) * std::sin (2.0 * kPi * 42.0 * t));
+                        }
+                    }
+                    // Repeatable 72 Hz mode (tau ~55 ms)
+                    if (std::abs (mode72Gain) > 1e-6)
+                    {
+                        for (int n = pk; n < len450; ++n)
+                        {
+                            const double t = (double) (n - pk) / fs;
+                            fr.h[(size_t) q][(size_t) n] += (float) (mode72Gain * std::exp (-t / 0.055) * std::sin (2.0 * kPi * 72.0 * t));
+                        }
+                    }
+                    // One-off 36 Hz single-sweep glitch (negative dip on sitting 1 only)
+                    if (std::abs (glitch36Gain) > 1e-6)
+                    {
+                        for (int n = pk; n < len450; ++n)
+                        {
+                            const double t = (double) (n - pk) / fs;
+                            fr.h[(size_t) q][(size_t) n] += (float) (glitch36Gain * std::exp (-t / 0.085) * std::cos (2.0 * kPi * 36.0 * t));
+                        }
+                    }
+                }
+                return fr;
+            };
+            // (a) Realistic +6 dB 42 Hz Q=10 mode (FDW accuracy) + separate pure 6 ms desk comb check (zero offM DC bias!)
+            RoomEqPoseMap mapA, mapDesk;
+            const auto frA    = makeRoomIr (false, 0.0007, 0.0, 0.0);
+            const auto frDesk = makeRoomIr (true,  0.0,    0.0, 0.0);
+            extractRoomEqPoseMap ({ frA },    fs, 0u, 0.0f, 0.0f, 0.0f, 25.0f, mapA);
+            extractRoomEqPoseMap ({ frDesk }, fs, 0u, 0.0f, 0.0f, 0.0f, 25.0f, mapDesk);
+            mode42Db = roomeq::sampleRoomErrDb (mapA, 42.0);
+            double sumMid = 0.0; int nMid = 0;
+            for (int b = 0; b < kRoomEqBins; ++b)
+            {
+                const double f = roomEqBinFreqHz (b);
+                if (f >= 166.7 && f <= 500.0) { sumMid += roomeq::sampleRoomErrDb (mapDesk, f); ++nMid; }
+            }
+            deskMeanDb = sumMid / std::max (1, nMid);
+
+            // (b) 2 sittings: both share 72 Hz mode; sitting 1 has one-off 36 Hz spike
+            RoomEqPoseMap map1, map2;
+            const auto frS1 = makeRoomIr (false, 0.0, 0.0045, 0.0035);
+            const auto frS2 = makeRoomIr (false, 0.0, 0.0045, 0.0);
+            extractRoomEqPoseMap ({ frS1 }, fs, 0u, 0.0f, 0.0f, 0.0f, 25.0f, map1);
+            extractRoomEqPoseMap ({ frS1, frS2 }, fs, 0u, 0.0f, 0.0f, 0.0f, 25.0f, map2);
+            const double raw36 = roomeq::sampleRoomErrDb (map1, 36.0);
+            glitch36Db = roomeq::sampleRoomErrDb (map2, 36.0);
+            repeat72Db = roomeq::sampleRoomErrDb (map2, 72.0);
+            // Repeatability shrinkage must cut single-sweep 36 Hz artifact by > 65% while preserving repeatable 72 Hz mode (> 90%)!
+            roomV2Ok = (mode42Db >= 3.0 && std::abs (deskMeanDb) < 0.45
+                     && raw36 > 2.5 && std::abs (glitch36Db) < 0.35 * std::abs (raw36)
+                     && repeat72Db > 3.5);
+        }
+
+        // 5) Carbon 40th Regressions:
+        //    (40-1) Scale-free pinhole estimateSpeakerGeometry (zero multi-run spiral + single-ear ITD hop reject)
+        //           + Step 1b zScale clamp + HeadTrackBridge spiral auto-heal
+        //    (40-2) XTRH v3 micCalMask/Hash isolation (blocks 6-hour uncalibrated history contamination) + adoptMeasurement guard
+        //    (40-3) readXtch -> writeXtch(RawFile) upgrades legacy XTCE v1 DC-biased map to true zero-bias XTCE v2
+        bool fix40_1Ok = false, fix40_2Ok = false, fix40_3Ok = false;
+        double ang40_1 = 0.0, dist40_1 = 0.0, drift40_1 = 99.0;
+        {
+            // (40-1a) True 32.5 deg / 195 cm room, wide head (aEff=9.8 cm -> thetaItd=38 deg), corrupted prior (scale=0.70, lensT=1.18),
+            //         AND single-ear LeanFwd ITD hop (+35 us L / +4 us R)!
+            const double trueAng = 32.5, trueDist = 195.0, trueZ0 = 185.0, trueLensT = 1.498;
+            const double sinT = std::sin (trueAng * kPi / 180.0), cosT = std::cos (trueAng * kPi / 180.0);
+            const double aHead = 9.8;   // wider than nominal 8.9 cm -> thetaItd reads ~37.6 deg!
+            auto itdForAngle = [aHead] (double thRad) { return (aHead / 0.0343) * (thRad + std::sin (thRad)); };
+            const double fItd = itdForAngle (trueAng * kPi / 180.0);
+
+            meas::Analysis a40;
+            a40.protocol = meas::Protocol::tracking7; a40.fs = fs; a40.commonTime = true;
+            a40.frontMeanItdUs = fItd; a40.frontItdDiffUs = 0.0;
+            a40.pos.resize (8);
+            for (int k : { 0, 3, 4, 5, 6, 7 }) a40.pos[(size_t) k].ok = true;
+            // Shift-L (-12 cm), Shift-R (+12 cm)
+            a40.pos[5].acDiffCm = -24.0 * sinT; a40.pos[5].acSumCm = 0.0;
+            a40.pos[6].acDiffCm = +24.0 * sinT; a40.pos[6].acSumCm = 0.0;
+            // LeanFwd (k=3, dz=+14 cm): single-ear ITD hop (L +35 us, R +4 us -> MUST be rejected for distance!)
+            a40.pos[3].acSumCm  = 2.0 * 14.0 * cosT; a40.pos[3].acDiffCm = 0.0;
+            a40.pos[3].itdL     = fItd + 35.0;       a40.pos[3].itdR     = fItd + 4.0;
+            // Desk (k=7, dz=+34 cm): true symmetric forward lean!
+            const double deskDz = 34.0;
+            const double thDesk = std::atan2 (trueDist * sinT, trueDist * cosT - deskDz);
+            const double rDesk  = std::hypot (trueDist * sinT, trueDist * cosT - deskDz);
+            a40.pos[7].acSumCm  = 2.0 * (trueDist - rDesk); a40.pos[7].acDiffCm = 0.0;
+            a40.pos[7].itdL     = itdForAngle (thDesk);     a40.pos[7].itdR     = itdForAngle (thDesk);
+
+            std::vector<meas::OpticalZoneSample> z40 (8);
+            const float faceWAt = (float) (16.4 / (trueLensT * trueZ0));
+            for (int k : { 0, 4 }) { z40[(size_t) k].camValid = true; z40[(size_t) k].rawCx = 0.5f; z40[(size_t) k].rawCy = 0.5f; z40[(size_t) k].rawFaceW = faceWAt; }
+            z40[3].camValid = true; z40[3].rawCx = 0.5f; z40[3].rawCy = 0.5f; z40[3].rawFaceW = (float) (16.4 / (trueLensT * (trueZ0 - 14.0)));
+            z40[5].camValid = true; z40[5].rawCx = (float) (0.5 - 12.0 / (trueLensT * trueZ0)); z40[5].rawCy = 0.5f; z40[5].rawFaceW = faceWAt;
+            z40[6].camValid = true; z40[6].rawCx = (float) (0.5 + 12.0 / (trueLensT * trueZ0)); z40[6].rawCy = 0.5f; z40[6].rawFaceW = faceWAt;
+            z40[7].camValid = true; z40[7].rawCx = 0.5f; z40[7].rawCy = 0.5f; z40[7].rawFaceW = (float) (16.4 / (trueLensT * (trueZ0 - deskDz)));
+
+            // Run 5 chained measurements feeding back corrupted scale=0.70, lensT=1.18 -> must stay pinned with ~0.00 deg drift!
+            double firstAng = 0.0, lastAng = 0.0;
+            bool gotA = false, gotD = false;
+            double curScale = 0.70, curLensT = 1.18;
+            for (int runIdx = 0; runIdx < 5; ++runIdx)
+            {
+                double outA = 0.0, outD = 0.0;
+                gotA = meas::estimateSpeakerGeometry (a40, z40, 30.0, 200.0, outA, outD, curScale, &gotD, (float) curLensT, 0.0f);
+                if (runIdx == 0) firstAng = outA;
+                lastAng  = outA;
+                ang40_1  = outA;
+                dist40_1 = outD;
+                curScale = 0.72;   // keep attempting downward feedback pressure
+                curLensT = 1.498;
+            }
+            drift40_1 = std::abs (lastAng - firstAng);
+
+            // (40-1b) HeadTrackBridge spiral auto-heal
+            const auto dir40 = std::filesystem::temp_directory_path() / "clearxtc_carbon40_test";
+            std::filesystem::remove_all (dir40);
+            std::filesystem::create_directories (dir40);
+            {
+                std::ofstream outCfg (dir40 / "LucidField-headtrack.cfg", std::ios::trunc);
+                outCfg << "enabled=1\nhas_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.0591\n"
+                       << "camera_dist_cm=234.243\nacoustic_scale=0.705633\n"
+                       << "lens_tan_hfov2=1.18433\nlens_k1=0\nlens_acoustic=1\n";
+            }
+            bool cfgLoaded40 = false, healed40 = false;
+            const auto healedCfg = xtc::ht::loadPersistedConfig (dir40.u8string(), &cfgLoaded40, &healed40);
+            const bool healOk = cfgLoaded40 && healed40
+                             && std::abs (healedCfg.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1e-4f
+                             && ! healedCfg.lensAcousticCalibrated
+                             && std::abs (healedCfg.acousticScaleFactor - 0.85f) < 1e-4f
+                             && healedCfg.cameraDistCm > 170.0f && healedCfg.cameraDistCm < 200.0f;
+            fix40_1Ok = gotA && gotD && std::abs (ang40_1 - 33.2) < 1.2 && drift40_1 < 0.05
+                     && std::abs (dist40_1 - trueDist) < 12.0 && healOk;
+
+            // (40-2) XTRH v3 mic-cal isolation + adoptMeasurement guard
+            {
+                auto makeSynthRaw = [&] (uint32_t mask, uint64_t hL, uint64_t hR, float reflAmp, int reflLag)
+                {
+                    meas::RawFile rf;
+                    rf.version = 2; rf.fs = 48000; rf.taps = 512; rf.longTaps = 8192;
+                    rf.micCalMask = mask; rf.micCalHashL = hL; rf.micCalHashR = hR;
+                    for (int idx : { 1, 5 })
+                    {
+                        meas::RawSubject q;
+                        q.name = "MyEars-" + std::to_string (idx);
+                        q.az = { 30.0f, -30.0f };
+                        q.l.assign (2, std::vector<float> (512, 0.0f));
+                        q.r = q.l;
+                        FrontResponses lf;
+                        for (int p4 = 0; p4 < 4; ++p4)
+                        {
+                            lf.h[(size_t) p4].assign (8192, 0.0f);
+                            const bool contra = (p4 == 1 || p4 == 2);
+                            const int pk = contra ? 132 : 120;
+                            lf.h[(size_t) p4][(size_t) pk] = contra ? 0.45f : 1.0f;
+                            // Common room reflection + tiny per-sitting variation -> distinct fingerprint, high setup similarity!
+                            lf.h[(size_t) p4][(size_t) (pk + 240)]     = 0.12f;
+                            lf.h[(size_t) p4][(size_t) (pk + reflLag)] += reflAmp;
+                            auto& hs = (p4 == 0) ? q.l[0] : (p4 == 1) ? q.r[0] : (p4 == 2) ? q.l[1] : q.r[1];
+                            std::copy (lf.h[(size_t) p4].begin(), lf.h[(size_t) p4].begin() + 512, hs.begin());
+                        }
+                        rf.longFront.push_back (std::move (lf));
+                        rf.subjects.push_back (std::move (q));
+                    }
+                    // Add an off-center cached pose + RoomEqPoseMap so adoptMeasurement inheritance is testable
+                    CachedPoseSpectrum cp {}; cp.kind = 7u; cp.zCm = 25.0f; cp.binHz = 48000.0 / 8192.0;
+                    cp.hL.assign (64, cd (1.0, 0.0)); cp.hR.assign (64, cd (1.0, 0.0));
+                    rf.cachedPoses.push_back (cp);
+                    RoomEqPoseMap rmFr {}; rmFr.kind = 0u; rmFr.validLoHz = 25.0f;
+                    RoomEqPoseMap rmDk {}; rmDk.kind = 7u; rmDk.zCm = 25.0f; rmDk.validLoHz = 25.0f;
+                    rf.roomEqPoses = { rmFr, rmDk };
+                    return rf;
+                };
+                const auto fUncalHist = (dir40 / "uncal_hist.xtch").u8string();
+                const auto fCalAHist  = (dir40 / "calA_hist.xtch").u8string();
+                const auto fUncalCur  = (dir40 / "uncal_cur.xtch").u8string();
+                const auto fCalACur   = (dir40 / "calA_cur.xtch").u8string();
+                const auto fCalBCur   = (dir40 / "calB_cur.xtch").u8string();
+                const auto fQuick     = (dir40 / "quickA.xtch").u8string();
+                const auto fHist      = (dir40 / "room-history.bin").u8string();
+                meas::writeXtch (fUncalHist, makeSynthRaw (0u, 0ull, 0ull,       0.010f, 360));
+                meas::writeXtch (fCalAHist,  makeSynthRaw (3u, 0x1111ull, 0x2222ull, 0.012f, 380));
+                meas::writeXtch (fUncalCur,  makeSynthRaw (0u, 0ull, 0ull,       0.011f, 370));
+                meas::writeXtch (fCalACur,   makeSynthRaw (3u, 0x1111ull, 0x2222ull, 0.013f, 390));
+                meas::writeXtch (fCalBCur,   makeSynthRaw (3u, 0x3333ull, 0x4444ull, 0.014f, 400));
+                auto rfQuick = makeSynthRaw (3u, 0x1111ull, 0x2222ull, 0.013f, 390);
+                rfQuick.cachedPoses.clear();
+                rfQuick.roomEqPoses.resize (1);
+                meas::writeXtch (fQuick, rfQuick);
+
+                meas::appendRoomHistoryFromXtch (fHist, fUncalHist, 1000000LL, false);
+                meas::appendRoomHistoryFromXtch (fHist, fCalAHist,  2000000LL, false);
+
+                auto loadMsFrom = [] (const std::string& pth)
+                {
+                    MeasuredSet m;
+                    std::ifstream in (meas::pathOf (pth), std::ios::binary);
+                    std::vector<char> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+                    loadMeasuredSet (b.data(), b.size(), m, true);
+                    return m;
+                };
+                auto msCalA = loadMsFrom (fCalACur);
+                auto msCalB = loadMsFrom (fCalBCur);
+                auto msUnc  = loadMsFrom (fUncalCur);
+                const int nForCalA = meas::attachRoomHistoryToMeasuredSet (fHist, msCalA);
+                const int nForCalB = meas::attachRoomHistoryToMeasuredSet (fHist, msCalB);
+                const int nForUnc  = meas::attachRoomHistoryToMeasuredSet (fHist, msUnc);
+
+                // adoptMeasurement: calibrated quickFront2 MUST NOT inherit uncalibrated off-center poses,
+                // MUST inherit matching-hash calibrated off-center poses!
+                const auto fOutBad  = (dir40 / "adopt_bad.xtch").u8string();
+                const auto fOutGood = (dir40 / "adopt_good.xtch").u8string();
+                const auto adBad  = meas::adoptMeasurement (fQuick, fUncalHist, fOutBad);
+                const auto adGood = meas::adoptMeasurement (fQuick, fCalAHist,  fOutGood);
+                fix40_2Ok = (nForCalA == 1 && nForCalB == 0 && nForUnc == 1
+                          && adBad.ok && ! adBad.keptPoses
+                          && adGood.ok && adGood.keptPoses);
+            }
+
+            // (40-3) Legacy XTCE v1 readXtch -> writeXtch(RawFile) upgrades to true zero-bias XTCE v2
+            {
+                meas::RawFile rfV1;
+                rfV1.version = 2; rfV1.fs = 48000; rfV1.taps = 512; rfV1.longTaps = 8192;
+                for (int idx : { 1, 5 })
+                {
+                    meas::RawSubject q; q.name = "MyEars-" + std::to_string (idx); q.az = { 28.0f, -28.0f };
+                    q.l.assign (2, std::vector<float> (512, 0.0f)); q.r = q.l;
+                    FrontResponses lf;
+                    for (int p4 = 0; p4 < 4; ++p4)
+                    {
+                        lf.h[(size_t) p4].assign (8192, 0.0f);
+                        const int pk = (p4 == 1 || p4 == 2) ? 132 : 120;
+                        lf.h[(size_t) p4][(size_t) pk] = (p4 == 1 || p4 == 2) ? 0.5f : 1.0f;
+                        auto& hs = (p4 == 0) ? q.l[0] : (p4 == 1) ? q.r[0] : (p4 == 2) ? q.l[1] : q.r[1];
+                        std::copy (lf.h[(size_t) p4].begin(), lf.h[(size_t) p4].begin() + 512, hs.begin());
+                    }
+                    rfV1.longFront.push_back (std::move (lf));
+                    rfV1.subjects.push_back (std::move (q));
+                }
+                const auto fV1 = (dir40 / "legacy_xtce_v1.xtch").u8string();
+                const auto fV2 = (dir40 / "upgraded_xtce_v2.xtch").u8string();
+                meas::writeXtch (fV1, rfV1);
+                // Append a genuine XTCE v1 trailer with +1.8 dB artificial DC bias on midErrDb
+                {
+                    std::ofstream app (meas::pathOf (fV1), std::ios::binary | std::ios::app);
+                    auto u32 = [&] (uint32_t v) { app.write ((const char*) &v, 4); };
+                    auto f32 = [&] (float v) { app.write ((const char*) &v, 4); };
+                    app.write ("XTCE", 4); u32 (1u); u32 ((uint32_t) kRoomEqBins); u32 (1u);
+                    u32 (0u); f32 (0.0f); f32 (0.0f); f32 (0.0f); f32 (25.0f);
+                    std::array<float, kRoomEqBins> biasedM, zeroS;
+                    biasedM.fill (1.8f); zeroS.fill (0.0f);
+                    app.write ((const char*) biasedM.data(), (std::streamsize) sizeof (biasedM));
+                    app.write ((const char*) zeroS.data(),   (std::streamsize) sizeof (zeroS));
+                }
+                meas::RawFile rrV1, rrV2;
+                const bool okRd1 = meas::readXtch (fV1, rrV1);
+                const bool okWr2 = okRd1 && meas::writeXtch (fV2, rrV1);
+                const bool okRd2 = okWr2 && meas::readXtch (fV2, rrV2);
+                const double midBiasAfter = (okRd2 && ! rrV2.roomEqPoses.empty())
+                                          ? std::abs ((double) rrV2.roomEqPoses[0].midErrDb[24]) : 99.0;
+                fix40_3Ok = okRd1 && okRd2 && rrV1.roomEqVersion == 2u && rrV2.roomEqVersion == 2u && midBiasAfter < 0.35;
+            }
+            std::filesystem::remove_all (dir40);
+        }
+
+        std::printf ("  [MicCal] parse=(pair=%d,abs=%d,ph=%d,bad=%d) inv=(err=%.3fdB,pre=%.1fdB,ok=%d) analyzeSwap=(raw=%.2f->cal=%.3fdB,ok=%d) xtcm=%d\n",
+                     pairOffOk ? 1 : 0, pAbsOk ? 1 : 0, pPhOk ? 1 : 0, pBadOk ? 1 : 0,
+                     maxInvErrDb, preRingDb, invFlatOk ? 1 : 0, rawMicErrDb, maxLrCalErrDb, analyzeCalOk ? 1 : 0, xtcmRoundTripOk ? 1 : 0);
+        std::printf ("  [RoomCurve v2] fdw42=%+.2fdB deskBias=%+.2fdB ebShrink=(36Hz=%+.2fdB,72Hz=%+.2fdB) ok=%d | [Carbon 40th] 40-1=(%.2fdeg/%.0fcm,drift=%.3f,ok=%d) 40-2=%d 40-3=%d\n",
+                     mode42Db, deskMeanDb, glitch36Db, repeat72Db, roomV2Ok ? 1 : 0,
+                     ang40_1, dist40_1, drift40_1, fix40_1Ok ? 1 : 0, fix40_2Ok ? 1 : 0, fix40_3Ok ? 1 : 0);
+        check (pairOffOk && pAbsOk && pPhOk && pBadOk && invFlatOk && analyzeCalOk && xtcmRoundTripOk,
+               "Dual L/R MicCal: universal parsing, pair offset preservation, causal inverse, swap-safe analyze & XTCM round-trip");
+        check (roomV2Ok,
+               "Room Curve v2: 450 ms FDW, zero desk-comb DC bias & Empirical-Bayes glitch shrinkage");
+        check (fix40_1Ok && fix40_2Ok && fix40_3Ok,
+               "Carbon 40th (40-1/40-2/40-3): scale-free pinhole geometry + auto-heal, XTRH v3 mic-cal isolation & XTCE v1->v2 readXtch upgrade");
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

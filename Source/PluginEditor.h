@@ -14,7 +14,7 @@
 #include <mutex>
 #include <thread>
 
-// Left column: top separation KPIs + live soundstage HUD (tab 0), side filters (tab 1), or Room X-Ray / 3D Room EQ (tab 2)
+// Left column: top separation KPIs + live soundstage HUD (tab 0), side filters (tab 1), or Room Diagnosis / Room Curve (tab 2)
 class ResponseView : public juce::Component, public juce::TooltipClient
 {
 public:
@@ -39,17 +39,27 @@ public:
 
     ResponseView();
     void setCurves (ClearXtcProcessor::Curves c);
+    void setLiveVerify (const ClearXtcProcessor::LiveVerifyRecord& rec);
+    void setClosedLoopInfo (const ClearXtcProcessor::ClosedLoopInfo& info);
     void setPoseAnchors (std::vector<ClearXtcProcessor::PoseAnchorPoint> anchors);
+    bool  isShowingMeasuredSep() const noexcept { return liveVerify.valid; }
+    float getDisplayedBandSep (int b) const noexcept { return (b >= 0 && b < 3) ? -band[b] : 0.0f; }
+    float getLiveFrontBandSep (int b) const noexcept { return (b >= 0 && b < 3) ? -curveOnSep[b] : 0.0f; }
+    void  computeLiveBandSepForTest (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept
+    {
+        computeLiveBandSep (outSep, outOff, outActiveXtc);
+    }
     void setHasFile (bool b);
     int  getTab() const { return tab; }
     void setTab (int t);                       // 0 = 분리도 (실시간 음장), 1 = 필터, 2 = 방 진단
     int  columnWidth() const { return column; }   // from one number to the next; the switches below stand in the same columns
     int  getRoomSimMask() const noexcept { return roomSimMask; }
     void setRoomSimMask (int mask);
-    int  getRoomEqMode() const noexcept { return roomEqMode; }
-    void setRoomEqMode (int mode);
     int  getRoomSubView() const noexcept { return roomSubView; }
-    void setRoomSubView (int sub);             // 0 = 반사 ETC, 1 = 룸보정 곡선
+    void setRoomSubView (int sub);             // 0 = 반사 ETC, 1 = 룸 커브
+    void setMicCalSummary (uint32_t activeMask, uint64_t activeHashL, uint64_t activeHashR,
+                           uint32_t bakedMask,  uint64_t bakedHashL,  uint64_t bakedHashR);
+    void invalidateRoomViews();
     void updateRoomEqPose (float xCm, float yCm, float zCm, bool trackingLocked);
     void updateStageHud (const StageHudInput& in);
     const xtc::roomeq::CurveSnapshot& getRoomEqSnapshot() const noexcept { return roomEqSnap; }
@@ -57,8 +67,7 @@ public:
     std::function<void()> onMeasure;           // without an ear file: opens the measurement
     std::function<xtc::xray::Report()> onNeedRoomXRay;                  // lazily computes Room Acoustic X-Ray on tab 2
     std::function<std::vector<xtc::RoomEqPoseMap>()> onNeedRoomEqMaps;  // lazily loads XTCE 3D room maps for live curve preview
-    std::function<bool(std::array<float, xtc::kRoomEqBins>&)> onNeedRoomEqTarget; // lazily loads preserved 1-oct smooth house curve
-    std::function<void(int)> onRoomEqModeChanged;                       // 0=Off, 1=FullBand, 2=AboveArt
+    std::function<bool(std::array<float, xtc::kRoomEqBins>&)> onNeedRoomEqTarget; // lazily loads preserved smooth reference curve
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -74,18 +83,20 @@ private:
     juce::Rectangle<float> roomEqPlotArea() const;
     void refreshRoomXRay (bool force = false);
     void refreshRoomEqSnapshot();
+    void rebuildDisplayedBands();
     void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
     void paintStageHud (juce::Graphics&);
     void paintRoomXRay (juce::Graphics&);
     void paintRoomEqView (juce::Graphics&);
-    void paintRoomEqBar (juce::Graphics&);
     void fitRange();                           // tall enough for the curves shown
     float xOf (float hz) const;
     float yOf (float db) const;
 
     ClearXtcProcessor::Curves curves;
+    ClearXtcProcessor::LiveVerifyRecord liveVerify {};
+    ClearXtcProcessor::ClosedLoopInfo   clInfo {};
     std::vector<float> limitHigh, limitLow;    // what the filter may do at most, over curves.f
-    float band[3] = {}, topDb = 15.0f, bottomDb = -15.0f;
+    float predBand[3] = {}, band[3] = {}, topDb = 15.0f, bottomDb = -15.0f;
     int  tab = 0, column = 132, pointed = -1;  // pointed: frequency index (tab 1) or ETC/RoomEQ bin (tab 2)
     bool hasFile = false;
     // Live soundstage HUD state (rendered inside tab 0 below the 3 separation numbers)
@@ -96,8 +107,8 @@ private:
     float hudBandWidth[3] = { 0.0f, 0.0f, 0.0f };
     float hudBandCorr[3]  = { 1.0f, 1.0f, 1.0f };
     float hudStageArc[9]  = {};
-    float curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // median XTC-ON separation (positive dB) for 60-250 / 250-1.6k / 1.6-5.2k
-    float curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // median XTC-OFF natural separation (positive dB)
+    float curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // Front XTC-ON separation (positive dB, matches band[0..2]) for 125-400 / 400-1.6k / 1.6-3.5k
+    float curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // Front XTC-OFF natural separation (positive dB) for 125-400 / 400-1.6k / 1.6-3.5k
     bool  hasCurveSep     = false;
     std::vector<ClearXtcProcessor::PoseAnchorPoint> poseAnchors;
     juce::String stageDrawn;
@@ -105,14 +116,15 @@ private:
     xtc::roomeq::PreviewModel roomEqPreview;
     xtc::roomeq::CurveSnapshot roomEqSnap;
     int  roomSimMask = 0;                      // bit 0=side absorb, 1=ceiling/desk, 2=seat center
-    int  roomEqMode  = 0;                      // 0=Off, 1=FullBand (32-380 Hz), 2=AboveArt (150-420 Hz)
-    int  roomSubView = 0;                      // 0=반사 ETC, 1=룸보정 곡선
+    int  roomSubView = 0;                      // 0=반사 ETC, 1=룸 커브
+    uint32_t micCalActiveMask = 0, micCalBakedMask = 0;
+    uint64_t micCalActiveHashL = 0, micCalActiveHashR = 0;
+    uint64_t micCalBakedHashL  = 0, micCalBakedHashR  = 0;
     float livePoseXCm = 0.0f, livePoseYCm = 0.0f, livePoseZCm = 0.0f;
     bool  livePoseLocked = false;
     juce::TextButton separationTab, filterTab, roomTab, measureButton;
     juce::TextButton etcSubTab, eqSubTab;
     juce::TextButton simButtons[3];
-    juce::TextButton roomEqButtons[3];
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
@@ -283,6 +295,7 @@ private:
     void syncProfileUi();
     void updateProfileTooltip (const xtc::bridge::EngineTelemetry& tel);
     void openProfileMenu();
+    void chooseMicCalFile (bool isRight);
     void beginProfilePrompt (int mode, const juce::String& initial = {});
     void commitProfilePrompt();
     void cancelProfilePrompt();
@@ -315,7 +328,7 @@ private:
     bool compareOffState = false, compareOwnedByEditor = false;
     bool trackingShown = false, trackingTrouble = false;
     juce::String trackingText;
-    juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0, roomEqSwitchedAt = 0;
+    juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0;
     juce::Point<int> sizeAtStart;
 
     MeasurePanel measurePanel;
@@ -350,8 +363,9 @@ private:
     bool helperWarns = false, noticeWarns = false;
     juce::Rectangle<int> noticeArea;
 
-    int lastVersion = -1, lastMyEars = -1;
+    int lastVersion = -1, lastVerifyVersion = -1, lastMyEars = -1, lastMicCalVersion = -1;
     bool hasFileNow = true;
+    std::unique_ptr<juce::FileChooser> micCalChooser;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClearXtcEditor)
 };

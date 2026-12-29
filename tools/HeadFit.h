@@ -76,10 +76,11 @@ public:
             num = sLE - (double) used * mL * mE;
             den = sLL - (double) used * mL * mL;
         }
-        if (den < 1.5) return std::clamp (currentScale, 0.72f, 1.32f);
-        // Step with 1.5x gain because HeadFit's solved yaw co-varies slightly with depthScale
-        const double delta = std::clamp (num / den, -0.30, 0.30);
-        return std::clamp ((float) ((double) currentScale + 1.50 * delta), 0.72f, 1.32f);
+        if (den < 1.5) return std::clamp (currentScale, 0.80f, 1.22f);
+        // 39-1: Ridge regularization (+6.0 cm^2) + 15% anatomical prior shrinkage prevents 2-point floor/ceiling slams
+        const double baseScale = (currentScale <= 0.725f || currentScale >= 1.315f) ? 1.0 : (double) currentScale;
+        const double delta = std::clamp (num / (den + 6.0), -0.22, 0.22);
+        return std::clamp ((float) (0.85 * (baseScale + delta) + 0.15 * 1.0), 0.80f, 1.22f);
     }
 
     // Place of the head (interaural midpoint between the ears) in window pixels when the head is only moved,

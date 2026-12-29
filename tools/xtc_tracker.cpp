@@ -3490,26 +3490,6 @@ struct TrayActions
                                                enabled ? "1" : "0");
     }
 
-    static int getRoomEqMode (const std::string& sigFolder)
-    {
-        std::string s;
-        if (! xtc::ht::readTextFileResilient ((std::filesystem::u8path (sigFolder) / "LucidField-roomeq.flag").u8string(), s))
-            return 0;
-        while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-        size_t a = 0; while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) ++a;
-        const std::string t = s.substr (a);
-        if (t == "1" || t == "full" || t == "fullband") return 1;
-        if (t == "2" || t == "art"  || t == "aboveart") return 2;
-        return 0;
-    }
-
-    static bool setRoomEqMode (const std::string& sigFolder, int mode)
-    {
-        const int clean = (mode == 1 || mode == 2) ? mode : 0;
-        return xtc::profiles::atomicWriteText (std::filesystem::u8path (sigFolder) / "LucidField-roomeq.flag",
-                                               std::to_string (clean));
-    }
-
     static bool isAllPassHighEnabled (const std::string& sigFolder)
     {
         return readBoolFlag (sigFolder, "LucidField-allpass.flag", true);
@@ -4902,14 +4882,6 @@ int runSelfTest()
             TrayActions::setPhaseGuardEnabled (sig, false);
             const bool pgFlagOk = ! pgDef && pgOn && ! TrayActions::isPhaseGuardEnabled (sig);
 
-            const int reqDef = TrayActions::getRoomEqMode (sig);
-            TrayActions::setRoomEqMode (sig, 2);
-            const int reqArt = TrayActions::getRoomEqMode (sig);
-            TrayActions::setRoomEqMode (sig, 1);
-            const int reqFull = TrayActions::getRoomEqMode (sig);
-            TrayActions::setRoomEqMode (sig, 0);
-            const bool roomEqTrayOk = (reqDef == 0 && reqArt == 2 && reqFull == 1 && TrayActions::getRoomEqMode (sig) == 0);
-
             // 29-4: 6 deg nod false depth jump (+11.23 cm raw at 192.3 cm cam) gated to sweet spot, and 8 cm off-seat SeatZero nudges back
             xtc::ht::PersistedConfig c29 {};
             c29.hasZero = true; c29.zeroCx = 0.50f; c29.zeroCy = 0.50f; c29.zeroFaceW = 0.0569f; c29.cameraDistCm = 192.3f; c29.acousticScaleFactor = 1.0f;
@@ -4951,7 +4923,7 @@ int runSelfTest()
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && roomEqTrayOk && coach29_4Ok);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && coach29_4Ok);
         }
 
         // 6. v1.12.0 Native AppUpdater offline verification (SemVer, JSON/SHA256SUMS, BCrypt tamper reject, atomic config.txt hot-swap, idle daemon heartbeat)
@@ -5195,7 +5167,7 @@ int runSelfTest()
             const float xAcDc[2]  = { 0.0f, 0.0f };
             const float yawDc[2]  = { -20.0f * (float) (kPi / 180.0), +20.0f * (float) (kPi / 180.0) };
             const float dsLearned = HeadFit::calibrateDepthScaleFromTurns (1.0f, xOptDc, xAcDc, yawDc, 2, 16.4f);
-            bool depthPersistOk = (dsLearned > 1.20f && dsLearned <= 1.32f);
+            bool depthPersistOk = (dsLearned > 1.10f && dsLearned <= 1.22f);
             {
                 const auto tmp13 = std::filesystem::temp_directory_path() / L"lucidfield_v113_selftest";
                 std::error_code ec;
@@ -5232,13 +5204,16 @@ int runSelfTest()
                                   && std::abs (pcBack.faceDepthScale - 0.84f) < 1.0e-3f
                                   && std::abs (pcBack.lensTanHalfHfov2 - 1.92f) < 1.0e-3f
                                   && std::abs (pcBack.lensRadialK1 - (-0.11f)) < 1.0e-3f;
-                // 37-1 auto-heal: unverified RoomKeeper-drifted cfg (lens_tan_hfov2=1.10799, no lens_acoustic) heals to 1.498 / 177.5cm
+                // 37-1 + 39-1 auto-heal: unverified RoomKeeper-drifted cfg (lens_tan_hfov2=1.10799, no lens_acoustic)
+                // AND legacy 0.72 floor-slammed face_depth_scale both heal cleanly to 1.498 / 177.5cm / 1.0f!
                 {
                     std::ofstream o (tmp13 / "LucidField-headtrack.cfg", std::ios::binary | std::ios::trunc);
-                    o << "has_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.06168\ncamera_dist_cm=239.946\nlens_tan_hfov2=1.10799\nlens_k1=-0.05\n";
+                    o << "has_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.06168\ncamera_dist_cm=239.946\nface_depth_scale=0.72\nlens_tan_hfov2=1.10799\nlens_k1=-0.05\n";
                 }
-                const auto pcHealed = xtc::ht::loadPersistedConfig (tmp13.u8string());
-                const bool heal37_1Ok = ! pcHealed.lensAcousticCalibrated
+                bool healedFlag39 = false;
+                const auto pcHealed = xtc::ht::loadPersistedConfig (tmp13.u8string(), nullptr, &healedFlag39);
+                const bool heal37_1Ok = healedFlag39 && ! pcHealed.lensAcousticCalibrated
+                                     && std::abs (pcHealed.faceDepthScale - 1.0f) < 1.0e-4f
                                      && std::abs (pcHealed.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f
                                      && std::abs (pcHealed.lensRadialK1) < 1.0e-5f
                                      && std::abs (pcHealed.cameraDistCm - xtc::ht::distanceByFaceCm (0.06168f)) < 0.2f;
@@ -5430,9 +5405,6 @@ private:
     static constexpr UINT     kCmdUpdateAction     = 106;
     static constexpr UINT     kCmdToggleAutoUpdate = 107;
     static constexpr UINT     kCmdExit             = 108;
-    static constexpr UINT     kCmdRoomEqOff        = 110;
-    static constexpr UINT     kCmdRoomEqFull       = 111;
-    static constexpr UINT     kCmdRoomEqArt        = 112;
     static constexpr UINT     kCmdProfBase         = 200;
 
     std::string resolveEarsPath()
@@ -5731,18 +5703,6 @@ private:
         AppendMenuW (menu, MF_STRING | lf05Dis | (pgOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdTogglePhaseGuard, utf8W ("역위상 보호 (인공 역위상 완화)").c_str());
 
-        // 3D Room EQ submenu (synced 1:1 with LucidField-roomeq.flag)
-        const int roomEqMode = TrayActions::getRoomEqMode (sigFolder);
-        HMENU roomEqMenu = CreatePopupMenu();
-        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 0 ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdRoomEqOff,  utf8W ("끔 (기본)").c_str());
-        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 1 ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdRoomEqFull, utf8W ("전체 저역 (32–380 Hz)").c_str());
-        AppendMenuW (roomEqMenu, MF_STRING | lf05Dis | (roomEqMode == 2 ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdRoomEqArt,  utf8W ("ART 공존 (150–420 Hz)").c_str());
-        const char* reqLbl = roomEqMode == 1 ? "3D 룸보정 (전체 저역)" : roomEqMode == 2 ? "3D 룸보정 (ART 공존)" : "3D 룸보정 (끔)";
-        AppendMenuW (menu, MF_POPUP | lf05Dis, reinterpret_cast<UINT_PTR> (roomEqMenu), utf8W (reqLbl).c_str());
-
         // Listener profile submenu
         HMENU profMenu = nullptr;
         if (! profState.list.empty())
@@ -5843,12 +5803,6 @@ private:
         else if (cmd == kCmdTogglePhaseGuard && hasEars && ! measuring)
         {
             TrayActions::setPhaseGuardEnabled (sigFolder, ! pgOn);
-            refreshTrayVisuals (h);
-        }
-        else if ((cmd == kCmdRoomEqOff || cmd == kCmdRoomEqFull || cmd == kCmdRoomEqArt) && hasEars && ! measuring)
-        {
-            const int nextMode = (cmd == kCmdRoomEqFull) ? 1 : (cmd == kCmdRoomEqArt) ? 2 : 0;
-            TrayActions::setRoomEqMode (sigFolder, nextMode);
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdUpdateAction)
@@ -6459,11 +6413,14 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         if (cfgHealed)
             saveDaemonConfig();
     }
-    else if (readCtrlOk && pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)
+    else if (readCtrlOk && (cfgHealed || (pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)))
     {
-        // 37-1: Immediately push auto-healed cameraDistCm into live SHM & disk cfg on startup
-        ctrl.cameraDistCm = pcfg.cameraDistCm;
-        ctrl.updatedMs    = xtc::ht::nowEpochMs();
+        // 37-1 / 40-1: Immediately push auto-healed cameraDistCm & acousticScaleFactor into live SHM & disk cfg on startup
+        if (pcfg.hasZero)
+            ctrl.cameraDistCm = pcfg.cameraDistCm;
+        if (cfgHealed)
+            ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+        ctrl.updatedMs = xtc::ht::nowEpochMs();
         shm.writeControl (ctrl);
         saveDaemonConfig();
     }

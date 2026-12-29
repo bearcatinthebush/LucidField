@@ -9,6 +9,7 @@
 #include "EarAim.h"
 #include "DynamicConvolver.h"
 #include "RoomEqEngine.h"
+#include "MicCalibration.h"
 #include "ContentPhaseGuard.h"
 #include "ListeningHabits.h"
 #include "EarProfiles.h"
@@ -74,15 +75,10 @@ public:
     void setDeepBassEnabled (bool enable, bool persist = true);
     static juce::File getDeepBassFile();
 
-    // v1.10.0 Zero-Latency 3D Head-Tracked Dynamic Room Correction (default OFF; 1=FullBand 32-380 Hz, 2=AboveArt 150-420 Hz)
-    int  getRoomEqMode() const noexcept { return roomEqMode.load (std::memory_order_relaxed); }
-    int  getLoadedRoomEqMode() const noexcept { return (int) roomEqConvolver.getActiveMode(); }
-    bool isRoomEqPending() const noexcept { return roomEqDirty.load (std::memory_order_acquire); }
-    void setRoomEqMode (int mode, bool persist = true);
+    // Read-only Room Curve data (25-534 Hz 3D position map for Room Diagnosis → "룸 커브")
     int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
     std::vector<xtc::RoomEqPoseMap> getRoomEqPoseMaps();
     bool getRoomEqTargetCurveDb (std::array<float, xtc::kRoomEqBins>& outTargetDb);
-    static juce::File getRoomEqFile();
 
     int  getRoomHistoryCount() const { return roomHistoryCount.load (std::memory_order_relaxed); }
     float getRoomInvariantMix() const { return roomInvariantMixVal.load (std::memory_order_relaxed); }
@@ -97,7 +93,38 @@ public:
     ClosedLoopInfo getClosedLoopInfo() const;
     bool clearClosedLoopRefinement();
 
-    struct PoseAnchorPoint { uint32_t kind = 0; float xCm = 0.0f; float zCm = 0.0f; bool synthetic = false; };
+    // Real-ear measured crosstalk cancellation persisted from [효과 확인] (positive magnitude dB on disk; UI displays negative crosstalk dB)
+    struct LiveVerifyRecord
+    {
+        bool    valid      = false;
+        int64_t measuredMs = 0;
+        int     activeTaps = 0;
+        bool    deepBass   = false;
+        bool    allPassHi  = true;
+        float   band100[3] = {};    // 0-100 ms room-included: 125-400 / 400-1.6k / 1.6-3.5k Hz
+        float   band6[3]   = {};    // 0-6 ms direct sound:    125-400 / 400-1.6k / 1.6-3.5k Hz
+        float   core100    = 0.0f;  // 250-1000 Hz, 0-100 ms
+        float   core6      = 0.0f;  // 250-1000 Hz, 0-6 ms
+    };
+    static juce::File getLiveVerifyResultFile();
+    LiveVerifyRecord getLiveVerifyRecord() const;
+    int  getLiveVerifyVersion() const noexcept { return liveVerifyVersion.load (std::memory_order_relaxed); }
+    bool saveLiveVerifyRecord (const LiveVerifyRecord& rec);
+    void refreshLiveVerifyRecord();
+
+    // Dual Left / Right In-Ear Microphone Calibration (persisted in %ProgramData%\LucidField\, cross-session safe)
+    xtc::miccal::DualMicCal getDualMicCal() const;
+    int      getMicCalVersion() const noexcept { return micCalVersion.load (std::memory_order_relaxed); }
+    uint32_t getCurrentEarsMicCalMask() const noexcept { return myEarsMicCalMask.load (std::memory_order_relaxed); }
+    void     getCurrentEarsMicCalHashes (uint64_t& outL, uint64_t& outR) const noexcept
+    {
+        outL = myEarsMicCalHashL.load (std::memory_order_relaxed);
+        outR = myEarsMicCalHashR.load (std::memory_order_relaxed);
+    }
+    bool     setMicCalFile (bool isRight, const juce::File& file, juce::String& errOut);
+    void     clearMicCalChannel (bool isRight);
+
+    struct PoseAnchorPoint { uint32_t kind = 0; float xCm = 0.0f; float yCm = 0.0f; float zCm = 0.0f; bool synthetic = false; };
     std::vector<PoseAnchorPoint> getActivePoseAnchors() const;
     // Room Acoustic X-Ray & Counterfactual Simulator (lazily computed and cached from myEars.longFront + room-history.bin)
     xtc::xray::Report getRoomXRayReport();
@@ -196,8 +223,9 @@ private:
     void checkPhaseGuardFlag();
     void checkAllPassHighFlag();
     void checkDeepBassFlag();
-    void checkRoomEqFlag();
-    void reloadRoomEqBankLocked (const xtc::MeasuredSet& activeSet, double fs);
+    void checkMicCalFiles (bool forceReload = false);
+    std::vector<xtc::RoomEqPoseMap> buildEffectiveRoomEqMapsLocked (const xtc::MeasuredSet& activeSet,
+                                                                    std::array<float, xtc::kRoomEqBins>* outTargetDb = nullptr) const;
     void checkCandidateAbFile();
     void checkHeadTrackBridge();
     void writeEngineStatus();
@@ -233,10 +261,8 @@ private:
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<bool> allPassHighEnabled { true };
     std::atomic<bool> deepBassEnabled { false };
-    std::atomic<int>  roomEqMode { 0 };
     std::atomic<int>  roomEqPoseCount { 0 };
-    std::atomic<bool> roomEqDirty { false };
-    juce::CriticalSection roomEqFlagLock;
+    juce::CriticalSection dspFlagLock;
     std::atomic<int>  roomHistoryCount { 0 };
     std::atomic<float> roomInvariantMixVal { 0.0f };
     std::atomic<bool> closedLoopActive { false };
@@ -287,7 +313,7 @@ private:
         void prepare (double sr) noexcept
         {
             const double fs = std::max (8000.0, sr);
-            aLo = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 250.0 / fs));
+            aLo = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 400.0 / fs));
             aHi = (float) (1.0 - std::exp (-2.0 * xtc::kPi * 1600.0 / fs));
             microLen = std::max (32, (int) std::lround (0.0025 * fs));   // ~2.5 ms sample-rate-invariant micro-window
             reset();
@@ -478,6 +504,7 @@ private:
     mutable juce::CriticalSection htCtrlLock;
     mutable juce::SpinLock seatIdCacheLock;
     std::string seatEarsIdSnapshot;
+    int64_t seatEarsStampSnapshot = 0;
     xtc::ht::HeadTrackSharedMap headTrackAudioShm;
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
     bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
@@ -512,7 +539,7 @@ private:
     xtc::ht::ControlBlock cachedAudioCtrl {};
     bool    hasCachedAudioCtrl = false;
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldYVel = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
-    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentHpOn = false, sentRoomEqTrack = false;
+    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentHpOn = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;
     float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;
@@ -530,7 +557,6 @@ private:
     xtc::dyn::SpeakerWavefrontTracker bassTracker;
     xtc::dyn::DynamicSideConvolver subConvolver;            // v1.14.0 omnidirectional <90 Hz sub-bass branch (yields first in limiter)
     xtc::dyn::SpeakerWavefrontTracker subTracker;
-    xtc::roomeq::DynamicRoomConvolver roomEqConvolver;      // v1.10.0 zero-latency common-mode 3D dynamic room EQ (W_L == W_R, D = 0)
     juce::AudioBuffer<float> bassBuf;
     juce::AudioBuffer<float> subBuf;
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
@@ -564,10 +590,21 @@ private:
     bool engineSleeping = false, convolverSleeping = false;
     std::atomic<double> tailSeconds { 0.1 };
 
+    std::string getCurrentEarsFingerprint() const;
+
     mutable juce::SpinLock curveLock;
     Curves curves;
+    LiveVerifyRecord liveVerifyRecord;
     std::vector<PoseAnchorPoint> activePoseAnchors;
     std::atomic<int> curveVersion { 0 };
+    std::atomic<int> liveVerifyVersion { 0 };
+    mutable juce::CriticalSection micCalLock;
+    xtc::miccal::DualMicCal micCal;
+    int64_t micCalStamp = 0;
+    std::atomic<int> micCalVersion { 0 };
+    std::atomic<uint32_t> myEarsMicCalMask  { 0 };
+    std::atomic<uint64_t> myEarsMicCalHashL { 0 };
+    std::atomic<uint64_t> myEarsMicCalHashR { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClearXtcProcessor)
 };

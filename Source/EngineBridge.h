@@ -38,9 +38,8 @@ enum EngineFlags : uint32_t
     kFlagCandidateAbOn    = 1u << 8,
     kFlagPhaseGuardOn     = 1u << 9,
     kFlagAllPassHighOn    = 1u << 10,
-    kFlagDeepBass12msOn   = 1u << 11,
-    kFlagRoomEqFullOn     = 1u << 12,
-    kFlagRoomEqAboveArtOn = 1u << 13
+    kFlagDeepBass12msOn   = 1u << 11
+    // bits 12..13 reserved (previously 3D Room EQ mode flags)
 };
 
 struct EngineTelemetry

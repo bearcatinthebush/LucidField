@@ -4,6 +4,7 @@
 #pragma once
 
 #include "XtcDesign.h"
+#include "MicCalibration.h"
 
 #include <algorithm>
 #include <array>
@@ -373,18 +374,21 @@ inline std::vector<cd> spectrum (const std::vector<double>& x, size_t N)
 }
 
 // regularised deconvolution of a recording segment with the known sweep spectrum
-inline std::vector<double> deconvolve (const std::vector<float>& rec, size_t from, size_t len, const std::vector<cd>& S, double fs)
+inline std::vector<double> deconvolve (const std::vector<float>& rec, size_t from, size_t len, const std::vector<cd>& S, double fs,
+                                       const std::vector<cd>* micInv = nullptr)
 {
     const size_t N = S.size();
     std::vector<cd> Y (N, 0.0);
     for (size_t i = 0; i < len && from + i < rec.size(); ++i) Y[i] = rec[from + i];
     fft (Y, false);
     double mx = 0; for (const auto& v : S) mx = std::max (mx, std::norm (v));
+    const bool useCal = (micInv != nullptr && micInv->size() == N);
     for (size_t k = 0; k < N; ++k)
     {
         const double f = (double) std::min (k, N - k) * fs / (double) N;
         const double eps = (f < 15.0 || f > 21000.0 ? 1e-1 : 1e-5) * mx;
         Y[k] = Y[k] * std::conj (S[k]) / (std::norm (S[k]) + eps);
+        if (useCal) Y[k] *= (*micInv)[k];
     }
     fft (Y, true);
     std::vector<double> h (N);
@@ -393,7 +397,8 @@ inline std::vector<double> deconvolve (const std::vector<float>& rec, size_t fro
 }
 
 inline std::vector<double> deconvolveBand (const std::vector<float>& rec, size_t from, size_t len,
-                                           const std::vector<cd>& S, double fs, double f1Hz, double f2Hz)
+                                           const std::vector<cd>& S, double fs, double f1Hz, double f2Hz,
+                                           const std::vector<cd>* micInv = nullptr)
 {
     const size_t N = S.size();
     std::vector<cd> Y (N, 0.0);
@@ -401,11 +406,13 @@ inline std::vector<double> deconvolveBand (const std::vector<float>& rec, size_t
     fft (Y, false);
     double mx = 0; for (const auto& v : S) mx = std::max (mx, std::norm (v));
     const double lo = f1Hz * 0.85, hi = f2Hz * 1.05;
+    const bool useCal = (micInv != nullptr && micInv->size() == N);
     for (size_t k = 0; k < N; ++k)
     {
         const double f = (double) std::min (k, N - k) * fs / (double) N;
         const double eps = (f < lo || f > hi ? 1e-1 : 1e-5) * mx;
         Y[k] = Y[k] * std::conj (S[k]) / (std::norm (S[k]) + eps);
+        if (useCal) Y[k] *= (*micInv)[k];
     }
     fft (Y, true);
     std::vector<double> h (N);
@@ -491,6 +498,7 @@ struct PositionResult
     bool drowned = false;                                // another sound was too loud
     std::vector<float> lFromL, rFromL, lFromR, rFromR;   // windowed IRs: <ear> from <speaker>
     std::array<std::vector<float>, 4> longIR;            // 150 ms windowed IRs: lFromL, rFromL, lFromR, rFromR
+    std::array<std::vector<float>, 4> roomIR;            // temporary 450 ms IRs for Psychoacoustic FDW XTCE extraction (RAM only)
     double itdL = 0, itdR = 0, ildL = 0, ildR = 0, snr = 0, peakDb = 0;
     double overOthers = 99.0;   // how far the sweeps stand above every other sound at the far ear, dB (overOtherSoundsDb)
     double spkLagUs = 0;   // right speaker at the right ear minus left speaker at the left ear (common time base)
@@ -541,6 +549,9 @@ struct Analysis
     size_t frontIdx0 = 0, frontIdx1 = 0;
     std::vector<std::array<double, 9>> bandDb[2];   // per loudspeaker and pose: how strong its sweep arrived, in nine bands
     std::vector<double> apartMs;                    // per pose: how much later than planned the right one arrived after the left one
+    uint32_t micCalMask  = 0;                       // bit0 = Left mic cal applied, bit1 = Right mic cal applied
+    uint64_t micCalHashL = 0;
+    uint64_t micCalHashR = 0;
     int numOk() const { return (int) std::count_if (pos.begin(), pos.end(), [] (const PositionResult& p) { return p.ok; }); }
     std::string error;
     std::string note;      // for the report: what could not be used of a recording that is good otherwise
@@ -667,7 +678,8 @@ inline double overOtherSoundsDb (const std::vector<double>& fromLeft, size_t atL
 // partly: a pose in which the sound broke off is left out (PositionResult::ok) instead of refusing the whole recording
 inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const Sequence& s, double windowMs = 6.0,
                          const std::atomic<bool>* cancel = nullptr, bool partly = false,
-                         double halfAngleDeg = 25.9, double speakerDistCm = 200.0)
+                         double halfAngleDeg = 25.9, double speakerDistCm = 200.0,
+                         const xtc::miccal::DualMicCal* micCal = nullptr)
 {
     Analysis a;
     a.protocol = s.protocol;
@@ -800,12 +812,21 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     const int pre = (int) std::lround (kPreMs * 1e-3 * fs), win = (int) std::lround (windowMs * 1e-3 * fs);
     size_t Ns = 1; while (Ns < sweepN + (size_t) (1.5 * fs)) Ns <<= 1;
     const auto Ss = spectrum (sweep, Ns);
+    std::vector<cd> micInv[2];
+    if (micCal != nullptr && micCal->anyValid())
+    {
+        if (micCal->left.valid)  micCal->left.buildInverseSpectrum  (Ns, fs, micInv[0]);
+        if (micCal->right.valid) micCal->right.buildInverseSpectrum (Ns, fs, micInv[1]);
+        a.micCalMask  = micCal->mask();
+        a.micCalHashL = micCal->hashL();
+        a.micCalHashR = micCal->hashR();
+    }
     const size_t lead = (size_t) (0.3 * fs), after = (size_t) (s.afterSec() * fs);
     if (first < lead + (size_t) (0.02 * fs))
     { a.error = "녹음이 첫 측정음과 거의 동시에 시작됐어요. 조금 더 일찍 녹음을 켜고 다시 재 주세요."; return a; }
 
     struct Raw { std::vector<double> ear[2]; size_t peak[2]; double level = 0; size_t seg = 0; };   // seg: IR index 0 in the recording
-    auto measure = [&] (double schedT) -> Raw
+    auto measure = [&] (double schedT, bool applyCal = true) -> Raw
     {
         const double want = (double) first + (schedT - sched[0]) * fs;
         size_t at = (size_t) std::max (0.0, want);
@@ -819,7 +840,8 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
             // recording level while this sweep plays (bumps before the start do not count)
             for (size_t i = r.seg; i < at + sweepN + after && i < rec[(size_t) c].size(); ++i)
                 r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
-            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, sweepN + after, Ss, fs);
+            const std::vector<cd>* invPtr = (applyCal && ! micInv[c].empty()) ? &micInv[c] : nullptr;
+            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, sweepN + after, Ss, fs, invPtr);
             size_t pk = std::min (effLead, r.ear[c].size() > 0 ? r.ear[c].size() - 1 : 0);
             double m = 0;
             const size_t sLo = effLead > srchHalf ? effLead - srchHalf : 0;
@@ -838,6 +860,11 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     {
         return windowIR (h, (long) start, scale, fs, kLongWindowMs, a.longTaps);
     };
+    const int roomTaps = (s.positions >= 2) ? (int) std::lround (0.460 * fs) : 0;
+    auto cutRoom = [&] (const std::vector<double>& h, size_t start, double scale)
+    {
+        return (roomTaps > 0) ? windowIR (h, (long) start, scale, fs, 450.0, roomTaps) : std::vector<float> {};
+    };
     auto energyDb = [&] (const std::vector<double>& h, size_t from, size_t to)
     {
         double e = 0; for (size_t i = from; i < to && i < h.size(); ++i) e += h[i] * h[i];
@@ -845,10 +872,11 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     };
 
     // channel check on the first left-speaker sweep: the left ear must hear it first and loudest
+    // (run BEFORE mic calibration so L/R swap is resolved first and calL always calibrates Left ear!)
     {
         size_t j = 0;
         while (j + 2 < sched.size() && ! found[j]) j += 2;
-        const auto r = measure (sched[j]);
+        const auto r = measure (sched[j], false);
         const double eL = energyDb (r.ear[0], r.peak[0] - pre, r.peak[0] + win), eR = energyDb (r.ear[1], r.peak[1] - pre, r.peak[1] + win);
         if (r.peak[1] < r.peak[0] && eR > eL) { std::swap (rec[0], rec[1]); a.swapped = true; }
     }
@@ -1085,6 +1113,9 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         pr.lFromR = cut (rr.ear[0], sr, gl); pr.rFromR = cut (rr.ear[1], sr, gl);
         pr.longIR = { cutLong (rl.ear[0], sl, gl), cutLong (rl.ear[1], sl, gl),
                       cutLong (rr.ear[0], sr, gl), cutLong (rr.ear[1], sr, gl) };
+        if (roomTaps > 0)
+            pr.roomIR = { cutRoom (rl.ear[0], sl, gl), cutRoom (rl.ear[1], sl, gl),
+                          cutRoom (rr.ear[0], sr, gl), cutRoom (rr.ear[1], sr, gl) };
         winL.push_back ((double) (rl.seg + sl));
         winR.push_back ((double) (rr.seg + sr));
         pr.itdL = itdUs (pr.lFromL, pr.rFromL, fs);
@@ -1241,6 +1272,11 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
                 delayIR (a.pos[k].rFromR, d);
                 delayIR (a.pos[k].longIR[2], d);
                 delayIR (a.pos[k].longIR[3], d);
+                if (! a.pos[k].roomIR[2].empty() && ! a.pos[k].roomIR[3].empty())
+                {
+                    delayIR (a.pos[k].roomIR[2], d);
+                    delayIR (a.pos[k].roomIR[3], d);
+                }
                 // arrival difference of the two direct sounds, from the whole ipsilateral responses (the
                 // peaks alone can pick different lobes of a double peak: 0.3 ms off for one SADIE head)
                 a.pos[k].spkLagUs = lagSamples (a.pos[k].lFromL, a.pos[k].rFromR, maxLag) / fs * 1e6;
@@ -1280,27 +1316,37 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
 
                 a.pos[k].acDiffCm = 34300.0 * (dMeanLSec - dMeanRSec);
                 a.pos[k].acSumCm  = -34300.0 * (dMeanLSec + dMeanRSec);
-                // Exact 2-circle trilateration around L=(-Sx, Sz) and R=(+Sx, Sz) (eliminates -0.8..-2 cm curved-wavefront depth bias)
-                const double sx0 = safeDistCm * sinHalf;
-                const double sz0 = safeDistCm * cosHalf;
-                const double rL  = safeDistCm + 0.5 * (a.pos[k].acDiffCm - a.pos[k].acSumCm);
-                const double rR  = safeDistCm + 0.5 * (-a.pos[k].acDiffCm - a.pos[k].acSumCm);
-                double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
-                double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
-                if (rL > 10.0 && rR > 10.0)
+                // 39-1: Personal Woodworth spherical-head radius removes creeping-wave yaw bias from acDiffCm/acSumCm
+                // and solves exact 2-circle trilateration around L=(-Sx, Sz) and R=(+Sx, Sz) via 3 fixed-point passes.
+                const double halfRad  = safeAngle * kPi / 180.0;
+                const double aEffCm   = std::clamp ((0.0343 * frontMeanItd) / std::max (0.25, halfRad + std::sin (halfRad)), 7.0, 12.0);
+                const double sx0      = safeDistCm * sinHalf;
+                const double sz0      = safeDistCm * cosHalf;
+                const double dItdDiff = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
+                double xCm = 0.0, zCm = 0.0, yawDeg = 0.0;
+                for (int pass = 0; pass < 3; ++pass)
                 {
-                    const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
-                    const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
-                    if (disc >= 100.0)
+                    const double psi       = std::clamp (yawDeg, -35.0, 35.0) * (kPi / 180.0);
+                    const double diffClean = a.pos[k].acDiffCm - aEffCm * (psi - cosHalf * std::sin (psi));
+                    const double sumClean  = a.pos[k].acSumCm  + aEffCm * sinHalf * (1.0 - std::cos (psi));
+                    const double rL        = safeDistCm + 0.5 * (diffClean - sumClean);
+                    const double rR        = safeDistCm + 0.5 * (-diffClean - sumClean);
+                    xCm = diffClean / (2.0 * sinHalf);
+                    zCm = sumClean  / (2.0 * cosHalf);
+                    if (rL > 10.0 && rR > 10.0)
                     {
-                        xCm = xExact;
-                        zCm = sz0 - std::sqrt (disc);
+                        const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
+                        const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
+                        if (disc >= 100.0)
+                        {
+                            xCm = xExact;
+                            zCm = sz0 - std::sqrt (disc);
+                        }
                     }
+                    const double zRel      = std::max (20.0, sz0 - zCm);
+                    const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
+                    yawDeg = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
                 }
-                const double zRel      = std::max (20.0, sz0 - zCm);
-                const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
-                const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
-                const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
 
                 a.pos[k].estXCm    = (float) std::clamp (xCm, -45.0, 45.0);
                 a.pos[k].estZCm    = (float) std::clamp (zCm, -60.0, 90.0);
@@ -1459,11 +1505,12 @@ private:
 inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec, double fs,
                                      double windowMs = 6.0, const std::atomic<bool>* cancel = nullptr,
                                      const Sequence* hintSeq = nullptr,
-                                     double halfAngleDeg = 25.9, double speakerDistCm = 200.0)
+                                     double halfAngleDeg = 25.9, double speakerDistCm = 200.0,
+                                     const xtc::miccal::DualMicCal* micCal = nullptr)
 {
     if (hintSeq != nullptr && hintSeq->positions > 0 && hintSeq->hasCustomSchedule())
     {
-        auto res = analyze (rec, fs, *hintSeq, windowMs, cancel, false, halfAngleDeg, speakerDistCm);
+        auto res = analyze (rec, fs, *hintSeq, windowMs, cancel, false, halfAngleDeg, speakerDistCm, micCal);
         if (res.error.empty())
         {
             res.matchedHintSchedule = true;
@@ -1487,7 +1534,7 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     int tailPoseDropped = 0;
     for (const auto& seqCand : candidates)
     {
-        auto res = analyze (rec, fs, seqCand, windowMs, cancel, false, halfAngleDeg, speakerDistCm);
+        auto res = analyze (rec, fs, seqCand, windowMs, cancel, false, halfAngleDeg, speakerDistCm, micCal);
         if (res.error.empty())
         {
             if (seqCand.protocol == Protocol::tracking7 && ! tailPoseError.empty())
@@ -1515,7 +1562,7 @@ inline Analysis analyzeAutoOpenLoop (const std::vector<std::vector<float>>& rec,
     {
         if (cancel != nullptr && cancel->load())
             break;
-        auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true, halfAngleDeg, speakerDistCm);
+        auto res = analyze (rec, fs, Sequence::makeTracking7 (0.0, poses), windowMs, cancel, true, halfAngleDeg, speakerDistCm, micCal);
         if (res.error.empty() && res.pos.back().ok)         // without the last pose: read as the shorter protocol
             return res;
         if (res.error.empty() && poses == Sequence::kDeskPose)
@@ -1575,6 +1622,8 @@ inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double spe
     const double usPerDegOne = a.frontMeanItdUs / safeAngle;
     const double sinHalf     = std::sin (safeAngle * kPi / 180.0);
     const double cosHalf     = std::cos (safeAngle * kPi / 180.0);
+    const double halfRad     = safeAngle * kPi / 180.0;
+    const double aEffCm      = std::clamp ((0.0343 * a.frontMeanItdUs) / std::max (0.25, halfRad + std::sin (halfRad)), 7.0, 12.0);
     const double sx0         = safeDistCm * sinHalf;
     const double sz0         = safeDistCm * cosHalf;
     for (size_t k = 0; k < a.pos.size(); ++k)
@@ -1584,24 +1633,31 @@ inline void recomputeAcousticPoses (Analysis& a, double halfAngleDeg, double spe
             a.pos[k].estXCm = a.pos[k].estZCm = a.pos[k].estYawDeg = 0.0f;
             continue;
         }
-        const double rL = safeDistCm + 0.5 * (a.pos[k].acDiffCm - a.pos[k].acSumCm);
-        const double rR = safeDistCm + 0.5 * (-a.pos[k].acDiffCm - a.pos[k].acSumCm);
-        double xCm = a.pos[k].acDiffCm / (2.0 * sinHalf);
-        double zCm = a.pos[k].acSumCm  / (2.0 * cosHalf);
-        if (rL > 10.0 && rR > 10.0)
+        const double dItdDiff = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
+        double xCm = 0.0, zCm = 0.0, yawDeg = 0.0;
+        for (int pass = 0; pass < 3; ++pass)
         {
-            const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
-            const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
-            if (disc >= 100.0)
+            const double psi       = std::clamp (yawDeg, -35.0, 35.0) * (kPi / 180.0);
+            const double diffClean = a.pos[k].acDiffCm - aEffCm * (psi - cosHalf * std::sin (psi));
+            const double sumClean  = a.pos[k].acSumCm  + aEffCm * sinHalf * (1.0 - std::cos (psi));
+            const double rL        = safeDistCm + 0.5 * (diffClean - sumClean);
+            const double rR        = safeDistCm + 0.5 * (-diffClean - sumClean);
+            xCm = diffClean / (2.0 * sinHalf);
+            zCm = sumClean  / (2.0 * cosHalf);
+            if (rL > 10.0 && rR > 10.0)
             {
-                xCm = xExact;
-                zCm = sz0 - std::sqrt (disc);
+                const double xExact = (rL * rL - rR * rR) / (4.0 * sx0);
+                const double disc   = 0.5 * (rL * rL + rR * rR) - xExact * xExact - sx0 * sx0;
+                if (disc >= 100.0)
+                {
+                    xCm = xExact;
+                    zCm = sz0 - std::sqrt (disc);
+                }
             }
+            const double zRel      = std::max (20.0, sz0 - zCm);
+            const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
+            yawDeg = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
         }
-        const double zRel      = std::max (20.0, sz0 - zCm);
-        const double geomAzDeg = 0.5 * (std::atan2 (sx0 + xCm, zRel) - std::atan2 (sx0 - xCm, zRel)) * (180.0 / kPi);
-        const double dItdDiff  = (a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs;
-        const double yawDeg    = (dItdDiff / std::max (10.0, 2.0 * usPerDegOne)) - geomAzDeg;
         a.pos[k].estXCm        = (float) std::clamp (xCm, -45.0, 45.0);
         a.pos[k].estZCm        = (float) std::clamp (zCm, -60.0, 90.0);
         a.pos[k].estYawDeg     = (float) std::clamp (yawDeg, -35.0, 35.0);
@@ -1682,19 +1738,44 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             undistortOpt (zones[6].rawCx, zones[6].rawCy, zones[6].rawFaceW, u6x, u6y, u6w);
             const double zeroFw = sumFw / (double) nF;
             const double zeroCx = sumCx / (double) nF;
-            const double z0New  = std::clamp (16.4 / (lensT * zeroFw), 30.0, 450.0);
+            // 40-1: Guard against spiral-corrupted (scale < 0.74 && lensT < 1.26) capture state
+            const double physLensT = (effScale < 0.74 && lensT < 1.26) ? 1.498 : lensT;
             const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
-            double cosIter = std::cos (std::clamp (thetaItd, 10.0, 50.0) * kPi / 180.0);
+            double cosIter = std::cos (std::clamp (thetaItd, 18.0, 42.0) * kPi / 180.0);
             double thetaShift = thetaItd;
             bool shiftValid = false;
-            for (int iter = 0; iter < 2; ++iter)
+            for (int iter = 0; iter < 3; ++iter)
             {
-                const double zAc5  = std::clamp (a.pos[5].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
-                const double zAc6  = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
-                const double z5    = std::clamp (z0New - zAc5, 30.0, 450.0);
-                const double z6    = std::clamp (z0New - zAc6, 30.0, 450.0);
-                const double x5Opt = lensT * (((double) u5x - 0.5) * z5 - (zeroCx - 0.5) * z0New) * effScale;
-                const double x6Opt = lensT * (((double) u6x - 0.5) * z6 - (zeroCx - 0.5) * z0New) * effScale;
+                // Scale-free true physical camera distance Z0 = dZ / (1 - w0/wk) from Desk/LeanFwd pinhole magnification!
+                // Completely independent of stale effScale and assumed 16.4 cm face width -> zero multi-run feedback spiral.
+                double z0Num = 0.0, z0Den = 0.0;
+                for (size_t kFwd : { (size_t) Sequence::kDeskPose, size_t (3) })
+                {
+                    if (kFwd >= zones.size() || ! zones[kFwd].camValid || ! a.pos[kFwd].ok || zones[kFwd].rawFaceW <= 0.02f)
+                        continue;
+                    float ufx, ufy, ufw;
+                    undistortOpt (zones[kFwd].rawCx, zones[kFwd].rawCy, zones[kFwd].rawFaceW, ufx, ufy, ufw);
+                    const double mag  = 1.0 - zeroFw / std::max (0.02, (double) ufw);
+                    const double dzAc = a.pos[kFwd].acSumCm / (2.0 * std::max (0.5, cosIter));
+                    if (mag >= 0.07 && dzAc >= (kFwd == (size_t) Sequence::kDeskPose ? 14.0 : 10.0))
+                    {
+                        const double z0Cand = dzAc / mag;
+                        if (z0Cand >= 45.0 && z0Cand <= 360.0)
+                        {
+                            const double w = (dzAc * mag) * (dzAc * mag);
+                            z0Num += w * z0Cand;
+                            z0Den += w;
+                        }
+                    }
+                }
+                const double z0Phys = (z0Den > 0.0) ? (z0Num / z0Den)
+                                                    : (std::clamp (16.4 / (physLensT * zeroFw), 30.0, 450.0) * effScale);
+                const double zAc5   = std::clamp (a.pos[5].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
+                const double zAc6   = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
+                const double z5     = std::clamp (z0Phys - zAc5, 30.0, 450.0);
+                const double z6     = std::clamp (z0Phys - zAc6, 30.0, 450.0);
+                const double x5Opt  = physLensT * (((double) u5x - 0.5) * z5 - (zeroCx - 0.5) * z0Phys);
+                const double x6Opt  = physLensT * (((double) u6x - 0.5) * z6 - (zeroCx - 0.5) * z0Phys);
                 const double optSpanCm = std::abs (x6Opt - x5Opt);
                 shiftValid = false;
                 if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
@@ -1712,7 +1793,7 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             {
                 // Real human acoustic head radii span ~7.8..10.6 cm (+ low-freq diffraction), so fixed-8.9cm
                 // thetaItd carries +-6..12 deg head-size bias whereas lateral Shift-L/R is head-size-invariant.
-                outAngleDeg = std::clamp (0.75 * thetaShift + 0.25 * thetaItd, 10.0, 50.0);
+                outAngleDeg = std::clamp (0.85 * thetaShift + 0.15 * thetaItd, 10.0, 50.0);
                 gotAngle    = true;
             }
         }
@@ -1727,6 +1808,8 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
     //    From exact triangle geometry: rFwd = d0 - 0.5*acSumCm and sin(thFwd) = (d0*sinA)/rFwd -> d0 = (0.5*acSumCm) / (1 - sinA/sin(thFwd))
     const double angRad = outAngleDeg * kPi / 180.0;
     const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
+    const double frontItdL = a.frontMeanItdUs + 0.5 * a.frontItdDiffUs;
+    const double frontItdR = a.frontMeanItdUs - 0.5 * a.frontItdDiffUs;
     double wDistSum = 0.0, wSum = 0.0;
     for (size_t k : { size_t (3), (size_t) Sequence::kDeskPose })
     {
@@ -1736,10 +1819,12 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         const double meanItdK = 0.5 * (a.pos[k].itdL + a.pos[k].itdR);
         const double minDz = (k == 3) ? 8.0 : 14.0;
         const double dItdDiff = std::abs ((a.pos[k].itdL - a.pos[k].itdR) - a.frontItdDiffUs);
+        // 40-1: Require BOTH ears' ITDs to expand (> +8 us) so single-ear lobe hops never blow up distance!
         if (dzCm < minDz || dzCm > 65.0 || std::abs (dxCm) > 5.5 || dItdDiff > 145.0
-            || a.pos[k].itdL < 60.0 || a.pos[k].itdR < 60.0)
+            || a.pos[k].itdL <= frontItdL + 8.0 || a.pos[k].itdR <= frontItdR + 8.0)
             continue;
-        if (meanItdK <= a.frontMeanItdUs * 1.02 || meanItdK > a.frontMeanItdUs * 1.85)
+        const double dMeanItd = meanItdK - a.frontMeanItdUs;
+        if (dMeanItd <= 0.03 * a.frontMeanItdUs || meanItdK > a.frontMeanItdUs * 1.85)
             continue;
         const double targetF = f0 * (meanItdK / a.frontMeanItdUs);
         double lo = outAngleDeg, hi = 75.0;
@@ -1756,7 +1841,7 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             const double dEst = (0.5 * a.pos[k].acSumCm) / denom;
             if (dEst >= 50.0 && dEst <= 400.0)
             {
-                const double w = dzCm * dzCm;   // quadratic leverage (Desk ~27 cm >> LeanFwd ~9 cm)
+                const double w = dMeanItd * dMeanItd;   // Fisher leverage of denominator (1 - sinA/sinFwd)^2
                 wDistSum += w * dEst;
                 wSum     += w;
             }
@@ -1909,7 +1994,9 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 const double invDiff = 1.0 / (double) zw - 1.0 / (double) uw;
                 if (invDiff > 0.05)
                 {
-                    const double tEst = (16.4 * (double) scaleForLens) * invDiff / (double) a.pos[k].estZCm;
+                    // 40-1: Match HeadTrackBridge.h::computeMetricPose zScale clamp [0.75, 1.10] 1:1
+                    const double zScaleForT = std::clamp ((double) scaleForLens, 0.75, 1.10);
+                    const double tEst = (16.4 * zScaleForT) * invDiff / (double) a.pos[k].estZCm;
                     if (tEst >= 0.90 && tEst <= 2.60)
                     {
                         const double wt = (double) a.pos[k].estZCm * (double) a.pos[k].estZCm;
@@ -2135,6 +2222,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         const double yaw2Deg = (double) a.pos[2].camYawDeg - lookingAtCameraDeg (a.pos[2].camXCm, a.pos[2].camZCm, z0New);
         if (yaw1Deg < -10.0 && yaw2Deg > 10.0)
         {
+            const double baseScale = (cal.faceDepthScale <= 0.725f || cal.faceDepthScale >= 1.315f) ? 1.0 : (double) cal.faceDepthScale;
             const double faceW = 16.4 * (double) cal.newScale;
             const double l1    = 0.54 * std::sin (yaw1Deg * kPi / 180.0) * faceW;
             const double l2    = 0.54 * std::sin (yaw2Deg * kPi / 180.0) * faceW;
@@ -2147,8 +2235,9 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 const double den = (l1 - mL) * (l1 - mL) + (l2 - mL) * (l2 - mL);
                 if (den > 1.5)
                 {
-                    const double delta = std::clamp (num / den, -0.28, 0.28);
-                    const float  cand  = std::clamp ((float) ((double) cal.faceDepthScale + 1.50 * delta), 0.72f, 1.32f);
+                    // 39-1: Ridge regularization (+6.0 cm^2) + 15% anatomical prior shrinkage toward 1.0 prevents 2-point noise floor/ceiling slams
+                    const double delta = std::clamp (num / (den + 6.0), -0.22, 0.22);
+                    const float  cand  = std::clamp ((float) (0.85 * (baseScale + delta) + 0.15 * 1.0), 0.80f, 1.22f);
                     if (std::abs (cand - cal.faceDepthScale) >= 0.025f)
                     {
                         cal.faceDepthScale      = cand;
@@ -2655,7 +2744,7 @@ inline void appendRoomEqTrailer (std::ostream& o, const std::vector<RoomEqPoseMa
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     const uint32_t count = (uint32_t) std::min<size_t> (maps.size(), 32u);
     o.write ("XTCE", 4);
-    u32 (1u);
+    u32 (2u);   // Room EQ v2 (Psychoacoustic FDW + 4-path incoh ref + Empirical-Bayes shrinkage)
     u32 ((uint32_t) kRoomEqBins);
     u32 (count);
     for (uint32_t i = 0; i < count; ++i)
@@ -2671,7 +2760,19 @@ inline void appendRoomEqTrailer (std::ostream& o, const std::vector<RoomEqPoseMa
     }
 }
 
+inline void appendMicCalTrailer (std::ostream& o, uint32_t micCalMask, uint64_t hashL, uint64_t hashR)
+{
+    if ((micCalMask & 3u) == 0u) return;
+    auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
+    o.write ("XTCM", 4);
+    u32 (1u);
+    u32 (micCalMask & 3u);
+    o.write ((const char*) &hashL, 8);
+    o.write ((const char*) &hashR, 8);
+}
+
 // Extracts Front + all measured off-center 3D spatial room-acoustics maps (25-534 Hz, 1/12-oct) from an Analysis.
+// Prefers full 450 ms roomIR (Psychoacoustic FDW) when present, falling back seamlessly to 170 ms longIR.
 inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double angle, double speakerDistCm = 200.0)
 {
     std::vector<RoomEqPoseMap> out;
@@ -2683,13 +2784,18 @@ inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double
         if (angle > 0.0) return { src };
         return { { src[2], src[3], src[0], src[1] } };
     };
+    auto pickRoomIr = [] (const PositionResult& pr) -> const std::array<std::vector<float>, 4>&
+    {
+        return ! pr.roomIR[0].empty() ? pr.roomIR : pr.longIR;
+    };
 
     std::vector<FrontResponses> frontLong;
     for (size_t k = 0; k < a.pos.size(); ++k)
     {
         const int subjNum = (a.protocol == Protocol::quickFront2 && k == 1) ? 5 : ((int) k + 1);
-        if (a.pos[k].ok && ownEarPerEarWeight (subjNum) > 0.0 && ! a.pos[k].longIR[0].empty())
-            frontLong.push_back (orientIR (a.pos[k].longIR));
+        const auto& src = pickRoomIr (a.pos[k]);
+        if (a.pos[k].ok && ownEarPerEarWeight (subjNum) > 0.0 && ! src[0].empty())
+            frontLong.push_back (orientIR (src));
     }
     if (frontLong.empty())
         return out;
@@ -2710,9 +2816,10 @@ inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double
                                   { (size_t) Sequence::kDeskPose, 7u }, { (size_t) Sequence::kReclinePose, 8u } };
         for (const auto& zm : zones)
         {
-            if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok || a.pos[zm.posIdx].longIR[0].empty())
-                continue;
+            if (zm.posIdx >= a.pos.size() || ! a.pos[zm.posIdx].ok) continue;
             const auto& pr = a.pos[zm.posIdx];
+            const auto& src = pickRoomIr (pr);
+            if (src[0].empty()) continue;
             const float xCm = std::clamp (pr.hasCamPose ? pr.camXCm : pr.estXCm, -60.0f, 60.0f);
             const float yCm = pr.hasCamPose ? std::clamp (pr.camYCm, -35.0f, 35.0f) : 0.0f;
             const float zCm = std::clamp (pr.hasCamPose ? pr.camZCm : pr.estZCm, -60.0f, 90.0f);
@@ -2720,7 +2827,7 @@ inline std::vector<RoomEqPoseMap> buildRoomEqPoseMaps (const Analysis& a, double
             const float dist3d = std::sqrt (xCm * xCm + yCm * yCm + zCm * zCm);
             if (dist3d < 4.0f)
                 continue;
-            FrontResponses aligned = orientIR (pr.longIR);
+            FrontResponses aligned = orientIR (src);
             // Match live SpeakerWavefrontTracker (<1.1 kHz near-speaker delay) so coherent pMid (S0+S2, S1+S3)
             // reflects the actual wavefront-aligned bass/low-mid summed at the listener's ears!
             const double lag = std::clamp (headDelaySeconds (xCm, zCm, useDist, useAngle),
@@ -2796,6 +2903,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         u32 (aFlg);
         const auto roomEqMaps = buildRoomEqPoseMaps (a, angle, speakerDistCm);
         appendRoomEqTrailer (o, roomEqMaps);
+        appendMicCalTrailer (o, a.micCalMask, a.micCalHashL, a.micCalHashR);
     }
     return (bool) o;
 }
@@ -2819,6 +2927,10 @@ struct RawFile
     std::vector<CachedPoseSpectrum> cachedPoses;
     ClosedLoopResidual closedLoop;
     std::vector<RoomEqPoseMap> roomEqPoses;
+    uint32_t roomEqVersion = 0;
+    uint32_t micCalMask  = 0;
+    uint64_t micCalHashL = 0;
+    uint64_t micCalHashR = 0;
 };
 
 inline bool isFrontSubject (const RawSubject& q, uint32_t version)
@@ -3014,9 +3126,12 @@ inline bool readXtch (const std::string& path, RawFile& out)
                 if (hasNextMagic && std::memcmp (magic, "XTCE", 4) == 0)
                 {
                     uint32_t ever = 0, eBins = 0, nMaps = 0;
+                    bool ceOk = false;
                     if (rd (&ever, 4) && rd (&eBins, 4) && rd (&nMaps, 4)
-                        && ever == 1u && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u)
+                        && (ever == 1u || ever == 2u) && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u)
                     {
+                        ceOk = true;
+                        out.roomEqVersion = ever;
                         for (uint32_t m = 0; m < nMaps; ++m)
                         {
                             RoomEqPoseMap rm;
@@ -3024,7 +3139,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                 || ! rd (&rm.validLoHz, 4)
                                 || ! rd (rm.midErrDb.data(),    (size_t) kRoomEqBins * 4u)
                                 || ! rd (rm.stereoErrDb.data(), (size_t) kRoomEqBins * 4u))
-                                break;
+                            { ceOk = false; break; }
                             bool finOk = std::isfinite (rm.xCm) && std::isfinite (rm.yCm)
                                       && std::isfinite (rm.zCm) && std::isfinite (rm.validLoHz);
                             for (int b = 0; b < kRoomEqBins && finOk; ++b)
@@ -3034,7 +3149,22 @@ inline bool readXtch (const std::string& path, RawFile& out)
                                 out.roomEqPoses.push_back (std::move (rm));
                         }
                     }
+                    hasNextMagic = ceOk && rd (magic, 4);
                 }
+                if (hasNextMagic && std::memcmp (magic, "XTCM", 4) == 0)
+                {
+                    uint32_t mver = 0, mflags = 0;
+                    uint64_t hL = 0, hR = 0;
+                    if (rd (&mver, 4) && rd (&mflags, 4) && rd (&hL, 8) && rd (&hR, 8) && mver == 1u)
+                    {
+                        out.micCalMask  = mflags & 3u;
+                        out.micCalHashL = hL;
+                        out.micCalHashR = hR;
+                    }
+                }
+                // 40-3: Auto-upgrade legacy XTCE v1 biased maps before any RawFile round-trip writes XTCE v2!
+                if (out.roomEqVersion == 1u && ! out.longFront.empty())
+                    upgradeLegacyRoomEqPosesV1ToV2 (out.longFront, (double) out.fs, out.roomEqPoses, out.roomEqVersion);
             }
         }
     }
@@ -3104,6 +3234,7 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
         }
         if (! f.roomEqPoses.empty())
             appendRoomEqTrailer (o, f.roomEqPoses);
+        appendMicCalTrailer (o, f.micCalMask, f.micCalHashL, f.micCalHashR);
     }
     o.close();
     return (bool) o;
@@ -3661,8 +3792,12 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         if (a.taps == b.taps)
         {
             res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
-            res.keptPoses   = res.match.similarity >= kSameSetupSimilarity;
-            res.otherSetup  = ! res.keptPoses;
+            // 40-2: Only adopt off-center poses when microphone calibration provenance matches exactly!
+            const bool sameMicCal = (a.micCalMask == b.micCalMask
+                                  && a.micCalHashL == b.micCalHashL
+                                  && a.micCalHashR == b.micCalHashR);
+            res.keptPoses   = sameMicCal && (res.match.similarity >= kSameSetupSimilarity);
+            res.otherSetup  = (res.match.similarity < kSameSetupSimilarity);
             res.bassChanged = res.match.bassStateChanged;
         }
     }
@@ -4020,9 +4155,12 @@ struct RoomHistorySitting
     uint64_t fingerprint      = 0;
     double   poseHalfAngleDeg = 25.9;
     double   poseDistCm       = 200.0;
+    uint32_t micCalMask       = 0;   // XTRH v3 (40-2): isolates calibrated vs uncalibrated sittings cleanly!
+    uint64_t micCalHashL      = 0;
+    uint64_t micCalHashR      = 0;
     std::vector<FrontResponses>     front;
     std::vector<FrontResponses>     longFront;
-    std::vector<CachedPoseSpectrum> poses;   // XTRH v2: same-setup off-center XTPM pose spectra
+    std::vector<CachedPoseSpectrum> poses;   // XTRH v2+: same-setup off-center XTPM pose spectra
 };
 
 constexpr size_t kMaxRoomHistorySittings = 4;
@@ -4053,7 +4191,7 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
     auto rd = [&] (void* d, size_t n) { if (p + n > b.size()) return false; std::memcpy (d, &b[p], n); p += n; return true; };
     uint32_t ver = 0, fs = 0, sTaps = 0, lTaps = 0, nSit = 0;
     if (! rd (&ver, 4) || ! rd (&fs, 4) || ! rd (&sTaps, 4) || ! rd (&lTaps, 4) || ! rd (&nSit, 4)) return false;
-    if ((ver != 1 && ver != 2) || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
+    if ((ver != 1 && ver != 2 && ver != 3) || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
         || sTaps == 0 || sTaps > 8192 || lTaps == 0 || lTaps > 65536 || nSit > 16)
         return false;
     for (uint32_t s = 0; s < nSit; ++s)
@@ -4104,6 +4242,12 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                 sit.poses.push_back (std::move (cp));
             }
         }
+        if (ver >= 3)
+        {
+            if (! rd (&sit.micCalMask, 4) || ! rd (&sit.micCalHashL, 8) || ! rd (&sit.micCalHashR, 8))
+                return ! out.empty();
+            sit.micCalMask &= 3u;
+        }
         out.push_back (std::move (sit));
     }
     return ! out.empty();
@@ -4122,7 +4266,7 @@ inline bool saveRoomHistory (const std::string& path, double fs,
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     o.write ("XTRH", 4);
-    u32 (2u);
+    u32 (3u);
     u32 ((uint32_t) std::lround (fs));
     u32 (sTaps);
     u32 (lTaps);
@@ -4165,6 +4309,9 @@ inline bool saveRoomHistory (const std::string& path, double fs,
             }
             o.write ((const char*) pbuf.data(), (std::streamsize) (pbuf.size() * 4));
         }
+        u32 (sit.micCalMask & 3u);
+        o.write ((const char*) &sit.micCalHashL, 8);
+        o.write ((const char*) &sit.micCalHashR, 8);
     }
     return (bool) o;
 }
@@ -4218,6 +4365,9 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
     entry.fingerprint      = fp;
     entry.poseHalfAngleDeg = rf.poseHalfAngleDeg;
     entry.poseDistCm       = rf.poseDistCm;
+    entry.micCalMask       = rf.micCalMask & 3u;
+    entry.micCalHashL      = rf.micCalHashL;
+    entry.micCalHashR      = rf.micCalHashR;
     entry.front            = std::move (f6);
     entry.longFront        = std::move (rf.longFront);
     entry.poses            = std::move (rf.cachedPoses);
@@ -4266,6 +4416,9 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
     for (const auto& sit : list)
     {
         if (sit.fingerprint == curFp) continue;
+        // 40-2: Strictly isolate sittings with different mic calibration provenance (prevents 6-hour mixed-cal degradation!)
+        if (sit.micCalMask != ms.micCalMask || sit.micCalHashL != ms.micCalHashL || sit.micCalHashR != ms.micCalHashR)
+            continue;
         if (sit.front.empty() || sit.longFront.empty()) continue;
         const size_t sitSTaps = sit.front[0].h[0].size();
         if (sit.longFront[0].h[0].size() != wantLTaps) continue;
@@ -4585,7 +4738,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                                                    const std::vector<ScanPoseSample>& traj,
                                                    double spkHalfAngleDeg, double spkDistCm,
                                                    RawFile& outRaw,
-                                                   const std::atomic<bool>* cancel = nullptr)
+                                                   const std::atomic<bool>* cancel = nullptr,
+                                                   const xtc::miccal::DualMicCal* micCal = nullptr)
 {
     ContinuousScanReport rep;
     rep.fs = fs;
@@ -4668,8 +4822,14 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
 
     size_t NancSeg = 1; while (NancSeg < ancN + (size_t) (0.9 * fs)) NancSeg <<= 1;
     const auto SancSeg = spectrum (anchorSw, NancSeg);
+    std::vector<cd> ancMicInv[2];
+    if (micCal != nullptr && micCal->anyValid())
+    {
+        if (micCal->left.valid)  micCal->left.buildInverseSpectrum  (NancSeg, fs, ancMicInv[0]);
+        if (micCal->right.valid) micCal->right.buildInverseSpectrum (NancSeg, fs, ancMicInv[1]);
+    }
     struct SweepCap { std::vector<double> ear[2]; size_t peak[2]; double level = 0.0; size_t seg = 0; };
-    auto capAnchor = [&] (double dtSec) -> SweepCap
+    auto capAnchor = [&] (double dtSec, bool applyCal = true) -> SweepCap
     {
         const double want = (double) first + dtSec * fs;
         size_t at = (size_t) std::max (0.0, want);
@@ -4680,7 +4840,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         {
             for (size_t i = r.seg; i < at + ancN + (size_t) (0.5 * fs) && i < rec[(size_t) c].size(); ++i)
                 r.level = std::max (r.level, (double) std::abs (rec[(size_t) c][i]));
-            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, ancN + (size_t) (0.6 * fs), SancSeg, fs);
+            const std::vector<cd>* invPtr = (applyCal && ! ancMicInv[c].empty()) ? &ancMicInv[c] : nullptr;
+            r.ear[c] = deconvolve (rec[(size_t) c], r.seg, ancN + (size_t) (0.6 * fs), SancSeg, fs, invPtr);
             size_t pk = leadAnc; double m = 0.0;
             const size_t sLo = leadAnc > (size_t) (0.015 * fs) ? leadAnc - (size_t) (0.015 * fs) : 0;
             const size_t sHi = std::min (r.ear[c].size(), leadAnc + (size_t) (0.015 * fs));
@@ -4693,7 +4854,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
 
     // Check mic L/R swap on opening front L sweep (direct sound arrives earlier & louder at ipsilateral ear)
     {
-        const auto oL = capAnchor (ancSched[0]);
+        const auto oL = capAnchor (ancSched[0], false);
         const size_t s0 = oL.peak[0] > (size_t) pre ? oL.peak[0] - (size_t) pre : 0;
         const size_t s1 = oL.peak[1] > (size_t) pre ? oL.peak[1] - (size_t) pre : 0;
         const auto h0 = windowIR (oL.ear[0], (long) s0, 1.0, fs, 6.0, taps);
@@ -4785,6 +4946,12 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     const size_t leadScan = (size_t) std::lround (0.12 * fs);
     size_t Nscan = 1; while (Nscan < scanN + (size_t) (0.36 * fs)) Nscan <<= 1;
     const auto Sscan = spectrum (scanSw, Nscan);
+    std::vector<cd> scanMicInv[2];
+    if (micCal != nullptr && micCal->anyValid())
+    {
+        if (micCal->left.valid)  micCal->left.buildInverseSpectrum  (Nscan, fs, scanMicInv[0]);
+        if (micCal->right.valid) micCal->right.buildInverseSpectrum (Nscan, fs, scanMicInv[1]);
+    }
 
     struct ScanCand
     {
@@ -4811,7 +4978,8 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
         outSeg = at - leadScan;
         const size_t segLen = scanN + (size_t) (0.28 * fs);
         for (int c = 0; c < 2; ++c)
-            outEar[c] = deconvolveBand (rec[(size_t) c], outSeg, segLen, Sscan, fs, s.scanF1Hz, s.scanF2Hz);
+            outEar[c] = deconvolveBand (rec[(size_t) c], outSeg, segLen, Sscan, fs, s.scanF1Hz, s.scanF2Hz,
+                                        ! scanMicInv[c].empty() ? &scanMicInv[c] : nullptr);
         // Search +/- 8 ms around predicted arrival for ipsilateral direct peak
         const size_t sLo = leadScan > (size_t) (0.008 * fs) ? leadScan - (size_t) (0.008 * fs) : 0;
         const size_t sHi = std::min (outEar[ipsiCh].size(), leadScan + (size_t) (0.008 * fs));
@@ -5316,6 +5484,12 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     outRaw.hasAutoGeometry  = rep.hasAutoGeometry;
     outRaw.autoHalfAngleDeg = rep.autoHalfAngleDeg;
     outRaw.autoDistCm       = rep.autoDistCm;
+    if (micCal != nullptr && micCal->anyValid())
+    {
+        outRaw.micCalMask  = micCal->mask();
+        outRaw.micCalHashL = micCal->hashL();
+        outRaw.micCalHashR = micCal->hashR();
+    }
 
     const char* frontNames[2] = { "MyEars-1", "MyEars-5" };
     for (int f = 0; f < 2; ++f)

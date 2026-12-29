@@ -113,6 +113,7 @@ public:
         tgtLo = tgtMd = 1.0;
         alphaLo = 1.0;
         alphaMd = 1.0;
+        wasActive = false;
     }
 
     bool isSettledIdle() const noexcept
@@ -142,6 +143,8 @@ public:
             tgtLo = tgtMd = 1.0;
             if (alphaLo >= 0.9999 && alphaMd >= 0.9999)
             {
+                if (wasActive)
+                    reset();   // 39-6: flush frozen biquad/correlation/decimation state once bypass fade completes
                 alphaLo = alphaMd = 1.0;
                 outLo = outMd = 1.0f;
                 return;
@@ -154,6 +157,7 @@ public:
             outMd = (float) alphaMd;
             return;
         }
+        wasActive = true;
 
         float inL = rawL, inR = rawR;
         bool runAnal = true;
@@ -457,5 +461,6 @@ private:
     float  evLo = 0.0f, evMd = 0.0f;
     double tgtLo = 1.0, tgtMd = 1.0;
     double alphaLo = 1.0, alphaMd = 1.0;
+    bool   wasActive = false;
 };
 } // namespace xtc::dyn

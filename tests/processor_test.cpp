@@ -1708,15 +1708,17 @@ int main()
                         panel->showScene (s); snapshot ("measure_no_sound.png");
                         s = {};
                         s.head = u ("잘 되고 있어요"); s.poses = s.pose = 2; s.numbers = 3;
-                        s.numberName[0] = u ("저음"); s.numberName[1] = u ("중음"); s.numberName[2] = u ("중고음");
-                        s.number[0] = -15.2f; s.number[1] = -17.9f; s.number[2] = -6.4f;
-                        s.notes = { { u ("한쪽 스피커의 소리가 반대쪽 귀에 이만큼 작게 들려요. 낮을수록 좋아요.") } };
+                        s.numberName[0] = u ("저음 125–400"); s.numberName[1] = u ("중음 400–1.6k"); s.numberName[2] = u ("중고음 1.6–3.5k");
+                        s.number[0] = -15.6f; s.number[1] = -14.2f; s.number[2] = -5.2f;
+                        s.notes = { { u ("실제 귀에서 녹음한 크로스토크 캔슬(방 포함 0–100 ms)이에요. 낮을수록 또렷해요.") },
+                                    { u ("직접음(0–6 ms) −16.6 / −19.5 / −9.0 dB · 핵심(250–1k) −20.0 dB") },
+                                    { u ("이 실측 수치가 메인 화면에 바로 반영됐어요.") } };
                         panel->showScene (s); snapshot ("measure_checked.png");
                         s = {};
                         s.head = u ("잘 쟀어요"); s.poses = s.pose = 2; s.numbers = 2;
                         s.numberName[0] = u ("쓰던 필터"); s.numberName[1] = u ("새 필터");
-                        s.number[0] = -10.3f; s.number[1] = -16.4f;
-                        s.notes = { { u ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요.") },
+                        s.number[0] = -13.9f; s.number[1] = -16.4f;
+                        s.notes = { { u ("방금 잰 귀 기준 핵심 중음(250–1k Hz) 예측 크로스토크 캔슬이에요. 낮을수록 또렷해요.") },
                                     { u ("바꾸기 전에 지금 쓰는 것과 번갈아 들어 볼 수 있어요.") }, { u ("헤드트래킹의 영점도 함께 맞춰요.") } };
                         panel->showScene (s); snapshot ("measure_compared.png");
                         s = {};
@@ -1754,8 +1756,8 @@ int main()
                         MeasurePanel::Scene s;
                         s.head = u ("잘 쟀어요"); s.poses = s.pose = 8; s.numbers = 2;
                         s.numberName[0] = u ("쓰던 필터"); s.numberName[1] = u ("새 필터");
-                        s.number[0] = -10.3f; s.number[1] = -16.4f;
-                        s.notes = { { u ("방금 잰 값으로 계산한, 반대쪽 귀로 새는 소리예요. 낮을수록 좋아요.") },
+                        s.number[0] = -13.9f; s.number[1] = -16.4f;
+                        s.notes = { { u ("방금 잰 귀 기준 핵심 중음(250–1k Hz) 예측 크로스토크 캔슬이에요. 낮을수록 또렷해요.") },
                                     { u ("소리가 끊긴 자세는 빼고 만들었어요(왼쪽으로, 오른쪽으로)."), true },
                                     { u ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요. 좌우가 뒤집힌 웹캠도 바로잡아요.") } };
                         panel->showScene (s); snapshot ("small_measure_compared.png");
@@ -2081,6 +2083,25 @@ int main()
                     if (det->onClick) det->onClick();
                 ce2->getResponseView().setTab (0);
                 snapTheme (*edReload, "theme_light_sep.png");
+                {
+                    ClearXtcProcessor::LiveVerifyRecord demoLv;
+                    demoLv.valid = true;
+                    demoLv.measuredMs = juce::Time::currentTimeMillis();
+                    demoLv.activeTaps = 8192;
+                    demoLv.band100[0] = 15.6f; demoLv.band100[1] = 14.2f; demoLv.band100[2] = 5.2f;
+                    demoLv.band6[0]   = 16.6f; demoLv.band6[1]   = 19.5f; demoLv.band6[2]   = 9.0f;
+                    demoLv.core100    = 20.0f; demoLv.core6      = 25.2f;
+                    ce2->getResponseView().setLiveVerify (demoLv);
+                    snapTheme (*edReload, "theme_light_sep_measured.png");
+                    ce2->setDarkTheme (true, false);
+                    snapTheme (*edReload, "theme_dark_sep_measured.png");
+                    ce2->setDarkTheme (false, false);
+                    const auto prevB = edReload->getBounds();
+                    edReload->setSize (820, 510);
+                    snapTheme (*edReload, "small_sep_measured.png");
+                    edReload->setBounds (prevB);
+                    ce2->getResponseView().setLiveVerify ({});
+                }
                 ce2->getResponseView().setTab (1);
                 snapTheme (*edReload, "theme_light_filter.png");
 
@@ -4854,93 +4875,46 @@ int main()
                                                 // Front: +6.5 dB @ 45 Hz, +3.0 dB @ 180 Hz; Desk (0,-6,+26): +3.0 dB @ 45 Hz, +8.5 dB @ 180 Hz!
                                                 rfEq.roomEqPoses.push_back (mkEqPose (0u, 0.0f,  0.0f,  0.0f, +6.5, +3.0));
                                                 rfEq.roomEqPoses.push_back (mkEqPose (7u, 0.0f, -6.0f, 26.0f, +3.0, +8.5));
-                                                const auto fEq = profRoot.getChildFile ("v110_roomeq.xtch");
+                                                const auto fEq = profRoot.getChildFile ("v115_roomcurve.xtch");
                                                 const bool wEq = xtc::meas::writeXtch (fEq.getFullPathName().toStdString(), rfEq);
-                                                ClearXtcProcessor::getRoomEqFile().deleteFile();
                                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", fEq.getFullPathName().toRawUTF8());
 
                                                 auto pEq = make (48000.0, 480, [] (juce::AudioProcessor& a) { setParam (a, "output", 0.0f); });
                                                 auto& cpEq = dynamic_cast<ClearXtcProcessor&> (*pEq);
                                                 settle (*pEq, 480);
-                                                const int defMode = cpEq.getRoomEqMode();
-                                                const int latOff  = cpEq.getLatencySamples();
+                                                const int latOff = cpEq.getLatencySamples();
 
-                                                auto toneRmsDb = [&] (double freqHz, float& outMaxLRDiff)
+                                                // Pure LTI transparency check: Room Curve is read-only (0.000 dB mono coloration at 45/180/1k Hz!)
+                                                auto toneMaxErr = [&] (double freqHz, float& outMaxLRDiff)
                                                 {
-                                                    const int N = 14400;   // 300 ms steady-state mono sine (L == R)
+                                                    const int N = 14400;
                                                     juce::AudioBuffer<float> in (2, N);
                                                     for (int i = 0; i < N; ++i)
                                                     {
                                                         const float s = 0.25f * std::sin (2.0f * juce::MathConstants<float>::pi * (float) freqHz * (float) i / 48000.0f);
-                                                        in.setSample (0, i, s);
-                                                        in.setSample (1, i, s);
+                                                        in.setSample (0, i, s); in.setSample (1, i, s);
                                                     }
                                                     const auto out = run (*pEq, in, 480);
-                                                    double e = 0.0;
-                                                    float lr = 0.0f;
+                                                    double eIn = 0.0, eOut = 0.0; float lr = 0.0f;
                                                     for (int i = N / 2; i < N; ++i)
                                                     {
                                                         const float l = out.getSample (0, i), r = out.getSample (1, i);
-                                                        e += 0.5 * ((double) l * l + (double) r * r);
+                                                        const float ref = in.getSample (0, i - latOff);
+                                                        eIn  += (double) ref * ref;
+                                                        eOut += 0.5 * ((double) l * l + (double) r * r);
                                                         lr = std::max (lr, std::abs (l - r));
                                                     }
                                                     outMaxLRDiff = lr;
-                                                    return 10.0 * std::log10 (std::max (1e-18, e / (double) (N - N / 2)));
+                                                    return 10.0 * std::log10 (std::max (1e-18, eOut) / std::max (1e-18, eIn));
                                                 };
+                                                float lr0 = 0.0f;
+                                                const double m45  = toneMaxErr (45.0,   lr0);
+                                                const double m180 = toneMaxErr (180.0,  lr0);
+                                                const double m1k  = toneMaxErr (1000.0, lr0);
+                                                const bool monoFlatOk = (std::abs (m45) < 0.01 && std::abs (m180) < 0.01 && std::abs (m1k) < 0.01 && lr0 < 1.0e-5f);
 
-                                                float lr0 = 0.0f, lr1 = 0.0f, lr2 = 0.0f;
-                                                const double off45  = toneRmsDb (45.0,   lr0);
-                                                const double off180 = toneRmsDb (180.0,  lr0);
-                                                const double off1k  = toneRmsDb (1000.0, lr0);
-
-                                                auto waitRoomEqMode = [&] (int wantMode)
-                                                {
-                                                    for (int w = 0; w < 250; ++w)
-                                                    {
-                                                        if (! cpEq.isRoomEqPending() && cpEq.getLoadedRoomEqMode() == wantMode)
-                                                            break;
-                                                        juce::Thread::sleep (10);
-                                                    }
-                                                };
-
-                                                // Switch to FullBand (1): cuts 45 Hz & 180 Hz, keeps 1 kHz unity, zero extra latency, L == R exact!
-                                                cpEq.setRoomEqMode (1);
-                                                waitRoomEqMode (1);
-                                                const int latFull = cpEq.getLatencySamples();
-                                                bool extEq = false;
-                                                const auto telFull = cpEq.getLiveTelemetry (extEq);
-                                                const double full45  = toneRmsDb (45.0,   lr1);
-                                                const double full180 = toneRmsDb (180.0,  lr1);
-                                                const double full1k  = toneRmsDb (1000.0, lr1);
-
-                                                // Move simulated 3D head pose to Desk (0, -6, +26): dynamic deeper cut at 180 Hz!
-                                                cpEq.setSimulatedHeadPose (true, 0.0f, 26.0f, 0.0f, -6.0f);
-                                                const double desk180 = toneRmsDb (180.0, lr1);
-                                                cpEq.setSimulatedHeadPose (false, 0.0f, 0.0f, 0.0f, 0.0f);
-
-                                                // Switch to AboveArt (2): leaves 45 Hz untouched for Dirac ART while cutting 180 Hz!
-                                                cpEq.setRoomEqMode (2);
-                                                waitRoomEqMode (2);
-                                                const auto telArt = cpEq.getLiveTelemetry (extEq);
-                                                const double art45  = toneRmsDb (45.0,   lr2);
-                                                const double art180 = toneRmsDb (180.0,  lr2);
-
-                                                // Compare OFF bypasses Room EQ cleanly (45 Hz back to dry level)
-                                                cpEq.setRoomEqMode (1);
-                                                waitRoomEqMode (1);
-                                                cpEq.setCompareOff (true);
-                                                const double cmp45 = toneRmsDb (45.0, lr2);
-                                                cpEq.setCompareOff (false);
-
-                                                // Switch back to Off (0): returns to bit-exact dry
-                                                cpEq.setRoomEqMode (0);
-                                                waitRoomEqMode (0);
-                                                const double back45 = toneRmsDb (45.0, lr2);
-
-                                                // Verify Tab 2 (방 진단) 3D Room EQ UI strip fits cleanly at 820x510 and 980x610 in Light & Dark themes
-                                                int clkM2 = -1, clkM0 = -1;
-                                                bool uiBoundsOk = false;
-                                                bool uiEqOk = false;
+                                                // Verify Tab 2 (방 진단) shows [반사 ETC] + [룸 커브] cleanly (NO 3D Room EQ buttons!) & live 3D Desk preview
+                                                bool uiBoundsOk = false, uiCurveOk = false;
                                                 if (std::unique_ptr<juce::AudioProcessorEditor> edEq (pEq->createEditor());
                                                     auto* ceEq = dynamic_cast<ClearXtcEditor*> (edEq.get()))
                                                 {
@@ -4955,13 +4929,10 @@ int main()
                                                         auto* b1 = findButton (rv, juce::String::fromUTF8 ("전체 저역"));
                                                         auto* b2 = findButton (rv, juce::String::fromUTF8 ("ART 공존"));
                                                         auto* s0 = findButton (rv, juce::String::fromUTF8 ("반사 ETC"));
-                                                        auto* s1 = findButton (rv, juce::String::fromUTF8 ("룸보정 곡선"));
-                                                        if (b0 == nullptr || b1 == nullptr || b2 == nullptr
+                                                        auto* s1 = findButton (rv, juce::String::fromUTF8 ("룸 커브"));
+                                                        if (b0 != nullptr || b1 != nullptr || b2 != nullptr
                                                             || s0 == nullptr || s1 == nullptr
-                                                            || ! b0->isVisible() || ! b1->isVisible() || ! b2->isVisible()
                                                             || ! s0->isVisible() || ! s1->isVisible()
-                                                            || b2->getRight() > rv.getWidth() || b2->getBottom() > rv.getHeight()
-                                                            || b0->getRight() > b1->getX() || b1->getRight() > b2->getX()
                                                             || s0->getRight() > s1->getX() || s1->getRight() > rv.getWidth())
                                                             uiBoundsOk = false;
                                                         for (int sub : { 0, 1 })
@@ -4976,104 +4947,32 @@ int main()
                                                             }
                                                         }
                                                     }
-                                                    ceEq->getResponseView().setRoomSubView (0);
-                                                    if (auto* b2 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("ART 공존")))
-                                                        if (b2->onClick) b2->onClick();
-                                                    clkM2 = cpEq.getRoomEqMode();
-                                                    const bool autoSubOk = (ceEq->getResponseView().getRoomSubView() == 1);
+                                                    ceEq->getResponseView().setRoomSubView (1);
                                                     const auto snapFr = ceEq->getResponseView().getRoomEqSnapshot();
                                                     ceEq->getResponseView().updateRoomEqPose (0.0f, -6.0f, 26.0f, true);
                                                     const auto snapDsk = ceEq->getResponseView().getRoomEqSnapshot();
-                                                    const bool curveLiveOk = autoSubOk && snapFr.valid && snapDsk.valid
-                                                                          && snapFr.hasTargetRef && snapDsk.hasTargetRef
-                                                                          && snapFr.maxCutDb < -1.5f && snapDsk.maxCutDb < snapFr.maxCutDb - 2.0f;
-                                                    if (auto* b0 = findButton (ceEq->getResponseView(), juce::String::fromUTF8 ("끔")))
-                                                        if (b0->onClick) b0->onClick();
-                                                    clkM0 = cpEq.getRoomEqMode();
-                                                    uiEqOk = uiBoundsOk && curveLiveOk && (clkM2 == 2) && (clkM0 == 0);
+                                                    uiCurveOk = uiBoundsOk && snapFr.valid && snapDsk.valid
+                                                             && snapFr.hasTargetRef && snapDsk.hasTargetRef
+                                                             && snapDsk.rawPeakDb > snapFr.rawPeakDb + 1.5f
+                                                             && snapDsk.rawPeakHz > 140.0f;
                                                 }
-                                                ClearXtcProcessor::getRoomEqFile().deleteFile();
 
-                                                const bool v110Ok = wEq && defMode == 0 && latOff == 456 && latFull == 456
-                                                                 && (telFull.flags & xtc::bridge::kFlagRoomEqFullOn) != 0
-                                                                 && (telArt.flags  & xtc::bridge::kFlagRoomEqAboveArtOn) != 0
-                                                                 && (full45 < off45 - 3.0) && (full180 < off180 - 1.5) && (std::abs (full1k - off1k) < 0.10)
-                                                                 && (lr1 < 1.0e-5f) && (desk180 < full180 - 2.0)
-                                                                 && (std::abs (art45 - off45) < 0.15) && (art180 < off180 - 1.5)
-                                                                 && (std::abs (cmp45 - off45) < 0.15) && (std::abs (back45 - off45) < 0.10)
-                                                                 && uiEqOk;
-                                                std::printf ("[v1.10.0 RoomEQ] def=%d lat=%d/%d d45=(F:%+.2f,A:%+.2f,cmp:%+.2f,back:%+.2f) d180=(F:%+.2f,Desk:%+.2f,A:%+.2f) d1k=%+.3f lr=%.1e ui=(b:%d,c:%d->%d) ok=%d\n",
-                                                             defMode, latOff, latFull,
-                                                             full45 - off45, art45 - off45, cmp45 - off45, back45 - off45,
-                                                             full180 - off180, desk180 - off180, art180 - off180,
-                                                             full1k - off1k, lr1, uiBoundsOk ? 1 : 0, clkM2, clkM0, v110Ok ? 1 : 0);
-                                                check (v110Ok, "v1.10.0: Zero-latency 3D Room EQ (default OFF, FullBand/AboveArt, 3D Desk tracking, mono L==R, compareOff bypass, Tab 2 UI)");
-
-                                                // [Carbon 35th: 35-1 & 35-2]
-                                                //  (35-1) RoomEQ placed before Mid/Side XTC keeps LookaheadLimiter bassFirst phase-aligned:
-                                                //         loud out-of-phase 180 Hz bass + 1 kHz center burst never exceeds -0.3 dBFS ceiling!
-                                                //  (35-2) GFC3 v6 caches Front RoomEqPoseMap so Equalizer APO Editor.exe with roomeq=AboveArt
-                                                //         stays on fast path (myEarsFullLoaded == false after 120 ms) while applying RoomEQ immediately!
+                                                // GFC3 v8 Editor.exe fast path verification (myEarsFullLoaded stays false after 120 ms)
+                                                bool gfcFastOk = false;
                                                 {
-                                                    cpEq.setRoomEqMode (1);   // FullBand cuts both 45 Hz & 180 Hz
-                                                    waitRoomEqMode (1);
-                                                    const int Nlim = 9600;
-                                                    juce::AudioBuffer<float> inLim (2, Nlim);
-                                                    for (int i = 0; i < Nlim; ++i)
-                                                    {
-                                                        const double t = (double) i / 48000.0;
-                                                        const float bassAnti = 0.85f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 65.0 * t)
-                                                                             + 0.45f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 180.0 * t);
-                                                        const float midBurst = 0.55f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
-                                                        inLim.setSample (0, i, midBurst + bassAnti);
-                                                        inLim.setSample (1, i, midBurst - bassAnti);
-                                                    }
-                                                    const auto outLim = run (*pEq, inLim, 480);
-                                                    float pkLim = 0.0f;
-                                                    for (int c = 0; c < 2; ++c)
-                                                        for (int i = 0; i < Nlim; ++i)
-                                                            pkLim = std::max (pkLim, std::abs (outLim.getSample (c, i)));
-                                                    const float ceilingLin = std::pow (10.0f, -0.3f / 20.0f);
-                                                    const bool fix35_1Ok = (pkLim <= ceilingLin * 1.015f);
-
-                                                    // (35-2) Persist AboveArt flag and open a fresh GUI-host processor hitting GFC3 v6
-                                                    cpEq.setRoomEqMode (2);
-                                                    waitRoomEqMode (2);
                                                     SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
-                                                    auto cpFast35 = std::make_unique<ClearXtcProcessor>();
-                                                    cpFast35->prepareToPlay (48000.0, 480);
+                                                    auto cpFast = std::make_unique<ClearXtcProcessor>();
+                                                    cpFast->prepareToPlay (48000.0, 480);
                                                     SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
-                                                    juce::Thread::sleep (120);   // well past run() tick 0: must NOT trigger full .xtch load!
-                                                    const bool stayedFast35 = ! cpFast35->isMyEarsFullLoadedForTest();
-                                                    auto fastToneDb = [&] (double freqHz)
-                                                    {
-                                                        const int Nt = 14400;
-                                                        juce::AudioBuffer<float> tb (2, Nt);
-                                                        for (int i = 0; i < Nt; ++i)
-                                                        {
-                                                            const float s = 0.25f * (float) std::sin (2.0 * juce::MathConstants<double>::pi * freqHz * (double) i / 48000.0);
-                                                            tb.setSample (0, i, s); tb.setSample (1, i, s);
-                                                        }
-                                                        const auto ot = run (*cpFast35, tb, 480);
-                                                        double e = 0.0;
-                                                        for (int i = Nt / 2; i < Nt; ++i)
-                                                            e += 0.5 * ((double) ot.getSample (0, i) * ot.getSample (0, i)
-                                                                      + (double) ot.getSample (1, i) * ot.getSample (1, i));
-                                                        return 10.0 * std::log10 (std::max (1e-18, e / (double) (Nt - Nt / 2)));
-                                                    };
-                                                    const double fast180 = fastToneDb (180.0);
-                                                    const double fast1k  = fastToneDb (1000.0);
-                                                    const bool fix35_2Ok = stayedFast35 && (fast180 < fast1k - 1.5);
-                                                    cpEq.setRoomEqMode (0);
-                                                    waitRoomEqMode (0);
-                                                    ClearXtcProcessor::getRoomEqFile().deleteFile();
-
-                                                    std::printf ("[v1.10.4 35th proc] limPeak=%.4f(ceil=%.4f,ok=%d) gfc3v6Fast=(noFullLoad=%d,d180=%+.2fdB,ok=%d)\n",
-                                                                 pkLim, ceilingLin, fix35_1Ok ? 1 : 0,
-                                                                 stayedFast35 ? 1 : 0, fast180 - fast1k, fix35_2Ok ? 1 : 0);
-                                                    check (fix35_1Ok && fix35_2Ok,
-                                                           "Carbon 35th (35-1/35-2): RoomEQ-before-XTC limiter true-peak safety & GFC3 v6 Editor fast path with RoomEQ active");
+                                                    juce::Thread::sleep (120);
+                                                    gfcFastOk = ! cpFast->isMyEarsFullLoadedForTest() && cpFast->getRoomEqPoseCount() >= 2;
                                                 }
+
+                                                const bool v115Ok = wEq && latOff == 456 && monoFlatOk && uiCurveOk && gfcFastOk;
+                                                std::printf ("[v1.15.0 RoomCurve] lat=%d monoFlat=(45:%+.3f,180:%+.3f,ok=%d) ui=(b:%d,3d:%d) gfcFast=%d ok=%d\n",
+                                                             latOff, m45 - m1k, m180 - m1k, monoFlatOk ? 1 : 0,
+                                                             uiBoundsOk ? 1 : 0, uiCurveOk ? 1 : 0, gfcFastOk ? 1 : 0, v115Ok ? 1 : 0);
+                                                check (v115Ok, "v1.15.0: Pure read-only Room Curve UI (3D Room EQ DSP/controls removed), 3D Desk preview, LTI mono transparency & GFC3 v8 fast path");
                                             }
                                             SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                         }
@@ -5803,6 +5702,299 @@ int main()
                                  taperOk ? 1 : 0, tHardL.stageArc[0], tHardL.stageArc[4], zeroGhostOk ? 1 : 0, bypDecayOk ? 1 : 0);
                     check (pgSettleOk && lim35Ok && lerpOk && taperOk && zeroGhostOk && bypDecayOk,
                            "Audit DSP+HUD: PhaseGuard 192k settle, 35Hz 0% THD limiter, HighPhase interp+taper, 0% ghost HUD & bypassed decay");
+
+                    // 5) Unified Negative dB, Real-Measured-First Persistence & Carbon 39-2..39-6 Verification
+                    {
+                        ClearXtcProcessor::getLiveVerifyResultFile().deleteFile();
+                        cpStg.refreshLiveVerifyRecord();
+                        std::unique_ptr<juce::AudioProcessorEditor> edUni (cpStg.createEditor());
+                        auto* ceUni = dynamic_cast<ClearXtcEditor*> (edUni.get());
+                        bool uniOk = (ceUni != nullptr);
+                        if (ceUni != nullptr)
+                        {
+                            ceUni->refreshUiNow();
+                            auto& rv = ceUni->getResponseView();
+                            const bool predInitOk = ! rv.isShowingMeasuredSep()
+                                                 && rv.getDisplayedBandSep (1) < -5.0f
+                                                 && std::abs (rv.getDisplayedBandSep (0) - rv.getLiveFrontBandSep (0)) < 1.0e-4f
+                                                 && std::abs (rv.getDisplayedBandSep (1) - rv.getLiveFrontBandSep (1)) < 1.0e-4f
+                                                 && std::abs (rv.getDisplayedBandSep (2) - rv.getLiveFrontBandSep (2)) < 1.0e-4f;
+
+                            ClearXtcProcessor::LiveVerifyRecord lvr;
+                            lvr.valid = true;
+                            lvr.measuredMs = juce::Time::currentTimeMillis();
+                            lvr.activeTaps = 4096;
+                            lvr.band100[0] = 15.6f; lvr.band100[1] = 14.2f; lvr.band100[2] = 5.2f;
+                            lvr.band6[0]   = 16.6f; lvr.band6[1]   = 19.5f; lvr.band6[2]   = 9.0f;
+                            lvr.core100    = 20.0f; lvr.core6      = 25.2f;
+                            const bool savedOk = cpStg.saveLiveVerifyRecord (lvr);
+                            cpStg.refreshLiveVerifyRecord();
+                            const auto reloaded = cpStg.getLiveVerifyRecord();
+                            ceUni->refreshUiNow();
+                            const bool measLiveOk = savedOk && reloaded.valid && rv.isShowingMeasuredSep()
+                                                 && std::abs (rv.getDisplayedBandSep (0) - (-15.6f)) < 0.02f
+                                                 && std::abs (rv.getDisplayedBandSep (1) - (-14.2f)) < 0.02f
+                                                 && std::abs (rv.getDisplayedBandSep (2) - (-5.2f))  < 0.02f
+                                                 && std::abs (rv.getDisplayedBandSep (0) - rv.getLiveFrontBandSep (0)) < 1.0e-4f
+                                                 && std::abs (rv.getDisplayedBandSep (1) - rv.getLiveFrontBandSep (1)) < 1.0e-4f
+                                                 && std::abs (rv.getDisplayedBandSep (2) - rv.getLiveFrontBandSep (2)) < 1.0e-4f;
+
+                            // 39-2: Toggling deepBass invalidates stale live-verify cleanly; toggling back restores it!
+                            const bool origDeep = cpStg.isDeepBassEnabled();
+                            cpStg.setDeepBassEnabled (! origDeep, false);
+                            ceUni->refreshUiNow();
+                            const bool modeInvalidOk = ! cpStg.getLiveVerifyRecord().valid && ! rv.isShowingMeasuredSep();
+                            cpStg.setDeepBassEnabled (origDeep, false);
+                            ceUni->refreshUiNow();
+                            const bool modeRestoreOk = cpStg.getLiveVerifyRecord().valid && rv.isShowingMeasuredSep()
+                                                    && std::abs (rv.getDisplayedBandSep (0) - (-15.6f)) < 0.02f;
+
+                            // 39-3: Paused/Standby (kFlagEngineNotRunning) keeps XTC armed & active in Live HUD;
+                            // 39-2: Off-center never rises above Front measured value even when curveOnSep[2] < curveOffSep[2];
+                            // 39-4: 3D PoseAnchorPoint::yCm matches Desk anchor with 0 cm fake error, and seatOff penalizes!
+                            rv.setPoseAnchors ({ { 7u, 1.37f, 11.0f, 30.56f, false }, { 6u, 10.65f, 0.0f, 0.0f, false } });
+                            ResponseView::StageHudInput shIdle {};
+                            shIdle.tel.flags = xtc::bridge::kFlagEngineNotRunning;
+                            shIdle.tel.earsPositions = 8;
+                            shIdle.tel.activeTaps = 0;
+                            shIdle.trackingOn = true; shIdle.headSeen = true;
+                            shIdle.xCm = 1.37f; shIdle.yCm = 11.0f; shIdle.zCm = 30.56f;
+                            rv.updateStageHud (shIdle);
+                            float sDesk[3] {}, oDesk[3] {}; bool actDesk = false;
+                            rv.computeLiveBandSepForTest (sDesk, oDesk, actDesk);
+                            const bool standbyAnd3dDeskOk = actDesk && std::abs (sDesk[2] - 5.2f) < 0.05f;
+
+                            ResponseView::StageHudInput shOff = shIdle;
+                            shOff.xCm = 30.0f; shOff.yCm = 0.0f; shOff.zCm = 0.0f;
+                            rv.updateStageHud (shOff);
+                            float sFar[3] {}, oFar[3] {}; bool actFar = false;
+                            rv.computeLiveBandSepForTest (sFar, oFar, actFar);
+                            const bool noUpwardRiseOk = actFar && sFar[2] <= 5.201f;
+
+                            ResponseView::StageHudInput shSeatOff = shIdle;
+                            shSeatOff.xCm = 0.0f; shSeatOff.yCm = 0.0f; shSeatOff.zCm = 0.0f;
+                            shSeatOff.seatOff = true; shSeatOff.seatOffsetXCm = 10.65f;
+                            rv.updateStageHud (shSeatOff);
+                            float sSeat[3] {}, oSeat[3] {}; bool actSeat = false;
+                            rv.computeLiveBandSepForTest (sSeat, oSeat, actSeat);
+                            const bool seatOffPenOk = actSeat && sSeat[1] < 10.0f;
+
+                            // 39-5: DynamicHighPhaseConvolver holds curDelayUs steady during fade-out (zero Doppler exit chirp)
+                            // 39-6: ContentPhaseGuard flushes stale biquad/evidence state cleanly after OFF fade completes
+                            xtc::dyn::ContentPhaseGuard cpg39;
+                            cpg39.prepare (48000.0);
+                            float gLo = 1.0f, gMd = 1.0f;
+                            for (int i = 0; i < 48000; ++i)
+                                cpg39.step (0.5f * std::sin (2.0f * (float) xtc::kPi * 200.0f * (float) i / 48000.0f),
+                                           -0.5f * std::sin (2.0f * (float) xtc::kPi * 200.0f * (float) i / 48000.0f),
+                                            true, gLo, gMd);
+                            const bool engaged39 = (gLo < 0.85f);
+                            for (int i = 0; i < 96000; ++i)
+                                cpg39.step (0.0f, 0.0f, false, gLo, gMd);
+                            const bool flushed39 = engaged39 && cpg39.isSettledIdle();
+
+                            std::printf ("[Unified dB + 39th] predInit=%d measLive=%d modeInv=%d restore=%d standby3d=%d monoDown=%d seatOff=%d pgFlush=%d\n",
+                                         predInitOk ? 1 : 0, measLiveOk ? 1 : 0, modeInvalidOk ? 1 : 0,
+                                         modeRestoreOk ? 1 : 0, standbyAnd3dDeskOk ? 1 : 0, noUpwardRiseOk ? 1 : 0,
+                                         seatOffPenOk ? 1 : 0, flushed39 ? 1 : 0);
+                            uniOk = predInitOk && measLiveOk && modeInvalidOk && modeRestoreOk
+                                 && standbyAnd3dDeskOk && noUpwardRiseOk && seatOffPenOk && flushed39;
+                        }
+                        ClearXtcProcessor::getLiveVerifyResultFile().deleteFile();
+                        cpStg.refreshLiveVerifyRecord();
+                        check (uniOk, "Unified negative dB, real-measured-first & Carbon 39-2..39-6 regression checks");
+                    }
+
+                    // 6) Independent Dual L/R Mic Calibration Persistence, Live RoomEQ/XRay Application,
+                    //    Zero Double-Calibration Guard & LiveVerify v3 Room-Verify Round-Trip
+                    {
+                        const auto mcDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                               .getChildFile ("LucidField_miccal_proc_" + juce::String (juce::Time::currentTimeMillis()));
+                        mcDir.createDirectory();
+                        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", mcDir.getFullPathName().toRawUTF8());
+
+                        const auto calFileL = mcDir.getChildFile ("user_L.cal");
+                        const auto calFileR = mcDir.getChildFile ("user_R.cal");
+                        calFileL.replaceWithText ("*EarEqual L\n20.0\t-2.0\n60.0\t0.0\n80.0\t+4.5\n110.0\t0.0\n200.0\t0.0\n1000.0\t-0.4\n10000.0\t+1.5\n20000.0\t-3.0\n");
+                        calFileR.replaceWithText ("*EarEqual R\n20.0\t-1.5\n60.0\t0.0\n80.0\t+4.5\n110.0\t0.0\n200.0\t0.0\n1000.0\t+0.4\n10000.0\t-1.5\n20000.0\t-2.5\n");
+
+                        // Build a real XTCH v2 + XTCL (8192-tap longFront) file so Room EQ & Room X-Ray are populated!
+                        const auto mcXtchFile = mcDir.getChildFile ("mc_long_ears.xtch");
+                        {
+                            xtc::meas::RawFile rfMc;
+                            rfMc.version = 2; rfMc.fs = 48000; rfMc.taps = 512; rfMc.longTaps = 8192;
+                            for (int idx : { 1, 5 })
+                            {
+                                xtc::meas::RawSubject q;
+                                q.name = "MyEars-" + std::to_string (idx);
+                                q.az = { 25.9f, -25.9f };
+                                q.l.assign (2, std::vector<float> (512, 0.0f));
+                                q.r = q.l;
+                                xtc::FrontResponses lf;
+                                for (int path4 = 0; path4 < 4; ++path4)
+                                {
+                                    lf.h[(size_t) path4].assign (8192, 0.0f);
+                                    const bool contra = (path4 == 1 || path4 == 2);
+                                    const int pk = contra ? 132 : 120;
+                                    lf.h[(size_t) path4][(size_t) pk] = contra ? 0.45f : 1.0f;
+                                    for (int n = pk; n < 8192; ++n)
+                                    {
+                                        const double t = (double) (n - pk) / 48000.0;
+                                        lf.h[(size_t) path4][(size_t) n] += (float) (0.0055 * std::exp (-t / 0.045) * std::sin (2.0 * xtc::kPi * 80.0 * t));
+                                    }
+                                    auto& hs = (path4 == 0) ? q.l[0] : (path4 == 1) ? q.r[0] : (path4 == 2) ? q.l[1] : q.r[1];
+                                    std::copy (lf.h[(size_t) path4].begin(), lf.h[(size_t) path4].begin() + 512, hs.begin());
+                                }
+                                rfMc.longFront.push_back (std::move (lf));
+                                rfMc.subjects.push_back (std::move (q));
+                            }
+                            // Also attach Front + Desk RoomEqPoseMap so 40-2 off-center 3D delta propagation is verified!
+                            xtc::RoomEqPoseMap rmFrMc {};
+                            xtc::extractRoomEqPoseMap (rfMc.longFront, 48000.0, 0u, 0.0f, 0.0f, 0.0f, 25.0f, rmFrMc);
+                            xtc::RoomEqPoseMap rmDskMc = rmFrMc;
+                            rmDskMc.kind = 7u; rmDskMc.yCm = -5.0f; rmDskMc.zCm = 24.0f;
+                            rfMc.roomEqPoses = { rmFrMc, rmDskMc };
+                            xtc::meas::writeXtch (mcXtchFile.getFullPathName().toStdString(), rfMc);
+                        }
+                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", mcXtchFile.getFullPathName().toRawUTF8());
+
+                        bool defEmptyOk = false, setIndepOk = false, persistReloadOk = false,
+                             liveEffectOk = false, offCenterDeltaOk = false, zeroDoubleCalOk = false,
+                             clearRestoreOk = false, v2VerifyOk = false, uiPaintOk = false, gfc40_5Ok = false;
+                        {
+                            ClearXtcProcessor pMc;
+                            pMc.prepareToPlay (48000.0, 480);
+                            defEmptyOk = (pMc.getDualMicCal().mask() == 0u);
+                            const auto mapsBase = pMc.getRoomEqPoseMaps();
+                            const auto xrBase   = pMc.getRoomXRayReport();
+
+                            juce::String errMc;
+                            const bool lOk = pMc.setMicCalFile (false, calFileL, errMc);
+                            const uint32_t mAfterL = pMc.getDualMicCal().mask();
+                            const bool rOk = pMc.setMicCalFile (true, calFileR, errMc);
+                            const uint32_t mAfterLR = pMc.getDualMicCal().mask();
+                            setIndepOk = lOk && (mAfterL == 1u) && rOk && (mAfterLR == 3u)
+                                      && std::abs (pMc.getDualMicCal().left.evalMagDb  (1000.0) - (-0.4)) < 0.02
+                                      && std::abs (pMc.getDualMicCal().right.evalMagDb (1000.0) - (+0.4)) < 0.02;
+
+                            // 40-2: Uncalibrated .xtch receives live L/R mic cal in BOTH Front & Desk 3D Room Curve maps + RoomXRay!
+                            const auto mapsCal = pMc.getRoomEqPoseMaps();
+                            if (mapsBase.size() >= 2 && mapsCal.size() >= 2)
+                            {
+                                const double dFr = xtc::roomeq::sampleRoomErrDb (mapsBase[0], 80.0) - xtc::roomeq::sampleRoomErrDb (mapsCal[0], 80.0);
+                                const double dDk = xtc::roomeq::sampleRoomErrDb (mapsBase[1], 80.0) - xtc::roomeq::sampleRoomErrDb (mapsCal[1], 80.0);
+                                liveEffectOk     = (dFr > 1.5);
+                                offCenterDeltaOk = (dDk > 1.5 && std::abs (dFr - dDk) < 0.05);
+                            }
+
+                            // Fresh processor instance reloads both L & R from %ProgramData% / CLEARXTC_SIGNAL_DIR automatically
+                            {
+                                ClearXtcProcessor pReload;
+                                const auto rmc = pReload.getDualMicCal();
+                                persistReloadOk = (rmc.mask() == 3u) && rmc.left.name == "user_L.cal" && rmc.right.name == "user_R.cal";
+                            }
+
+                            // LiveVerifyRecord v2 round-trip + ResponseView headless paint of [방 진단 → 룸 커브]
+                            ClearXtcProcessor::LiveVerifyRecord vr2;
+                            vr2.valid = true; vr2.measuredMs = juce::Time::currentTimeMillis();
+                            vr2.activeTaps = 4096;
+                            vr2.band100[0] = 15.0f; vr2.band100[1] = 16.0f; vr2.band100[2] = 7.0f;
+                            vr2.band6[0]   = 17.0f; vr2.band6[1]   = 20.0f; vr2.band6[2]   = 10.0f;
+                            vr2.core100    = 18.0f; vr2.core6      = 22.0f;
+                            const bool sv2 = pMc.saveLiveVerifyRecord (vr2);
+                            pMc.refreshLiveVerifyRecord();
+                            const auto rd2 = pMc.getLiveVerifyRecord();
+                            v2VerifyOk = sv2 && rd2.valid && std::abs (rd2.band100[0] - 15.0f) < 0.02f && std::abs (rd2.core100 - 18.0f) < 0.02f;
+
+                            {
+                                std::unique_ptr<juce::AudioProcessorEditor> edMc (pMc.createEditor());
+                                if (auto* ceMc = dynamic_cast<ClearXtcEditor*> (edMc.get()))
+                                {
+                                    ceMc->setSize (980, 610);
+                                    ceMc->refreshUiNow();
+                                    ceMc->getResponseView().setTab (2);
+                                    ceMc->getResponseView().setRoomSubView (1);
+                                    juce::Image img (juce::Image::ARGB, 980, 610, true);
+                                    juce::Graphics g (img);
+                                    ceMc->paintEntireComponent (g, true);
+                                    uiPaintOk = true;
+                                }
+                            }
+
+                            // 40-5: Changing mic cal inside eqApoGuiHost refreshes GFC3 startup cache so the next Editor launch hits cache!
+                            {
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+                                ClearXtcProcessor pGui40;
+                                pGui40.prepareToPlay (48000.0, 480);
+                                pGui40.clearMicCalChannel (false);
+                                for (int w = 0; w < 100 && pGui40.getCurveVersion() < 2; ++w)
+                                    juce::Thread::sleep (15);
+                                ClearXtcProcessor pGuiNext;
+                                gfc40_5Ok = ! pGuiNext.isMyEarsFullLoadedForTest() && pGuiNext.getCurveVersion() >= 1;
+                                SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+                                pMc.setMicCalFile (false, calFileL, errMc);
+                            }
+
+                            // Clear L -> only R remains; clear R -> returns to exact baseline Room Curve map!
+                            pMc.clearMicCalChannel (false);
+                            const uint32_t mOnlyR = pMc.getDualMicCal().mask();
+                            pMc.clearMicCalChannel (true);
+                            const uint32_t mNone = pMc.getDualMicCal().mask();
+                            const auto mapsRestored = pMc.getRoomEqPoseMaps();
+                            double maxRestDiff = 99.0;
+                            if (! mapsBase.empty() && ! mapsRestored.empty())
+                            {
+                                maxRestDiff = 0.0;
+                                for (int b = 0; b < xtc::kRoomEqBins; ++b)
+                                    maxRestDiff = std::max (maxRestDiff, (double) std::abs (mapsBase[0].midErrDb[(size_t) b] - mapsRestored[0].midErrDb[(size_t) b]));
+                            }
+                            clearRestoreOk = (mOnlyR == 2u) && (mNone == 0u) && (maxRestDiff < 1.0e-4);
+
+                            // Zero Double-Calibration Guard + 40-2 getCurrentEarsMicCalHashes() exact check
+                            xtc::meas::RawFile rawBaked;
+                            if (xtc::meas::readXtch (mcXtchFile.getFullPathName().toStdString(), rawBaked))
+                            {
+                                const auto bakedPath = mcDir.getChildFile ("baked_miccal.xtch");
+                                rawBaked.micCalMask = 3u;
+                                rawBaked.micCalHashL = 12345u;
+                                rawBaked.micCalHashR = 67890u;
+                                if (xtc::meas::writeXtch (bakedPath.getFullPathName().toStdString(), rawBaked))
+                                {
+                                    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", bakedPath.getFullPathName().toRawUTF8());
+                                    ClearXtcProcessor pBaked;
+                                    pBaked.prepareToPlay (48000.0, 480);
+                                    uint64_t bHL = 0, bHR = 0;
+                                    pBaked.getCurrentEarsMicCalHashes (bHL, bHR);
+                                    const auto mBOff = pBaked.getRoomEqPoseMaps();
+                                    pBaked.setMicCalFile (false, calFileL, errMc);
+                                    pBaked.setMicCalFile (true,  calFileR, errMc);
+                                    const auto mBOn = pBaked.getRoomEqPoseMaps();
+                                    double maxDoubleDiff = 99.0;
+                                    if (! mBOff.empty() && ! mBOn.empty())
+                                    {
+                                        maxDoubleDiff = 0.0;
+                                        for (int b = 0; b < xtc::kRoomEqBins; ++b)
+                                            maxDoubleDiff = std::max (maxDoubleDiff, (double) std::abs (mBOff[0].midErrDb[(size_t) b] - mBOn[0].midErrDb[(size_t) b]));
+                                    }
+                                    zeroDoubleCalOk = (pBaked.getCurrentEarsMicCalMask() == 3u)
+                                                   && (bHL == 12345u && bHR == 67890u)
+                                                   && (maxDoubleDiff < 1.0e-4);
+                                }
+                            }
+                            (void) xrBase;
+                        }
+                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
+                        SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                        mcDir.deleteRecursively();
+
+                        std::printf ("[MicCal+RoomCurve Proc] defEmpty=%d indep=%d reload=%d liveEff=%d off3d=%d noDouble=%d clearRest=%d v2=%d ui=%d gfc40_5=%d\n",
+                                     defEmptyOk ? 1 : 0, setIndepOk ? 1 : 0, persistReloadOk ? 1 : 0,
+                                     liveEffectOk ? 1 : 0, offCenterDeltaOk ? 1 : 0, zeroDoubleCalOk ? 1 : 0,
+                                     clearRestoreOk ? 1 : 0, v2VerifyOk ? 1 : 0, uiPaintOk ? 1 : 0, gfc40_5Ok ? 1 : 0);
+                        check (defEmptyOk && setIndepOk && persistReloadOk && liveEffectOk && offCenterDeltaOk
+                               && zeroDoubleCalOk && clearRestoreOk && v2VerifyOk && uiPaintOk && gfc40_5Ok,
+                               "Processor Dual L/R MicCal + 40-2/40-5 (empty default, indep L/R, 3D off-center delta, hashes, zero double-cal, GFC3 refresh & Room Curve UI)");
+                    }
                 }
             }
     }

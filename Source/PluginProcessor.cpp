@@ -18,7 +18,6 @@ constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
 constexpr const char* kAllPassHighFileName   = "LucidField-allpass.flag";
 constexpr const char* kDeepBassFileName      = "LucidField-deepbass.flag";
-constexpr const char* kRoomEqFileName        = "LucidField-roomeq.flag";
 constexpr const char* kRoomHistoryFileName   = "room-history.bin";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
@@ -28,6 +27,7 @@ constexpr const char* kHeadTrackMapFileName  = "LucidField-headtrack-v1.bin";
 constexpr const char* kHabitsFileName        = "LucidField-habits.txt";
 constexpr const char* kFitCacheFileName      = "LucidField-fitcache-v1.bin";
 constexpr const char* kGuiCurvesCacheFileName= "LucidField-curves-v1.bin";
+constexpr const char* kLiveVerifyResultFileName = "LucidField-live-verify-results.txt";
 
 juce::String exeName()
 {
@@ -165,7 +165,7 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkPhaseGuardFlag();
     checkAllPassHighFlag();
     checkDeepBassFlag();
-    checkRoomEqFlag();
+    checkMicCalFiles (true);
     checkCandidateAbFile();
     if (eqApoGuiHost)
     {
@@ -310,7 +310,7 @@ void ClearXtcProcessor::redesign (bool loadNow)
         {
             ++spatialPoses;
             if (pf.truePose)
-                anchors.push_back ({ pf.kind, pf.xCm, pf.zCm, pf.synthetic });
+                anchors.push_back ({ pf.kind, pf.xCm, pf.yCm, pf.zCm, pf.synthetic });
         }
     }
     const int numPoseBins = active ? (1 + spatialPoses) : 1;
@@ -444,12 +444,8 @@ void ClearXtcProcessor::redesign (bool loadNow)
         splitBassPreDelay.store (useSplit, std::memory_order_release);
         subBandEnabled.store (true, std::memory_order_release);
         pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
-        reloadRoomEqBankLocked (activeSet, liveRate);
     }
-    else
-    {
-        roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
-    }
+    roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
 
     Curves c;
     c.f = r.freqs; c.spkD = r.spkD; c.spkDR = r.spkDR; c.match = r.sideMatch;
@@ -482,18 +478,19 @@ void ClearXtcProcessor::redesign (bool loadNow)
     }
     if (active && ! useCand)
     {
+        const auto effMaps       = buildEffectiveRoomEqMapsLocked (activeSet, nullptr);
         cachedGuiCenterRate      = designRate;
         cachedGuiCenterHd        = r.hd;
         cachedGuiCenterHdR       = r.hdR;
         cachedGuiCenterHdBass    = r.hdBass;
         cachedGuiCenterHdBassR   = r.hdBassR;
-        cachedGuiRoomEqPoseCount = (int) activeSet.roomEqPoses.size();
+        cachedGuiRoomEqPoseCount = (int) effMaps.size();
         cachedGuiHasFrontRoomEq  = false;
-        for (const auto& rm : activeSet.roomEqPoses)
+        for (const auto& rm : effMaps)
             if (rm.kind == 0u) { cachedGuiFrontRoomEq = rm; cachedGuiHasFrontRoomEq = true; break; }
-        if (! cachedGuiHasFrontRoomEq && ! activeSet.roomEqPoses.empty())
+        if (! cachedGuiHasFrontRoomEq && ! effMaps.empty())
         {
-            cachedGuiFrontRoomEq    = activeSet.roomEqPoses[0];
+            cachedGuiFrontRoomEq    = effMaps[0];
             cachedGuiHasFrontRoomEq = true;
         }
     }
@@ -503,8 +500,11 @@ void ClearXtcProcessor::redesign (bool loadNow)
                                  : 0;
     const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
     if (cacheStaticKey != 0)
+    {
+        const auto effMapsForCache = buildEffectiveRoomEqMapsLocked (activeSet, nullptr);
         saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors,
-                            r.hd, r.hdR, r.hdBass, r.hdBassR, activeSet.roomEqPoses);
+                            r.hd, r.hdR, r.hdBass, r.hdBassR, effMapsForCache);
+    }
 
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -524,6 +524,169 @@ ClearXtcProcessor::ClosedLoopInfo ClearXtcProcessor::getClosedLoopInfo() const
 {
     const juce::SpinLock::ScopedLockType lock (curveLock);
     return closedLoopInfo;
+}
+
+juce::File ClearXtcProcessor::getLiveVerifyResultFile()
+{
+    return getSignalFolder().getChildFile (kLiveVerifyResultFileName);
+}
+
+std::string ClearXtcProcessor::getCurrentEarsFingerprint() const
+{
+    const auto f = getMyEarsFile();
+    if (f == juce::File() || ! f.existsAsFile())
+        return {};
+    const int64_t diskStamp = f.getLastModificationTime().toMilliseconds() * 31 + f.getSize();
+    {
+        const juce::SpinLock::ScopedLockType sl (seatIdCacheLock);
+        if (! seatEarsIdSnapshot.empty() && seatEarsStampSnapshot == diskStamp)
+            return seatEarsIdSnapshot;
+    }
+    return xtc::ht::computeEarsFileIdUtf8 (f.getFullPathName().toStdString());
+}
+
+ClearXtcProcessor::LiveVerifyRecord ClearXtcProcessor::getLiveVerifyRecord() const
+{
+    if (candidateAbActive.load (std::memory_order_relaxed))
+        return {};
+    const juce::SpinLock::ScopedLockType lock (curveLock);
+    return liveVerifyRecord;
+}
+
+void ClearXtcProcessor::refreshLiveVerifyRecord()
+{
+    LiveVerifyRecord found {};
+    const std::string earsId = getCurrentEarsFingerprint();
+    const bool wantDeep  = deepBassEnabled.load (std::memory_order_relaxed);
+    const bool wantAp    = allPassHighEnabled.load (std::memory_order_relaxed);
+    if (! earsId.empty())
+    {
+        const auto vf = getLiveVerifyResultFile();
+        std::string rawUtf8;
+        if (vf.existsAsFile() && xtc::ht::readTextFileResilient (vf.getFullPathName().toStdString(), rawUtf8))
+        {
+            juce::StringArray lines;
+            lines.addLines (juce::String::fromUTF8 (rawUtf8.c_str()));
+            for (const auto& raw : lines)
+            {
+                const auto ln = raw.trim();
+                if (ln.isEmpty() || ln.startsWithChar ('#')) continue;
+                std::istringstream iss (ln.toStdString());
+                int ver = 0, dbI = 0, apI = 1, rmMode = 0, taps = 0;
+                int64_t ts = 0;
+                std::string id;
+                float b100[3] {}, b6[3] {}, c100 = 0.0f, c6 = 0.0f;
+                bool parsed = false;
+                if (iss >> ver >> id >> dbI >> apI)
+                {
+                    if (ver == 2 || ver == 3)
+                        parsed = (bool) (iss >> rmMode >> taps >> ts
+                                             >> b100[0] >> b100[1] >> b100[2]
+                                             >> b6[0]   >> b6[1]   >> b6[2]
+                                             >> c100    >> c6);
+                    else if (ver == 1)
+                    {
+                        rmMode = 0;
+                        parsed = (bool) (iss >> taps >> ts
+                                             >> b100[0] >> b100[1] >> b100[2]
+                                             >> b6[0]   >> b6[1]   >> b6[2]
+                                             >> c100    >> c6);
+                    }
+                }
+                // Only accept records measured without legacy 3D Room EQ (rmMode == 0)
+                if (parsed && id == earsId && (dbI != 0) == wantDeep && (apI != 0) == wantAp && rmMode == 0
+                    && std::isfinite (b100[0]) && std::isfinite (b100[1]) && std::isfinite (b100[2]))
+                {
+                    found.valid      = true;
+                    found.measuredMs = ts;
+                    found.activeTaps = taps;
+                    found.deepBass   = (dbI != 0);
+                    found.allPassHi  = (apI != 0);
+                    for (int i = 0; i < 3; ++i) { found.band100[i] = b100[i]; found.band6[i] = b6[i]; }
+                    found.core100    = c100;
+                    found.core6      = c6;
+                    break;
+                }
+            }
+        }
+    }
+    bool changed = false;
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        changed = (liveVerifyRecord.valid != found.valid)
+               || (liveVerifyRecord.measuredMs != found.measuredMs)
+               || (liveVerifyRecord.deepBass != found.deepBass)
+               || (liveVerifyRecord.allPassHi != found.allPassHi)
+               || std::abs (liveVerifyRecord.band100[0] - found.band100[0]) > 0.01f
+               || std::abs (liveVerifyRecord.band100[1] - found.band100[1]) > 0.01f
+               || std::abs (liveVerifyRecord.band100[2] - found.band100[2]) > 0.01f;
+        liveVerifyRecord = found;
+    }
+    if (changed)
+        liveVerifyVersion.fetch_add (1, std::memory_order_release);
+}
+
+bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
+{
+    if (! rec.valid) return false;
+    const std::string earsId = getCurrentEarsFingerprint();
+    if (earsId.empty()) return false;
+
+    LiveVerifyRecord toSave = rec;
+    toSave.deepBass   = deepBassEnabled.load (std::memory_order_relaxed);
+    toSave.allPassHi  = allPassHighEnabled.load (std::memory_order_relaxed);
+    if (toSave.activeTaps <= 0)
+        toSave.activeTaps = activeFilterTaps.load (std::memory_order_relaxed);
+    if (toSave.measuredMs <= 0)
+        toSave.measuredMs = juce::Time::currentTimeMillis();
+
+    auto fmtLine = [&] (const std::string& id, const LiveVerifyRecord& r)
+    {
+        char buf[320];
+        std::snprintf (buf, sizeof (buf),
+                       "2 %s %d %d 0 %d %lld %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f",
+                       id.c_str(), r.deepBass ? 1 : 0, r.allPassHi ? 1 : 0, r.activeTaps,
+                       (long long) r.measuredMs,
+                       r.band100[0], r.band100[1], r.band100[2],
+                       r.band6[0],   r.band6[1],   r.band6[2],
+                       r.core100,    r.core6);
+        return juce::String (buf);
+    };
+
+    juce::StringArray outLines;
+    outLines.add ("# LucidField live-verify results v2");
+    outLines.add (fmtLine (earsId, toSave));
+
+    const auto vf = getLiveVerifyResultFile();
+    std::string prevRaw;
+    if (vf.existsAsFile() && xtc::ht::readTextFileResilient (vf.getFullPathName().toStdString(), prevRaw))
+    {
+        juce::StringArray prev;
+        prev.addLines (juce::String::fromUTF8 (prevRaw.c_str()));
+        for (const auto& raw : prev)
+        {
+            if (outLines.size() >= 17) break;
+            const auto ln = raw.trim();
+            if (ln.isEmpty() || ln.startsWithChar ('#')) continue;
+            std::istringstream iss (ln.toStdString());
+            int ver = 0, dbI = 0, apI = 1, rmMode = 0;
+            std::string id;
+            if ((iss >> ver >> id >> dbI >> apI) && (ver == 1 || ver == 2 || ver == 3))
+            {
+                if (ver >= 2 && ! (iss >> rmMode)) continue;
+                if (id == earsId && (dbI != 0) == toSave.deepBass && (apI != 0) == toSave.allPassHi && rmMode == 0)
+                    continue;
+                outLines.add (ln);
+            }
+        }
+    }
+    const bool wrote = writeSignalFile (vf, outLines.joinIntoString ("\n") + "\n");
+    {
+        const juce::SpinLock::ScopedLockType lock (curveLock);
+        liveVerifyRecord = toSave;
+    }
+    liveVerifyVersion.fetch_add (1, std::memory_order_release);
+    return wrote;
 }
 
 bool ClearXtcProcessor::clearClosedLoopRefinement()
@@ -600,7 +763,6 @@ juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
 juce::File ClearXtcProcessor::getAllPassHighFile()   { return getSignalFolder().getChildFile (kAllPassHighFileName); }
 juce::File ClearXtcProcessor::getDeepBassFile()      { return getSignalFolder().getChildFile (kDeepBassFileName); }
-juce::File ClearXtcProcessor::getRoomEqFile()        { return getSignalFolder().getChildFile (kRoomEqFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 
 xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
@@ -621,8 +783,12 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
     }
     mix ((uint64_t) std::llround ((double) spkAng * 20.0));
     mix ((uint64_t) std::llround ((double) spkDist * 2.0));
+    const auto mcSnap = getDualMicCal();
     mix ((uint64_t) myEarsCount.load (std::memory_order_relaxed));
     mix ((uint64_t) roomHistoryCount.load (std::memory_order_relaxed));
+    mix ((uint64_t) mcSnap.mask());
+    mix (mcSnap.hashL());
+    mix (mcSnap.hashR());
     if (key == 0) key = 1;
 
     {
@@ -636,6 +802,16 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
         const juce::ScopedLock slDes (designLock);
         earsCopy = myEars;
     }
+    // 40-2: Refresh 3D roomEqPoses (with off-center LTI mic-cal delta propagation) BEFORE mutating longFront!
+    earsCopy.roomEqPoses = buildEffectiveRoomEqMapsLocked (earsCopy, nullptr);
+    if (mcSnap.anyValid() && ! earsCopy.longFront.empty())
+    {
+        xtc::miccal::DualMicCal pending;
+        if (mcSnap.left.valid  && (earsCopy.micCalMask & 1u) == 0u) pending.left  = mcSnap.left;
+        if (mcSnap.right.valid && (earsCopy.micCalMask & 2u) == 0u) pending.right = mcSnap.right;
+        if (pending.anyValid())
+            pending.applyToFrontResponses (earsCopy.longFront, earsCopy.gridFs);
+    }
     auto rep = xtc::xray::analyze (earsCopy, spkAng, spkDist);
     {
         const juce::ScopedLock slX (xrayLock);
@@ -645,28 +821,176 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
     return rep;
 }
 
+xtc::miccal::DualMicCal ClearXtcProcessor::getDualMicCal() const
+{
+    const juce::ScopedLock sl (micCalLock);
+    return micCal;
+}
+
+void ClearXtcProcessor::checkMicCalFiles (bool forceReload)
+{
+    const auto sigDir = getSignalFolder();
+    if (sigDir == juce::File()) return;
+    auto fileStamp = [] (const juce::File& f) -> int64_t
+    {
+        if (! f.existsAsFile()) return 0;
+        return f.getLastModificationTime().toMilliseconds() * 31 + f.getSize() + 1;
+    };
+    const int64_t st = fileStamp (sigDir.getChildFile (xtc::miccal::kMicCalMetaFile)) * 131
+                     + fileStamp (sigDir.getChildFile (xtc::miccal::kMicCalLeftFile)) * 37
+                     + fileStamp (sigDir.getChildFile (xtc::miccal::kMicCalRightFile));
+    bool needLoad = forceReload;
+    {
+        const juce::ScopedLock sl (micCalLock);
+        if (st != micCalStamp)
+        {
+            micCalStamp = st;
+            needLoad = true;
+        }
+    }
+    if (! needLoad) return;
+
+    xtc::miccal::DualMicCal fresh;
+    xtc::miccal::loadDualMicCal (sigDir.getFullPathName().toStdString(), fresh);
+    bool changed = false;
+    {
+        const juce::ScopedLock sl (micCalLock);
+        changed = (fresh.mask() != micCal.mask()
+                || fresh.hashL() != micCal.hashL()
+                || fresh.hashR() != micCal.hashR()
+                || fresh.left.name != micCal.left.name
+                || fresh.right.name != micCal.right.name);
+        micCal = std::move (fresh);
+    }
+    if (changed)
+    {
+        micCalVersion.fetch_add (1, std::memory_order_release);
+        {
+            const juce::ScopedLock slX (xrayLock);
+            cachedXRayKey = 0;
+        }
+        {
+            const juce::ScopedLock slD (designLock);
+            cachedGuiHasFrontRoomEq = false;
+        }
+        // 40-5: Refresh GFC3 startup cache immediately in Editor.exe when mic cal changes
+        if (eqApoGuiHost)
+            dirty = true;
+        notify();
+    }
+}
+
+bool ClearXtcProcessor::setMicCalFile (bool isRight, const juce::File& file, juce::String& errOut)
+{
+    errOut.clear();
+    if (file == juce::File() || ! file.existsAsFile())
+    {
+        errOut = juce::String::fromUTF8 ("파일을 찾을 수 없어요.");
+        return false;
+    }
+    const auto rawText = file.loadFileAsString().toStdString();
+    const auto dispName = file.getFileName().toStdString();
+    std::string errUtf8;
+    const auto sigDir = getSignalFolder().getFullPathName().toStdString();
+    if (! xtc::miccal::saveDualMicCalChannel (sigDir, isRight, rawText, dispName, &errUtf8))
+    {
+        errOut = juce::String::fromUTF8 (errUtf8.c_str());
+        return false;
+    }
+    checkMicCalFiles (true);
+    return true;
+}
+
+void ClearXtcProcessor::clearMicCalChannel (bool isRight)
+{
+    const auto sigDir = getSignalFolder().getFullPathName().toStdString();
+    xtc::miccal::clearDualMicCalChannel (sigDir, isRight);
+    checkMicCalFiles (true);
+}
+
+std::vector<xtc::RoomEqPoseMap> ClearXtcProcessor::buildEffectiveRoomEqMapsLocked (
+    const xtc::MeasuredSet& activeSet,
+    std::array<float, xtc::kRoomEqBins>* outTargetDb) const
+{
+    auto maps = activeSet.roomEqPoses;
+    if (activeSet.longFront.empty() || activeSet.gridFs < 8000.0)
+    {
+        if (outTargetDb != nullptr) outTargetDb->fill (0.0f);
+        return maps;
+    }
+
+    const auto mcSnap = getDualMicCal();
+    xtc::miccal::DualMicCal pending;
+    if (mcSnap.left.valid  && (activeSet.micCalMask & 1u) == 0u) pending.left  = mcSnap.left;
+    if (mcSnap.right.valid && (activeSet.micCalMask & 2u) == 0u) pending.right = mcSnap.right;
+
+    std::vector<xtc::FrontResponses> frontPool = activeSet.longFront;
+    // Pool up to 2 recent compatible multi-day history sittings (attachRoomHistoryToMeasuredSet already enforces exact micCalMask/Hash parity!)
+    if (! pending.anyValid() && ! activeSet.historyLongFront.empty())
+    {
+        const size_t addN = std::min<size_t> (2u, activeSet.historyLongFront.size());
+        for (size_t i = 0; i < addN; ++i)
+            frontPool.push_back (activeSet.historyLongFront[i]);
+    }
+    if (pending.anyValid())
+        pending.applyToFrontResponses (frontPool, activeSet.gridFs);
+
+    const bool needRebuildFront = pending.anyValid() || maps.empty() || (frontPool.size() > activeSet.longFront.size()) || (outTargetDb != nullptr);
+    if (needRebuildFront)
+    {
+        xtc::RoomEqPoseMap rawFront {};
+        bool haveRawFront = false;
+        for (const auto& rm : maps)
+            if (rm.kind == 0u) { rawFront = rm; haveRawFront = true; break; }
+        if (! haveRawFront && pending.anyValid())
+            haveRawFront = xtc::extractRoomEqPoseMap (activeSet.longFront, activeSet.gridFs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, rawFront);
+
+        xtc::RoomEqPoseMap frontRm {};
+        if (xtc::extractRoomEqPoseMap (frontPool, activeSet.gridFs, 0u, 0.0f, 0.0f, 0.0f, 28.0f,
+                                       frontRm, nullptr, nullptr, nullptr, nullptr, outTargetDb))
+        {
+            // 40-2: Propagate exact LTI mic-cal + baseline delta to all off-center 3D poses so Desk/Recline/Shift never jump!
+            if (pending.anyValid() && haveRawFront)
+            {
+                for (auto& rm : maps)
+                {
+                    if (rm.kind == 0u) continue;
+                    for (int b = 0; b < xtc::kRoomEqBins; ++b)
+                    {
+                        const float dM = frontRm.midErrDb[(size_t) b]    - rawFront.midErrDb[(size_t) b];
+                        const float dS = frontRm.stereoErrDb[(size_t) b] - rawFront.stereoErrDb[(size_t) b];
+                        rm.midErrDb[(size_t) b]    = std::clamp (rm.midErrDb[(size_t) b]    + dM, -24.0f, 24.0f);
+                        rm.stereoErrDb[(size_t) b] = std::clamp (rm.stereoErrDb[(size_t) b] + dS, -24.0f, 24.0f);
+                    }
+                }
+            }
+            bool replaced = false;
+            for (auto& rm : maps)
+                if (rm.kind == 0u) { rm = frontRm; replaced = true; break; }
+            if (! replaced)
+                maps.insert (maps.begin(), frontRm);
+        }
+    }
+    return maps;
+}
+
 std::vector<xtc::RoomEqPoseMap> ClearXtcProcessor::getRoomEqPoseMaps()
 {
     if (! myEarsFullLoaded.load (std::memory_order_acquire))
         checkMyEarsFile (true);
     const juce::ScopedLock slDes (designLock);
-    return myEars.roomEqPoses;
+    return buildEffectiveRoomEqMapsLocked (myEars, nullptr);
 }
 
 bool ClearXtcProcessor::getRoomEqTargetCurveDb (std::array<float, xtc::kRoomEqBins>& outTargetDb)
 {
     if (! myEarsFullLoaded.load (std::memory_order_acquire))
         checkMyEarsFile (true);
-    std::vector<xtc::FrontResponses> lf;
-    double fs = 48000.0;
-    {
-        const juce::ScopedLock slDes (designLock);
-        lf = myEars.longFront;
-        fs = myEars.gridFs;
-    }
-    if (lf.empty() || fs < 8000.0)
+    const juce::ScopedLock slDes (designLock);
+    if (myEars.longFront.empty() || myEars.gridFs < 8000.0)
         return false;
-    return xtc::extractRoomTargetCurveDb (lf, fs, outTargetDb);
+    buildEffectiveRoomEqMapsLocked (myEars, &outTargetDb);
+    return true;
 }
 
 std::vector<ClearXtcProcessor::PoseAnchorPoint> ClearXtcProcessor::getActivePoseAnchors() const
@@ -704,6 +1028,10 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     mix ((uint64_t) std::llround (getSpeakerDistCm() * 2.0f));
     mix (allPassHighEnabled.load (std::memory_order_relaxed) ? 1ull : 0ull);
     mix (deepBassEnabled.load (std::memory_order_relaxed) ? 1ull : 0ull);
+    const auto mcSnap = getDualMicCal();
+    mix ((uint64_t) mcSnap.mask());
+    mix (mcSnap.hashL());
+    mix (mcSnap.hashR());
     return h == 0 ? 1ull : h;
 }
 
@@ -721,8 +1049,8 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     }
     juce::MemoryBlock mb;
     juce::MemoryOutputStream o (mb, false);
-    o.writeInt ((int) 0x33434647u);   // "GFC3" v6 (+ compact 457-byte Front RoomEqPoseMap so roomeq!=Off stays fast in Editor.exe!)
-    o.writeInt (6);
+    o.writeInt ((int) 0x33434647u);   // "GFC3" v8 (+ baked XTCM mask/hashes for instant Editor.exe mic-cal status)
+    o.writeInt (8);
     o.writeInt64 ((int64_t) staticKey);
     o.writeInt64 (measEpochMs);
     o.writeInt (savedMixQ);
@@ -735,6 +1063,9 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     o.writeInt (c.numPoseBins);
     o.writeInt (roomHistoryCount.load (std::memory_order_relaxed));
     o.writeFloat (roomInvariantMixVal.load (std::memory_order_relaxed));
+    o.writeInt ((int) myEarsMicCalMask.load (std::memory_order_relaxed));
+    o.writeInt64 ((int64_t) myEarsMicCalHashL.load (std::memory_order_relaxed));
+    o.writeInt64 ((int64_t) myEarsMicCalHashR.load (std::memory_order_relaxed));
     {
         const auto cl = getClosedLoopInfo();
         o.writeByte (cl.active ? 1 : 0);
@@ -757,6 +1088,7 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     {
         o.writeInt ((int) anchors[i].kind);
         o.writeFloat (anchors[i].xCm);
+        o.writeFloat (anchors[i].yCm);
         o.writeFloat (anchors[i].zCm);
         o.writeByte (anchors[i].synthetic ? 1 : 0);
     }
@@ -804,7 +1136,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     juce::MemoryBlock mb;
     if (! getGuiCurvesCacheFile().loadFileAsData (mb) || mb.getSize() < 80) return false;
     juce::MemoryInputStream in (mb, false);
-    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 6) return false;
+    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 8) return false;
     if ((uint64_t) in.readInt64() != wantKey) return false;
     const int64_t measEpochMs = in.readInt64();
     const int     savedMixQ   = in.readInt();
@@ -819,6 +1151,9 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     c.numPoseBins = in.readInt();
     const int histCnt  = in.readInt();
     const float invMix = in.readFloat();
+    const uint32_t cachedMcMask  = (uint32_t) in.readInt();
+    const uint64_t cachedMcHashL = (uint64_t) in.readInt64();
+    const uint64_t cachedMcHashR = (uint64_t) in.readInt64();
     ClosedLoopInfo cachedCl {};
     cachedCl.active     = in.readByte() != 0;
     cachedCl.measLowDb  = in.readFloat(); cachedCl.measMidDb = in.readFloat(); cachedCl.measHighDb = in.readFloat();
@@ -854,6 +1189,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     {
         anchors[(size_t) i].kind      = (uint32_t) in.readInt();
         anchors[(size_t) i].xCm       = in.readFloat();
+        anchors[(size_t) i].yCm       = in.readFloat();
         anchors[(size_t) i].zCm       = in.readFloat();
         anchors[(size_t) i].synthetic = in.readByte() != 0;
     }
@@ -921,6 +1257,9 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
         cachedGuiRoomEqPoseCount = nRmPoses;
     }
     roomEqPoseCount.store (nRmPoses, std::memory_order_relaxed);
+    myEarsMicCalMask.store  (cachedMcMask,  std::memory_order_relaxed);
+    myEarsMicCalHashL.store (cachedMcHashL, std::memory_order_relaxed);
+    myEarsMicCalHashR.store (cachedMcHashR, std::memory_order_relaxed);
     myEarsMeasuredEpochMs.store (measEpochMs, std::memory_order_relaxed);
     displaySampleRate.store (c.sampleRate, std::memory_order_relaxed);
     myEarsCount.store (c.numMeasured, std::memory_order_relaxed);
@@ -941,13 +1280,15 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
         seatEarsId    = cachedEarsId;
         seatEarsStamp = f.getLastModificationTime().toMilliseconds() * 31 + f.getSize();
         const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
-        seatEarsIdSnapshot = cachedEarsId;
+        seatEarsIdSnapshot    = cachedEarsId;
+        seatEarsStampSnapshot = seatEarsStamp;
     }
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
         curves = std::move (c);
         activePoseAnchors = std::move (anchors);
     }
+    refreshLiveVerifyRecord();
     curveVersion.store (1, std::memory_order_release);
     dirty.store (false, std::memory_order_release);
     return true;
@@ -1197,7 +1538,8 @@ std::string ClearXtcProcessor::earsFileId()
         seatEarsId    = id;
         seatEarsStamp = stamp;
         const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
-        seatEarsIdSnapshot = id;
+        seatEarsIdSnapshot    = id;
+        seatEarsStampSnapshot = stamp;
     }
     return seatEarsId;
 }
@@ -1634,6 +1976,7 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
     {
         const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
         seatEarsIdSnapshot.clear();
+        seatEarsStampSnapshot = 0;
     }
 
     xtc::ht::ControlBlock ctrl {};
@@ -1659,6 +2002,7 @@ void ClearXtcProcessor::notifyEarsFileReplaced()
         seatCheckedMs = 0;
         const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
         seatEarsIdSnapshot.clear();
+        seatEarsStampSnapshot = 0;
     }
     bumpEarsStamp();
     checkMyEarsFile (true);
@@ -1928,18 +2272,16 @@ void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool 
                                   || sentWaveXCm != 0.0f || sentWaveZCm != 0.0f);
 
     // 1) Split hysteresis: 8-pose partitioned FFT convolver updates on 0.12 cm / 0.30 deg steps
-    const bool roomEqTrack = align && (hiBand || std::abs (xCm) > 0.02f || std::abs (yCm) > 0.02f || std::abs (zCm) > 0.02f);
-    const bool updateConv = bypassHysteresis || ! hasSentPose || hiBand != sentHiBand || roomEqTrack != sentRoomEqTrack || returningToZero
+    const bool updateConv = bypassHysteresis || ! hasSentPose || hiBand != sentHiBand || returningToZero
                          || std::abs (xCm - sentXCm) > 0.12f || std::abs (yCm - sentYCm) > 0.12f
                          || std::abs (zCm - sentZCm) > 0.20f || std::abs (yawDeg - sentYawDeg) > 0.30f;
     if (updateConv)
     {
-        hasSentPose = true; sentHiBand = hiBand; sentRoomEqTrack = roomEqTrack;
+        hasSentPose = true; sentHiBand = hiBand;
         sentXCm = xCm; sentYCm = yCm; sentZCm = zCm; sentYawDeg = yawDeg;
         dynamicConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
         bassConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
         subConvolver.setTargetPose (xCm, zCm, yawDeg, hiBand, cameraDistCm, yCm);
-        roomEqConvolver.setTargetPose (xCm, yCm, zCm, roomEqTrack);
     }
 
     // 2) SpeakerWavefrontTracker has its own click-free 64-sample linear phase interpolator:
@@ -2279,9 +2621,6 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
     if (deepBassEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDeepBass12msOn;
-    const int pubReqMode = roomEqMode.load (std::memory_order_relaxed);
-    if (pubReqMode == (int) xtc::roomeq::Mode::FullBand)      fl |= xtc::bridge::kFlagRoomEqFullOn;
-    else if (pubReqMode == (int) xtc::roomeq::Mode::AboveArt) fl |= xtc::bridge::kFlagRoomEqAboveArtOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -2362,9 +2701,7 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
                                     | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u)
                                     | (phaseGuardEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagPhaseGuardOn : 0u)
                                     | (allPassHighEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagAllPassHighOn : 0u)
-                                    | (deepBassEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagDeepBass12msOn : 0u)
-                                    | (roomEqMode.load (std::memory_order_relaxed) == (int) xtc::roomeq::Mode::FullBand ? xtc::bridge::kFlagRoomEqFullOn : 0u)
-                                    | (roomEqMode.load (std::memory_order_relaxed) == (int) xtc::roomeq::Mode::AboveArt ? xtc::bridge::kFlagRoomEqAboveArtOn : 0u);
+                                    | (deepBassEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagDeepBass12msOn : 0u);
             inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
             return inactive;
         }
@@ -2392,9 +2729,6 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
     if (deepBassEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDeepBass12msOn;
-    const int locReqMode = roomEqMode.load (std::memory_order_relaxed);
-    if (locReqMode == (int) xtc::roomeq::Mode::FullBand)      fl |= xtc::bridge::kFlagRoomEqFullOn;
-    else if (locReqMode == (int) xtc::roomeq::Mode::AboveArt) fl |= xtc::bridge::kFlagRoomEqAboveArtOn;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -2501,7 +2835,6 @@ void ClearXtcProcessor::writeEngineStatus()
                              + "\ntaps=" + juce::String (activeFilterTaps.load())
                              + "\nposes=" + juce::String (activePoseBins.load())
                              + "\nheadtrack=" + (liveHtOn.load (std::memory_order_relaxed) ? "1" : "0")
-                             + "\nroomeq=" + juce::String (roomEqMode.load (std::memory_order_relaxed))
                              + "\noverruns=" + juce::String (blockOverruns.load (std::memory_order_relaxed));
     if (state == lastEngineStatus)
         return;
@@ -2525,7 +2858,7 @@ void ClearXtcProcessor::checkCompareFlag()
 
 void ClearXtcProcessor::checkPhaseGuardFlag()
 {
-    const juce::ScopedLock sl (roomEqFlagLock);
+    const juce::ScopedLock sl (dspFlagLock);
     const auto f = getPhaseGuardFile();
     if (f == juce::File())
         return;
@@ -2541,7 +2874,7 @@ void ClearXtcProcessor::checkPhaseGuardFlag()
 
 void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
 {
-    const juce::ScopedLock sl (roomEqFlagLock);
+    const juce::ScopedLock sl (dspFlagLock);
     if (persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
     phaseGuardEnabled.store (enable, std::memory_order_relaxed);
@@ -2549,7 +2882,7 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
 
 void ClearXtcProcessor::checkAllPassHighFlag()
 {
-    const juce::ScopedLock sl (roomEqFlagLock);
+    const juce::ScopedLock sl (dspFlagLock);
     const auto f = getAllPassHighFile();
     if (f == juce::File()) return;
     bool want = true;
@@ -2567,20 +2900,24 @@ void ClearXtcProcessor::checkAllPassHighFlag()
             return;
     }
     if (allPassHighEnabled.exchange (want, std::memory_order_acq_rel) != want)
+    {
+        refreshLiveVerifyRecord();
         dirty = true;
+    }
 }
 
 void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
 {
     bool prev = enable;
     {
-        const juce::ScopedLock sl (roomEqFlagLock);
+        const juce::ScopedLock sl (dspFlagLock);
         if (persist)
             writeSignalFile (getAllPassHighFile(), enable ? "1" : "0");
         prev = allPassHighEnabled.exchange (enable, std::memory_order_acq_rel);
     }
     if (prev != enable)
     {
+        refreshLiveVerifyRecord();
         dirty = true;
         notify();
     }
@@ -2588,7 +2925,7 @@ void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
 
 void ClearXtcProcessor::checkDeepBassFlag()
 {
-    const juce::ScopedLock sl (roomEqFlagLock);
+    const juce::ScopedLock sl (dspFlagLock);
     const auto f = getDeepBassFile();
     if (f == juce::File()) return;
     bool want = false;
@@ -2606,95 +2943,25 @@ void ClearXtcProcessor::checkDeepBassFlag()
             return;
     }
     if (deepBassEnabled.exchange (want, std::memory_order_acq_rel) != want)
+    {
+        refreshLiveVerifyRecord();
         dirty = true;
+    }
 }
 
 void ClearXtcProcessor::setDeepBassEnabled (bool enable, bool persist)
 {
     bool prev = enable;
     {
-        const juce::ScopedLock sl (roomEqFlagLock);
+        const juce::ScopedLock sl (dspFlagLock);
         if (persist)
             writeSignalFile (getDeepBassFile(), enable ? "1" : "0");
         prev = deepBassEnabled.exchange (enable, std::memory_order_acq_rel);
     }
     if (prev != enable)
     {
+        refreshLiveVerifyRecord();
         dirty = true;
-        notify();
-    }
-}
-
-void ClearXtcProcessor::checkRoomEqFlag()
-{
-    const juce::ScopedLock sl (roomEqFlagLock);
-    const auto f = getRoomEqFile();
-    if (f == juce::File()) return;
-    int want = (int) xtc::roomeq::Mode::Off;
-    if (f.existsAsFile())
-    {
-        std::string raw;
-        if (! xtc::ht::readTextFileResilient (f.getFullPathName().toStdString(), raw))
-            return;
-        const auto t = juce::String::fromUTF8 (raw.c_str()).trim();
-        if (t == "1" || t.equalsIgnoreCase ("full") || t.equalsIgnoreCase ("fullband"))
-            want = (int) xtc::roomeq::Mode::FullBand;
-        else if (t == "2" || t.equalsIgnoreCase ("art") || t.equalsIgnoreCase ("aboveart"))
-            want = (int) xtc::roomeq::Mode::AboveArt;
-        else if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
-            want = (int) xtc::roomeq::Mode::Off;
-        else
-            return;
-    }
-    if (roomEqMode.exchange (want, std::memory_order_relaxed) != want)
-    {
-        if (want == (int) xtc::roomeq::Mode::Off)
-            roomEqConvolver.setModeOff();
-        else
-            roomEqDirty.store (true, std::memory_order_release);
-    }
-}
-
-void ClearXtcProcessor::setRoomEqMode (int mode, bool persist)
-{
-    const int clean = (int) xtc::roomeq::sanitizeMode (mode);
-    int prev = 0;
-    {
-        const juce::ScopedLock sl (roomEqFlagLock);
-        if (persist)
-            writeSignalFile (getRoomEqFile(), juce::String (clean));
-        prev = roomEqMode.exchange (clean, std::memory_order_acq_rel);
-    }
-    if (prev != clean)
-    {
-        if (clean == (int) xtc::roomeq::Mode::Off)
-            roomEqConvolver.setModeOff();
-        else
-        {
-            roomEqDirty.store (true, std::memory_order_release);
-            notify();
-        }
-    }
-}
-
-void ClearXtcProcessor::reloadRoomEqBankLocked (const xtc::MeasuredSet& activeSet, double fs)
-{
-    roomEqDirty.store (false, std::memory_order_release);
-    roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
-    const auto mode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
-    if (activeSet.empty() || activeSet.roomEqPoses.empty() || mode == xtc::roomeq::Mode::Off || fs < 8000.0)
-    {
-        roomEqConvolver.setModeOff();
-        return;
-    }
-    roomEqConvolver.loadFromMaps (activeSet.roomEqPoses, fs, mode);
-    // Re-check mode after heavy FFT bank synthesis in case user toggled Off or another mode concurrently
-    const auto liveMode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
-    if (liveMode == xtc::roomeq::Mode::Off)
-        roomEqConvolver.setModeOff();
-    else if (liveMode != mode)
-    {
-        roomEqDirty.store (true, std::memory_order_release);
         notify();
     }
 }
@@ -2775,6 +3042,7 @@ void ClearXtcProcessor::checkCandidateAbFile()
                     candHasGeom.store      (hasOvGeom, std::memory_order_relaxed);
                     candidateAbActive.store (true, std::memory_order_release);
                 }
+                liveVerifyVersion.fetch_add (1, std::memory_order_release);
                 dirty = true;
             }
         }
@@ -2788,6 +3056,7 @@ void ClearXtcProcessor::checkCandidateAbFile()
             candidateEars = xtc::MeasuredSet();
             activeCandidatePath.clear();
         }
+        liveVerifyVersion.fetch_add (1, std::memory_order_release);
         dirty = true;
     }
 }
@@ -2822,12 +3091,21 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
             roomHistoryCount.store (0, std::memory_order_relaxed);
             roomInvariantMixVal.store (0.0f, std::memory_order_relaxed);
             roomEqPoseCount.store (0, std::memory_order_relaxed);
-            roomEqConvolver.setModeOff();
+            myEarsMicCalMask.store  (0u, std::memory_order_relaxed);
+            myEarsMicCalHashL.store (0ull, std::memory_order_relaxed);
+            myEarsMicCalHashR.store (0ull, std::memory_order_relaxed);
             closedLoopActive.store (false, std::memory_order_relaxed);
+            {
+                const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
+                seatEarsIdSnapshot.clear();
+                seatEarsStampSnapshot = 0;
+            }
             {
                 const juce::SpinLock::ScopedLockType clLock (curveLock);
                 closedLoopInfo = {};
+                liveVerifyRecord = {};
             }
+            liveVerifyVersion.fetch_add (1, std::memory_order_release);
             dirty = true;
         }
         myEarsFullLoaded.store (true, std::memory_order_release);
@@ -2874,8 +3152,10 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
         seatEarsId    = hex;
         seatEarsStamp = t.toMilliseconds() * 31 + size;
         const juce::SpinLock::ScopedLockType slId (seatIdCacheLock);
-        seatEarsIdSnapshot = hex;
+        seatEarsIdSnapshot    = hex;
+        seatEarsStampSnapshot = seatEarsStamp;
     }
+    refreshLiveVerifyRecord();
     int64_t histEpochMs = 0;
     const int histCount = histFile.existsAsFile()
                         ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs)
@@ -2911,6 +3191,9 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
         myEars = std::move (fresh);
         myEarsCount = (int) myEars.subjects.size();
         mySittings = myEars.sittings;
+        myEarsMicCalMask.store  (myEars.micCalMask,  std::memory_order_relaxed);
+        myEarsMicCalHashL.store (myEars.micCalHashL, std::memory_order_relaxed);
+        myEarsMicCalHashR.store (myEars.micCalHashR, std::memory_order_relaxed);
         roomEqPoseCount.store ((int) myEars.roomEqPoses.size(), std::memory_order_relaxed);
         loadedNonEmpty = ! myEars.empty();
         if (loadedNonEmpty && myEars.hasAutoGeometry)
@@ -3066,9 +3349,10 @@ void ClearXtcProcessor::run()
             checkPhaseGuardFlag();
             checkAllPassHighFlag();
             checkDeepBassFlag();
-            checkRoomEqFlag();
+            checkMicCalFiles();
             checkCandidateAbFile();
             checkMyEarsFile();
+            refreshLiveVerifyRecord();
             if (engineStatusWriter)
             {
                 if (! headTrackAudioShm.isOpen())
@@ -3132,39 +3416,6 @@ void ClearXtcProcessor::run()
                 checkMyEarsFile (true);
             redesign();
         }
-        else if (roomEqDirty.exchange (false, std::memory_order_acq_rel))
-        {
-            bool handledFastGui = false;
-            if (eqApoGuiHost && ! myEarsFullLoaded.load (std::memory_order_acquire)
-                && ! candidateAbActive.load (std::memory_order_relaxed))
-            {
-                const juce::ScopedLock sl (designLock);
-                if (cachedGuiHasFrontRoomEq || cachedGuiRoomEqPoseCount == 0)
-                {
-                    const double liveRate = currentSampleRate.load (std::memory_order_relaxed);
-                    const auto mode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
-                    if (audioChainPrepared && liveRate >= 8000.0 && mode != xtc::roomeq::Mode::Off && cachedGuiHasFrontRoomEq)
-                        roomEqConvolver.loadFromMaps ({ cachedGuiFrontRoomEq }, liveRate, mode);
-                    else
-                        roomEqConvolver.setModeOff();
-                    roomEqPoseCount.store (cachedGuiRoomEqPoseCount, std::memory_order_relaxed);
-                    handledFastGui = true;
-                }
-            }
-            if (! handledFastGui)
-            {
-                if (! myEarsFullLoaded.load (std::memory_order_acquire))
-                    checkMyEarsFile (true);
-                const juce::ScopedLock sl (designLock);
-                const double liveRate = currentSampleRate.load (std::memory_order_relaxed);
-                const bool useCand = candidateAbActive.load (std::memory_order_relaxed) && ! candidateEars.empty();
-                const xtc::MeasuredSet& activeSet = useCand ? candidateEars : myEars;
-                if ((! eqApoGuiHost || audioChainPrepared) && liveRate >= 8000.0)
-                    reloadRoomEqBankLocked (activeSet, liveRate);
-                else
-                    roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
-            }
-        }
 
         if (dirChanged || flagExpired || tick % 4 == 0)
         {
@@ -3204,7 +3455,6 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     highPhaseConvolver.prepare (sampleRate);
     bassConvolver.prepare (sampleRate);
     subConvolver.prepare (sampleRate);
-    roomEqConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
     wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
@@ -3223,7 +3473,6 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     highPhaseConvolver.reset();
     bassConvolver.reset();
     subConvolver.reset();
-    roomEqConvolver.clearSignalHistory();
     hasSentPose = false;
 
     const int pendingAfterDesign = pendingXtcDelaySamples.load (std::memory_order_acquire);
@@ -3297,21 +3546,6 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     highPhaseConvolver.clearTable();
     bassConvolver.prepare (sampleRate);
     subConvolver.prepare (sampleRate);
-    roomEqConvolver.prepare (sampleRate);
-    const auto fastRoomMode = xtc::roomeq::sanitizeMode (roomEqMode.load (std::memory_order_acquire));
-    if (fastRoomMode != xtc::roomeq::Mode::Off)
-    {
-        if (cachedGuiHasFrontRoomEq)
-        {
-            roomEqConvolver.loadFromMaps ({ cachedGuiFrontRoomEq }, sampleRate, fastRoomMode);
-            roomEqConvolver.clearSignalHistory();
-            roomEqDirty.store (false, std::memory_order_release);
-        }
-        else if (cachedGuiRoomEqPoseCount > 0)
-        {
-            roomEqDirty.store (true, std::memory_order_release);
-        }
-    }
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
     wavefrontTracker.prepare (sampleRate, wfBaseDelay + borrowedLookahead, borrowedLookahead > 0);
     bassTracker.prepare      (sampleRate, wfBaseDelay, false, true);
@@ -3482,7 +3716,7 @@ float ClearXtcProcessor::processDry (const float* inL, const float* inR, float* 
         {
             dryDelayXfadeFrom = dryDelayApplied > 0 ? dryDelayApplied : wantDryDelay;
             dryDelayXfadeTo   = wantDryDelay;
-            dryDelayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB2;
+            dryDelayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB1;   // 39-5: match Stage-1 64-sample peak swap
             dryDelayApplied   = wantDryDelay;
         }
     }
@@ -3493,8 +3727,8 @@ float ClearXtcProcessor::processDry (const float* inL, const float* inR, float* 
         bypassDelay.pushSample (1, inR[i]);
         if (dryDelayXfadeRem > 0)
         {
-            const float a = (float) (xtc::dyn::DynamicSideConvolver::kB2 - dryDelayXfadeRem)
-                          * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB2);
+            const float a = (float) (xtc::dyn::DynamicSideConvolver::kB1 - dryDelayXfadeRem)
+                          * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB1);
             const float lOld = bypassDelay.popSample (0, (float) dryDelayXfadeFrom, false);
             const float lNew = bypassDelay.popSample (0, (float) dryDelayXfadeTo,   true);
             const float rOld = bypassDelay.popSample (1, (float) dryDelayXfadeFrom, false);
@@ -3580,7 +3814,6 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         bassConvolver.snapWeightsToTarget();
         subConvolver.snapWeightsToTarget();
         highPhaseConvolver.snapToTarget();
-        roomEqConvolver.snapWeightsToTarget();
     }
 
     double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
@@ -3590,10 +3823,7 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     const int xtcTailTaps = std::max ({ 1024, activeFilterTaps.load (std::memory_order_relaxed),
                                         (int) std::ceil (tailSeconds.load (std::memory_order_relaxed)
                                                          * std::max (8000.0, currentSampleRate.load (std::memory_order_relaxed))) });
-    const int roomTailTaps = (roomEqConvolver.getActiveMode() != xtc::roomeq::Mode::Off
-                              || roomEqConvolver.getWetMix() > 1.0e-6f)
-                           ? roomEqConvolver.getTapCount() : 0;
-    const int fullDrainNeed = xtcTailTaps + roomTailTaps + appliedXtcDelaySamples
+    const int fullDrainNeed = xtcTailTaps + appliedXtcDelaySamples
                             + 4 * std::max (144, borrowedLookahead + 16)
                             + limiter.getLatency() + dryLimiter.getLatency() + 512;
 
@@ -3651,7 +3881,6 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                 highPhaseConvolver.clearSignalHistory();
                 bassConvolver.clearSignalHistory();
                 subConvolver.clearSignalHistory();
-                roomEqConvolver.clearSignalHistory();
                 wavefrontTracker.clearSignalHistory();
                 bassTracker.clearSignalHistory();
                 subTracker.clearSignalHistory();
@@ -3754,10 +3983,6 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
     for (int pos = 0; pos < n; pos += maxBlock)
     {
         const int m = juce::jmin (maxBlock, n - pos);
-        // Common-mode zero-latency Room EQ (W_L == W_R) commutes identically with Mid/Side XTC + WavefrontTracker
-        // (0.000000 dB separation difference) while ensuring addL/addR carry the exact W-filtered gain & phase
-        // into LookaheadLimiter::process (bassFirst) and ContentPhaseGuard sees room-corrected bass levels!
-        roomEqConvolver.processInPlace (L + pos, R + pos, m);
 
         float* dIn  = sideMonoIn.data();
         float* sbL  = sideBuf.getWritePointer (0);
@@ -3801,7 +4026,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             {
                 delayXfadeFrom = appliedXtcDelaySamples > 0 ? appliedXtcDelaySamples : delaySwapLat;
                 delayXfadeTo   = delaySwapLat;
-                delayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB2;
+                delayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB1;   // 39-5: match Stage-1 & HighPhase 64-sample swap
                 appliedXtcDelaySamples = delaySwapLat;
             }
             const float rawL = L[pos + i];
@@ -3815,8 +4040,8 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             {
                 const float oldD = (float) std::max (0, delayXfadeFrom - borrowedLookahead);
                 const float newD = (float) std::max (0, delayXfadeTo   - borrowedLookahead);
-                const float a    = (float) (xtc::dyn::DynamicSideConvolver::kB2 - delayXfadeRem)
-                                 * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB2);
+                const float a    = (float) (xtc::dyn::DynamicSideConvolver::kB1 - delayXfadeRem)
+                                 * (1.0f / (float) xtc::dyn::DynamicSideConvolver::kB1);
                 const float sOld = centreDelay.popSample  (0, oldD, false);
                 const float sNew = centreDelay.popSample  (0, newD, true);
                 const float dOld = sideRefDelay.popSample (0, oldD, false);
