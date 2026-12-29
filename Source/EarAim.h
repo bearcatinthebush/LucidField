@@ -264,35 +264,62 @@ private:
 // Raw webcam readings (PoseBlock::raw...) of the head
 struct HeadReading { double cx = 0.5, cy = 0.5, width = 0.18, yaw = 0.0; };
 
-inline xtc::ht::PersistedConfig zeroAt (const HeadReading& r)
+inline xtc::ht::PersistedConfig zeroAt (const HeadReading& r,
+                                        float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2,
+                                        float lensRadialK1 = 0.0f)
 {
     xtc::ht::PersistedConfig c;
-    c.hasZero = true;
-    c.zeroCx = (float) r.cx; c.zeroCy = (float) r.cy; c.zeroFaceW = (float) r.width; c.zeroYawDeg = (float) r.yaw;
+    c.hasZero          = true;
+    c.zeroCx           = (float) r.cx;
+    c.zeroCy           = (float) r.cy;
+    c.zeroFaceW        = (float) r.width;
+    c.zeroYawDeg       = (float) r.yaw;
+    c.lensTanHalfHfov2 = xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
+    c.lensRadialK1     = xtc::ht::clampRadialK1 (lensRadialK1);
     return c;
 }
 
 // what the engine's delay would change by if the head moved from `from` to `now`
 inline double movedUs (const HeadReading& from, const HeadReading& now, bool mirrorX, float cameraDistCm, float scale,
-                       double halfAngleDeg = kHalfAngleDeg, double speakerDistCm = kSpeakerDistCm)
+                       double halfAngleDeg = kHalfAngleDeg, double speakerDistCm = kSpeakerDistCm,
+                       float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2, float lensRadialK1 = 0.0f,
+                       float frameAspect = 9.0f / 16.0f)
 {
+    const float lensT  = xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
+    const float lensK1 = xtc::ht::clampRadialK1 (lensRadialK1);
     float x = 0.0f, z = 0.0f, yaw = 0.0f;
-    xtc::ht::computeMetricPose ((float) now.cx, (float) now.width, (float) now.yaw, zeroAt (from), mirrorX, cameraDistCm, scale, x, z, yaw);
+    xtc::ht::computeMetricPose ((float) now.cx, (float) now.width, (float) now.yaw,
+                                zeroAt (from, lensT, lensK1), mirrorX, cameraDistCm, scale,
+                                x, z, yaw, (float) now.cy, frameAspect);
     const float roomYaw = yaw + (float) xtc::lookingAtCameraDeg (x, z, cameraDistCm);
     const float tz      = xtc::ht::trustedDepthCm (z, cameraDistCm, roomYaw);
-    const float tx      = xtc::ht::trustedLateralCm (x, z, tz, (float) now.cx, mirrorX, scale);
+    float uNowCx = (float) now.cx, uNowCy = (float) now.cy, uNowW = (float) now.width;
+    if (std::abs (lensK1) >= 1.0e-5f)
+        xtc::ht::undistortNormPose (uNowCx, uNowCy, uNowW, lensT, lensK1, frameAspect, uNowCx, uNowCy, uNowW);
+    const float tx      = xtc::ht::trustedLateralCm (x, z, tz, uNowCx, mirrorX, scale, lensT);
     return delayUsAt (tx, tz, halfAngleDeg, speakerDistCm);
 }
 
 // The webcam zero for which a head at `ref` is reported offsetUs to the right (so the engine applies that delay there).
 // Depth and rotation: `ref` becomes 0, the ears say nothing about them.
 inline xtc::ht::PersistedConfig zeroFor (const HeadReading& ref, double offsetUs, bool mirrorX, float cameraDistCm, float scale,
-                                         double halfAngleDeg = kHalfAngleDeg, double speakerDistCm = kSpeakerDistCm)
+                                         double halfAngleDeg = kHalfAngleDeg, double speakerDistCm = kSpeakerDistCm,
+                                         float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2, float lensRadialK1 = 0.0f,
+                                         float frameAspect = 9.0f / 16.0f)
 {
-    auto c = zeroAt (ref);
-    const double want = lateralCmFor (offsetUs, halfAngleDeg, speakerDistCm), cmPerWidth = (mirrorX ? 1.0 : -1.0) * xtc::ht::kDefaultTanHalfHfov2
-                      * xtc::ht::asDistanceCm (cameraDistCm) * std::clamp (scale, 0.35f, 2.8f);
-    c.zeroCx = (float) (ref.cx - want / cmPerWidth);
+    const float lensT  = xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
+    const float lensK1 = xtc::ht::clampRadialK1 (lensRadialK1);
+    auto c = zeroAt (ref, lensT, lensK1);
+    float uRefCx = (float) ref.cx, uRefCy = (float) ref.cy, uRefW = (float) ref.width;
+    if (std::abs (lensK1) >= 1.0e-5f)
+        xtc::ht::undistortNormPose (uRefCx, uRefCy, uRefW, lensT, lensK1, frameAspect, uRefCx, uRefCy, uRefW);
+    const double want = lateralCmFor (offsetUs, halfAngleDeg, speakerDistCm);
+    const double cmPerWidth = (mirrorX ? 1.0 : -1.0) * (double) lensT
+                            * (double) xtc::ht::asDistanceCm (cameraDistCm) * (double) std::clamp (scale, 0.35f, 2.8f);
+    const float uZeroCx = (float) ((double) uRefCx - want / cmPerWidth);
+    c.zeroCx = (std::abs (lensK1) >= 1.0e-5f)
+             ? xtc::ht::distortNormX (uZeroCx, uRefCy, lensT, lensK1, frameAspect)
+             : uZeroCx;
     return c;
 }
 
@@ -305,9 +332,15 @@ public:
     static constexpr double kTurnSec = 1.25, kFadeSec = 0.04, kPauseSec = 0.3;
 
     Run (Probe p, HeadReading start, bool mirrorX, float cameraDistCm, float scale, uint32_t seed,
-         double speakerHalfAngleDeg = kHalfAngleDeg, double speakerDistanceCm = kSpeakerDistCm)
+         double speakerHalfAngleDeg = kHalfAngleDeg, double speakerDistanceCm = kSpeakerDistCm,
+         float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2, float lensRadialK1 = 0.0f,
+         float frameAspect = 9.0f / 16.0f)
         : probe (std::move (p)), ref (start), mirror (mirrorX), distCm (cameraDistCm), scl (scale),
-          spkHalfAngleDeg (speakerHalfAngleDeg), spkDistCm (speakerDistanceCm), rng (seed | 1u) {}
+          spkHalfAngleDeg (speakerHalfAngleDeg), spkDistCm (speakerDistanceCm),
+          lensT (xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2)),
+          lensK1 (xtc::ht::clampRadialK1 (lensRadialK1)),
+          aspect (std::clamp (frameAspect, 0.35f, 1.5f)),
+          rng (seed | 1u) {}
 
     enum Said { firstMore = 0, secondMore = 1, alike = 2 };
     bool answer (Said s) { if (! open.exchange (false)) return false; given = (int) s; return true; }
@@ -315,14 +348,14 @@ public:
     bool canAnswer() const { return open.load(); }
     int  answers() const { return booked.load(); }
     const OffsetEstimator& estimate() const { return est; }   // once fill() has returned false
-    xtc::ht::PersistedConfig zero() const { return zeroFor (ref, est.mean(), mirror, distCm, scl, spkHalfAngleDeg, spkDistCm); }
+    xtc::ht::PersistedConfig zero() const { return zeroFor (ref, est.mean(), mirror, distCm, scl, spkHalfAngleDeg, spkDistCm, lensT, lensK1, aspect); }
 
     // Next n samples (n <= about 0.1 s). head: a new webcam reading, or null. Returns false when enough is known.
     bool fill (float* L, float* R, int n, int fs, const HeadReading* head)
     {
         if (head != nullptr)
         {
-            moved = movedUs (ref, *head, mirror, distCm, scl, spkHalfAngleDeg, spkDistCm);
+            moved = movedUs (ref, *head, mirror, distCm, scl, spkHalfAngleDeg, spkDistCm, lensT, lensK1, aspect);
             movedSum += moved;
             ++movedCount;
         }
@@ -377,6 +410,7 @@ private:
     bool mirror;
     float distCm, scl;
     double spkHalfAngleDeg = kHalfAngleDeg, spkDistCm = kSpeakerDistCm;
+    float lensT = xtc::ht::kDefaultTanHalfHfov2, lensK1 = 0.0f, aspect = 9.0f / 16.0f;
     uint32_t rng;
     OffsetEstimator est;
     std::array<std::array<std::vector<float>, 2>, 2> loop;    // [first / second sound][left / right]

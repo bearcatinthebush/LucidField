@@ -1720,9 +1720,11 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     cal.mirrorX          = mirrorXAtCapture;
     cal.oldScale         = std::clamp (scaleAtCapture > 0.1f ? scaleAtCapture : 1.0f, 0.35f, 2.8f);
     cal.newScale         = cal.oldScale;
-    cal.faceDepthScale   = std::clamp (faceDepthAtCapture > 0.1f ? faceDepthAtCapture : 1.0f, 0.72f, 1.32f);
-    cal.lensTanHalfHfov2 = std::clamp (lensTanHalfHfov2AtCapture > 0.5f ? lensTanHalfHfov2AtCapture : 1.498f, 0.90f, 2.60f);
-    cal.lensRadialK1     = std::clamp (lensRadialK1AtCapture, -0.25f, 0.10f);
+    cal.faceDepthScale   = std::clamp (std::isfinite (faceDepthAtCapture) && faceDepthAtCapture > 0.1f ? faceDepthAtCapture : 1.0f, 0.72f, 1.32f);
+    cal.lensTanHalfHfov2 = std::clamp (std::isfinite (lensTanHalfHfov2AtCapture) && lensTanHalfHfov2AtCapture > 0.5f ? lensTanHalfHfov2AtCapture : 1.498f, 0.90f, 2.60f);
+    cal.lensRadialK1     = std::clamp (std::isfinite (lensRadialK1AtCapture) ? lensRadialK1AtCapture : 0.0f, -0.25f, 0.10f);
+    const float safeCamDistAtCapture = std::clamp (std::isfinite (camDistAtCapture) && camDistAtCapture > 1.0f ? camDistAtCapture : 90.0f, 30.0f, 450.0f);
+    const float oldLensT = cal.lensTanHalfHfov2;
 
     if (zones.size() != a.pos.size() || zones.empty())
         return cal;
@@ -1896,14 +1898,15 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     float zcxFinal = cal.zeroCx, zcyFinal = cal.zeroCy, zwFinal = cal.zeroFaceW;
     if (cal.hasZero && std::abs (cal.lensRadialK1) >= 1.0e-5f)
         undistortLocal (cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.lensTanHalfHfov2, cal.lensRadialK1, zcxFinal, zcyFinal, zwFinal);
-    const float z0New     = useZCorr ? std::clamp (16.4f / (cal.lensTanHalfHfov2 * std::max (0.02f, zwFinal)), 30.0f, 450.0f) : camDistAtCapture;
+    const float z0New     = useZCorr ? std::clamp (16.4f / (cal.lensTanHalfHfov2 * std::max (0.02f, zwFinal)), 30.0f, 450.0f) : safeCamDistAtCapture;
     const float oldZScale = std::clamp (cal.oldScale, 0.75f, 1.10f);   // matches HeadTrackBridge.h::computeMetricPose zScale cap
+    const float lensRatio = cal.lensTanHalfHfov2 / std::max (0.5f, oldLensT);
     auto zCorrFor = [&] (size_t k) -> float
     {
         if (! useZCorr) return 1.0f;
-        const float zCur  = std::clamp (camDistAtCapture - zones[k].meanZCm / oldZScale, 35.0f, 400.0f);
+        const float zCur  = std::clamp (safeCamDistAtCapture - zones[k].meanZCm / oldZScale, 35.0f, 400.0f);
         const float zTrue = std::max (35.0f, z0New - a.pos[k].estZCm);
-        return std::clamp (zTrue / zCur, 0.70f, 1.45f);
+        return std::clamp (lensRatio * (zTrue / zCur), 0.70f, 1.45f);
     };
 
     // 2) Mirror polarity + speed-of-sound lateral scale check from tracking7 Shift-L (idx 5) & Shift-R (idx 6)
@@ -2301,10 +2304,13 @@ struct PoseAutoTriggerState
             return r;
         }
 
-        const float rx  = hasBaseZero ? (xCm - baseX) * inferredSign : 0.0f;
-        const float rUp = hasBaseZero ? (yCm - baseY) : 0.0f;
-        const float rz  = hasBaseZero ? (zCm - baseZ) : 0.0f;
-        const float ry  = hasBaseZero ? (yawDeg - baseYaw) * inferredSign : 0.0f;
+        // If Zone 0 locked via no-webcam fallback, fall back on subsequent zones to calibrated (x,y,z,yaw) relative to 0
+        // rather than pinning rel* = 0 and stalling every remaining zone for the full 10 s maxWaitSec!
+        const bool  useRel = hasBaseZero || zoneIndex > 0;
+        const float rx  = useRel ? ((hasBaseZero ? (xCm - baseX) : xCm) * inferredSign) : 0.0f;
+        const float rUp = useRel ? (hasBaseZero ? (yCm - baseY) : yCm) : 0.0f;
+        const float rz  = useRel ? (hasBaseZero ? (zCm - baseZ) : zCm) : 0.0f;
+        const float ry  = useRel ? ((hasBaseZero ? (yawDeg - baseYaw) : yawDeg) * inferredSign) : 0.0f;
         r.relXCm    = rx;
         r.relYCm    = rUp;
         r.relZCm    = rz;
@@ -3476,8 +3482,11 @@ inline void applyClosedLoopToCachedSpectrum (CachedPoseSpectrum& sp, const Close
         const size_t i0  = std::min ((size_t) pos, cl.deltaL.size() - 1);
         const size_t i1  = std::min (i0 + 1, cl.deltaL.size() - 1);
         const double fr  = std::clamp (pos - (double) i0, 0.0, 1.0);
-        sp.hL[k] *= cl.deltaL[i0] * (1.0 - fr) + cl.deltaL[i1] * fr;
-        sp.hR[k] *= cl.deltaR[i0] * (1.0 - fr) + cl.deltaR[i1] * fr;
+        const cd dL = cl.deltaL[i0] * (1.0 - fr) + cl.deltaL[i1] * fr;
+        const cd dR = cl.deltaR[i0] * (1.0 - fr) + cl.deltaR[i1] * fr;
+        const cd dm = 0.5 * (dL - dR), ds = 0.5 * (dL + dR);
+        sp.hL[k] =  dm + ds * sp.hL[k];
+        sp.hR[k] = -dm + ds * sp.hR[k];
     }
 }
 

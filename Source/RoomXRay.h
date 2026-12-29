@@ -178,10 +178,12 @@ inline double findSubsamplePeak (const std::vector<float>& h, int pk) noexcept
 // Band-limited (300 - 4000 Hz) GCC-PHAT arrival time difference (b relative to a, in microseconds).
 // Immune to single-sample ear-canal resonance peak jitter and earbud insertion high-frequency tilt.
 inline double gccPhatLagUs (const std::vector<float>& a, int pka, const std::vector<float>& b, int pkb,
-                            double fs, int maxLagSmp = 48)
+                            double fs, int maxLagSmp = 0)
 {
     if (a.empty() || b.empty()) return 0.0;
-    constexpr int Nc = 2048;
+    const int effMaxLag = maxLagSmp > 0 ? maxLagSmp : std::max (48, (int) std::lround (1.0e-3 * fs));
+    int Nc = 2048;
+    while (Nc < std::max (effMaxLag * 4, (int) std::lround (5.0e-3 * fs)) && Nc < 16384) Nc <<= 1;
     std::vector<cd> A ((size_t) Nc, 0.0), B ((size_t) Nc, 0.0);
     const int pre = (int) std::lround (1.0e-3 * fs);
     const int len = std::max (32, std::min (Nc, (int) std::lround (3.5e-3 * fs)));
@@ -206,7 +208,7 @@ inline double gccPhatLagUs (const std::vector<float>& a, int pka, const std::vec
     fft (A, true);
     int best = 0;
     double bestV = -1.0e18;
-    const int lim = std::min (maxLagSmp, Nc / 4);
+    const int lim = std::min (effMaxLag, Nc / 4);
     for (int lag = -lim; lag <= lim; ++lag)
     {
         const double v = A[(size_t) ((lag + Nc) % Nc)].real();
@@ -223,7 +225,7 @@ inline double gccPhatLagUs (const std::vector<float>& a, int pka, const std::vec
 inline std::vector<cd> hilbertAnalyticBand (const std::vector<float>& h, double fs, double loHz, double hiHz)
 {
     size_t N = 2048;
-    while (N < h.size() * 2 && N < 32768) N <<= 1;
+    while (N < h.size() * 2 && N < 131072) N <<= 1;
     std::vector<cd> X (N, 0.0);
     for (size_t i = 0; i < h.size() && i < N; ++i) X[i] = (double) h[i];
     fft (X, false);
@@ -261,7 +263,7 @@ inline void fractionalShiftInPlace (std::vector<float>& h, double shiftSmp)
 {
     if (h.empty() || std::abs (shiftSmp) < 1e-4) return;
     size_t N = 1024;
-    while (N < h.size() * 2 && N < 32768) N <<= 1;
+    while (N < h.size() * 2 && N < 131072) N <<= 1;
     std::vector<cd> X (N, 0.0);
     for (size_t i = 0; i < h.size(); ++i) X[i] = (double) h[i];
     fft (X, false);
@@ -325,7 +327,7 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
     BandAcoustics out;
     if (h.empty()) return out;
     size_t N = 4096;
-    while (N < h.size() * 2 && N < 32768) N <<= 1;
+    while (N < h.size() * 2 && N < 131072) N <<= 1;
     const double binHz = fs / (double) N;
 
     const int preDir   = (int) std::lround (0.50e-3 * fs);
@@ -569,7 +571,7 @@ inline double contraEarlyRelIpsiDb (const std::vector<float>& hIpsi, int pkIpsi,
 {
     if (hIpsi.empty() || hContra.empty()) return -30.0;
     size_t N = 4096;
-    while (N < hIpsi.size() * 2 && N < 32768) N <<= 1;
+    while (N < hIpsi.size() * 2 && N < 131072) N <<= 1;
     const double binHz = fs / (double) N;
     const int preDir  = (int) std::lround (0.50e-3 * fs);
     const int dirEnd  = (int) std::lround (1.50e-3 * fs);
@@ -829,7 +831,7 @@ inline void attenuateReflectionSmart (std::vector<float>& h, int directPk, int r
 {
     if (h.empty() || delayMs < 0.4) return;
     size_t N = 1024;
-    while (N < h.size() * 2 && N < 32768) N <<= 1;
+    while (N < h.size() * 2 && N < 131072) N <<= 1;
     std::vector<cd> X (N, 0.0);
     for (size_t i = 0; i < h.size(); ++i) X[i] = (double) h[i];
     fft (X, false);
@@ -927,7 +929,8 @@ inline void evalCrossSweepXtc (const std::vector<FrontResponses>& lf, double fs,
     pair.push_back (lf[0]);
     pair.push_back (lf.size() >= 2 ? lf[1] : shiftReflectionTail (lf[0], fs, 45.0, 35.0));
 
-    constexpr int N = 8192;
+    int N = 8192;
+    while (N < (int) std::lround (0.085 * fs) && N < 65536) N <<= 1;
     const int H = N / 2 + 1;
     const double binHz = fs / (double) N;
     const auto spTrain = windowedFrontSpectra (pair, fs, N, 6.0);
@@ -1261,13 +1264,21 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     }
 
     // Genuine acoustically treatable room/desk reflections start at >= 1.65 ms (protects <1.5 ms pinna/collar diffraction)
+    // Keep mask & 1 (asymmetric / late side wall) and mask & 2 (symmetric early <= 5.5 ms) strictly disjoint!
+    auto isSideTarget = [] (const Reflection& rf) noexcept
+    {
+        return rf.delayMs >= 1.65f && rf.delayMs <= 12.0f && (rf.side != 0 || (rf.category == 3 && rf.delayMs > 5.5f));
+    };
+    auto isSymTarget = [] (const Reflection& rf) noexcept
+    {
+        return rf.delayMs >= 1.65f && rf.delayMs <= 5.5f && rf.side == 0;
+    };
     for (int idx = 0; idx < (int) rep.reflections.size(); ++idx)
     {
         const auto& rf = rep.reflections[(size_t) idx];
-        if (rf.delayMs < 1.65f) continue;
-        if (rep.strongestAsymIdx < 0 && (rf.side != 0 || rf.category == 3) && rf.delayMs <= 12.0f)
+        if (rep.strongestAsymIdx < 0 && isSideTarget (rf))
             rep.strongestAsymIdx = idx;
-        if (rep.strongestSymIdx < 0 && rf.side == 0 && rf.delayMs <= 5.5f)
+        if (rep.strongestSymIdx < 0 && isSymTarget (rf))
             rep.strongestSymIdx = idx;
     }
     if (rep.strongestAsymIdx < 0 && ! rep.reflections.empty())
@@ -1327,36 +1338,50 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         }
     }
 
-    // 5) Multi-day room drift vs room-history.bin (when historical sittings are attached)
+    // 5) Multi-day room drift vs room-history.bin (per-speaker +-0.8 ms lag-aligned complex correlation over 250-800 Hz
+    //    so normal sub-ms direct-peak lobe hops or 2 cm seating shifts never collapse similarity on an identical room!)
     if (! ms.historyLongFront.empty())
     {
         rep.historySittings = (int) std::max<size_t> (1, ms.historyLongFront.size() / std::max<size_t> (1, ms.longFront.size()));
-        const auto spCur = windowedFrontSpectra (ms.longFront, fs, 8192, 40.0);
-        const auto spHis = windowedFrontSpectra (ms.historyLongFront, fs, 8192, 40.0);
-        const double binHz = fs / 8192.0;
+        int simN = 8192;
+        while (simN < (int) std::lround (0.06 * fs) && simN < 65536) simN <<= 1;
+        const auto spCur = windowedFrontSpectra (ms.longFront, fs, simN, 40.0);
+        const auto spHis = windowedFrontSpectra (ms.historyLongFront, fs, simN, 40.0);
+        const double binHz = fs / (double) simN;
+        const int kLo = std::max (1, (int) std::ceil (250.0 / binHz));
+        const int kHi = std::min (simN / 2, (int) std::floor (800.0 / binHz));
         double simSum = 0.0;
         int simCnt = 0;
         for (const auto& a : spCur)
             for (const auto& b : spHis)
             {
-                cd dot (0.0);
-                double na = 0.0, nb = 0.0;
-                for (int k = 1; k <= 4096; ++k)
+                auto bestSpkSim = [&] (int q0, int q1) -> double
                 {
-                    const double fk = (double) k * binHz;
-                    if (fk < 250.0 || fk > 800.0) continue;
-                    for (int q = 0; q < 4; ++q)
+                    double na = 0.0, nb = 0.0;
+                    for (int k = kLo; k <= kHi; ++k)
                     {
-                        dot += a[(size_t) q][(size_t) k] * std::conj (b[(size_t) q][(size_t) k]);
-                        na  += std::norm (a[(size_t) q][(size_t) k]);
-                        nb  += std::norm (b[(size_t) q][(size_t) k]);
+                        na += std::norm (a[(size_t) q0][(size_t) k]) + std::norm (a[(size_t) q1][(size_t) k]);
+                        nb += std::norm (b[(size_t) q0][(size_t) k]) + std::norm (b[(size_t) q1][(size_t) k]);
                     }
-                }
-                if (na > 1e-18 && nb > 1e-18)
-                {
-                    simSum += std::abs (dot) / std::sqrt (na * nb);
-                    ++simCnt;
-                }
+                    if (na <= 1e-18 || nb <= 1e-18) return 0.0;
+                    double bestC = 0.0;
+                    // Search +-0.8 ms in 0.05 ms steps (matches meas::matchSetups lag alignment)
+                    for (int step = -16; step <= 16; ++step)
+                    {
+                        const double dt = (double) step * 5.0e-5;
+                        cd dot (0.0);
+                        for (int k = kLo; k <= kHi; ++k)
+                        {
+                            const cd ph = std::polar (1.0, 2.0 * kPi * (double) k * binHz * dt);
+                            dot += (a[(size_t) q0][(size_t) k] * std::conj (b[(size_t) q0][(size_t) k])
+                                  + a[(size_t) q1][(size_t) k] * std::conj (b[(size_t) q1][(size_t) k])) * ph;
+                        }
+                        bestC = std::max (bestC, std::abs (dot) / std::sqrt (na * nb));
+                    }
+                    return bestC;
+                };
+                simSum += 0.5 * (bestSpkSim (0, 1) + bestSpkSim (2, 3));
+                ++simCnt;
             }
         rep.historySimPct = simCnt > 0 ? (float) std::clamp (100.0 * simSum / (double) simCnt, 0.0, 100.0) : 100.0f;
 
@@ -1412,20 +1437,20 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
                 bool appliedSide = false;
                 for (const auto& rf : rep.reflections)
                 {
-                    if (! ((rf.side != 0 || rf.category == 3) && rf.delayMs >= 1.65f && rf.delayMs <= 12.0f)) continue;
+                    if (! isSideTarget (rf)) continue;
                     appliedSide = true;
                     if (rf.side <= 0)
                     {
                         detail::attenuateReflectionSmart (fr.h[0], pk0, pk0, fs, rf.delayMs, absorbGain);
                         detail::attenuateReflectionSmart (fr.h[1], pk1, pk0, fs, rf.delayMs, absorbGain);
-                        if (rf.category == 3)
+                        if (rf.side < 0 && rf.category == 3)
                             detail::attenuateReflectionSmart (fr.h[2], pk2, pk3, fs, rf.delayMs, std::sqrt (absorbGain));
                     }
                     if (rf.side >= 0)
                     {
                         detail::attenuateReflectionSmart (fr.h[2], pk2, pk3, fs, rf.delayMs, absorbGain);
                         detail::attenuateReflectionSmart (fr.h[3], pk3, pk3, fs, rf.delayMs, absorbGain);
-                        if (rf.category == 3)
+                        if (rf.side > 0 && rf.category == 3)
                             detail::attenuateReflectionSmart (fr.h[1], pk1, pk0, fs, rf.delayMs, std::sqrt (absorbGain));
                     }
                 }
@@ -1442,7 +1467,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
             {
                 for (const auto& rf : rep.reflections)
                 {
-                    if (! (rf.side == 0 && rf.delayMs >= 1.65f && rf.delayMs <= 5.5f)) continue;
+                    if (! isSymTarget (rf)) continue;
                     detail::attenuateReflectionSmart (fr.h[0], pk0, pk0, fs, rf.delayMs, absorbGain);
                     detail::attenuateReflectionSmart (fr.h[1], pk1, pk0, fs, rf.delayMs, absorbGain);
                     detail::attenuateReflectionSmart (fr.h[2], pk2, pk3, fs, rf.delayMs, absorbGain);

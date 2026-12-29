@@ -6,7 +6,7 @@
 #include <string>
 
 #ifndef LUCIDFIELD_VERSION_STR
-#define LUCIDFIELD_VERSION_STR "1.12.0"
+#define LUCIDFIELD_VERSION_STR "1.13.2"
 #endif
 
 namespace xtc::ver

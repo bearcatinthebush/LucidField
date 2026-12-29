@@ -20,7 +20,7 @@ public:
         if (! fetch (*block, lastSeq))
             return false;
         const int w = block->width, h = block->height;
-        if (w <= 0 || h <= 0 || w * h > xtc::ht::kPreviewBytes)
+        if (w <= 0 || h <= 0 || (size_t) w * (size_t) h > xtc::ht::kPreviewBytes)
             return false;
         if (picture.isNull() || picture.getWidth() != w || picture.getHeight() != h)
             picture = juce::Image (juce::Image::ARGB, w, h, true);
@@ -40,7 +40,7 @@ public:
     }
 
     bool hasPicture() const noexcept { return shown; }
-    void clear() noexcept            { shown = false; }
+    void clear() noexcept            { shown = false; lastSeq = 0; }
     bool isMagnified() const noexcept { return shown && block->region[2] < 0.95f; }   // only a part of the camera's picture
     juce::Point<int> size() const noexcept { return { picture.getWidth(), picture.getHeight() }; }
 

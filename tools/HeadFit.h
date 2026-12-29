@@ -18,6 +18,9 @@ struct PictureFit
     float rollRad = 0.0f, shape = 1.0f;      // tilt, height to width of the face
     float like    = -1.0f;                   // likeness, -1 ... 1
     float turnRad = 0.0f, nodRad = 0.0f;     // turned to the listener's right (the features go to the left), nodded down
+    float upperLike       = -1.0f;           // v1.13.2: rigid upper-face likeness bound directly to this fit
+    float upperScaleRatio = 1.0f;            // v1.13.2: rigid upper-face scale / w bound directly to this fit
+    bool  lowerOccluded   = false;           // v1.13.2: lower-face occlusion flag bound directly to this fit
 };
 
 class HeadFit
@@ -260,12 +263,15 @@ public:
                 break;
         }
         // 37-4b: If the last step was rejected, restore read3[]/seen[]/upperLike/lowerOccluded to `best`
-        if (best.cx != f.cx || best.cy != f.cy || best.w != f.w
+        if (best.cx != f.cx || best.cy != f.cy || best.w != f.w || best.shape != f.shape
             || best.turnRad != f.turnRad || best.nodRad != f.nodRad || best.rollRad != f.rollRad)
         {
             best.like = read<3> (best);
         }
-        upperScaleRatio = computeUpperScaleRatio (best);
+        upperScaleRatio      = computeUpperScaleRatio (best);
+        best.upperLike       = upperLike;
+        best.lowerOccluded   = lowerOccluded;
+        best.upperScaleRatio = upperScaleRatio;
         return best;
     }
 
@@ -317,7 +323,7 @@ private:
     float  upperLike  = -1.0f;
     float  upperScaleRatio = 1.0f;
     bool   lowerOccluded = false;
-    double sumTT = 0.0, sumVT = 0.0, sumSeen = 0.0;
+    double sumTT = 0.0, sumVT = 0.0, sumTTU = 0.0, sumVTU = 0.0, sumSeen = 0.0;
 
     const uint8_t* img = nullptr;
     int   imgW = 0, imgH = 0;
@@ -505,7 +511,12 @@ private:
         }
         sumSeen = n;
         if (n < 0.28 * kN)
+        {
+            upperLike = -1.0f;
+            lowerOccluded = false;
+            sumTT = sumVT = sumTTU = sumVTU = 0.0;
             return -1.0f;
+        }
         blur<R>();
         double vv = 0.0, tt = 0.0, vt = 0.0;
         double vvU = 0.0, ttU = 0.0, vtU = 0.0, nU = 0.0;
@@ -539,8 +550,10 @@ private:
         const float lLike    = (nL > 0.08 * kN && vvL > 0.3 * nL && ttL > 1.0e-3) ? (float) (vtL / std::sqrt (vvL * ttL)) : -1.0f;
         upperLike     = uLike;
         lowerOccluded = (uLike > 0.70f && lLike < uLike - 0.25f);
-        sumTT = tt;
-        sumVT = vt;
+        sumTT  = tt;
+        sumVT  = vt;
+        sumTTU = ttU;
+        sumVTU = vtU;
         if (lowerOccluded)
             return std::max (fullLike, 0.90f * uLike);
         return fullLike;
@@ -589,14 +602,15 @@ private:
     // The step that makes the head read last by read<3> (f) look most like the camera's picture
     void solve (const PictureFit& f, float shape, double shapeMayVary, double* move) noexcept
     {
-        const float gain = (float) (sumVT / std::max (1.0e-3, sumTT));
+        const bool  useUpper = lowerOccluded && sumTTU > 1.0e-3;
+        const float gain     = (float) (useUpper ? (sumVTU / sumTTU) : (sumVT / std::max (1.0e-3, sumTT)));
         size_t m = 0;
         for (int k = 0; k < kN; ++k)
         {
             alignas (16) float v[4];
             _mm_store_ps (v, read3[(size_t) (3 * k)]);
             off[(size_t) k] = gain * v[1] - v[2];
-            if (seen[(size_t) k] > 0.3f)
+            if (seen[(size_t) k] > 0.3f && (! useUpper || points[(size_t) k].v < -0.02f))
                 sorted[m++] = std::abs (off[(size_t) k]);
         }
         if (m < 8)
@@ -612,7 +626,8 @@ private:
         double err = 0.0;
         for (int k = 0; k < kN; ++k)
         {
-            const float r = off[(size_t) k], rel = r * perScale, wt = seen[(size_t) k] / (1.0f + rel * rel);
+            const float occW = (useUpper && points[(size_t) k].v >= 0.04f) ? 0.15f : 1.0f;
+            const float r = off[(size_t) k], rel = r * perScale, wt = occW * seen[(size_t) k] / (1.0f + rel * rel);
             const __m128 weight = _mm_set1_ps (wt), c0 = read3[(size_t) (3 * k + 1)], c1 = read3[(size_t) (3 * k + 2)];
             const __m128 w0 = _mm_mul_ps (weight, c0), w1 = _mm_mul_ps (weight, c1), by = _mm_set1_ps (r);
             auto row = [&] (int i, __m128 ci)

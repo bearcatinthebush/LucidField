@@ -340,50 +340,51 @@ private:
 
     struct Biquad
     {
-        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        float z1 = 0.0f, z2 = 0.0f;
+        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+        double z1 = 0.0, z2 = 0.0;
 
-        void reset() noexcept { z1 = z2 = 0.0f; }
+        void reset() noexcept { z1 = z2 = 0.0; }
 
         void setLowPass (double sr, double fc, double q) noexcept
         {
             const double w0 = 2.0 * 3.14159265358979323846 * std::clamp (fc, 5.0, 0.45 * sr) / sr;
             const double c = std::cos (w0), s = std::sin (w0), al = s / (2.0 * q), inv = 1.0 / (1.0 + al);
-            b0 = (float) (0.5 * (1.0 - c) * inv);
-            b1 = (float) ((1.0 - c) * inv);
+            b0 = 0.5 * (1.0 - c) * inv;
+            b1 = (1.0 - c) * inv;
             b2 = b0;
-            a1 = (float) (-2.0 * c * inv);
-            a2 = (float) ((1.0 - al) * inv);
+            a1 = -2.0 * c * inv;
+            a2 = (1.0 - al) * inv;
         }
 
         void setHighPass (double sr, double fc, double q) noexcept
         {
             const double w0 = 2.0 * 3.14159265358979323846 * std::clamp (fc, 5.0, 0.45 * sr) / sr;
             const double c = std::cos (w0), s = std::sin (w0), al = s / (2.0 * q), inv = 1.0 / (1.0 + al);
-            b0 = (float) (0.5 * (1.0 + c) * inv);
-            b1 = (float) (-(1.0 + c) * inv);
+            b0 = 0.5 * (1.0 + c) * inv;
+            b1 = -(1.0 + c) * inv;
             b2 = b0;
-            a1 = (float) (-2.0 * c * inv);
-            a2 = (float) ((1.0 - al) * inv);
+            a1 = -2.0 * c * inv;
+            a2 = (1.0 - al) * inv;
         }
 
         void setBandPass (double sr, double f0, double q) noexcept
         {
             const double w0 = 2.0 * 3.14159265358979323846 * std::clamp (f0, 5.0, 0.45 * sr) / sr;
             const double c = std::cos (w0), s = std::sin (w0), al = s / (2.0 * q), inv = 1.0 / (1.0 + al);
-            b0 = (float) (al * inv);
-            b1 = 0.0f;
+            b0 = al * inv;
+            b1 = 0.0;
             b2 = -b0;
-            a1 = (float) (-2.0 * c * inv);
-            a2 = (float) ((1.0 - al) * inv);
+            a1 = -2.0 * c * inv;
+            a2 = (1.0 - al) * inv;
         }
 
         float process (float x) noexcept
         {
-            const float y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
+            const double xd = (double) x;
+            const double y  = b0 * xd + z1;
+            z1 = b1 * xd - a1 * y + z2;
+            z2 = b2 * xd - a2 * y;
+            return (float) y;
         }
     };
 

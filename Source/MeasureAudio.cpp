@@ -369,6 +369,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     Stream in;
     Ptr<IMMDevice> inDev;
     Ptr<IAudioCaptureClient> cap;
+    Recording recording;
     int chIn = 0;
     if (rec != nullptr)
     {
@@ -379,14 +380,21 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         rec->assign ((size_t) std::max (chIn, 2), {});
-        in.client->Start();
     }
 
+    const SoundFirst first;
+    if (cap && FAILED (in.client->Start())) { error = "녹음 장치를 시작하지 못했어요."; return false; }
+    if (FAILED (out.client->Start()))
+    {
+        if (cap) in.client->Stop();
+        error = "출력 장치를 시작하지 못했어요.";
+        return false;
+    }
     size_t written = 0;
-    out.client->Start();
     const double durSec = (double) totalFrames / fsOut;
     const ULONGLONG t0 = GetTickCount64();
-    ULONGLONG lastProgress = 0;
+    ULONGLONG lastProgress = 0, lastAdvance = t0;
+    UINT32 lastPad = UINT32_MAX;
     bool ok = true;
     while (GetTickCount64() - t0 < (ULONGLONG) (durSec * 1000.0) + 1800)
     {
@@ -409,27 +417,24 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
                     f[(size_t) i * chOut + c] = c < nSrcCh ? chBufs[(size_t) c][written + i] : 0.0f;
             rr->ReleaseBuffer (n, 0);
             written += n;
+            lastAdvance = GetTickCount64();
         }
-        if (cap)
+        else if (pad != lastPad)
         {
-            UINT32 ps = 0;
-            HRESULT hr = S_OK;
-            while (SUCCEEDED (hr = cap->GetNextPacketSize (&ps)) && ps > 0)
-            {
-                BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0;
-                if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
-                const float* f = (const float*) d;
-                const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                for (UINT32 i = 0; i < fr; ++i)
-                    for (int c = 0; c < chIn; ++c) (*rec)[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * chIn + c]);
-                cap->ReleaseBuffer (fr);
-            }
-            if (FAILED (hr))
-            {
-                error = "녹음기가 끊겼어요. USB 연결을 확인해 주세요.";
-                ok = false;
-                break;
-            }
+            lastAdvance = GetTickCount64();
+        }
+        lastPad = pad;
+        if (GetTickCount64() - lastAdvance > 3000)
+        {
+            error = "출력 장치가 응답하지 않아요. 오디오 연결을 확인해 주세요.";
+            ok = false;
+            break;
+        }
+        if (cap && ! recording.read (cap.p, chIn, *recFs, *rec))
+        {
+            error = "녹음기가 끊겼어요. USB 연결을 확인해 주세요.";
+            ok = false;
+            break;
         }
         const ULONGLONG now = GetTickCount64() - t0;
         if (progress && now - lastProgress >= 50) { lastProgress = now; progress ((double) now / 1000.0); }
@@ -485,9 +490,15 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
 
     GuidedSession session (s, prompts, out.wf->nSamplesPerSec, rec != nullptr ? *recFs : 0.0, webcam, readPose, onZoneLock, cancel);
     const SoundFirst first;
-    if (cap) in.client->Start();
-    out.client->Start();
-    ULONGLONG lastProgress = 0;
+    if (cap && FAILED (in.client->Start())) { error = "녹음 장치를 시작하지 못했어요."; return false; }
+    if (FAILED (out.client->Start()))
+    {
+        if (cap) in.client->Stop();
+        error = "출력 장치를 시작하지 못했어요.";
+        return false;
+    }
+    ULONGLONG lastProgress = 0, lastAdvance = GetTickCount64();
+    uint64_t lastAudible = 0;
     bool ok = true;
     for (;;)
     {
@@ -506,9 +517,22 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
             ok = false;
             break;
         }
+        const uint64_t audibleNow = session.rendered() > (uint64_t) pad ? session.rendered() - pad : 0;
+        const ULONGLONG tickNow = GetTickCount64();
+        if (audibleNow > lastAudible || session.rendered() == 0)
+        {
+            lastAudible = audibleNow;
+            lastAdvance = tickNow;
+        }
+        else if (tickNow - lastAdvance > 3000)
+        {
+            error = "출력 장치가 멈췄어요. 스피커·오디오 연결을 확인하고 다시 재 주세요.";
+            ok = false;
+            break;
+        }
         if (pad == 0 && session.rendered() > 0)
             session.ranDry();
-        if (! session.step (session.rendered() > (uint64_t) pad ? session.rendered() - pad : 0, rec))
+        if (! session.step (audibleNow, rec))
         {
             error = session.error;
             ok = error.empty();
@@ -863,8 +887,10 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
     const size_t totalSamples = cycleLen * 3;   // 3 full cycles (~33 s max), user can stop anytime
     size_t written = 0;
     int lastPhase = -1;
-    out.client->Start();
+    if (FAILED (out.client->Start())) { error = "출력 장치를 시작하지 못했어요."; return false; }
     const ULONGLONG tStart = GetTickCount64();
+    ULONGLONG lastAdv = tStart;
+    UINT32 lastPadAud = UINT32_MAX;
     while (written < totalSamples && GetTickCount64() - tStart < 40000)
     {
         if (cancel != nullptr && cancel->load()) break;
@@ -890,11 +916,19 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
             }
             rr->ReleaseBuffer (n, 0);
             written += n;
+            lastAdv = GetTickCount64();
         }
+        else if (pad != lastPadAud)
+        {
+            lastAdv = GetTickCount64();
+        }
+        lastPadAud = pad;
+        if (GetTickCount64() - lastAdv > 3000) { error = "출력 장치가 응답하지 않아요."; break; }
         Sleep (8);
     }
-    // Wait out remaining buffer unless cancelled
-    while (cancel == nullptr || ! cancel->load())
+    // Wait out remaining buffer unless cancelled (with 3 s stall watchdog)
+    const ULONGLONG tDrainStart = GetTickCount64();
+    while ((cancel == nullptr || ! cancel->load()) && GetTickCount64() - tDrainStart < 3000)
     {
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)) || pad == 0) break;
@@ -925,7 +959,9 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
     const UINT32 queue = std::min<UINT32> (out.frames, (UINT32) std::lround (0.08 * fs));
     std::vector<float> L (queue), R (queue);
     bool ok = true, last = false;
-    out.client->Start();
+    if (FAILED (out.client->Start())) { error = "출력 장치를 시작하지 못했어요."; return false; }
+    ULONGLONG lastAdv = GetTickCount64();
+    UINT32 lastPadStr = UINT32_MAX;
     while (! last)
     {
         UINT32 pad = 0;
@@ -946,7 +982,18 @@ bool playStereoStream (const std::string& outPart, const std::atomic<bool>* canc
                     f[(size_t) i * chOut + c] = c == 0 ? g * L[i] : c == 1 ? g * R[i] : 0.0f;
             }
             rr->ReleaseBuffer (n, 0);
+            lastAdv = GetTickCount64();
         }
+        else if (pad != lastPadStr)
+        {
+            lastAdv = GetTickCount64();
+        }
+        else if (cancel != nullptr && cancel->load())
+        {
+            break;
+        }
+        lastPadStr = pad;
+        if (GetTickCount64() - lastAdv > 3000) { error = "출력 장치가 응답하지 않아요."; ok = false; break; }
         Sleep (5);
     }
     for (int i = 0; ok && i < 40; ++i)

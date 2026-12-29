@@ -290,6 +290,33 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
             say (pr ? &pr->end : nullptr, tb + 0.8, totalSec - 0.15 - (tb + 0.8));
         }
     }
+    // Gentle -78 dBFS HDMI/eARC keep-alive strictly outside sweeps and their +-0.30 s pre/post guard bands
+    // so digital receivers never silence-gate between sweeps while leaving sweep SNR and noise floor bit-identical.
+    {
+        std::vector<uint8_t> keepMask (totalN, 1u);
+        auto clearWindow = [&] (double tStart, double tEnd)
+        {
+            const size_t i0 = (size_t) std::max<long long> (0, (long long) std::floor (tStart * fs));
+            const size_t i1 = std::min (totalN, (size_t) std::max<long long> (0, (long long) std::ceil (tEnd * fs)));
+            for (size_t i = i0; i < i1; ++i) keepMask[i] = 0u;
+        };
+        const double swDur = (double) mLen / fs;
+        for (int k = 0; k < s.pairs; ++k)
+        {
+            clearWindow (s.startL (k) - 0.30, s.startL (k) + swDur + 0.30);
+            clearWindow (s.startR (k) - 0.30, s.startR (k) + swDur + 0.30);
+        }
+        uint32_t rng = 0x51A7C0DEu;
+        constexpr float kKeepAmp = 1.2e-4f;
+        for (size_t i = 0; i < totalN; ++i)
+        {
+            if (keepMask[i] == 0u) continue;
+            rng = rng * 1664525u + 1013904223u;
+            const float n = kKeepAmp * ((float) ((int32_t) (rng >> 8) - 0x800000) / (float) 0x800000);
+            L[i] += n;
+            R[i] += n;
+        }
+    }
     return true;
 }
 
@@ -394,7 +421,7 @@ inline ClosedLoopReport analyzeClosedLoop (std::vector<std::vector<float>> rec, 
 {
     ClosedLoopReport rep;
     rep.fs = fs;
-    if (rec.size() < 2)
+    if (rec.size() < 2 || rec[0].empty() || rec[1].empty() || fs < 8000.0)
     {
         rep.error = "폐루프 녹음이 스테레오(2채널)가 아닙니다.";
         return rep;
@@ -1036,13 +1063,14 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         return 10.0 * std::log10 (e / (double) std::max<size_t> (1, b - a) + 1e-30);
     };
 
-    // Check left/right ear mic polarity on first Left sweep using ipsilateral peak p0 as common reference window
-    // (avoids mistaking a late room reflection peak on the deeply-cancelled contralateral ear for direct sound!)
+    // Check left/right ear mic polarity on first Left sweep using the stronger channel's direct peak as common window
+    // (works even when mics are swapped with active XTC deeply cancelling rec[0], where p0 would land on a late reflection!)
     {
         std::vector<double> e0, e1; size_t p0 = 0, p1 = 0; double lv = 0.0;
         extractRaw (sched[0], e0, e1, p0, p1, lv);
-        const size_t wLo0 = p0 > (size_t) preSmp ? p0 - (size_t) preSmp : 0;
-        const size_t wHi0 = p0 + (size_t) win6Smp;
+        const size_t pRef = (std::abs (e0[p0]) >= std::abs (e1[p1])) ? p0 : p1;
+        const size_t wLo0 = pRef > (size_t) preSmp ? pRef - (size_t) preSmp : 0;
+        const size_t wHi0 = pRef + (size_t) win6Smp;
         const double d0 = engDb (e0, wLo0, wHi0);
         const double d1 = engDb (e1, wLo0, wHi0);
         if (d1 > d0 + 1.5) { std::swap (rec[0], rec[1]); rep.swapped = true; }
@@ -1207,7 +1235,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     ClosedLoopReport rep;
     rep.fs = fs;
     refinedOut = baseRaw;
-    if (rec.size() < 2)
+    if (rec.size() < 2 || rec[0].empty() || rec[1].empty() || fs < 8000.0)
     {
         rep.error = "폐루프 녹음이 스테레오(2채널)가 아니에요.";
         return rep;

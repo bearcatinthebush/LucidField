@@ -410,28 +410,28 @@ private:
         o << line;
     }
 
-    template <typename T> static void put (std::ofstream& o, const T& v) { o.write ((const char*) &v, sizeof (T)); }
+    template <typename T> static void put (std::string& buf, const T& v) { buf.append (reinterpret_cast<const char*> (&v), sizeof (T)); }
     template <typename T> static bool get (std::ifstream& i, T& v) { return (bool) i.read ((char*) &v, sizeof (T)); }
     static constexpr uint32_t kMagic = 0x4D4F4F52u;         // "ROOM"
 
     void save() const
     {
         if (folder.empty() || marks == nullptr) return;
-        const auto tmp = file (("LucidField-room.bin." + std::to_string ((unsigned) xtc::ht::nowEpochMs()) + ".tmp").c_str());
+        std::string buf;
+        buf.reserve (256 + marks->size() * (12 + kLook));
+        put (buf, kMagic); put (buf, (uint32_t) 2); put (buf, (int32_t) roomW); put (buf, (int32_t) roomH); put (buf, focal);
+        for (float v : turn.m) put (buf, v);
+        for (const Spot* s : { &place, &shown }) { put (buf, s->cx); put (buf, s->cy); put (buf, s->w); }
+        char name[128] = {};
+        std::snprintf (name, sizeof (name), "%s", roomCamera.c_str());
+        buf.append (name, sizeof (name));
+        put (buf, (uint32_t) marks->size());
+        for (const auto& m : *marks)
         {
-            std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-            if (! o) return;
-            put (o, kMagic); put (o, (uint32_t) 2); put (o, (int32_t) roomW); put (o, (int32_t) roomH); put (o, focal);
-            for (float v : turn.m) put (o, v);
-            for (const Spot* s : { &place, &shown }) { put (o, s->cx); put (o, s->cy); put (o, s->w); }
-            char name[128] = {};
-            std::snprintf (name, sizeof (name), "%s", roomCamera.c_str());
-            o.write (name, sizeof (name));
-            put (o, (uint32_t) marks->size());
-            for (const auto& m : *marks) { put (o, m.x); put (o, m.y); put (o, m.hour); o.write ((const char*) m.look.data(), kLook); }
+            put (buf, m.x); put (buf, m.y); put (buf, m.hour);
+            buf.append (reinterpret_cast<const char*> (m.look.data()), kLook);
         }
-        if (! MoveFileExW (tmp.wstring().c_str(), file ("LucidField-room.bin").wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-            DeleteFileW (tmp.wstring().c_str());
+        xtc::ht::writeBytesResilient (file ("LucidField-room.bin"), buf.data(), buf.size());
     }
 
     bool load()

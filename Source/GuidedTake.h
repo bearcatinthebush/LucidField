@@ -345,7 +345,7 @@ private:
 
     void playSweeps (uint64_t audible)
     {
-        if (zone == 0 && seen.camLocked && ! trig.hasBaseZero)
+        if ((zone == 0 || (zone == 4 && s.protocol == Protocol::tracking7)) && seen.camLocked && ! trig.hasBaseZero)
             trig.setFrontBaseline (seen.xCm, seen.zCm, seen.yawDeg, seen.yCm);
         if (onLock)
             onLock (zone);

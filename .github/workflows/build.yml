@@ -13,6 +13,19 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify tag matches CMake version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $cm = Get-Content CMakeLists.txt -Raw
+          if ($cm -notmatch 'project\(ClearXTC\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Could not parse ClearXTC VERSION from CMakeLists.txt"
+          }
+          $expectedTag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Git tag '$($env:GITHUB_REF_NAME)' does not match CMakeLists.txt version '$expectedTag'"
+          }
+          Write-Host "Verified tag matches CMake version: $expectedTag"
       - name: Configure
         run: cmake -B build -A x64
       - name: Build
@@ -67,7 +80,7 @@ jobs:
           $notes = @'
           ## LucidField ${{ github.ref_name }} (Windows x64)
 
-          개인 인이어 측정 기반 **순수 선형(LTI) 4096탭 방 반사 XTC + 4D 광학 헤드트래킹 VST3**입니다.
+          개인 인이어 측정 기반 **순수 선형(LTI) 8192탭(171 ms) 방 반사 XTC + 4D 광학 헤드트래킹 VST3**입니다.
 
           ### 포함 파일 (`${{ env.ZIP_NAME }}`)
           - `LucidField.vst3` (Windows 64비트 VST3 플러그인 + `LucidFieldTracker.exe` 헤드트래커 내장)

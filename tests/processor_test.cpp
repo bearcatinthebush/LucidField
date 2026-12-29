@@ -3514,7 +3514,8 @@ int main()
                 for (int b = 0; b < 8; ++b) wf384.processInPlace (bufL.data(), bufR.data(), 512);
                 const float zeroUs384 = wf384.getAppliedDelayDiffUs();
                 wf384.setHeadOffset (true, 10.0f, 0.0f);
-                for (int b = 0; b < 40; ++b) wf384.processInPlace (bufL.data(), bufR.data(), 512);
+                // Sample-rate invariant Doppler cap (0.0014 smp/smp = 1.4 ms/s): 160 * 512 @ 384 kHz = 213 ms (~254 us target)
+                for (int b = 0; b < 160; ++b) wf384.processInPlace (bufL.data(), bufR.data(), 512);
                 const float rightUs384 = wf384.getAppliedDelayDiffUs();
 
                 // 2) 384 kHz 32768-tap DynamicSideConvolver: tap 30000 (past old 16896 limit) must survive intact + dynamic envN
@@ -5358,6 +5359,86 @@ int main()
                              cfgPersist13 ? 1 : 0, profLens37Ok ? 1 : 0, yFilterOk ? 1 : 0, prec3RulerOk ? 1 : 0);
                 check (cfgPersist13 && profLens37Ok && yFilterOk && prec3RulerOk,
                        "v1.13.1 (37th): lens_acoustic/EarProfiles persistence, zero-bias adaptive heldYCm, and 3-ruler PosePrecisionBlock");
+            }
+
+            // v1.13.2 audit regression checks:
+            //   1) LookaheadLimiter::isUnityIdle() recovers cleanly to true after peak + silence (no IEEE-754 double stall)
+            //   2) DynamicSideConvolver supports 65536-tap @ 384 kHz (kMaxP2=128) & SSE2 complex-MAC matches impulse accurately
+            //   3) SpeakerWavefrontTracker rejects NaN/Inf head offsets without corrupting audio or crashing
+            //   4) AppUpdater::reconcileUpdateState clears stale waiting_editor_close & rewriteConfigTxtPluginPath handles UTF-8 BOM
+            {
+                // 1) Limiter unity idle recovery (releaseMs=120 ms needs ~16*tau = 1.93 s to reach 1.0 - 1e-7)
+                LookaheadLimiter lim;
+                lim.prepare (48000.0);
+                lim.setCeiling (0.5f);
+                std::vector<float> bufL (480, 0.0f), bufR (480, 0.0f);
+                bufL[10] = 2.0f; bufR[10] = -2.0f;
+                lim.process (bufL.data(), bufR.data(), 480);
+                bool limRecovered = false;
+                for (int b = 0; b < 240; ++b)
+                {
+                    std::fill (bufL.begin(), bufL.end(), 0.0f);
+                    std::fill (bufR.begin(), bufR.end(), 0.0f);
+                    lim.process (bufL.data(), bufR.data(), 480);
+                    if (lim.isUnityIdle()) { limRecovered = true; break; }
+                }
+
+                // 2) DynamicSideConvolver 65536-tap @ 384 kHz (kMaxP2 = 128) + SSE2 impulse accuracy
+                xtc::dyn::DynamicSideConvolver conv384;
+                conv384.prepare (384000.0);
+                std::vector<xtc::dyn::PoseFilterTapSet> bank384 (1);
+                bank384[0].kind = xtc::dyn::kPoseCenter;
+                bank384[0].hd.assign (65536, 0.0f);
+                bank384[0].hdR.assign (65536, 0.0f);
+                bank384[0].hd[0]     = 0.5f;
+                bank384[0].hd[60000] = 0.25f;   // past old 32768-tap limit (64*512)!
+                bank384[0].hdR[0]     = -0.5f;
+                bank384[0].hdR[60000] = 0.125f;
+                conv384.loadPoseBank (bank384);
+                conv384.reset();
+                std::vector<float> impIn (61000, 0.0f), outL (61000, 0.0f), outR (61000, 0.0f);
+                impIn[0] = 1.0f;
+                for (int pos = 0; pos < 61000; pos += 256)
+                {
+                    const int m = std::min (256, 61000 - pos);
+                    conv384.process (impIn.data() + pos, outL.data() + pos, outR.data() + pos, m);
+                }
+                const bool conv384Ok = std::abs (outL[0] - 0.5f) < 1.0e-5f
+                                    && std::abs (outR[0] - (-0.5f)) < 1.0e-5f
+                                    && std::abs (outL[60000] - 0.25f) < 1.0e-5f
+                                    && std::abs (outR[60000] - 0.125f) < 1.0e-5f;
+
+                // 3) SpeakerWavefrontTracker NaN/Inf immunity
+                xtc::dyn::SpeakerWavefrontTracker wf;
+                wf.prepare (48000.0, 24, true);
+                wf.setHeadOffset (true, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity());
+                std::vector<float> wfL (256, 0.1f), wfR (256, -0.1f);
+                wf.processInPlace (wfL.data(), wfR.data(), 256);
+                bool wfFiniteOk = true;
+                for (int i = 0; i < 256; ++i)
+                    if (! std::isfinite (wfL[(size_t) i]) || ! std::isfinite (wfR[(size_t) i])) wfFiniteOk = false;
+
+                // 4) AppUpdater reconcileUpdateState + UTF-8 BOM config.txt rewrite
+                const auto uDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                      .getChildFile ("LucidField_v1132_upd_" + juce::String (juce::Time::currentTimeMillis()));
+                uDir.createDirectory();
+                xtc::updater::UpdateState stale;
+                stale.latestVersion = LUCIDFIELD_VERSION_STR;
+                stale.status        = "waiting_editor_close";
+                stale.progressPct   = 100;
+                xtc::updater::saveUpdateState (uDir.getFullPathName().toStdString(), stale);
+                const auto recSt = xtc::updater::reconcileUpdateState (uDir.getFullPathName().toStdString(), LUCIDFIELD_VERSION_STR, true);
+                uDir.deleteRecursively();
+                const std::string bomCfg = "\xEF\xBB\xBFVSTPlugin: Library \"C:\\Old\\LucidField.vst3\" ChunkData foo\r\nPreamp: -3 dB\r\n";
+                std::string bomOut; int bomRep = 0;
+                xtc::updater::rewriteConfigTxtPluginPath (bomCfg, "C:\\New Dir\\LucidField.vst3", bomOut, bomRep);
+                const bool upd132Ok = (recSt.status == "up_to_date" && recSt.progressPct == 0)
+                                   && (bomRep == 1 && bomOut.find ("\"C:\\New Dir\\LucidField.vst3\"") != std::string::npos);
+
+                std::printf ("[v1.13.2] limIdle=%d conv384_65k=%d wfNan=%d updReconcileBom=%d\n",
+                             limRecovered ? 1 : 0, conv384Ok ? 1 : 0, wfFiniteOk ? 1 : 0, upd132Ok ? 1 : 0);
+                check (limRecovered && conv384Ok && wfFiniteOk && upd132Ok,
+                       "v1.13.2: Limiter unity recovery, 384 kHz 65536-tap SSE2 convolver, WavefrontTracker NaN guard, and Updater reconcile/BOM");
             }
     }
 

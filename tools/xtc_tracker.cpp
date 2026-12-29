@@ -125,7 +125,7 @@ struct OneEuroFilter
         // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
         const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
         const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
-        const bool confirmedMove = (r >= 0.72f)
+        const bool confirmedMove = (r >= 0.45f)
                                 && ((std::abs (vInstPrev) > vDead && v1 * vInstPrev > 0.0f)
                                     || (std::abs (dxPrev) > vDead && v2 * dxPrev > 0.0f));
         float xIn = x;
@@ -2391,6 +2391,7 @@ struct FaceFollower
     // The zero point in parts of the picture: of several faces the one there is the listener's
     bool  hasSeat = false;
     float seatCx = 0.5f, seatCy = 0.5f, seatW = 0.1f;
+    float lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2;
 
     const std::vector<uint8_t>& view() const noexcept { return dark.on ? dark.view : work; }
     bool  blank() const noexcept { return window.whole() && dark.blank; }   // judged by the whole scene only
@@ -2489,7 +2490,7 @@ private:
     void look (const CameraPicture& pic, bool stepTemporalState = true)
     {
         vision.pointShape = window.pointH() * (float) window.camH / (window.pointW() * (float) window.camW);
-        vision.nearness   = vision.bwPx * window.pointW() * xtc::ht::kDefaultTanHalfHfov2;
+        vision.nearness   = vision.bwPx * window.pointW() * xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
         if (window.whole()) pic.whole (fine);
         else                pic.shrink (window.x0, window.y0, window.k, kWorkW, kWorkH, fine);
         toBytes (fine, work);
@@ -2581,7 +2582,7 @@ private:
         vision.silWidthAvg = 0.0f;   // learnt in another window or at another distance
         vision.silLocked   = false;
         vision.letGo();
-        vision.nearness    = b.w * window.pointW() * xtc::ht::kDefaultTanHalfHfov2;
+        vision.nearness    = b.w * window.pointW() * xtc::ht::clampTanHalfHfov2 (lensTanHalfHfov2);
         vision.sinceFit    = std::min (vision.sinceFit, OpticalPoseVision::kHoldFit - 1);   // the zero picture is looked for at once
         vision.anchorWithDetectedBox (view(), b.x, b.y, b.w, b.h);
         tracked    = true;
@@ -2852,7 +2853,8 @@ struct ZeroTaker
         zero.zeroCy     = f.cy();
         zero.zeroFaceW  = f.faceW();
         zero.zeroYawDeg = f.vision.rawYawDeg;
-        zero.cameraDistCm = xtc::ht::distanceByFaceCm (zero.zeroFaceW);
+        zero.cameraDistCm = xtc::ht::calibratedDistanceCm (zero.zeroCx, zero.zeroCy, zero.zeroFaceW,
+                                                           zero.lensTanHalfHfov2, zero.lensRadialK1);
         busy    = f.vision.eager = true;
         untilUs = nowUs + 500000;
         laidOn.assign ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH), 0.0);
@@ -2888,7 +2890,8 @@ struct ZeroTaker
             zero.zeroCy     = (float) (cy / n);
             zero.zeroFaceW  = (float) (box / n);
             zero.zeroYawDeg = withPicture > n / 2 ? 0.0f : (float) (yaw / n);   // the mean picture itself is the front
-            zero.cameraDistCm = xtc::ht::distanceByFaceCm (zero.zeroFaceW);
+            zero.cameraDistCm = xtc::ht::calibratedDistanceCm (zero.zeroCx, zero.zeroCy, zero.zeroFaceW,
+                                                               zero.lensTanHalfHfov2, zero.lensRadialK1);
             const double face = std::max (1.0e-3, box / n);
             auto& read = f.vision.refSize;
             read.box     = 1.0f;
@@ -2959,6 +2962,8 @@ struct PendingZeroSnapshot
         waitingToCapture = false;
         startedUs        = nowUs;
         capturedZero     = {};
+        capturedZero.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
+        capturedZero.lensRadialK1     = pcfg.lensRadialK1;
         if (following)
         {
             taker.start (f, capturedZero, nowUs);
@@ -3522,8 +3527,17 @@ struct TrayActions
         float uRawCx = pose.rawCx, uRawCy = pose.rawCy, uRawW = pose.rawFaceW;
         if (std::abs (lensK1) >= 1.0e-5f)
             xtc::ht::undistortNormPose (pose.rawCx, pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
+        float latRefCx = uRawCx;
+        if ((prec.flags & 8u) != 0u && std::isfinite (prec.reserved[0])
+            && prec.reserved[0] >= 0.02f && prec.reserved[0] <= 0.98f)
+        {
+            float uRCx = prec.reserved[0], uRCy = pose.rawCy, uRW = pose.rawFaceW;
+            if (std::abs (lensK1) >= 1.0e-5f)
+                xtc::ht::undistortNormPose (prec.reserved[0], pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRCx, uRCy, uRW);
+            latRefCx = uRCx;
+        }
         const float tx      = xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, tz,
-                                                         uRawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT);
+                                                         latRefCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT);
         float seatX = 0.0f, seatZ = 0.0f;
         if (seat.valid && pcfg.hasZero && pose.zeroCalibrated != xtc::ht::kZeroOutOfReach
             && ! activeEarsId.empty() && seat.earsId == activeEarsId && seat.camera == pcfg.preferredCamera
@@ -3654,27 +3668,7 @@ struct TrayActions
         (void) hasRefTpl;
 
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        pcfg.hasZero               = ht.hasZero;
-        pcfg.acousticScaleFactor   = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
-        pcfg.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
-        pcfg.speakerDistCm         = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
-        pcfg.speakerGeometryManual = ht.speakerGeometryManual;
-        if (ht.hasZero)
-        {
-            pcfg.zeroCx       = std::clamp (ht.zeroCx, 0.05f, 0.95f);
-            pcfg.zeroCy       = std::clamp (ht.zeroCy, 0.05f, 0.95f);
-            pcfg.zeroFaceW    = std::clamp (ht.zeroFaceW, 0.02f, 0.85f);
-            pcfg.zeroYawDeg   = std::clamp (ht.zeroYawDeg, -45.0f, 45.0f);
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
-        }
-        else
-        {
-            pcfg.zeroCx       = 0.5f;
-            pcfg.zeroCy       = 0.5f;
-            pcfg.zeroFaceW    = 0.18f;
-            pcfg.zeroYawDeg   = 0.0f;
-            pcfg.cameraDistCm = 90.0f;
-        }
+        xtc::profiles::applyProfileHeadTrackToConfig (ht, pcfg);
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         bumpEarsStamp (sigFolder);
 
@@ -3725,10 +3719,14 @@ struct TrayActions
             const bool seen       = havePose && pose.status == xtc::ht::kStatusTracking;
             const bool outOfReach = seen && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
             const bool stands     = havePose && pose.zeroCalibrated == xtc::ht::kZeroInRoom;
+            const float seenAsp   = (seen && pose.frameWidth > 0 && pose.frameHeight > 0)
+                                  ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
             *outShouldAdoptSeat = ! earsId.empty()
                                && (! seat.valid || outOfReach || seat.earsId != earsId || seat.camera != pcfg.preferredCamera
                                    || (! stands && xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW,
-                                                                              seen ? pose.rawCy    : pcfg.zeroCy)));
+                                                                              seen ? pose.rawCy : pcfg.zeroCy,
+                                                                              pcfg.lensTanHalfHfov2, pcfg.lensRadialK1,
+                                                                              seen ? pose.rawCx : pcfg.zeroCx, seenAsp)));
         }
         xtc::ht::ControlBlock ctrl {};
         readOrInitCtrl (shm, pcfg, ctrl);
@@ -5287,6 +5285,23 @@ int runSelfTest()
                          maxGlitchBase, maxGlitchConf, std::abs (outX - trueX), std::abs (outZ - trueZ));
             check ("v1.13.0 headTracking: glare pre-mask, lowerOcc uLike, depthScale calib/persist, 3-ruler depth, conf-gated 1-Euro & wide95/k1 optics",
                    glareOk && occOk && depthPersistOk && depth3RulerOk && confFiltOk && lensOptOk);
+
+            // v1.13.2 regression checks:
+            //   1) PictureFit carries accepted upperScaleRatio & lowerOccluded immune to rejected aroundBox() probes
+            //   2) OneEuroFilter unblocks 2-frame intentional moves at r = 0.50 while keeping predictive lead gated to r >= 0.72
+            {
+                const bool fitDiagCarriedOk = fo.lowerOccluded && (fo.upperScaleRatio > 0.75f && fo.upperScaleRatio < 1.35f)
+                                           && (! fg.lowerOccluded) && (fg.upperScaleRatio > 0.75f && fg.upperScaleRatio < 1.35f);
+                OneEuroFilter fMid { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
+                float yMid = 0.0f;
+                for (int k = 0; k < 20; ++k)
+                    yMid = fMid.filter ((float) k * 0.45f, 1.0f / 60.0f, 0.50f);
+                const bool midRelMoveOk = (yMid > 5.0f) && (std::abs (fMid.lastVel) < 1.0e-5f);
+                std::printf ("     v1.13.2 HT: fitDiagCarried=%d (occ=%d,uScale=%.3f) midRelMove=(y=%.2f/8.55,leadVel=%.3f)\n",
+                             fitDiagCarriedOk ? 1 : 0, fo.lowerOccluded ? 1 : 0, fo.upperScaleRatio, yMid, fMid.lastVel);
+                check ("v1.13.2 headTracking: PictureFit carries occlusion diagnostics and OneEuro decouples 2-frame bypass from predictive lead",
+                       fitDiagCarriedOk && midRelMoveOk);
+            }
         }
     }
 
@@ -5590,6 +5605,9 @@ private:
 
     void showMenu (HWND h)
     {
+        if (menuOpen) return;
+        struct MenuGuard { bool& f; ~MenuGuard() { f = false; } } mg { menuOpen };
+        menuOpen = true;
         const int64_t nowMs   = xtc::ht::nowEpochMs();
         const auto activeEars = resolveEarsPath();
         const bool hasEars    = ! activeEars.empty() && xtc::profiles::fileExistsNonEmpty (std::filesystem::u8path (activeEars));
@@ -5663,7 +5681,7 @@ private:
         const bool hasNewer = ! updSt.latestVersion.empty()
                            && xtc::ver::isNewerStable (updSt.latestVersion, LUCIDFIELD_VERSION_STR);
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
-        if (updSt.status == "downloading")
+        if (hasNewer && updSt.status == "downloading")
         {
             const std::string s = "v" + updSt.latestVersion + " 업데이트 다운로드 중... (" + std::to_string (updSt.progressPct) + "%)";
             AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdUpdateAction, utf8W (s).c_str());
@@ -5784,6 +5802,11 @@ private:
 
     void onTimer (HWND h)
     {
+        if (quitFlag.load (std::memory_order_acquire))
+        {
+            DestroyWindow (h);
+            return;
+        }
         if (! iconAdded)
             registerIcon (h);
         const int64_t nowMs = xtc::ht::nowEpochMs();
@@ -5913,6 +5936,8 @@ private:
             registerIcon (h);
             SetTimer (h, kTimerId, 500, nullptr);
             running.store (true, std::memory_order_release);
+            if (quitFlag.load (std::memory_order_acquire))
+                DestroyWindow (h);
         }
         {
             std::lock_guard<std::mutex> lk (readyMtx);
@@ -5965,6 +5990,7 @@ private:
     float       coachDispXCm = 0.0f, coachDispZCm = 0.0f;
     bool        coachHasDisp = false;
     bool        pendingRecenterAdoptsSeat = false;
+    bool        menuOpen = false;
     std::function<void (bool installNow)> onUpdateAction;
 };
 
@@ -6037,7 +6063,7 @@ private:
             }
             return;
         }
-        if (topo.kind == xtc::updater::InstallKind::eqApoXt)
+        if (topo.kind == xtc::updater::InstallKind::eqApoXt || topo.kind == xtc::updater::InstallKind::standaloneOnly)
         {
             if (xtc::updater::isEqualizerApoEditorRunning() || xtc::updater::isMeasuringActive (sigFolder))
             {
@@ -6059,11 +6085,16 @@ private:
                 st.errorMsg = err;
                 xtc::updater::saveUpdateState (sigFolder, st);
             }
+            return;
         }
+        st.status   = "error";
+        st.errorMsg = "설치된 Equalizer APO 경로를 찾지 못했어요.";
+        xtc::updater::saveUpdateState (sigFolder, st);
     }
 
     void runLoop()
     {
+        xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, true);
         // Brief startup grace (15 s) so login/camera initialization is never slowed
         {
             std::unique_lock<std::mutex> lk (mtx);
@@ -6078,7 +6109,7 @@ private:
                 doInstall = manualInstallReq; manualInstallReq = false;
             }
 
-            auto st = xtc::updater::loadUpdateState (sigFolder);
+            auto st = xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, false);
             const int64_t nowMs = xtc::ht::nowEpochMs();
 
             // 1) Watch waiting_editor_close -> apply immediately once Editor.exe closes (or recover if stageDir was cleaned)
@@ -6098,12 +6129,28 @@ private:
                 if (! stagedOk)
                 {
                     xtc::updater::ReleaseInfo info;
-                    info.valid         = ! st.zipUrl.empty() && ! st.zipName.empty();
-                    info.tagName       = "v" + st.latestVersion;
-                    info.normalizedVer = st.latestVersion;
-                    info.zipName       = st.zipName;
-                    info.zipUrl        = st.zipUrl;
-                    info.zipSha256     = st.zipSha256;
+                    if (! xtc::updater::isHex64 (st.zipSha256) || st.zipUrl.empty() || st.zipName.empty())
+                    {
+                        bool hasUpd = false; std::string chkErr;
+                        if (xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, chkErr, &stopFlag) && hasUpd)
+                        {
+                            st.latestVersion = info.normalizedVer;
+                            st.zipName       = info.zipName;
+                            st.zipUrl        = info.zipUrl;
+                            st.zipSha256     = info.zipSha256;
+                            st.lastCheckMs   = xtc::ht::nowEpochMs();
+                            xtc::updater::saveUpdateState (sigFolder, st);
+                        }
+                    }
+                    else
+                    {
+                        info.valid         = true;
+                        info.tagName       = "v" + st.latestVersion;
+                        info.normalizedVer = st.latestVersion;
+                        info.zipName       = st.zipName;
+                        info.zipUrl        = st.zipUrl;
+                        info.zipSha256     = st.zipSha256;
+                    }
                     st.status = "downloading"; st.progressPct = 0;
                     xtc::updater::saveUpdateState (sigFolder, st);
                     std::filesystem::path stgDir; std::string dlErr;
@@ -6267,10 +6314,14 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         tray.start();
     bgUpdater.start();
 
-    xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder);
+    xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, true);
+    bool cfgHealed = false;
+    xtc::ht::PersistedConfig pcfg = xtc::ht::loadPersistedConfig (sigFolder, &cfgHealed);
+    PendingZeroSnapshot pending;
     auto saveDaemonConfig = [&] ()
     {
-        // Preserve per-profile speaker geometry & acoustically calibrated face/lens optics written externally by the VST3 Editor
+        // Preserve per-profile speaker geometry & acoustically calibrated face/lens optics written externally by the VST3 Editor;
+        // if a measurement PendingZeroSnapshot is active, never overwrite disk with the temporary scaled zero.
         const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.speakerHalfAngleDeg    = disk.speakerHalfAngleDeg;
         pcfg.speakerDistCm          = disk.speakerDistCm;
@@ -6279,10 +6330,21 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         pcfg.lensTanHalfHfov2       = disk.lensTanHalfHfov2;
         pcfg.lensRadialK1           = disk.lensRadialK1;
         pcfg.lensAcousticCalibrated = disk.lensAcousticCalibrated;
-        xtc::ht::savePersistedConfig (pcfg, sigFolder);
+        auto toSave = pcfg;
+        if (pending.active)
+        {
+            toSave.hasZero      = pending.backupPcfg.hasZero;
+            toSave.zeroCx       = pending.backupPcfg.zeroCx;
+            toSave.zeroCy       = pending.backupPcfg.zeroCy;
+            toSave.zeroFaceW    = pending.backupPcfg.zeroFaceW;
+            toSave.zeroYawDeg   = pending.backupPcfg.zeroYawDeg;
+            toSave.cameraDistCm = pending.backupPcfg.cameraDistCm;
+        }
+        xtc::ht::savePersistedConfig (toSave, sigFolder);
     };
     xtc::ht::ControlBlock ctrl {};
-    if (! shm.readControl (ctrl) && ! shm.isControlInitialized())
+    const bool readCtrlOk = shm.readControl (ctrl);
+    if (! readCtrlOk && ! shm.isControlInitialized())
     {
         ctrl.updatedMs           = xtc::ht::nowEpochMs();
         ctrl.enabled             = pcfg.enabled ? 1u : 0u;
@@ -6299,13 +6361,19 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
         shm.writeControl (ctrl);
+        if (cfgHealed)
+            saveDaemonConfig();
     }
-    else if (pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)
+    else if (readCtrlOk && pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)
     {
         // 37-1: Immediately push auto-healed cameraDistCm into live SHM & disk cfg on startup
         ctrl.cameraDistCm = pcfg.cameraDistCm;
         ctrl.updatedMs    = xtc::ht::nowEpochMs();
         shm.writeControl (ctrl);
+        saveDaemonConfig();
+    }
+    else if (cfgHealed)
+    {
         saveDaemonConfig();
     }
 
@@ -6369,7 +6437,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             pcfg.zeroYawDeg = 0.0f;   // from an older build, which stored its drifted +-9 deg here
         if (xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize))
         {
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW);
+            pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
             saveDaemonConfig();
             xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
         }
@@ -6381,13 +6450,16 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         const auto path = xtc::ht::seatTemplateFilePathUtf8 (sigFolder);
         if (xtc::ht::loadRefTemplateFile (picture.data(), picture.size(), path, &size) && xtc::ht::countByTheBox (seat.faceW, size))
         {
-            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW);
+            seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW,
+                                                            pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
             xtc::ht::saveSeatZero (seat, sigFolder);
             xtc::ht::saveRefTemplateFile (picture.data(), picture.size(), path, size);
         }
     }
+    follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
     if (pcfg.hasZero)
-        pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
+        pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                           pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
     std::error_code noPicture;
     pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
     // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead with 1-frame duplicate hold
@@ -6406,7 +6478,6 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     int64_t  zeroAskedMs = 0, followedSinceMs = 0;
     ZeroReach reach;
     ZeroTaker taker;
-    PendingZeroSnapshot pending;
     SeatDailyStats seatStats;
     xtc::room::RoomKeeper room;
     room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
@@ -6435,8 +6506,18 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     int idleOffTicks = 0;
     while (! tray.shouldQuit())
     {
-        const int64_t nowMs = xtc::ht::nowEpochMs();
-        shm.readControl (ctrl);
+        if (xtc::updater::consumeGracefulTrackerStop (sigFolder))
+        {
+            tray.requestExternalQuit();
+            break;
+        }
+        const int64_t nowMs     = xtc::ht::nowEpochMs();
+        const int64_t topTickUs = qpcUs();
+        {
+            xtc::ht::ControlBlock freshCtrl {};
+            if (shm.readControl (freshCtrl))
+                ctrl = freshCtrl;
+        }
         if (ctrl.recenterToken != askedRecenterTok)
         {
             askedRecenterTok = ctrl.recenterToken;
@@ -6459,6 +6540,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 pcfg.lensRadialK1           = diskOpt.lensRadialK1;
                 pcfg.lensAcousticCalibrated = diskOpt.lensAcousticCalibrated;
             }
+            follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
+            room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
             bool promotedFromPending = false;
             if (ctrl.zeroFaceW <= 0.0f)
             {
@@ -6478,7 +6561,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 pcfg.zeroCy       = std::clamp (ctrl.zeroCy, 0.05f, 0.95f);
                 pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
                 pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
-                pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
+                pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
                 float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
                 xtc::ht::RefFaceSize loadedSz;
                 if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
@@ -6524,18 +6608,73 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 room.adoptLoadedZero (pcfg);
         }
 
-        // Sync runtime preference changes to disk gently when changed
+        // Process measurement cancel / 30-min pending-zero timeout even while camera is off or disconnected
+        if (ctrl.pendingTplToken != lastPendingTplTok && ctrl.pendingTplToken != 0
+            && (ctrl.pendingTplToken & xtc::ht::kPendingTplCancelBit) != 0u)
+        {
+            lastPendingTplTok = ctrl.pendingTplToken;
+            pending.revert (follower, taker, pcfg, pendingTplPath, sigFolder);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+        }
+        else if (pending.expired (topTickUs))
+        {
+            pending.revert (follower, taker, pcfg, pendingTplPath, sigFolder);
+            filtX.reset(); filtZ.reset(); filtYaw.reset();
+        }
+
+        // Sync runtime preference changes to disk gently when changed; handle preferred-camera switches
+        // BEFORE the enabled==0 early continue so changing camera while disabled never spins at 5 Hz on disk!
         const bool prefChanged = (activePrefCam != ctrl.preferredCamera);
-        if (prefChanged || (pcfg.enabled != (ctrl.enabled != 0))
-            || (pcfg.mirrorX != (ctrl.mirrorX != 0))
-            || std::abs (pcfg.acousticScaleFactor - ctrl.acousticScaleFactor) > 0.005f)
+        if (prefChanged)
+        {
+            activePrefCam               = ctrl.preferredCamera;
+            pcfg.enabled                = (ctrl.enabled != 0);
+            pcfg.mirrorX                = (ctrl.mirrorX != 0);
+            pcfg.acousticScaleFactor    = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
+            pcfg.preferredCamera        = activePrefCam;
+            pcfg.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
+            pcfg.lensRadialK1           = 0.0f;
+            pcfg.lensAcousticCalibrated = false;
+            follower.lensTanHalfHfov2   = pcfg.lensTanHalfHfov2;
+            room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
+            if (pcfg.hasZero)
+                pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+            // Write directly so saveDaemonConfig() does not restore the old camera's lens optics from disk
+            const auto diskGeom = xtc::ht::loadPersistedConfig (sigFolder);
+            pcfg.speakerHalfAngleDeg   = diskGeom.speakerHalfAngleDeg;
+            pcfg.speakerDistCm         = diskGeom.speakerDistCm;
+            pcfg.speakerGeometryManual = diskGeom.speakerGeometryManual;
+            pcfg.faceDepthScale        = diskGeom.faceDepthScale;
+            auto toSave = pcfg;
+            if (pending.active)
+            {
+                toSave.hasZero      = pending.backupPcfg.hasZero;
+                toSave.zeroCx       = pending.backupPcfg.zeroCx;
+                toSave.zeroCy       = pending.backupPcfg.zeroCy;
+                toSave.zeroFaceW    = pending.backupPcfg.zeroFaceW;
+                toSave.zeroYawDeg   = pending.backupPcfg.zeroYawDeg;
+                toSave.cameraDistCm = pending.backupPcfg.cameraDistCm;
+            }
+            xtc::ht::savePersistedConfig (toSave, sigFolder);
+            vision.setDepthScale (pcfg.faceDepthScale);
+            cam.close();
+            prevSampleTs100ns = 0;
+            lastOpenFailed = false;
+            follower.forget();
+            lastCamEnumMs = 0;
+        }
+        else if ((pcfg.enabled != (ctrl.enabled != 0))
+                 || (pcfg.mirrorX != (ctrl.mirrorX != 0))
+                 || std::abs (pcfg.acousticScaleFactor - ctrl.acousticScaleFactor) > 0.005f)
         {
             pcfg.enabled             = (ctrl.enabled != 0);
             pcfg.mirrorX             = (ctrl.mirrorX != 0);
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
-            pcfg.preferredCamera     = ctrl.preferredCamera;
             saveDaemonConfig();
             vision.setDepthScale (pcfg.faceDepthScale);
+            follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
+            room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
         }
 
         if (ctrl.enabled == 0 || ! (ctrl.previewSubscribers > 0 || ctrl.previewUntilMs > nowMs))
@@ -6584,26 +6723,6 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             continue;
         }
         idleOffTicks = 0;
-
-        if (prefChanged)
-        {
-            activePrefCam = ctrl.preferredCamera;
-            pcfg.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
-            pcfg.lensRadialK1           = 0.0f;
-            pcfg.lensAcousticCalibrated = false;
-            if (pcfg.hasZero) pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
-            // Write directly so saveDaemonConfig() does not restore the old camera's lens optics from disk
-            const auto diskGeom = xtc::ht::loadPersistedConfig (sigFolder);
-            pcfg.speakerHalfAngleDeg   = diskGeom.speakerHalfAngleDeg;
-            pcfg.speakerDistCm         = diskGeom.speakerDistCm;
-            pcfg.speakerGeometryManual = diskGeom.speakerGeometryManual;
-            pcfg.faceDepthScale        = diskGeom.faceDepthScale;
-            xtc::ht::savePersistedConfig (pcfg, sigFolder);
-            cam.close();
-            lastOpenFailed = false;
-            follower.forget();
-            lastCamEnumMs = 0;
-        }
 
         // The webcam was moved near or away: another picture format may suit it better. 1080p at up to 150 fps does for both
         const bool farAway = pcfg.cameraDistCm >= 130.0f;
@@ -6744,6 +6863,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             allowFirstEverAutoZero = false;
             lastRecenterTok = ctrl.recenterToken;
             pending.commit();
+            std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);
             taker.start (follower, pcfg, curTickUs);
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
@@ -6767,7 +6887,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         if (! follower.lumaUnstable && room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
         {
-            pcfg.cameraDistCm = xtc::ht::distanceByFaceCm (pcfg.zeroFaceW, pcfg.lensTanHalfHfov2);
+            pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
             saveDaemonConfig();
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
@@ -6788,6 +6909,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         for (uint32_t i = 0; i < outPose.cameraCount; ++i)
             std::snprintf (outPose.cameras[i], sizeof (outPose.cameras[i]), "%s", camList[i].name.c_str());
 
+        bool  pubInRoom   = false;
+        float pubRoomAtCx = 0.5f;
         if (following)
         {
             const float rawCx = follower.cx();
@@ -6796,7 +6919,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             const float rawFh = follower.faceH();
 
             const bool wasOut = reach.out;
-            const float away = pcfg.hasZero ? pcfg.cameraDistCm : xtc::ht::distanceByFaceCm (rawFw, pcfg.lensTanHalfHfov2);
+            const float camAsp = (cam.width > 0 && cam.height > 0) ? (float) cam.height / (float) cam.width : (9.0f / 16.0f);
+            const float away = pcfg.hasZero ? pcfg.cameraDistCm
+                             : xtc::ht::calibratedDistanceCm (rawCx, rawCy, rawFw, pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, camAsp);
             if (! follower.lumaUnstable)
                 reach.update (pcfg, rawCx, rawCy, rawFw, vision.rawYawDeg, away, room.stands (curTickUs) ? ZeroReach::stands : room.asks() ? ZeroReach::asked : ZeroReach::unknown, curTickUs);
             if (reach.out != wasOut) { filtX.reset(); filtZ.reset(); filtYaw.reset(); }
@@ -6804,14 +6929,16 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             // Counted in the room, so that forward and sideways stay what they were at the zero
             const bool inRoom = room.turned() && ! reach.out && ! room.carried() && ! taker.busy;
             const auto at = inRoom ? room.toRoom ({ rawCx, rawCy, rawFw }) : xtc::room::Spot { rawCx, rawCy, rawFw };
+            pubInRoom   = inRoom;
+            pubRoomAtCx = at.cx;
             xtc::ht::PersistedConfig roomZero = inRoom ? room.zeroInRoom (pcfg.zeroYawDeg) : reach.out ? reach.instead : pcfg;
             roomZero.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
             roomZero.lensRadialK1     = pcfg.lensRadialK1;
             if (inRoom && pending.active)
                 roomZero.zeroFaceW = std::clamp (roomZero.zeroFaceW * pending.faceWScale, 0.02f, 0.85f);
             outPose.cameraDistCm = pending.active && pcfg.hasZero ? pcfg.cameraDistCm
-                                 : roomZero.hasZero ? xtc::ht::distanceByFaceCm (roomZero.zeroFaceW, pcfg.lensTanHalfHfov2) : away;
-            const float camAsp = (cam.width > 0 && cam.height > 0) ? (float) cam.height / (float) cam.width : (9.0f / 16.0f);
+                                 : roomZero.hasZero ? xtc::ht::calibratedDistanceCm (roomZero.zeroCx, roomZero.zeroCy, roomZero.zeroFaceW,
+                                                                                     pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, camAsp) : away;
             computeMetricPose (at.cx, at.w, vision.rawYawDeg, roomZero, ctrl.mirrorX != 0, outPose.cameraDistCm, ctrl.acousticScaleFactor, xRaw, zRaw, yawRaw, at.cy, camAsp);
 
             seatStats.record (sigFolder, true, pcfg, follower, xRaw, zRaw, ! taker.busy && ! pending.active && ! reach.out && ! room.carried() && ! follower.lumaUnstable, nowMs);
@@ -6821,30 +6948,29 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             outPose.faceBox[2] = std::clamp (rawFw, 0.0f, 1.0f);
             outPose.faceBox[3] = std::clamp (rawFh, 0.0f, 1.0f);
 
-            float frameRel = 1.0f;
-            if (follower.lumaUnstable)
-                frameRel *= 0.25f;
+            // Decouple lateral/yaw reliability (immune to monitor brightness flash) from monocular depth reliability
+            float xyRel = 1.0f;
             if (vision.onFace())
             {
-                const float lk = vision.laid().like;
-                if (lk < 0.78f)
-                    frameRel *= std::clamp ((lk - 0.42f) / 0.36f, 0.25f, 1.0f);
-                const HeadFit& activeHf = vision.onOwn ? vision.own.head : vision.head;
-                if (activeHf.lastLowerOccluded())
-                    frameRel *= 0.78f;
+                const auto& curFit = vision.laid();
+                if (curFit.like < 0.78f)
+                    xyRel *= std::clamp ((curFit.like - 0.42f) / 0.36f, 0.25f, 1.0f);
+                if (curFit.lowerOccluded)
+                    xyRel *= 0.78f;
             }
             else if (vision.holding())
             {
-                frameRel *= 0.35f;
+                xyRel *= 0.35f;
             }
             if (xtc::ht::faceCutAt (outPose.faceBox) != 0)
-                frameRel *= 0.65f;
-            frameRel = std::clamp (frameRel, 0.12f, 1.0f);
+                xyRel *= 0.65f;
+            xyRel = std::clamp (xyRel, 0.12f, 1.0f);
+            const float zRel = std::clamp (follower.lumaUnstable ? xyRel * 0.25f : xyRel, 0.12f, 1.0f);
 
             outPose.status     = xtc::ht::kStatusTracking;
-            outPose.xCm        = filtX.filter (xRaw, dtSec, frameRel);
-            outPose.zCm        = filtZ.filter (zRaw, dtSec, frameRel);
-            outPose.yawDeg     = filtYaw.filter (yawRaw, dtSec, frameRel);
+            outPose.xCm        = filtX.filter (xRaw, dtSec, xyRel);
+            outPose.zCm        = filtZ.filter (zRaw, dtSec, zRel);
+            outPose.yawDeg     = filtYaw.filter (yawRaw, dtSec, xyRel);
             outPose.confidence = std::clamp (vision.confidence, 0.2f, 1.0f);
             outPose.rawCx      = rawCx;
             outPose.rawCy      = rawCy;
@@ -6869,16 +6995,18 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                                   ? (OpticalPoseVision::yawDepthWidth (vision.own.fit, vision.own.frontShape, vision.pointShape) * vision.own.size)
                                   : (OpticalPoseVision::yawDepthWidth (vision.fit, vision.zeroFrontShape, vision.pointShape) / std::max (0.1f, vision.refSize.picture));
             const float boxNorm   = vision.boxWPx / std::max (0.1f, vision.refSize.box);
-            const HeadFit& activeHf = vision.onOwn ? vision.own.head : vision.head;
-            const bool lowerOcc   = vision.onFace() && activeHf.lastLowerOccluded();
-            prec.flags            = (vision.onFace() ? 1u : 0u) | (lowerOcc ? 2u : 0u) | (vision.onFace() ? 4u : 0u);
+            const auto& curFit    = vision.laid();
+            const bool lowerOcc   = vision.onFace() && curFit.lowerOccluded;
+            prec.flags            = (vision.onFace() ? 1u : 0u) | (lowerOcc ? 2u : 0u) | (vision.onFace() ? 4u : 0u) | (pubInRoom ? 8u : 0u);
             prec.vxCmPerSec       = filtX.lastVel;
             prec.vyawDegPerSec    = filtYaw.lastVel;
             prec.nodDeg           = vision.rawNodDeg;
             prec.rollDeg          = vision.rawRollDeg;
             prec.picBoxRatio      = (vision.onFace() && boxNorm > 4.0f) ? (picNorm / boxNorm) * zeroRatio : zeroRatio;
             prec.zeroPicBoxRatio  = zeroRatio;
-            prec.upperScaleRatio  = vision.onFace() ? activeHf.lastUpperScaleRatio() : 1.0f;
+            prec.upperScaleRatio  = vision.onFace() ? curFit.upperScaleRatio : 1.0f;
+            if (pubInRoom)
+                prec.reserved[0]  = pubRoomAtCx;
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);

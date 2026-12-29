@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.13.1 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.13.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_definitions(LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}")
 if(MSVC)
     add_compile_options(/utf-8)
 endif()
@@ -114,11 +115,11 @@ target_link_libraries(xtc_measure PRIVATE ole32 shell32 sapi advapi32)
 
 # Native 120 Hz optical head-tracking companion daemon (Media Foundation + Windows.Media.FaceAnalysis,
 # zero external DLLs; runs windowless in Session 1 and streams lock-free pose to audiodg.exe via shared memory).
-add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp)
+configure_file(tools/LucidFieldTracker.rc.in "${CMAKE_CURRENT_BINARY_DIR}/LucidFieldTracker.rc" @ONLY)
+add_executable(ClearXtcTracker WIN32 tools/xtc_tracker.cpp "${CMAKE_CURRENT_BINARY_DIR}/LucidFieldTracker.rc")
 set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker")
 # C++/WinRT needs coroutines. In C++17 it falls back to <experimental/coroutine>, which newer MSVC (Visual Studio 2026) refuses
 target_compile_options(ClearXtcTracker PRIVATE /await:strict)
-target_compile_definitions(ClearXtcTracker PRIVATE LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}")
 target_include_directories(ClearXtcTracker PRIVATE Source)
 target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp winhttp bcrypt)
 

@@ -277,6 +277,76 @@ inline bool saveUpdateState (const std::string& sigFolder, const UpdateState& st
     return xtc::ht::writeBytesResilient (joinPath (sigFolder, kUpdateStateFileName), body.data(), body.size());
 }
 
+// Reconciles stale LucidField-update-state.txt after manual deploy_eqapo/install*.ps1 upgrades or mid-download kills:
+// removes orphaned %TEMP% stage folders, clears stale waiting_editor_close/downloading states, and prevents 2 s spin loops.
+inline UpdateState reconcileUpdateState (const std::string& sigFolder, const std::string& runningVersion,
+                                         bool allowResetDownloading = true)
+{
+    auto st = loadUpdateState (sigFolder);
+    bool changed = false;
+    const bool hasNewer = ! st.latestVersion.empty()
+                       && xtc::ver::isNewerStable (st.latestVersion, runningVersion);
+    if (! hasNewer && (! st.stagedDir.empty() || st.status == "waiting_editor_close"
+                       || st.status == "downloading" || st.status == "available" || st.status == "ready_admin"))
+    {
+        if (! st.stagedDir.empty())
+        {
+            std::error_code ec;
+            const auto sp = std::filesystem::u8path (st.stagedDir);
+            const auto low = toLowerWide (sp.wstring());
+            if (low.find (L"lucidfieldupdate") != std::wstring::npos)
+                std::filesystem::remove_all (sp, ec);
+            st.stagedDir.clear();
+        }
+        st.status      = "up_to_date";
+        st.progressPct = 0;
+        st.errorMsg.clear();
+        changed = true;
+    }
+    else if (hasNewer && allowResetDownloading && st.status == "downloading")
+    {
+        st.status      = "available";
+        st.progressPct = 0;
+        changed = true;
+    }
+    if (changed)
+        saveUpdateState (sigFolder, st);
+    return st;
+}
+
+inline std::string trackerStopFlagPathUtf8 (const std::string& sigFolder)
+{
+    return joinPath (sigFolder, "LucidField-tracker-stop.flag");
+}
+
+// Signals a running LucidFieldTracker.exe to exit gracefully in <100 ms before launching a detached update swap.
+inline void requestGracefulTrackerStop (const std::string& sigFolder) noexcept
+{
+    try
+    {
+        const std::string body = std::to_string (xtc::ht::nowEpochMs());
+        xtc::ht::writeBytesResilient (trackerStopFlagPathUtf8 (sigFolder), body.data(), body.size());
+    }
+    catch (...) {}
+}
+
+inline bool consumeGracefulTrackerStop (const std::string& sigFolder) noexcept
+{
+    try
+    {
+        const auto p = std::filesystem::u8path (trackerStopFlagPathUtf8 (sigFolder));
+        std::string raw;
+        if (! xtc::ht::readTextFileResilient (p, raw))
+            return false;
+        std::error_code ec;
+        std::filesystem::remove (p, ec);
+        const int64_t ts  = std::stoll (raw);
+        const int64_t age = xtc::ht::nowEpochMs() - ts;
+        return ts > 0 && age >= -5000 && age <= 15000;
+    }
+    catch (...) { return false; }
+}
+
 //------------------------------------------------------------------------------
 // Pure C++ GitHub Release JSON & SHA256SUMS.txt parsers (offline unit-testable)
 inline bool isAllowedGitHubHost (const std::wstring& hostRaw) noexcept
@@ -569,12 +639,6 @@ inline std::string computeFileSha256Hex (const std::filesystem::path& filePath)
 // WinHTTP HTTPS GET / File Download with strict TLS & GitHub host allowlist
 namespace detail
 {
-struct RedirectGuard
-{
-    std::atomic<bool> blocked { false };
-    std::atomic<bool> closed  { false };
-};
-
 // Pure offline-testable WinHTTP redirect target validator.
 // NOTE: In WinHTTP WINHTTP_CALLBACK_STATUS_REDIRECT, infoLen is the WCHAR count (including NUL), NOT bytes!
 inline bool validateRedirectTargetW (const wchar_t* wInfo, DWORD infoLen) noexcept
@@ -595,20 +659,6 @@ inline bool validateRedirectTargetW (const wchar_t* wInfo, DWORD infoLen) noexce
     return isAllowedGitHubHost (std::wstring (uc.lpszHostName, uc.dwHostNameLength));
 }
 
-inline void CALLBACK winHttpStatusCallback (HINTERNET hInternet, DWORD_PTR ctx, DWORD code, LPVOID info, DWORD infoLen)
-{
-    if (code != WINHTTP_CALLBACK_STATUS_REDIRECT || ctx == 0 || info == nullptr || infoLen == 0)
-        return;
-    auto* guard = reinterpret_cast<RedirectGuard*> (ctx);
-    if (! validateRedirectTargetW (static_cast<const wchar_t*> (info), infoLen))
-    {
-        guard->blocked.store (true, std::memory_order_release);
-        // Abort request handle immediately BEFORE WinHTTP connects to the untrusted redirect target!
-        if (! guard->closed.exchange (true, std::memory_order_acq_rel))
-            WinHttpCloseHandle (hInternet);
-    }
-}
-
 inline bool winHttpDownload (const std::string& urlUtf8,
                              const std::string& acceptHeader,
                              uint64_t maxBytes,
@@ -618,29 +668,7 @@ inline bool winHttpDownload (const std::string& urlUtf8,
                              const std::atomic<bool>* cancel,
                              std::string& errorOut)
 {
-    const std::wstring wUrl = wideFromUtf8 (urlUtf8);
-    URL_COMPONENTSW uc {};
-    uc.dwStructSize      = sizeof (uc);
-    uc.dwHostNameLength  = (DWORD) -1;
-    uc.dwUrlPathLength   = (DWORD) -1;
-    uc.dwExtraInfoLength = (DWORD) -1;
-    if (! WinHttpCrackUrl (wUrl.c_str(), (DWORD) wUrl.size(), 0, &uc)
-        || uc.nScheme != INTERNET_SCHEME_HTTPS
-        || uc.lpszHostName == nullptr || uc.dwHostNameLength == 0
-        || uc.lpszUrlPath == nullptr)
-    {
-        errorOut = "안전하지 않은 업데이트 주소예요.";
-        return false;
-    }
-    const std::wstring host (uc.lpszHostName, uc.dwHostNameLength);
-    if (! isAllowedGitHubHost (host))
-    {
-        errorOut = "허용되지 않은 업데이트 호스트예요.";
-        return false;
-    }
-    const std::wstring path (uc.lpszUrlPath, uc.dwUrlPathLength + uc.dwExtraInfoLength);
     const std::wstring ua = wideFromUtf8 (std::string ("LucidField-Updater/") + LUCIDFIELD_VERSION_STR);
-
     HINTERNET hSession = WinHttpOpen (ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (hSession == nullptr)
@@ -649,12 +677,14 @@ inline bool winHttpDownload (const std::string& urlUtf8,
         return false;
     }
 
-    RedirectGuard rGuard {};
+    auto closeReqConn = [] (HINTERNET& hConn, HINTERNET& hReq)
+    {
+        if (hReq)  { WinHttpCloseHandle (hReq);  hReq  = nullptr; }
+        if (hConn) { WinHttpCloseHandle (hConn); hConn = nullptr; }
+    };
     auto cleanup = [&] (HINTERNET hConn, HINTERNET hReq)
     {
-        if (hReq && ! rGuard.closed.exchange (true, std::memory_order_acq_rel))
-            WinHttpCloseHandle (hReq);
-        if (hConn) WinHttpCloseHandle (hConn);
+        closeReqConn (hConn, hReq);
         WinHttpCloseHandle (hSession);
     };
 
@@ -665,45 +695,116 @@ inline bool winHttpDownload (const std::string& urlUtf8,
         tlsProtos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption (hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tlsProtos, sizeof (tlsProtos));
     }
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    // Manual redirect loop (WINHTTP_OPTION_REDIRECT_POLICY_NEVER): validates every hop BEFORE connecting
+    // without ever closing HINTERNET inside a WinHTTP status callback!
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption (hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof (redir));
-
-    HINTERNET hConn = WinHttpConnect (hSession, host.c_str(), uc.nPort, 0);
-    if (hConn == nullptr) { cleanup (nullptr, nullptr); errorOut = "GitHub 서버에 연결하지 못했어요."; return false; }
-
-    HINTERNET hReq = WinHttpOpenRequest (hConn, L"GET", path.c_str(), nullptr,
-                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (hReq == nullptr) { cleanup (hConn, nullptr); errorOut = "업데이트 요청을 만들지 못했어요."; return false; }
-
-    WinHttpSetStatusCallback (hReq, winHttpStatusCallback, WINHTTP_CALLBACK_FLAG_REDIRECT, 0);
-    DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR> (&rGuard);
-    WinHttpSetOption (hReq, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof (ctxVal));
 
     std::wstring hdrs;
     if (! acceptHeader.empty())
         hdrs = wideFromUtf8 ("Accept: " + acceptHeader + "\r\n");
 
-    const bool reqOk = WinHttpSendRequest (hReq, hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
-                                           hdrs.empty() ? 0 : (DWORD) hdrs.size(),
-                                           WINHTTP_NO_REQUEST_DATA, 0, 0, ctxVal)
-                    && WinHttpReceiveResponse (hReq, nullptr);
-    if (rGuard.blocked.load (std::memory_order_acquire))
+    std::wstring curUrl = wideFromUtf8 (urlUtf8);
+    HINTERNET hConn = nullptr, hReq = nullptr;
+    DWORD statusCode = 0;
+
+    for (int hop = 0; hop <= 5; ++hop)
     {
-        cleanup (hConn, hReq);
-        errorOut = "허용되지 않은 리다이렉트 호스트가 차단됐어요.";
-        return false;
-    }
-    if (! reqOk)
-    {
-        cleanup (hConn, hReq);
-        errorOut = "업데이트 서버 응답을 받지 못했어요.";
-        return false;
+        if (cancel != nullptr && cancel->load())
+        {
+            cleanup (hConn, hReq);
+            errorOut = "업데이트를 취소했어요.";
+            return false;
+        }
+        URL_COMPONENTSW uc {};
+        uc.dwStructSize      = sizeof (uc);
+        uc.dwHostNameLength  = (DWORD) -1;
+        uc.dwUrlPathLength   = (DWORD) -1;
+        uc.dwExtraInfoLength = (DWORD) -1;
+        if (! WinHttpCrackUrl (curUrl.c_str(), (DWORD) curUrl.size(), 0, &uc)
+            || uc.nScheme != INTERNET_SCHEME_HTTPS
+            || uc.lpszHostName == nullptr || uc.dwHostNameLength == 0
+            || uc.lpszUrlPath == nullptr)
+        {
+            cleanup (hConn, hReq);
+            errorOut = hop == 0 ? "안전하지 않은 업데이트 주소예요." : "허용되지 않은 리다이렉트 호스트가 차단됐어요.";
+            return false;
+        }
+        const std::wstring host (uc.lpszHostName, uc.dwHostNameLength);
+        if (! isAllowedGitHubHost (host))
+        {
+            cleanup (hConn, hReq);
+            errorOut = hop == 0 ? "허용되지 않은 업데이트 호스트예요." : "허용되지 않은 리다이렉트 호스트가 차단됐어요.";
+            return false;
+        }
+        const std::wstring path (uc.lpszUrlPath, uc.dwUrlPathLength + uc.dwExtraInfoLength);
+
+        closeReqConn (hConn, hReq);
+        hConn = WinHttpConnect (hSession, host.c_str(), uc.nPort, 0);
+        if (hConn == nullptr) { cleanup (hConn, hReq); errorOut = "GitHub 서버에 연결하지 못했어요."; return false; }
+
+        hReq = WinHttpOpenRequest (hConn, L"GET", path.c_str(), nullptr,
+                                   WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (hReq == nullptr) { cleanup (hConn, hReq); errorOut = "업데이트 요청을 만들지 못했어요."; return false; }
+
+        const bool reqOk = WinHttpSendRequest (hReq, hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
+                                               hdrs.empty() ? 0 : (DWORD) hdrs.size(),
+                                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
+                        && WinHttpReceiveResponse (hReq, nullptr);
+        if (! reqOk)
+        {
+            cleanup (hConn, hReq);
+            errorOut = "업데이트 서버 응답을 받지 못했어요.";
+            return false;
+        }
+
+        statusCode = 0;
+        DWORD statusSize = sizeof (statusCode);
+        if (! WinHttpQueryHeaders (hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                   WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX))
+        {
+            cleanup (hConn, hReq);
+            errorOut = "업데이트 서버 응답 상태를 읽지 못했어요.";
+            return false;
+        }
+        if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308)
+        {
+            if (hop == 5)
+            {
+                cleanup (hConn, hReq);
+                errorOut = "리다이렉트가 너무 많아요.";
+                return false;
+            }
+            DWORD locBytes = 0;
+            WinHttpQueryHeaders (hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &locBytes, WINHTTP_NO_HEADER_INDEX);
+            if (locBytes < sizeof (wchar_t) || locBytes > 16384)
+            {
+                cleanup (hConn, hReq);
+                errorOut = "리다이렉트 주소를 읽지 못했어요.";
+                return false;
+            }
+            std::wstring nextLoc (locBytes / sizeof (wchar_t) + 1, L'\0');
+            if (! WinHttpQueryHeaders (hReq, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+                                       nextLoc.data(), &locBytes, WINHTTP_NO_HEADER_INDEX))
+            {
+                cleanup (hConn, hReq);
+                errorOut = "리다이렉트 주소를 읽지 못했어요.";
+                return false;
+            }
+            nextLoc.resize (wcsnlen (nextLoc.c_str(), nextLoc.size()));
+            if (! validateRedirectTargetW (nextLoc.c_str(), (DWORD) (nextLoc.size() + 1)))
+            {
+                cleanup (hConn, hReq);
+                errorOut = "허용되지 않은 리다이렉트 호스트가 차단됐어요.";
+                return false;
+            }
+            curUrl = std::move (nextLoc);
+            continue;
+        }
+        break;
     }
 
-    DWORD statusCode = 0, statusSize = sizeof (statusCode);
-    if (! WinHttpQueryHeaders (hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                               WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX)
-        || statusCode != 200)
+    if (statusCode != 200)
     {
         cleanup (hConn, hReq);
         errorOut = "업데이트 서버 오류 (HTTP " + std::to_string (statusCode) + ").";
@@ -894,8 +995,11 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
 
     const std::wstring wZip   = zipPath.wstring();
     const std::wstring wStage = stageDir.wstring();
+    wchar_t sysDirBuf[MAX_PATH] = {};
+    const std::wstring sysDir = GetSystemDirectoryW (sysDirBuf, MAX_PATH) > 0
+                              ? std::wstring (sysDirBuf) : std::wstring (L"C:\\Windows\\System32");
     DWORD code = 1;
-    bool extracted = runHiddenProcessWait (L"\"C:\\Windows\\System32\\tar.exe\" -xf \"" + wZip + L"\" -C \"" + wStage + L"\"", 60000, code);
+    bool extracted = runHiddenProcessWait (L"\"" + sysDir + L"\\tar.exe\" -xf \"" + wZip + L"\" -C \"" + wStage + L"\"", 60000, code);
     if (! extracted)
     {
         auto escPsSingle = [] (const std::wstring& s)
@@ -905,7 +1009,8 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
             for (wchar_t c : s) { if (c == L'\'') r.push_back (L'\''); r.push_back (c); }
             return r;
         };
-        const std::wstring psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
+        const std::wstring psExe = sysDir + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+        const std::wstring psCmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
                                  + escPsSingle (wZip) + L"' -DestinationPath '" + escPsSingle (wStage) + L"' -Force\"";
         extracted = runHiddenProcessWait (psCmd, 90000, code);
     }
@@ -915,6 +1020,21 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
         wipeStage();
         return false;
     }
+
+    // Reject symlinks / NTFS junctions / reparse points inside extracted stage tree
+    for (const auto& entry : std::filesystem::recursive_directory_iterator (stageDir, ec))
+    {
+        if (ec) break;
+        const DWORD attrs = GetFileAttributesW (entry.path().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || std::filesystem::is_symlink (entry.symlink_status (ec)))
+        {
+            errorOut = "업데이트 압축 파일에 안전하지 않은 링크가 포함되어 있어요.";
+            wipeStage();
+            return false;
+        }
+    }
+    ec.clear();
 
     const auto vstDll  = stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidField.vst3";
     const auto trkExe  = stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe";
@@ -1143,8 +1263,11 @@ inline bool rewriteConfigTxtPluginPath (const std::string& configText, const std
         const size_t textEnd = hasCr ? (lineEnd - 1) : lineEnd;
         const std::string line = configText.substr (pos, textEnd - pos);
 
-        // Parse: ^[ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+(<quoted-or-token>)
+        // Parse: ^[ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+(<quoted-or-token>) (tolerating optional UTF-8 BOM on line 1)
         size_t i = 0;
+        if (pos == 0 && line.size() >= 3
+            && (unsigned char) line[0] == 0xEF && (unsigned char) line[1] == 0xBB && (unsigned char) line[2] == 0xBF)
+            i = 3;
         while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
         if (i < line.size() && line[i] == '#') { ++i; while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i; }
 
@@ -1413,27 +1536,85 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
     }
 
     const auto cfgPath = eqApoConfigDir / L"config.txt";
-    if (std::filesystem::is_regular_file (cfgPath, ec) && ! ec)
+    // Collect config.txt + any bounded same-directory Include: sub-files so Include:-based setups rewrite & stay protected
+    std::vector<std::filesystem::path> eqCfgFiles;
+    auto collectIncludes = [&] (auto&& self, const std::filesystem::path& filePath, int depth) -> void
+    {
+        if (depth > 3) return;
+        std::error_code fEc;
+        if (! std::filesystem::is_regular_file (filePath, fEc) || fEc) return;
+        const auto canon = std::filesystem::weakly_canonical (filePath, fEc);
+        const auto rootCanon = std::filesystem::weakly_canonical (eqApoConfigDir, fEc);
+        if (! rootCanon.empty() && toLowerWide (canon.wstring()).rfind (toLowerWide (rootCanon.wstring()), 0) != 0)
+            return;
+        for (const auto& seen : eqCfgFiles)
+            if (toLowerWide (seen.wstring()) == toLowerWide (canon.wstring())) return;
+        eqCfgFiles.push_back (canon);
+        std::string txt;
+        if (! xtc::ht::readTextFileResilient (utf8FromWide (canon.wstring()), txt)) return;
+        std::istringstream iss (txt);
+        std::string ln;
+        bool firstLine = true;
+        while (std::getline (iss, ln))
+        {
+            if (! ln.empty() && ln.back() == '\r') ln.pop_back();
+            size_t i = 0;
+            if (firstLine && ln.size() >= 3 && (unsigned char) ln[0] == 0xEF && (unsigned char) ln[1] == 0xBB && (unsigned char) ln[2] == 0xBF)
+                i = 3;
+            firstLine = false;
+            while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+            if (toLowerAscii (ln).compare (i, 8, "include:") == 0)
+            {
+                i += 8;
+                while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+                std::string inc = ln.substr (i);
+                while (! inc.empty() && (inc.back() == ' ' || inc.back() == '\t')) inc.pop_back();
+                if (inc.size() >= 2 && inc.front() == '"' && inc.back() == '"')
+                    inc = inc.substr (1, inc.size() - 2);
+                if (! inc.empty())
+                {
+                    std::filesystem::path incPath = std::filesystem::u8path (inc);
+                    if (incPath.is_relative()) incPath = canon.parent_path() / incPath;
+                    self (self, incPath, depth + 1);
+                }
+            }
+        }
+    };
+    collectIncludes (collectIncludes, cfgPath, 0);
+
+    int totalRep = 0;
+    const std::string bakStamp = stamp.empty() ? currentTimestampCompact() : stamp;
+    for (const auto& fPath : eqCfgFiles)
     {
         std::string curCfg;
-        if (! xtc::ht::readTextFileResilient (utf8FromWide (cfgPath.wstring()), curCfg))
+        if (! xtc::ht::readTextFileResilient (utf8FromWide (fPath.wstring()), curCfg))
         {
-            errorOut = "Equalizer APO config.txt를 읽지 못했어요.";
-            return false;
+            if (fPath == eqCfgFiles.front())
+            {
+                errorOut = "Equalizer APO config.txt를 읽지 못했어요.";
+                return false;
+            }
+            continue;
         }
         std::string newCfg;
         int nRep = 0;
         rewriteConfigTxtPluginPath (curCfg, utf8FromWide (newDll.wstring()), newCfg, nRep);
         if (nRep > 0)
         {
-            const auto bakPath = eqApoConfigDir / wideFromUtf8 ("config.txt.bak-" + (stamp.empty() ? currentTimestampCompact() : stamp));
+            const auto bakPath = fPath.parent_path() / wideFromUtf8 (utf8FromWide (fPath.filename().wstring()) + ".bak-" + bakStamp);
             xtc::ht::writeBytesResilient (utf8FromWide (bakPath.wstring()), curCfg.data(), curCfg.size());
-            if (! xtc::ht::writeBytesResilient (utf8FromWide (cfgPath.wstring()), newCfg.data(), newCfg.size()))
+            if (! xtc::ht::writeBytesResilient (utf8FromWide (fPath.wstring()), newCfg.data(), newCfg.size()))
             {
                 errorOut = "Equalizer APO config.txt를 원자적으로 교체하지 못했어요.";
                 return false;
             }
+            totalRep += nRep;
         }
+    }
+    if (! eqCfgFiles.empty() && totalRep == 0)
+    {
+        errorOut = "Equalizer APO config.txt에서 LucidField 항목을 찾지 못해 자동 교체를 중단했어요.";
+        return false;
     }
 
     // Also update optional user DAW VST3 & standalone LucidField.exe via NTFS rename-aside (never fails on mapped binaries!)
@@ -1452,10 +1633,18 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
 
     // Safe old bundle cleanup:
     //  - Never half-delete a bundle whose LucidField.vst3 DLL is still mapped by AUDIODG.EXE!
+    //  - Protect bundles referenced in config.txt OR any Include: sub-file!
     //  - Keep the 1 newest previous bundle intact for manual rollback when >= 2 old bundles exist.
-    std::string cfgNow;
-    xtc::ht::readTextFileResilient (utf8FromWide (cfgPath.wstring()), cfgNow);
-    const std::string cfgLower = toLowerAscii (cfgNow);
+    std::string cfgLower;
+    for (const auto& fPath : eqCfgFiles)
+    {
+        std::string part;
+        if (xtc::ht::readTextFileResilient (utf8FromWide (fPath.wstring()), part))
+        {
+            cfgLower += toLowerAscii (part);
+            cfgLower.push_back ('\n');
+        }
+    }
     const std::wstring newNameLower = toLowerWide (outNewBundleDir.filename().wstring());
     std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> oldBundles;
     for (const auto& entry : std::filesystem::directory_iterator (vstDir, ec))
@@ -1625,6 +1814,11 @@ inline bool launchDetachedUpdater (const std::filesystem::path& stageDir,
             GetExitCodeProcess (sei.hProcess, &ecAdmin);
             CloseHandle (sei.hProcess);
             std::filesystem::remove (updaterCopy, ec);
+            if (ecAdmin == 2)
+            {
+                errorOut = "Equalizer APO 편집기나 측정이 열려 있어 보류됐어요. 닫은 뒤 다시 설치해 주세요.";
+                return false;
+            }
             if (ecAdmin != 0)
             {
                 errorOut = "관리자 권한 업데이트 적용에 실패했어요.";
@@ -1715,7 +1909,7 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
         st.stagedDir = utf8FromWide (stageDir.wstring());
         saveUpdateState (sigFolder, st);
         relaunchOldTracker();
-        return 0;
+        return 2;   // distinct exit code: deferred, NOT applied
     }
 
     const auto topo = detectInstallTopology (utf8FromWide (relaunchUiW));

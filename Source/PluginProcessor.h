@@ -453,7 +453,9 @@ private:
     uint32_t cachedInstanceId = 0;
     char cachedHostName[48] = {};
     xtc::bridge::SharedTelemetryMap engineTelemetryOut;
+    mutable juce::CriticalSection externalTelemetryLock;
     mutable xtc::bridge::SharedTelemetryMap externalTelemetryIn;
+    int telemetrySampleAccum = 0;
 
     // Cross-session 120 Hz optical head-tracking shared memory + hold/glide audio state:
     //   headTrackAudioShm: read-only lock-free mapping dedicated exclusively to audio/designer read (never closed at runtime)
@@ -461,9 +463,12 @@ private:
     mutable juce::CriticalSection profileLock;
     void applyProfileHeadTrackState (const xtc::profiles::ProfileHeadTrack& ht);
     mutable juce::CriticalSection htCtrlLock;
+    mutable juce::SpinLock seatIdCacheLock;
+    std::string seatEarsIdSnapshot;
     xtc::ht::HeadTrackSharedMap headTrackAudioShm;
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
     bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
+    void pollIdleHeadTrackTelemetry() noexcept;
     std::string earsFileId();                         // content id of the active ear file (cached by its time and size)
     bool webcamElsewhere() const;
     bool webcamStands() const;
@@ -476,7 +481,7 @@ private:
     SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<bool> cfgHasZero { false };
-    std::atomic<float> cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
+    std::atomic<float> cfgZeroCx { 0.5f }, cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
     std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
     std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
     std::atomic<bool>  cfgSpeakerGeomManual   { false };
@@ -488,8 +493,13 @@ private:
     std::atomic<float> liveTrackXCm { 0.0f }, liveTrackYCm { 0.0f }, liveTrackZCm { 0.0f }, liveTrackYawDeg { 0.0f };
     std::atomic<float> liveTrackDelayUs { 0.0f }, liveTrackFps { 0.0f };
     int64_t lastValidPoseMs = 0;
+    int64_t lastYFrameMs = 0;
+    float   prevRawYCm = 0.0f;
+    bool    hasPrevRawY = false;
+    xtc::ht::ControlBlock cachedAudioCtrl {};
+    bool    hasCachedAudioCtrl = false;
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldYVel = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
-    bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
+    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentRoomEqTrack = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;
     float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;

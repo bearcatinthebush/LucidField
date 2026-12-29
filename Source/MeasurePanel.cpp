@@ -1510,10 +1510,10 @@ void MeasurePanel::useMeasurement()
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
     if (result.autoGeomValid)
         proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
-    else if (result.frontItdAngleValid)
+    else if (result.frontItdAngleValid && ! how.keptPoses)
         proc.setSpeakerGeometry (result.frontItdAngle,
                                  how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
-    else if (how.otherSetup || proc.isSpeakerGeometryManual())
+    else if (how.otherSetup || (proc.isSpeakerGeometryManual() && ! how.keptPoses))
         proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg,
                                  how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
     proc.syncActiveEarProfile();
@@ -1591,8 +1591,9 @@ void MeasurePanel::saveAsNewProfile()
         pendingTplActive = false;
         lastPlayedSessionMs = 0;
         // Pass syncActiveProfileNow = false: profiles/index.txt still points at the previous listener until registerCurrentAsNewProfile()!
+        // Reset faceDepthScale to 1.0f if not calibrated on this brand-new listener (never inherit previous listener's depth scale!)
         proc.applyUnifiedHeadTrackCalibration (true, cal.mirrorX, cal.newScale, true, cal.zeroCx, cal.zeroCy, cal.zeroFaceW, cal.zeroYawDeg,
-                                               false, cal.faceDepthCalibrated ? cal.faceDepthScale : -1.0f,
+                                               false, cal.faceDepthCalibrated ? cal.faceDepthScale : 1.0f,
                                                cal.lensCalibrated ? cal.lensTanHalfHfov2 : -1.0f,
                                                cal.lensCalibrated ? cal.lensRadialK1 : 99.0f);
         result.calibration.hasZero = true;
@@ -1727,9 +1728,18 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 xtc::ht::undistortNormPose (p.rawCx, p.rawCy, p.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
                 xtc::ht::undistortNormPose (c.zeroCx, refCy, std::max (0.02f, refFw), lensT, lensK1, fAsp, uRefCx, uRefCy, uRefW);
             }
+            float latRefCx = uRawCx;
+            if (havePrec && (prec.flags & 8u) != 0u && std::isfinite (prec.reserved[0])
+                && prec.reserved[0] >= 0.02f && prec.reserved[0] <= 0.98f)
+            {
+                float uRCx = prec.reserved[0], uRCy = p.rawCy, uRW = p.rawFaceW;
+                if (std::abs (lensK1) >= 1.0e-5f)
+                    xtc::ht::undistortNormPose (prec.reserved[0], p.rawCy, p.rawFaceW, lensT, lensK1, fAsp, uRCx, uRCy, uRW);
+                latRefCx = uRCx;
+            }
 
             sOut.camLocked  = true;
-            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, uRawCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
+            sOut.xCm        = xtc::ht::trustedLateralCm (p.xCm, p.zCm, tz, latRefCx, c.mirrorX != 0, c.acousticScaleFactor, lensT);
             sOut.yCm        = xtc::ht::computeHeightCmAtDepth (uRawCy, zCurTr, uRefCy, camDist, c.acousticScaleFactor, fAsp, lensT);
             sOut.zCm        = p.zCm;
             sOut.trustedZCm = tz;
@@ -2577,10 +2587,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         }
         else if (out.frontItdAngleValid)
         {
+            // Keep out.autoGeomValid = false for ITD-only Quick Front so an existing 8-pose shift-calibrated angle
+            // is preserved when adopting poses, while relocated setups / new profiles cleanly apply frontItdAngle.
             effectiveSpkAngle  = (double) out.frontItdAngle;
-            out.autoGeomValid  = true;
-            out.autoSpkAngle   = (float) effectiveSpkAngle;
-            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
             recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
             text << S (format ("스피커 반각 자동 인식(정면 ITD): %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
         }
@@ -2663,6 +2672,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             RawFile stage1Raw;
             if (readXtch (U (file.getFullPathName()), stage1Raw) && ! stage1Raw.longFront.empty())
             {
+                const bool  savedAutoGeomValid = out.autoGeomValid;
+                const float savedAutoSpkAngle  = out.autoSpkAngle;
+                const float savedAutoSpkDistCm = out.autoSpkDistCm;
                 // For Quick Front with a compatible existing multi-pose file, pre-adopt off-center XTPM/XTCE & autoDistCm
                 // so Phase 2 designs C0 with the exact inherited geometry and keeps all poses in one unified .xtch!
                 if (runSeq.protocol == Protocol::quickFront2 && baseFile != juce::File() && baseFile.existsAsFile())
@@ -2811,9 +2823,14 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 {
                     text << K ("2차 폐루프 보정 생략: ") << S (clErr.empty() ? "녹음이 비어 있어요." : clErr) << K (" (1차 측정 결과는 그대로 보존됐어요)\n");
                 }
-                // If XTCR wasn't merged, `file` still holds the unadopted Stage-1 front file -> let installFile() adopt cleanly on Apply
+                // If XTCR wasn't merged, `file` still holds the unadopted Stage-1 front file -> restore pre-adoption geom too
                 if (! mergedXtcr)
+                {
                     out.preAdoptedPoses = false;
+                    out.autoGeomValid   = savedAutoGeomValid;
+                    out.autoSpkAngle    = savedAutoSpkAngle;
+                    out.autoSpkDistCm   = savedAutoSpkDistCm;
+                }
             }
         }
         livePhase2Lease.reset();

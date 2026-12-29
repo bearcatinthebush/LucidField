@@ -156,7 +156,7 @@ struct PosePrecisionBlock
 {
     uint64_t seq             = 0;        // seqlock (even = valid, odd = writing)
     uint32_t magic           = 0;        // kPrecisionMagic when populated by v1.0.2+ tracker
-    uint32_t flags           = 0;        // bit 0: onFace 3D template lock; bit 1: lowerOccluded; bit 2: upperScaleRatio valid
+    uint32_t flags           = 0;        // bit 0: onFace lock; bit 1: lowerOccluded; bit 2: upperScaleRatio valid; bit 3: roomAtCx valid
     int64_t  captureEpochMs  = 0;        // exact post-UVC-arrival epoch timestamp (fixes pre-wait frameMs lag)
     float    vxCmPerSec      = 0.0f;     // 2-frame-confirmed gated lateral velocity (cm/s)
     float    vyawDegPerSec   = 0.0f;     // 2-frame-confirmed gated yaw velocity (deg/s)
@@ -167,7 +167,7 @@ struct PosePrecisionBlock
     float    upperScaleRatio = 1.0f;     // v1.13.0: rigid upper-face (v<-0.02) scale / full-face f.w (1.0 = rigid)
     float    lensTanHalfHfov2 = 0.0f;    // v1.13.0: live calibrated 2*tan(HFOV/2) (0 = default 1.498)
     float    lensRadialK1     = 0.0f;    // v1.13.0: live calibrated 1st-order radial distortion k1
-    float    reserved[1]      = {};
+    float    reserved[1]      = {};      // reserved[0] = roomAtCx (room-frame cx when RoomKeeper followed a turned webcam, gated by bit 3)
 };
 static_assert (sizeof (PosePrecisionBlock) == 64, "PosePrecisionBlock stays 64-byte aligned");
 
@@ -283,6 +283,35 @@ inline float asDistanceCm (float cm) noexcept { return std::clamp (cm, kNearestC
 inline float distanceByFaceCm (float faceW, float tanHalfHfov2 = kDefaultTanHalfHfov2) noexcept
 {
     return asDistanceCm (kFaceBoxCm / (clampTanHalfHfov2 (tanHalfHfov2) * std::max (0.02f, faceW)));
+}
+
+// Unified calibrated camera distance helper applying radial undistortion before computing kFaceBoxCm / (T * uFaceW)
+inline float calibratedDistanceCm (float cx, float cy, float faceW,
+                                   float tanHalfHfov2 = kDefaultTanHalfHfov2,
+                                   float radialK1 = 0.0f,
+                                   float frameAspect = 9.0f / 16.0f) noexcept
+{
+    float uCx = cx, uCy = cy, uW = faceW;
+    if (std::abs (radialK1) >= 1.0e-5f)
+        undistortNormPose (cx, cy, faceW, tanHalfHfov2, radialK1, frameAspect, uCx, uCy, uW);
+    return distanceByFaceCm (uW, tanHalfHfov2);
+}
+
+// Forward Brown-Conrady radial distortion for normalized horizontal coordinate uCx at uCy (exact inverse of undistortNormPose)
+inline float distortNormX (float uCx, float uCy, float tanHalfHfov2, float radialK1, float frameAspect = 9.0f / 16.0f) noexcept
+{
+    if (std::abs (radialK1) < 1.0e-5f)
+        return std::clamp (uCx, 0.05f, 0.95f);
+    const float T   = clampTanHalfHfov2 (tanHalfHfov2);
+    const float k1  = clampRadialK1 (radialK1);
+    const float asp = std::clamp (frameAspect, 0.35f, 1.5f);
+    const float xu  = (uCx - 0.5f) * T;
+    const float yu  = (uCy - 0.5f) * T * asp;
+    const float ru  = std::hypot (xu, yu);
+    const float ruMax = (k1 < -1.0e-5f) ? (0.92f / std::sqrt (-3.0f * k1)) : 4.0f;
+    const float r   = std::min (ru, ruMax);
+    const float xd  = xu * (1.0f + k1 * r * r);
+    return std::clamp (0.5f + xd / T, 0.05f, 0.95f);
 }
 
 inline float webcamDistanceCm (const PoseBlock& pose, const ControlBlock& ctrl) noexcept
@@ -1191,9 +1220,11 @@ inline bool readTextFileResilient (const std::filesystem::path& path, std::strin
    #endif
 }
 
-inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8(), bool* outLoaded = nullptr)
+inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultSignalFolderUtf8(),
+                                            bool* outLoaded = nullptr, bool* outHealed = nullptr)
 {
     if (outLoaded != nullptr) *outLoaded = false;
+    if (outHealed != nullptr) *outHealed = false;
     PersistedConfig cfg;
     const auto primaryPath = std::filesystem::u8path (configFilePathUtf8 (folder));
     std::string content;
@@ -1259,10 +1290,16 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     }
     else
     {
+        const float healedDist = cfg.hasZero ? distanceByFaceCm (cfg.zeroFaceW, kDefaultTanHalfHfov2) : cfg.cameraDistCm;
+        const bool wasDrifted  = std::abs (rawLensT - kDefaultTanHalfHfov2) > 1.0e-4f
+                              || std::abs (rawLensK1) > 1.0e-5f
+                              || (cfg.hasZero && std::abs (cfg.cameraDistCm - healedDist) > 1.0f);
         cfg.lensTanHalfHfov2 = kDefaultTanHalfHfov2;
         cfg.lensRadialK1     = 0.0f;
         if (cfg.hasZero)
-            cfg.cameraDistCm = distanceByFaceCm (cfg.zeroFaceW, kDefaultTanHalfHfov2);
+            cfg.cameraDistCm = healedDist;
+        if (wasDrifted && outHealed != nullptr)
+            *outHealed = true;
     }
     return cfg;
 }
@@ -1356,10 +1393,13 @@ inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defa
 inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf8())
 {
     SeatZero s;
-    std::ifstream in (std::filesystem::u8path (seatZeroFilePathUtf8 (folder)));
+    std::string content;
+    if (! readTextFileResilient (std::filesystem::u8path (seatZeroFilePathUtf8 (folder)), content))
+        return s;
+    std::istringstream in (content);
     std::string line;
     bool haveCx = false, haveW = false;
-    while (in && std::getline (in, line))
+    while (std::getline (in, line))
     {
         if (! line.empty() && line.back() == '\r') line.pop_back();
         const auto eq = line.find ('=');
@@ -1536,22 +1576,55 @@ public:
         path.clear();
     }
 
+    // Lock-free atomic preview lease renewal: never touches control.seq or clobbers concurrent Tray/Editor writes!
+    bool writePreviewLease (int64_t previewUntilMs) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable || ! isControlInitialized()) return false;
+       #ifdef _WIN32
+        InterlockedExchange64 (reinterpret_cast<volatile LONG64*> (&lp->control.previewUntilMs), (LONG64) previewUntilMs);
+        return true;
+       #else
+        (void) previewUntilMs;
+        return false;
+       #endif
+    }
+
     bool writeControl (const ControlBlock& src) noexcept
     {
         SharedLayout* lp = layout.load (std::memory_order_acquire);
         if (lp == nullptr || ! isWritable) return false;
        #ifdef _WIN32
+        // Cross-process named mutex serializes multi-writer ControlBlock RMW (Editor / Tray / Daemon)
+        // while keeping audiodg.exe's readControl() seqlock 100% lock-free!
+        HANDLE hMtx = CreateMutexW (nullptr, FALSE, L"Local\\LucidField_HeadTrack_Ctrl_v1");
+        bool locked = false;
+        if (hMtx != nullptr)
+        {
+            const DWORD wr = WaitForSingleObject (hMtx, 50);
+            locked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+        }
         lp->magic   = kMagic;
         lp->version = kVersion;
-        volatile uint64_t* seqPtr = &lp->control.seq;
-        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
-        *seqPtr = wseq;
+        volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&lp->control.seq);
+        const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
+        const uint64_t wseq   = (curSeq & ~1ull) + 1ull;
+        InterlockedExchange64 (seqPtr, (LONG64) wseq);
         MemoryBarrier();
+        // Preserve any concurrent lock-free previewUntilMs bump if newer than src.previewUntilMs
+        const int64_t livePreview = (int64_t) InterlockedCompareExchange64 (
+            reinterpret_cast<volatile LONG64*> (&lp->control.previewUntilMs), 0, 0);
         ControlBlock copy = src;
-        copy.seq = wseq;
-        std::memcpy (&lp->control, &copy, sizeof (ControlBlock));
+        if (livePreview > copy.previewUntilMs)
+            copy.previewUntilMs = livePreview;
+        constexpr size_t kPayOff = offsetof (ControlBlock, updatedMs);
+        std::memcpy (reinterpret_cast<char*> (&lp->control) + kPayOff,
+                     reinterpret_cast<const char*> (&copy) + kPayOff,
+                     sizeof (ControlBlock) - kPayOff);
         MemoryBarrier();
-        *seqPtr = wseq + 1ull;
+        InterlockedExchange64 (seqPtr, (LONG64) (wseq + 1ull));
+        if (locked) ReleaseMutex (hMtx);
+        if (hMtx != nullptr) CloseHandle (hMtx);
         return true;
        #else
         (void) src;

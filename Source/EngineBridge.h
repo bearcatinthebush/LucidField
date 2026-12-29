@@ -192,17 +192,22 @@ public:
             if ((! srcActive && curActive) || (curAlive && mappedPtr->lastAudioMs > src.lastAudioMs))
                 return;
         }
-        volatile uint64_t* seqPtr = &mappedPtr->seq;
-        const uint64_t writeSeq = (*seqPtr & ~1ull) + 1ull;
-        *seqPtr = writeSeq;
+        volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&mappedPtr->seq);
+        const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
+        if ((curSeq & 1ull) != 0ull)
+            return;   // another instance is mid-write; skip non-blockingly on RT thread
+        const uint64_t writeSeq = curSeq + 1ull;
+        if ((uint64_t) InterlockedCompareExchange64 (seqPtr, (LONG64) writeSeq, (LONG64) curSeq) != curSeq)
+            return;
         MemoryBarrier();
-        EngineTelemetry copy = src;
-        copy.magic   = kMagic;
-        copy.version = kVersion;
-        copy.seq     = writeSeq;
-        std::memcpy (mappedPtr, &copy, sizeof (EngineTelemetry));
+        mappedPtr->magic   = kMagic;
+        mappedPtr->version = kVersion;
+        constexpr size_t kPayOff = offsetof (EngineTelemetry, heartbeatMs);
+        std::memcpy (reinterpret_cast<char*> (mappedPtr) + kPayOff,
+                     reinterpret_cast<const char*> (&src) + kPayOff,
+                     sizeof (EngineTelemetry) - kPayOff);
         MemoryBarrier();
-        *seqPtr = writeSeq + 1ull;
+        InterlockedExchange64 (seqPtr, (LONG64) (writeSeq + 1ull));
        #else
         juce::ignoreUnused (src);
        #endif
@@ -216,15 +221,25 @@ public:
        #if JUCE_WINDOWS
         if (mappedPtr->magic == kMagic && mappedPtr->version == kVersion && mappedPtr->instanceId == instanceId)
         {
-            volatile uint64_t* seqPtr = &mappedPtr->seq;
-            const uint64_t writeSeq = (*seqPtr & ~1ull) + 1ull;
-            *seqPtr = writeSeq;
-            MemoryBarrier();
-            mappedPtr->heartbeatMs = 0;
-            mappedPtr->lastAudioMs = 0;
-            mappedPtr->instanceId  = 0;
-            MemoryBarrier();
-            *seqPtr = writeSeq + 1ull;
+            volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&mappedPtr->seq);
+            for (int attempt = 0; attempt < 8; ++attempt)
+            {
+                const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
+                if ((curSeq & 1ull) != 0ull) { SwitchToThread(); continue; }
+                const uint64_t writeSeq = curSeq + 1ull;
+                if ((uint64_t) InterlockedCompareExchange64 (seqPtr, (LONG64) writeSeq, (LONG64) curSeq) != curSeq)
+                    continue;
+                MemoryBarrier();
+                if (mappedPtr->instanceId == instanceId)
+                {
+                    mappedPtr->heartbeatMs = 0;
+                    mappedPtr->lastAudioMs = 0;
+                    mappedPtr->instanceId  = 0;
+                }
+                MemoryBarrier();
+                InterlockedExchange64 (seqPtr, (LONG64) (writeSeq + 1ull));
+                break;
+            }
         }
        #endif
     }

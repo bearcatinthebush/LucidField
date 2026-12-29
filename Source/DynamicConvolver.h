@@ -20,6 +20,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 #if defined (_M_X64) || defined (__SSE2__)
  #include <emmintrin.h>
@@ -493,8 +494,8 @@ public:
     static constexpr int kB2   = 512;
     static constexpr int kN2   = 1024;
     static constexpr int kK2   = kN2 / 2 + 1;   // 513
-    static constexpr int kMaxP2= 64;            // up to 512 + 64*512 = 33280 taps (352.8/384 kHz!)
-    static constexpr int kRing2= 64;            // power of 2 >= kMaxP2
+    static constexpr int kMaxP2= 128;           // up to 512 + 128*512 = 66048 taps (8192*8 @ 352.8/384 kHz!)
+    static constexpr int kRing2= 128;           // power of 2 >= kMaxP2
 
     using cf = std::complex<float>;
 
@@ -515,6 +516,7 @@ public:
         // Offline-computed safe affine delta scale cap gamma_max in [1/|S|, 1.0] per 5-bit orthogonal axis corner mask
         float cornerGamma[32] = {};
         PoseBlend blend;
+        std::array<std::atomic<float>, kMaxPoseBins> targetWeights {};
 
         void allocateOnce()
         {
@@ -524,6 +526,8 @@ public:
             h2L.assign (8 * 8 * kK2, cf (0.0f, 0.0f));
             h2R.assign (8 * 8 * kK2, cf (0.0f, 0.0f));
             for (float& g : cornerGamma) g = 1.0f;
+            for (int m = 0; m < kMaxPoseBins; ++m)
+                targetWeights[(size_t) m].store (m == 0 ? 1.0f : 0.0f, std::memory_order_relaxed);
         }
     };
 
@@ -538,6 +542,7 @@ public:
         cf    blendedH2L[2][kMaxP2 * kK2] = {};
         cf    blendedH2R[2][kMaxP2 * kK2] = {};
         int      curH2Slot   = 0;
+        int      cachedNumP2 = 0;
         uint64_t cachedH2Gen = 0;
     };
 
@@ -547,7 +552,11 @@ public:
           x2Ring (kRing2),
           s2 (std::make_unique<Stage2Scratch>())
     {
-        for (auto& b : banks) b.allocateOnce();
+        for (int i = 0; i < 3; ++i)
+        {
+            banks[(size_t) i] = std::make_unique<FilterBank>();
+            banks[(size_t) i]->allocateOnce();
+        }
     }
 
     void prepare (double sampleRate) noexcept
@@ -578,15 +587,19 @@ public:
         for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
         pos2 = 0; w2 = 0;
         s2->curH2Slot = 0;
+        s2->cachedNumP2 = 0;
         s2->cachedH2Gen = 0;
 
+        curAudioBank = activeBank.load (std::memory_order_acquire);
+        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        auto& b = *banks[(size_t) curAudioBank];
         curWeights.fill (0.0f);     curWeights[0] = 1.0f;
+        for (int m = 0; m < kMaxPoseBins; ++m)
+            b.targetWeights[(size_t) m].store (curWeights[(size_t) m], std::memory_order_relaxed);
         cachedH1Weights = curWeights;
         cachedH2Weights = curWeights;
-        targetWeights = curWeights;
         headCrossfading = false;
-        bankChanged.store (false, std::memory_order_release);
-        refreshDirectHead (banks[(size_t) activeBank.load (std::memory_order_acquire)], curWeights, curHeadRevL, curHeadRevR);
+        refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
         prevHeadRevL = curHeadRevL;
         prevHeadRevR = curHeadRevR;
     }
@@ -610,11 +623,14 @@ public:
         for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
         pos2 = 0; w2 = 0;
 
-        curWeights = targetWeights;
+        curAudioBank = activeBank.load (std::memory_order_acquire);
+        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        const auto& b = *banks[(size_t) curAudioBank];
+        readTargetWeights (b, curWeights);
         headCrossfading = false;
         cachedH1Gen = 0;
         s2->cachedH2Gen = 0;
-        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        s2->cachedNumP2 = 0;
         refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
         prevHeadRevL = curHeadRevL;
         prevHeadRevR = curHeadRevR;
@@ -623,13 +639,16 @@ public:
     // Safe only when audio rings are empty (waking from silence): snaps pose weights directly to latest head pose.
     void snapWeightsToTarget() noexcept
     {
-        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
+        curAudioBank = activeBank.load (std::memory_order_acquire);
+        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        const auto& b = *banks[(size_t) curAudioBank];
         if (b.numPoses <= 0)
             return;
-        curWeights = targetWeights;
+        readTargetWeights (b, curWeights);
         headCrossfading = false;
         cachedH1Gen = 0;
         s2->cachedH2Gen = 0;
+        s2->cachedNumP2 = 0;
         refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
         prevHeadRevL = curHeadRevL;
         prevHeadRevR = curHeadRevR;
@@ -639,12 +658,27 @@ public:
     // mixLike: a convolver holding filters for the same poses; its corner limits are taken over, so both always mix alike
     void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr)
     {
-        const int curIdx     = activeBank.load (std::memory_order_acquire);
-        const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
-        int nextIdx = 0;
-        for (int c = 0; c < 3; ++c)
-            if (c != curIdx && c != readingIdx) { nextIdx = c; break; }
-        auto& b = banks[(size_t) nextIdx];
+        std::lock_guard<std::mutex> writeLk (writerMutex);
+        int nextIdx = -1;
+        for (int spin = 0; spin < 64 && nextIdx < 0; ++spin)
+        {
+            const int curIdx     = activeBank.load (std::memory_order_acquire);
+            const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
+            const int poseIdx    = poseReadingBank.load (std::memory_order_acquire);
+            for (int c = 0; c < 3; ++c)
+                if (c != curIdx && c != readingIdx && c != poseIdx) { nextIdx = c; break; }
+            if (nextIdx < 0)
+                std::this_thread::yield();
+        }
+        if (nextIdx < 0)
+        {
+            const int curIdx     = activeBank.load (std::memory_order_acquire);
+            const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
+            for (int c = 0; c < 3; ++c)
+                if (c != curIdx && c != readingIdx) { nextIdx = c; break; }
+            if (nextIdx < 0) nextIdx = (curIdx + 1) % 3;
+        }
+        auto& b = *banks[(size_t) nextIdx];
 
         const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
         b.numPoses = M;
@@ -719,7 +753,7 @@ public:
         for (float& g : b.cornerGamma) g = 1.0f;
         if (mixLike != nullptr)
         {
-            const auto& like = mixLike->banks[(size_t) mixLike->activeBank.load (std::memory_order_acquire)];
+            const auto& like = *mixLike->banks[(size_t) mixLike->activeBank.load (std::memory_order_acquire)];
             std::copy (std::begin (like.cornerGamma), std::end (like.cornerGamma), std::begin (b.cornerGamma));
         }
         else if (M > 2 && maxLen > 0)
@@ -835,52 +869,78 @@ public:
             }
         }
 
+        // Seed per-bank targetWeights from the latest tracked head pose so bank swaps while stationary never go stale
+        seedBankTargetWeights (b,
+                               lastPoseXCm.load (std::memory_order_relaxed),
+                               lastPoseZCm.load (std::memory_order_relaxed),
+                               lastPoseYawDeg.load (std::memory_order_relaxed),
+                               lastPoseTrackedHi.load (std::memory_order_relaxed),
+                               lastPoseCamDistCm.load (std::memory_order_relaxed),
+                               lastPoseYCm.load (std::memory_order_relaxed));
+
         b.generation = nextBankGen.fetch_add (1u, std::memory_order_relaxed) + 1u;
         activeBank.store (nextIdx, std::memory_order_release);
-        bankChanged.store (true, std::memory_order_release);
     }
 
     int getNumPoses() const noexcept
     {
-        return banks[(size_t) activeBank.load (std::memory_order_acquire)].numPoses;
+        return banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses;
     }
 
     // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
     void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f, float yCm = 0.0f) noexcept
     {
-        const auto& b = banks[(size_t) activeBank.load (std::memory_order_acquire)];
-        float w[kMaxPoseBins];
-        if (b.blend.points >= 1)
-        {
-            int centre = 0;
-            for (int m = 1; trackedHiBand && m < b.numPoses; ++m)
-                if (b.meta[(size_t) m].kind == kPoseCenterTracked) { centre = m; break; }
-            b.blend.weights (xCm, yCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
-        }
-        else
-            computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
-        for (int m = 0; m < kMaxPoseBins; ++m)
-            targetWeights[(size_t) m] = w[m];
+        lastPoseXCm.store (xCm, std::memory_order_relaxed);
+        lastPoseYCm.store (yCm, std::memory_order_relaxed);
+        lastPoseZCm.store (zCm, std::memory_order_relaxed);
+        lastPoseYawDeg.store (yawDeg, std::memory_order_relaxed);
+        lastPoseTrackedHi.store (trackedHiBand, std::memory_order_relaxed);
+        lastPoseCamDistCm.store (cameraDistCm, std::memory_order_relaxed);
+
+        const int bIdx = activeBank.load (std::memory_order_acquire);
+        ScopedSlotGuard guard (poseReadingBank, bIdx);
+        seedBankTargetWeights (*banks[(size_t) bIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
+        const int audIdx = audioReadingBank.load (std::memory_order_acquire);
+        if (audIdx >= 0 && audIdx < 3 && audIdx != bIdx)
+            seedBankTargetWeights (*banks[(size_t) audIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
     }
 
     // Processes `n` mono side input samples `inSide[0..n-1]` -> stereo side outputs `outL[0..n-1], outR[0..n-1]`
     void process (const float* inSide, float* outL, float* outR, int n) noexcept
     {
-        const int bIdx = activeBank.load (std::memory_order_acquire);
-        audioReadingBank.store (bIdx, std::memory_order_release);
-        const auto& b = banks[(size_t) bIdx];
-        if (b.numPoses <= 0)
+        if (n <= 0) return;
+        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        if (cachedH1Gen == 0)
+        {
+            curAudioBank = reqIdx;
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            const auto& cb0 = *banks[(size_t) curAudioBank];
+            if (cb0.numPoses > 0)
+                coldStartBank (cb0);
+        }
+        else
+        {
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+        }
+
+        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
         {
             std::memset (outL, 0, (size_t) n * sizeof (float));
             std::memset (outR, 0, (size_t) n * sizeof (float));
             return;
         }
 
-        if (bankChanged.exchange (false, std::memory_order_acq_rel))
-            onBankSwapped (b);
-
         for (int i = 0; i < n; ++i)
         {
+            // Because kB2 (512) == 8 * kB1 (64), pos2 == kB2 ALWAYS coincides with pos1 == kB1:
+            // latching curAudioBank -> reqIdx here transitions Direct Head, Stage 1, and Stage 2 coherently with crossfading!
+            if (pos2 == kB2 && curAudioBank != reqIdx)
+            {
+                curAudioBank = reqIdx;
+                audioReadingBank.store (curAudioBank, std::memory_order_release);
+            }
+            const auto& b = *banks[(size_t) curAudioBank];
+
             // Trigger Stage 1 (every 64 samples, right before sample pos1==0 of the new 64-sample sub-block)
             if (pos1 == kB1)
             {
@@ -902,14 +962,21 @@ public:
             const float* xp = &xHist0[pos0 + 1];   // xp[0] = x[n-63] .. xp[63] = x[n]
             pos0 = (pos0 + 1) & (kB0 - 1);
 
-            float dirL = 0.0f, dirR = 0.0f;
-            evalDirectHead (xp, pos1, dirL, dirR);
+            if (b.numPoses > 0)
+            {
+                float dirL = 0.0f, dirR = 0.0f;
+                evalDirectHead (xp, pos1, dirL, dirR);
+                outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
+                outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+            }
+            else
+            {
+                outL[i] = 0.0f;
+                outR[i] = 0.0f;
+            }
 
             curBlk1[pos1] = x;
             s2->curBlk2[pos2] = x;
-
-            outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
-            outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
 
             ++pos1;
             ++pos2;
@@ -922,15 +989,33 @@ public:
     void processPair (const float* inSide, float* outL, float* outR,
                       DynamicSideConvolver& companion, float* compL, float* compR, int n) noexcept
     {
-        const int bIdx = activeBank.load (std::memory_order_acquire);
-        audioReadingBank.store (bIdx, std::memory_order_release);
-        const auto& b = banks[(size_t) bIdx];
+        if (n <= 0) return;
+        const int reqIdx  = activeBank.load (std::memory_order_acquire);
+        const int cReqIdx = companion.activeBank.load (std::memory_order_acquire);
+        if (cachedH1Gen == 0)
+        {
+            curAudioBank = reqIdx;
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            const auto& b0 = *banks[(size_t) curAudioBank];
+            if (b0.numPoses > 0) coldStartBank (b0);
+        }
+        else
+        {
+            audioReadingBank.store (curAudioBank, std::memory_order_release);
+        }
+        if (companion.cachedH1Gen == 0)
+        {
+            companion.curAudioBank = cReqIdx;
+            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+            const auto& cb0 = *companion.banks[(size_t) companion.curAudioBank];
+            if (cb0.numPoses > 0) companion.coldStartBank (cb0);
+        }
+        else
+        {
+            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+        }
 
-        const int cbIdx = companion.activeBank.load (std::memory_order_acquire);
-        companion.audioReadingBank.store (cbIdx, std::memory_order_release);
-        const auto& cb = companion.banks[(size_t) cbIdx];
-
-        if (b.numPoses <= 0)
+        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
         {
             std::memset (outL,  0, (size_t) n * sizeof (float));
             std::memset (outR,  0, (size_t) n * sizeof (float));
@@ -938,20 +1023,26 @@ public:
             std::memset (compR, 0, (size_t) n * sizeof (float));
             return;
         }
-        const bool hasComp = (cb.numPoses > 0);
-        if (! hasComp)
-        {
-            std::memset (compL, 0, (size_t) n * sizeof (float));
-            std::memset (compR, 0, (size_t) n * sizeof (float));
-        }
-
-        if (bankChanged.exchange (false, std::memory_order_acq_rel))
-            onBankSwapped (b);
-        if (hasComp && companion.bankChanged.exchange (false, std::memory_order_acq_rel))
-            companion.onBankSwapped (cb);
 
         for (int i = 0; i < n; ++i)
         {
+            if (pos2 == kB2)
+            {
+                if (curAudioBank != reqIdx)
+                {
+                    curAudioBank = reqIdx;
+                    audioReadingBank.store (curAudioBank, std::memory_order_release);
+                }
+                if (companion.curAudioBank != cReqIdx)
+                {
+                    companion.curAudioBank = cReqIdx;
+                    companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+                }
+            }
+            const auto& b  = *banks[(size_t) curAudioBank];
+            const auto& cb = *companion.banks[(size_t) companion.curAudioBank];
+            const bool hasComp = (cb.numPoses > 0);
+
             if (pos1 == kB1)
             {
                 stepStage1 (b);
@@ -975,12 +1066,20 @@ public:
             const float* xp = &xHist0[pos0 + 1];
             pos0 = (pos0 + 1) & (kB0 - 1);
 
-            float dirL = 0.0f, dirR = 0.0f;
-            evalDirectHead (xp, pos1, dirL, dirR);
             curBlk1[pos1] = x;
             s2->curBlk2[pos2] = x;
-            outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
-            outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+            if (b.numPoses > 0)
+            {
+                float dirL = 0.0f, dirR = 0.0f;
+                evalDirectHead (xp, pos1, dirL, dirR);
+                outL[i] = dirL + outStage1L[pos1] + s2->outStage2L[pos2];
+                outR[i] = dirR + outStage1R[pos1] + s2->outStage2R[pos2];
+            }
+            else
+            {
+                outL[i] = 0.0f;
+                outR[i] = 0.0f;
+            }
 
             if (hasComp)
             {
@@ -988,6 +1087,11 @@ public:
                 companion.evalDirectHead (xp, pos1, cDirL, cDirR);
                 compL[i] = cDirL + companion.outStage1L[pos1] + companion.s2->outStage2L[pos2];
                 compR[i] = cDirR + companion.outStage1R[pos1] + companion.s2->outStage2R[pos2];
+            }
+            else
+            {
+                compL[i] = 0.0f;
+                compR[i] = 0.0f;
             }
 
             ++pos1;
@@ -1000,24 +1104,64 @@ public:
 private:
     using WeightArr = std::array<float, kMaxPoseBins>;
 
-    void onBankSwapped (const FilterBank& b) noexcept
+    struct ScopedSlotGuard
     {
-        float sumValid = 0.0f, sumAbsValid = 0.0f;
-        for (int m = 0; m < b.numPoses; ++m) { sumValid += curWeights[(size_t) m]; sumAbsValid += std::abs (curWeights[(size_t) m]); }
-        for (int m = b.numPoses; m < kMaxPoseBins; ++m) curWeights[(size_t) m] = 0.0f;
-        if (sumAbsValid <= 1.0e-5f)
+        std::atomic<int>& slot;
+        ScopedSlotGuard (std::atomic<int>& s, int idx) noexcept : slot (s) { slot.store (idx, std::memory_order_release); }
+        ~ScopedSlotGuard() noexcept { slot.store (-1, std::memory_order_release); }
+    };
+
+    static void seedBankTargetWeights (FilterBank& b, float xCm, float zCm, float yawDeg,
+                                       bool trackedHiBand, float cameraDistCm, float yCm) noexcept
+    {
+        float w[kMaxPoseBins] = {};
+        if (b.numPoses <= 0)
         {
-            curWeights.fill (0.0f);
-            curWeights[0] = 1.0f;
+            w[0] = 1.0f;
         }
-        else if (std::abs (1.0f - sumValid) > 1.0e-5f)
+        else if (b.blend.points >= 1)
         {
-            curWeights[0] += (1.0f - sumValid);
+            int centre = 0;
+            for (int m = 1; trackedHiBand && m < b.numPoses; ++m)
+                if (b.meta[(size_t) m].kind == kPoseCenterTracked) { centre = m; break; }
+            b.blend.weights (xCm, yCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
         }
+        else
+        {
+            computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
+        }
+        for (int m = 0; m < kMaxPoseBins; ++m)
+            b.targetWeights[(size_t) m].store (w[m], std::memory_order_relaxed);
+    }
+
+    static void readTargetWeights (const FilterBank& b, WeightArr& dst) noexcept
+    {
+        const int M = b.numPoses;
+        float sum = 0.0f;
+        for (int m = 0; m < kMaxPoseBins; ++m)
+        {
+            const float v = (m < M) ? b.targetWeights[(size_t) m].load (std::memory_order_relaxed) : 0.0f;
+            dst[(size_t) m] = v;
+            sum += v;
+        }
+        if (M > 0 && std::abs (1.0f - sum) > 1.0e-5f)
+            dst[0] += (1.0f - sum);
+    }
+
+    void coldStartBank (const FilterBank& b) noexcept
+    {
+        readTargetWeights (b, curWeights);
+        cachedH1Weights = curWeights;
+        cachedH2Weights = curWeights;
         refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
         prevHeadRevL = curHeadRevL;
         prevHeadRevR = curHeadRevR;
         headCrossfading = false;
+        blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+        cachedH1Gen = b.generation;
+        blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
+        s2->cachedNumP2 = b.numP2;
+        s2->cachedH2Gen = b.generation;
     }
 
     inline void evalDirectHead (const float* xp, int subPos, float& dirL, float& dirR) const noexcept
@@ -1135,7 +1279,20 @@ private:
             if (std::abs (wm) <= 1.0e-6f) continue;
             const cf* srcL = &b.h1L[(size_t) (m * total)];
             const cf* srcR = &b.h1R[(size_t) (m * total)];
-            for (int idx = 0; idx < total; ++idx)
+            int idx = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 vW = _mm_set1_ps (wm);
+            float* dL = reinterpret_cast<float*> (dstL);
+            float* dR = reinterpret_cast<float*> (dstR);
+            const float* sL = reinterpret_cast<const float*> (srcL);
+            const float* sR = reinterpret_cast<const float*> (srcR);
+            for (; idx + 2 <= total; idx += 2)
+            {
+                _mm_storeu_ps (dL + 2 * idx, _mm_add_ps (_mm_loadu_ps (dL + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (sL + 2 * idx))));
+                _mm_storeu_ps (dR + 2 * idx, _mm_add_ps (_mm_loadu_ps (dR + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (sR + 2 * idx))));
+            }
+           #endif
+            for (; idx < total; ++idx)
             {
                 dstL[idx] += wm * srcL[idx];
                 dstR[idx] += wm * srcR[idx];
@@ -1152,7 +1309,30 @@ private:
             const auto& X = ring1[(size_t) ((ringW1 - p) & (kRing1 - 1))];
             const cf* hL = &h1L[(size_t) (p * kK1)];
             const cf* hR = &h1R[(size_t) (p * kK1)];
-            for (int k = 0; k < kK1; ++k)
+            int k = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 negRe = _mm_setr_ps (-0.0f, 0.0f, -0.0f, 0.0f);
+            float* aLf = reinterpret_cast<float*> (accL);
+            float* aRf = reinterpret_cast<float*> (accR);
+            const float* xf  = reinterpret_cast<const float*> (X.data());
+            const float* hLf = reinterpret_cast<const float*> (hL);
+            const float* hRf = reinterpret_cast<const float*> (hR);
+            for (; k + 2 <= kK1; k += 2)
+            {
+                const __m128 xv  = _mm_loadu_ps (xf + 2 * k);
+                const __m128 xr  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                const __m128 xi  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                const __m128 hl  = _mm_loadu_ps (hLf + 2 * k);
+                const __m128 hr  = _mm_loadu_ps (hRf + 2 * k);
+                const __m128 hlF = _mm_shuffle_ps (hl, hl, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 hrF = _mm_shuffle_ps (hr, hr, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 mL  = _mm_add_ps (_mm_mul_ps (xr, hl), _mm_xor_ps (_mm_mul_ps (xi, hlF), negRe));
+                const __m128 mR  = _mm_add_ps (_mm_mul_ps (xr, hr), _mm_xor_ps (_mm_mul_ps (xi, hrF), negRe));
+                _mm_storeu_ps (aLf + 2 * k, _mm_add_ps (_mm_loadu_ps (aLf + 2 * k), mL));
+                _mm_storeu_ps (aRf + 2 * k, _mm_add_ps (_mm_loadu_ps (aRf + 2 * k), mR));
+            }
+           #endif
+            for (; k < kK1; ++k)
             {
                 accL[k] += X[(size_t) k] * hL[k];
                 accR[k] += X[(size_t) k] * hR[k];
@@ -1167,46 +1347,71 @@ private:
 
     void stepStage1WithSharedRing (const FilterBank& b, const std::vector<std::array<cf, kK1>>& ring1, int ringW1) noexcept
     {
-        // Advance signed affine pose weights smoothly every 64 samples (5.0 ms tau), snapping on convergence.
-        // cachedH1Weights tracks the exact weights actually blended into blendedH1[curH1Slot] (and curHeadRevL/R),
-        // so sub-threshold weight creep can never accumulate drift across skipped blocks.
-        if (weightL1Diff (curWeights, targetWeights, b.numPoses) <= 2.0e-4f)
+        if (b.numPoses <= 0)
         {
-            curWeights = targetWeights;
+            std::memset (outStage1L, 0, sizeof (outStage1L));
+            std::memset (outStage1R, 0, sizeof (outStage1R));
+            return;
+        }
+        WeightArr tgt {};
+        readTargetWeights (b, tgt);
+        const bool bankFresh = (cachedH1Gen != b.generation);
+        if (bankFresh)
+        {
+            const bool canCrossfade = (cachedH1Gen != 0);
+            curWeights = tgt;
+            if (canCrossfade)
+            {
+                prevHeadRevL = curHeadRevL;
+                prevHeadRevR = curHeadRevR;
+                refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+                curH1Slot ^= 1;   // previous slot still holds old bank's Stage-1 spectra!
+                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                cachedH1Weights = curWeights;
+                cachedH1Gen = b.generation;
+                headCrossfading = true;
+            }
+            else
+            {
+                refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+                prevHeadRevL = curHeadRevL;
+                prevHeadRevR = curHeadRevR;
+                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                cachedH1Weights = curWeights;
+                cachedH1Gen = b.generation;
+                headCrossfading = false;
+            }
         }
         else
         {
-            float sumW = 0.0f;
-            for (int m = 0; m < b.numPoses; ++m)
+            if (weightL1Diff (curWeights, tgt, b.numPoses) <= 2.0e-4f)
             {
-                curWeights[(size_t) m] += weightStepAlpha * (targetWeights[(size_t) m] - curWeights[(size_t) m]);
-                if (std::abs (curWeights[(size_t) m]) < 1.0e-6f) curWeights[(size_t) m] = 0.0f;
-                sumW += curWeights[(size_t) m];
+                curWeights = tgt;
             }
-            const float corr = 1.0f - sumW;
-            if (std::abs (corr) > 1.0e-6f)
-                curWeights[0] += corr;
-        }
+            else
+            {
+                float sumW = 0.0f;
+                for (int m = 0; m < b.numPoses; ++m)
+                {
+                    curWeights[(size_t) m] += weightStepAlpha * (tgt[(size_t) m] - curWeights[(size_t) m]);
+                    if (std::abs (curWeights[(size_t) m]) < 1.0e-6f) curWeights[(size_t) m] = 0.0f;
+                    sumW += curWeights[(size_t) m];
+                }
+                const float corr = 1.0f - sumW;
+                if (std::abs (corr) > 1.0e-6f)
+                    curWeights[0] += corr;
+            }
 
-        const bool bankFresh = (cachedH1Gen != b.generation);
-        headCrossfading = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, cachedH1Weights, b.numPoses) > 1.0e-5f);
-        if (bankFresh)
-        {
-            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
-            prevHeadRevL = curHeadRevL;
-            prevHeadRevR = curHeadRevR;
-            blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
-            cachedH1Weights = curWeights;
-            cachedH1Gen = b.generation;
-        }
-        else if (headCrossfading)
-        {
-            prevHeadRevL = curHeadRevL;
-            prevHeadRevR = curHeadRevR;
-            refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
-            curH1Slot ^= 1;   // previous slot already holds cachedH1Weights blended spectra (0 re-blending!)
-            blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
-            cachedH1Weights = curWeights;
+            headCrossfading = (b.numPoses > 1 && weightL1Diff (curWeights, cachedH1Weights, b.numPoses) > 1.0e-5f);
+            if (headCrossfading)
+            {
+                prevHeadRevL = curHeadRevL;
+                prevHeadRevR = curHeadRevR;
+                refreshDirectHead (b, curWeights, curHeadRevL, curHeadRevR);
+                curH1Slot ^= 1;
+                blendStage1Spectra (b, curWeights, blendedH1L[curH1Slot].data(), blendedH1R[curH1Slot].data());
+                cachedH1Weights = curWeights;
+            }
         }
 
         if (! headCrossfading)
@@ -1252,7 +1457,20 @@ private:
             if (std::abs (wm) <= 1.0e-6f) continue;
             const cf* srcL = &b.h2L[(size_t) (m * total)];
             const cf* srcR = &b.h2R[(size_t) (m * total)];
-            for (int idx = 0; idx < total; ++idx)
+            int idx = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 vW = _mm_set1_ps (wm);
+            float* dL = reinterpret_cast<float*> (dstL);
+            float* dR = reinterpret_cast<float*> (dstR);
+            const float* sL = reinterpret_cast<const float*> (srcL);
+            const float* sR = reinterpret_cast<const float*> (srcR);
+            for (; idx + 2 <= total; idx += 2)
+            {
+                _mm_storeu_ps (dL + 2 * idx, _mm_add_ps (_mm_loadu_ps (dL + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (sL + 2 * idx))));
+                _mm_storeu_ps (dR + 2 * idx, _mm_add_ps (_mm_loadu_ps (dR + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (sR + 2 * idx))));
+            }
+           #endif
+            for (; idx < total; ++idx)
             {
                 dstL[idx] += wm * srcL[idx];
                 dstR[idx] += wm * srcR[idx];
@@ -1277,7 +1495,30 @@ private:
             const auto& X = ring2[(size_t) ((ringW2 - q) & (kRing2 - 1))];
             const cf* hL = &h2L[(size_t) (q * kK2)];
             const cf* hR = &h2R[(size_t) (q * kK2)];
-            for (int k = 0; k < kK2; ++k)
+            int k = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 negRe = _mm_setr_ps (-0.0f, 0.0f, -0.0f, 0.0f);
+            float* aLf = reinterpret_cast<float*> (accL);
+            float* aRf = reinterpret_cast<float*> (accR);
+            const float* xf  = reinterpret_cast<const float*> (X.data());
+            const float* hLf = reinterpret_cast<const float*> (hL);
+            const float* hRf = reinterpret_cast<const float*> (hR);
+            for (; k + 2 <= kK2; k += 2)
+            {
+                const __m128 xv  = _mm_loadu_ps (xf + 2 * k);
+                const __m128 xr  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                const __m128 xi  = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                const __m128 hl  = _mm_loadu_ps (hLf + 2 * k);
+                const __m128 hr  = _mm_loadu_ps (hRf + 2 * k);
+                const __m128 hlF = _mm_shuffle_ps (hl, hl, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 hrF = _mm_shuffle_ps (hr, hr, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 mL  = _mm_add_ps (_mm_mul_ps (xr, hl), _mm_xor_ps (_mm_mul_ps (xi, hlF), negRe));
+                const __m128 mR  = _mm_add_ps (_mm_mul_ps (xr, hr), _mm_xor_ps (_mm_mul_ps (xi, hrF), negRe));
+                _mm_storeu_ps (aLf + 2 * k, _mm_add_ps (_mm_loadu_ps (aLf + 2 * k), mL));
+                _mm_storeu_ps (aRf + 2 * k, _mm_add_ps (_mm_loadu_ps (aRf + 2 * k), mR));
+            }
+           #endif
+            for (; k < kK2; ++k)
             {
                 accL[k] += X[(size_t) k] * hL[k];
                 accR[k] += X[(size_t) k] * hR[k];
@@ -1291,17 +1532,25 @@ private:
 
     void stepStage2WithSharedRing (const FilterBank& b, const std::vector<std::array<cf, kK2>>& ring2, int ringW2) noexcept
     {
+        if (b.numPoses <= 0)
+        {
+            std::memset (s2->outStage2L, 0, sizeof (s2->outStage2L));
+            std::memset (s2->outStage2R, 0, sizeof (s2->outStage2R));
+            return;
+        }
         const bool bankFresh = (s2->cachedH2Gen != b.generation);
-        const bool xfade = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, cachedH2Weights, b.numPoses) > 1.0e-5f);
-        if (bankFresh)
+        const bool xfadeBank = (bankFresh && s2->cachedH2Gen != 0);
+        const bool xfadePose = (! bankFresh && b.numPoses > 1 && weightL1Diff (curWeights, cachedH2Weights, b.numPoses) > 1.0e-5f);
+        if (bankFresh && ! xfadeBank)
         {
             blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
             cachedH2Weights = curWeights;
+            s2->cachedNumP2 = b.numP2;
             s2->cachedH2Gen = b.generation;
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot],
                               s2->outStage2L, s2->outStage2R);
         }
-        else if (! xfade)
+        else if (! xfadeBank && ! xfadePose)
         {
             // Stationary pose: 0 pose-blending FLOPs; cachedH2Weights stays anchored to the blended slot!
             evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot],
@@ -1309,12 +1558,15 @@ private:
         }
         else
         {
-            const int prevSlot = s2->curH2Slot;
+            const int prevSlot  = s2->curH2Slot;
+            const int prevNumP2 = s2->cachedNumP2;
             s2->curH2Slot ^= 1;
             blendStage2Spectra (b, curWeights, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot]);
             cachedH2Weights = curWeights;
-            evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[prevSlot],      s2->blendedH2R[prevSlot],      s2->oldL, s2->oldR);
-            evalStage2Cached (b.numP2, ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot], s2->newL, s2->newR);
+            s2->cachedNumP2 = b.numP2;
+            s2->cachedH2Gen = b.generation;
+            evalStage2Cached (prevNumP2, ring2, ringW2, s2->blendedH2L[prevSlot],      s2->blendedH2R[prevSlot],      s2->oldL, s2->oldR);
+            evalStage2Cached (b.numP2,   ring2, ringW2, s2->blendedH2L[s2->curH2Slot], s2->blendedH2R[s2->curH2Slot], s2->newL, s2->newR);
             for (int r = 0; r < kB2; ++r)
             {
                 const float mix = ((float) r + 0.5f) * (1.0f / (float) kB2);
@@ -1335,17 +1587,23 @@ private:
         stepStage2WithSharedRing (b, x2Ring, w2);
     }
 
-    std::vector<FilterBank> banks;
+    std::vector<std::unique_ptr<FilterBank>> banks;
+    std::mutex            writerMutex;
     std::atomic<uint64_t> nextBankGen { 0 };
     std::atomic<int>  activeBank { 0 };
     std::atomic<int>  audioReadingBank { 0 };
-    std::atomic<bool> bankChanged { false };
+    std::atomic<int>  poseReadingBank { -1 };
+    int               curAudioBank = 0;
+
+    std::atomic<float> lastPoseXCm { 0.0f }, lastPoseYCm { 0.0f }, lastPoseZCm { 0.0f };
+    std::atomic<float> lastPoseYawDeg { 0.0f }, lastPoseCamDistCm { 0.0f };
+    std::atomic<bool>  lastPoseTrackedHi { false };
 
     double sr = 48000.0;
     float  weightStepAlpha = 0.05f;
     bool   headCrossfading = false;
 
-    WeightArr curWeights {}, cachedH1Weights {}, cachedH2Weights {}, targetWeights {};
+    WeightArr curWeights {}, cachedH1Weights {}, cachedH2Weights {};
     std::array<float, kB0> curHeadRevL {}, curHeadRevR {}, prevHeadRevL {}, prevHeadRevR {};
     std::array<cf, kP1 * kK1> blendedH1L[2] {}, blendedH1R[2] {};
     int      curH1Slot   = 0;
@@ -1473,9 +1731,9 @@ public:
             cachedAbsDiff  = -1.0f;
             lowPos         = 0;
         }
-        // 4.5 ms smooth per-sample delay glide + Doppler-free slew cap (<= 48 cm/s)
+        // 4.5 ms smooth per-sample delay glide + Doppler-free slew cap (d(tau)/dt = v/c <= 48 cm/s, sample-rate invariant)
         alpha = 1.0f - std::exp (-1.0f / (0.0045f * (float) sr));
-        maxDeltaPerSample = 0.0014f * (float) (sr / 48000.0);   // <= 48 cm/s acoustic wavefront velocity
+        maxDeltaPerSample = 0.0014f;
         maxDelaySamples   = std::max (0.0f, (float) (kRingSize - baseDelaySamples - kSincTaps - 8));
         reset();
     }
@@ -1522,7 +1780,8 @@ public:
     // Updates target wavefront delay & 1/r level balance from tracked head center (xCm: +right, zCm: +forward)
     void setHeadOffset (bool active, float xCm, float zCm, double speakerDistCm = 200.0, double halfAngleDeg = 25.9) noexcept
     {
-        if (! active)
+        if (! active || ! std::isfinite (xCm) || ! std::isfinite (zCm)
+            || ! std::isfinite (speakerDistCm) || ! std::isfinite (halfAngleDeg))
         {
             tgtDiffSmp = 0.0f;
             tgtGainL   = 1.0f;
@@ -1565,12 +1824,12 @@ public:
     // Falls back to centered 4-point cubic Lagrange only if caller ever configured baseDelay < 15 (e.g. <16 kHz toy rate).
     static float readSinc32 (const float* ring, int wPos, int baseDelay, float extraDelaySamples) noexcept
     {
-        if (extraDelaySamples <= 1.0e-7f)
+        if (! std::isfinite (extraDelaySamples) || extraDelaySamples <= 1.0e-7f)
             return ring[(wPos - baseDelay) & kRingMask];
 
         const float totalDelay = (float) baseDelay + extraDelaySamples;
         const int dInt = (int) std::floor (totalDelay);
-        const float mu = totalDelay - (float) dInt;
+        const float mu = std::clamp (totalDelay - (float) dInt, 0.0f, 1.0f);
         const int startLag = dInt - (kSincHalfTaps - 1);   // dInt - 15 >= 0 whenever baseDelay >= 15
 
         if (startLag < 0)
@@ -1591,8 +1850,8 @@ public:
 
         const auto& tbl = sincTable();
         const float fp  = mu * (float) kPolyPhases;
-        const int   p0  = std::min (kPolyPhases - 1, (int) fp);
-        const float frc = fp - (float) p0;
+        const int   p0  = std::clamp ((int) fp, 0, kPolyPhases - 1);
+        const float frc = std::clamp (fp - (float) p0, 0.0f, 1.0f);
         const float* h0 = tbl.h[p0];
         const float* h1 = tbl.h[p0 + 1];
 
@@ -1775,12 +2034,17 @@ private:
                 continue;
 
             const float absDiff = std::abs (curDiffSmp);
+            if (! std::isfinite (absDiff))
+            {
+                curDiffSmp = 0.0f;
+                continue;
+            }
             if (absDiff != cachedAbsDiff)
             {
                 cachedAbsDiff  = absDiff;
-                const float at = std::min (absDiff * toSteps, (float) kLowAlignSteps);
-                const int   lo = std::min ((int) at, kLowAlignSteps - 1);
-                const float fr = at - (float) lo;
+                const float at = std::clamp (absDiff * toSteps, 0.0f, (float) kLowAlignSteps);
+                const int   lo = std::clamp ((int) at, 0, kLowAlignSteps - 1);
+                const float fr = std::clamp (at - (float) lo, 0.0f, 1.0f);
                 const float* g0 = tbl + (size_t) lo * (size_t) taps;
                 const float* g1 = g0 + taps;
                 int m = 0;

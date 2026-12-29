@@ -95,6 +95,7 @@ inline float say (juce::Graphics& g, const juce::Font& f, juce::Colour c, const 
 // The same, cut off with dots where it would be wider than maxWidth
 inline float sayIn (juce::Graphics& g, const juce::Font& f, juce::Colour c, const juce::String& s, float x, float baseline, float maxWidth, float anchor = 0.0f)
 {
+    if (maxWidth <= 0.0f) return 0.0f;
     if (textWidth (f, s) <= maxWidth)
         return say (g, f, c, s, x, baseline, anchor);
     juce::GlyphArrangement a;
@@ -149,6 +150,7 @@ inline float sayBlock (juce::Graphics& g, float px, juce::Colour c, const juce::
 // "−16.2": a real minus sign, no "−0.0"
 inline juce::String number (float v, int decimals, bool plusSign = false)
 {
+    if (! std::isfinite (v)) v = 0.0f;
     if (std::abs (v) < 0.5f * std::pow (0.1f, (float) decimals)) v = 0.0f;
     const auto s = decimals <= 0 ? juce::String ((int) std::lround (v)) : juce::String (v, decimals);
     return (plusSign && v > 0.0f ? "+" : "") + s.replace ("-", K ("−"));

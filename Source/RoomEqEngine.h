@@ -507,7 +507,15 @@ class DynamicRoomConvolver
             const float wm = w[(size_t) m];
             if (std::abs (wm) <= 1.0e-6f) continue;
             const cf* src = &b.h1[(size_t) (m * total)];
-            for (int idx = 0; idx < total; ++idx)
+            int idx = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 vW = _mm_set1_ps (wm);
+            float* d = reinterpret_cast<float*> (dst);
+            const float* s = reinterpret_cast<const float*> (src);
+            for (; idx + 2 <= total; idx += 2)
+                _mm_storeu_ps (d + 2 * idx, _mm_add_ps (_mm_loadu_ps (d + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (s + 2 * idx))));
+           #endif
+            for (; idx < total; ++idx)
                 dst[idx] += wm * src[idx];
         }
     }
@@ -519,7 +527,25 @@ class DynamicRoomConvolver
         {
             const cf* X = x1Ring[(ringW1 - p) & (kRing1 - 1)];
             const cf* H = &h1[(size_t) (p * kK1)];
-            for (int k = 0; k < kK1; ++k)
+            int k = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 negRe = _mm_setr_ps (-0.0f, 0.0f, -0.0f, 0.0f);
+            float* af = reinterpret_cast<float*> (acc);
+            const float* xf = reinterpret_cast<const float*> (X);
+            const float* hf = reinterpret_cast<const float*> (H);
+            for (; k + 2 <= kK1; k += 2)
+            {
+                const __m128 xv = _mm_loadu_ps (xf + 2 * k);
+                const __m128 hv = _mm_loadu_ps (hf + 2 * k);
+                const __m128 xr = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                const __m128 xi = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                const __m128 hf2 = _mm_shuffle_ps (hv, hv, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 p1 = _mm_mul_ps (xr, hv);
+                const __m128 p2 = _mm_xor_ps (_mm_mul_ps (xi, hf2), negRe);
+                _mm_storeu_ps (af + 2 * k, _mm_add_ps (_mm_loadu_ps (af + 2 * k), _mm_add_ps (p1, p2)));
+            }
+           #endif
+            for (; k < kK1; ++k)
                 acc[k] += X[k] * H[k];
         }
         float td[kN1];
@@ -537,7 +563,15 @@ class DynamicRoomConvolver
             const float wm = w[(size_t) m];
             if (std::abs (wm) <= 1.0e-6f) continue;
             const cf* src = &b.h2[(size_t) (m * total)];
-            for (int idx = 0; idx < total; ++idx)
+            int idx = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 vW = _mm_set1_ps (wm);
+            float* d = reinterpret_cast<float*> (dst);
+            const float* s = reinterpret_cast<const float*> (src);
+            for (; idx + 2 <= total; idx += 2)
+                _mm_storeu_ps (d + 2 * idx, _mm_add_ps (_mm_loadu_ps (d + 2 * idx), _mm_mul_ps (vW, _mm_loadu_ps (s + 2 * idx))));
+           #endif
+            for (; idx < total; ++idx)
                 dst[idx] += wm * src[idx];
         }
     }
@@ -555,7 +589,25 @@ class DynamicRoomConvolver
         {
             const cf* X = x2Ring[(ringW2 - q) & (kRing2 - 1)];
             const cf* H = &h2[(size_t) (q * kK2)];
-            for (int k = 0; k < kK2; ++k)
+            int k = 0;
+           #if defined (_M_X64) || defined (__SSE2__)
+            const __m128 negRe = _mm_setr_ps (-0.0f, 0.0f, -0.0f, 0.0f);
+            float* af = reinterpret_cast<float*> (acc);
+            const float* xf = reinterpret_cast<const float*> (X);
+            const float* hf = reinterpret_cast<const float*> (H);
+            for (; k + 2 <= kK2; k += 2)
+            {
+                const __m128 xv = _mm_loadu_ps (xf + 2 * k);
+                const __m128 hv = _mm_loadu_ps (hf + 2 * k);
+                const __m128 xr = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (2, 2, 0, 0));
+                const __m128 xi = _mm_shuffle_ps (xv, xv, _MM_SHUFFLE (3, 3, 1, 1));
+                const __m128 hf2 = _mm_shuffle_ps (hv, hv, _MM_SHUFFLE (2, 3, 0, 1));
+                const __m128 p1 = _mm_mul_ps (xr, hv);
+                const __m128 p2 = _mm_xor_ps (_mm_mul_ps (xi, hf2), negRe);
+                _mm_storeu_ps (af + 2 * k, _mm_add_ps (_mm_loadu_ps (af + 2 * k), _mm_add_ps (p1, p2)));
+            }
+           #endif
+            for (; k < kK2; ++k)
                 acc[k] += X[k] * H[k];
         }
         dyn::FastRealFft<kN2>::irfft (acc, s2->td2);
@@ -952,11 +1004,21 @@ public:
 
         if (sleeping)
         {
+            // If Room EQ was turned OFF while engine was sleeping, snap wetMix to 0 immediately
+            // so the first note on wakeup never bleeds a 20 ms disabled-RoomEQ fade-out!
+            if (! wantWet)
+            {
+                wetMix = 0.0f;
+                curAudioBank = reqIdx;
+                audioReadingBank.store (curAudioBank, std::memory_order_release);
+                wasPlayingWhileOff = (maxAbs > 1.0e-15f);
+                return;
+            }
             sleeping = false;
             coldStartBank (*banks[(size_t) curAudioBank]);
             // If waking from silence (or startup) with Room EQ already enabled, start at full wet immediately
             // (zero transient attenuation on the first note); if toggled ON mid-music, ramp 0 -> 1 over 20 ms!
-            if (wantWet && ! wasPlayingWhileOff)
+            if (! wasPlayingWhileOff)
                 wetMix = 1.0f;
             wasPlayingWhileOff = false;
         }

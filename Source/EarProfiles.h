@@ -74,24 +74,110 @@ struct ProfileHeadTrack
     RoomTurnSnapshot roomTurn;
 };
 
+struct ProfileProcessLock
+{
+   #ifdef _WIN32
+    HANDLE hMtx = nullptr;
+    bool   locked = false;
+    ProfileProcessLock() noexcept
+    {
+        hMtx = CreateMutexW (nullptr, FALSE, L"Local\\LucidField_Profiles_v1");
+        if (hMtx != nullptr)
+        {
+            const DWORD wr = WaitForSingleObject (hMtx, 2000);
+            locked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+        }
+    }
+    ~ProfileProcessLock() noexcept
+    {
+        if (locked) ReleaseMutex (hMtx);
+        if (hMtx != nullptr) CloseHandle (hMtx);
+    }
+    ProfileProcessLock (const ProfileProcessLock&) = delete;
+    ProfileProcessLock& operator= (const ProfileProcessLock&) = delete;
+   #endif
+};
+
+// Canonical ProfileHeadTrack -> PersistedConfig projection shared identically by PluginProcessor & TrayActions
+inline void applyProfileHeadTrackToConfig (const ProfileHeadTrack& ht, xtc::ht::PersistedConfig& pcfg,
+                                           float frameAspect = 9.0f / 16.0f) noexcept
+{
+    pcfg.hasZero                = ht.hasZero;
+    pcfg.acousticScaleFactor    = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
+    pcfg.speakerHalfAngleDeg    = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
+    pcfg.speakerDistCm          = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+    pcfg.speakerGeometryManual  = ht.speakerGeometryManual;
+    pcfg.faceDepthScale         = std::clamp (ht.faceDepthScale, 0.72f, 1.32f);
+    pcfg.lensAcousticCalibrated = ht.lensAcousticCalibrated;
+    pcfg.lensTanHalfHfov2       = ht.lensAcousticCalibrated ? xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2) : xtc::ht::kDefaultTanHalfHfov2;
+    pcfg.lensRadialK1           = ht.lensAcousticCalibrated ? xtc::ht::clampRadialK1 (ht.lensRadialK1) : 0.0f;
+    if (ht.hasZero)
+    {
+        pcfg.zeroCx       = std::clamp (ht.zeroCx, 0.05f, 0.95f);
+        pcfg.zeroCy       = std::clamp (ht.zeroCy, 0.05f, 0.95f);
+        pcfg.zeroFaceW    = std::clamp (ht.zeroFaceW, 0.02f, 0.85f);
+        pcfg.zeroYawDeg   = std::clamp (ht.zeroYawDeg, -45.0f, 45.0f);
+        pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                           pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, frameAspect);
+    }
+    else
+    {
+        pcfg.zeroCx       = 0.5f;
+        pcfg.zeroCy       = 0.5f;
+        pcfg.zeroFaceW    = 0.18f;
+        pcfg.zeroYawDeg   = 0.0f;
+        pcfg.cameraDistCm = 90.0f;
+    }
+}
+
 inline bool readRoomTurnSnapshot (const std::string& sigFolder, RoomTurnSnapshot& out)
 {
     out = RoomTurnSnapshot {};
-    std::ifstream i (std::filesystem::u8path (sigFolder) / "LucidField-room.bin", std::ios::binary);
+    const auto roomPath = std::filesystem::u8path (sigFolder) / "LucidField-room.bin";
+    constexpr size_t kHdrBytes = 4 + 4 + 4 + 4 + 4 + 36 + 24 + 128;
+    char hdr[kHdrBytes] = {};
+    bool readOk = false;
+   #ifdef _WIN32
+    for (int attempt = 0; attempt < 6; ++attempt)
+    {
+        HANDLE h = CreateFileW (roomPath.wstring().c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                return false;
+            Sleep (3);
+            continue;
+        }
+        DWORD got = 0;
+        const BOOL ok = ReadFile (h, hdr, (DWORD) kHdrBytes, &got, nullptr);
+        CloseHandle (h);
+        if (ok && got == kHdrBytes) { readOk = true; break; }
+        Sleep (3);
+    }
+   #else
+    std::ifstream i (roomPath, std::ios::binary);
+    readOk = (bool) i.read (hdr, (std::streamsize) kHdrBytes);
+   #endif
+    if (! readOk) return false;
+    auto rd = [&] (size_t off, auto& v) { std::memcpy (&v, hdr + off, sizeof (v)); };
     uint32_t magic = 0, ver = 0;
-    if (! i || ! i.read ((char*) &magic, 4) || ! i.read ((char*) &ver, 4) || magic != 0x4D4F4F52u || ver < 1 || ver > 2)
-        return false;
-    if (! i.read ((char*) &out.roomW, 4) || ! i.read ((char*) &out.roomH, 4) || ! i.read ((char*) &out.focal, 4)
-        || out.roomW < 80 || out.roomH < 60 || out.roomW > 8000 || out.roomH > 8000
+    rd (0, magic); rd (4, ver);
+    if (magic != 0x4D4F4F52u || ver < 1 || ver > 2) return false;
+    rd (8, out.roomW); rd (12, out.roomH); rd (16, out.focal);
+    if (out.roomW < 80 || out.roomH < 60 || out.roomW > 8000 || out.roomH > 8000
         || ! (out.focal > 0.3f && out.focal < 1.5f))
         return false;
-    for (float& v : out.m)
-        if (! i.read ((char*) &v, 4) || std::abs (v) > 1.01f)
+    for (int k = 0; k < 9; ++k)
+    {
+        rd (20 + (size_t) k * 4, out.m[k]);
+        if (! std::isfinite (out.m[k]) || std::abs (out.m[k]) > 1.01f)
             return false;
-    float skipSpot[6] = {};
+    }
     char camBuf[128] = {};
-    if (! i.read ((char*) skipSpot, sizeof (skipSpot)) || ! i.read (camBuf, sizeof (camBuf)))
-        return false;
+    std::memcpy (camBuf, hdr + 80, 128);
     camBuf[127] = '\0';
     out.camera = camBuf;
     out.valid  = true;
@@ -549,6 +635,7 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
 // Auto-migrates an existing active measurement into an initial "기본" profile on first use (zero loss, read-only snapshot).
 inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const std::string& myEarsPathUtf8)
 {
+    ProfileProcessLock procLock;
     auto st = loadIndex (sigFolder);
     if (! st.list.empty())
         return st;
@@ -572,6 +659,7 @@ inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const 
 // Saves any updated active ear file or head-tracking zero adjustments back into the currently active profile.
 inline bool syncActiveProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8)
 {
+    ProfileProcessLock procLock;
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
     if (st.activeId.empty() || st.active() == nullptr) return false;
     if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId)) return false;
@@ -587,6 +675,7 @@ inline bool createProfileFromActive (const std::string& sigFolder, const std::st
                                      const std::string& desiredName, std::string& outNewId,
                                      bool syncPreviousFirst = true)
 {
+    ProfileProcessLock procLock;
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
     if (syncPreviousFirst && ! st.activeId.empty())
         snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
@@ -614,6 +703,7 @@ inline bool createProfileFromActive (const std::string& sigFolder, const std::st
 inline bool activateProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8,
                              const std::string& targetId, ProfileHeadTrack& outHt, bool& outHasRefTpl)
 {
+    ProfileProcessLock procLock;
     outHt = ProfileHeadTrack {};
     outHasRefTpl = false;
     if (! isSafeId (targetId)) return false;
@@ -666,18 +756,29 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     RoomTurnSnapshot liveTurn;
     if (outHt.hasZero && outHt.roomTurn.valid && readRoomTurnSnapshot (sigFolder, liveTurn))
     {
-        reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW);
-        outHt.cameraDistCm = xtc::ht::distanceByFaceCm (outHt.zeroFaceW, outHt.lensTanHalfHfov2);
-        auto seat = xtc::ht::loadSeatZero (sigFolder);
-        if (seat.valid)
+        bool sameTurn = (outHt.roomTurn.camera == liveTurn.camera
+                         && outHt.roomTurn.roomW == liveTurn.roomW
+                         && outHt.roomTurn.roomH == liveTurn.roomH
+                         && std::abs (outHt.roomTurn.focal - liveTurn.focal) < 1.0e-5f);
+        for (int k = 0; sameTurn && k < 9; ++k)
+            if (std::abs (outHt.roomTurn.m[k] - liveTurn.m[k]) > 1.0e-5f) sameTurn = false;
+        if (! sameTurn)
         {
-            reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
-            seat.camDistCm = xtc::ht::distanceByFaceCm (seat.faceW, outHt.lensTanHalfHfov2);
-            xtc::ht::saveSeatZero (seat, sigFolder);
-            copyFileAtomic (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), targetDir / "seat-zero.txt", false);
+            const float lensT  = outHt.lensAcousticCalibrated ? outHt.lensTanHalfHfov2 : xtc::ht::kDefaultTanHalfHfov2;
+            const float lensK1 = outHt.lensAcousticCalibrated ? outHt.lensRadialK1 : 0.0f;
+            reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW);
+            outHt.cameraDistCm = xtc::ht::calibratedDistanceCm (outHt.zeroCx, outHt.zeroCy, outHt.zeroFaceW, lensT, lensK1);
+            auto seat = xtc::ht::loadSeatZero (sigFolder);
+            if (seat.valid)
+            {
+                reprojectSpotBetweenTurns (outHt.roomTurn, liveTurn, seat.cx, seat.cy, seat.faceW);
+                seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW, lensT, lensK1);
+                xtc::ht::saveSeatZero (seat, sigFolder);
+                copyFileAtomic (std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)), targetDir / "seat-zero.txt", false);
+            }
+            outHt.roomTurn = liveTurn;
+            saveProfileHeadTrack (targetDir, outHt);
         }
-        outHt.roomTurn = liveTurn;
-        saveProfileHeadTrack (targetDir, outHt);
     }
 
     st.activeId = targetId;
@@ -686,6 +787,7 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
 
 inline bool renameProfile (const std::string& sigFolder, const std::string& id, const std::string& desiredName)
 {
+    ProfileProcessLock procLock;
     if (! isSafeId (id)) return false;
     auto st = loadIndex (sigFolder);
     const std::string clean = sanitizeName (desiredName);
@@ -709,6 +811,7 @@ inline bool renameProfile (const std::string& sigFolder, const std::string& id, 
 // Always refuses to delete the last remaining profile.
 inline bool deleteInactiveProfile (const std::string& sigFolder, const std::string& id)
 {
+    ProfileProcessLock procLock;
     if (! isSafeId (id)) return false;
     auto st = loadIndex (sigFolder);
     if (st.list.size() <= 1 || st.activeId == id) return false;

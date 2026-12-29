@@ -3,7 +3,7 @@
 #   The Windows audio engine (LOCAL SERVICE) is allowed to read that folder, and Equalizer APO-XT updates keep it.
 # - Uses a new timestamped folder name each time so audiodg.exe loads the fresh DLL cleanly.
 # - Seamlessly migrates existing ClearXTC or LucidField lines in config.txt (preserving output gain & state).
-param([string]$Build = '', [string]$BuildDir = '', [switch]$SkipBuild)
+param([string]$Build = '', [string]$BuildDir = '')
 
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($Build)) {
@@ -16,12 +16,15 @@ if ([string]::IsNullOrWhiteSpace($Build)) {
     $Build = $candidates | Where-Object { Test-Path (Join-Path $_ 'Contents\x86_64-win\LucidField.vst3') } | Select-Object -First 1
     if (-not $Build) { $Build = $candidates[-1] }
 }
-$eq = Get-ItemProperty 'HKLM:\SOFTWARE\EqualizerAPO'
-$vstDir = Join-Path $eq.ConfigPath 'VST3'
-$oldVstDirs = @($vstDir, (Join-Path $eq.InstallPath 'VST3'))
-$cfg = Join-Path $eq.ConfigPath 'config.txt'
+$eq = Get-ItemProperty 'HKLM:\SOFTWARE\EqualizerAPO' -ErrorAction SilentlyContinue
+$configDir = if ($eq -and -not [string]::IsNullOrWhiteSpace($eq.ConfigPath)) { $eq.ConfigPath } else { Join-Path $env:LOCALAPPDATA 'EqualizerAPO-XT\config' }
+if (-not (Test-Path $configDir)) { throw "Equalizer APO config folder not found: $configDir" }
+$vstDir = Join-Path $configDir 'VST3'
+$oldVstDirs = @($vstDir)
+if ($eq -and -not [string]::IsNullOrWhiteSpace($eq.InstallPath)) { $oldVstDirs += (Join-Path $eq.InstallPath 'VST3') }
+$cfg = Join-Path $configDir 'config.txt'
 if (-not (Test-Path (Join-Path $Build 'Contents\x86_64-win\LucidField.vst3'))) { throw "Build not found: $Build" }
-if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*EqualizerAPO*' }) {
+if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { [string]::IsNullOrEmpty($_.Path) -or $_.Path -like '*EqualizerAPO*' }) {
     throw 'Close the Equalizer APO editor first, then run this again.'
 }
 
@@ -32,18 +35,43 @@ Copy-Item -Recurse -Force (Join-Path $Build '*') $dst
 $dll = Join-Path $dst 'Contents\x86_64-win\LucidField.vst3'
 Write-Host "Installed: $dst"
 
-$text = [IO.File]::ReadAllText($cfg)
-$pattern = '(?im)^([ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+)("[^"\r\n]*(?:LucidField|ClearXTC)[^"\r\n]*"|[^\s"]*(?:LucidField|ClearXTC)[^\s"]*)'
-$lib = if ($dll -match '\s') { '"' + $dll + '"' } else { $dll }
-$n = ([regex]::Matches($text, $pattern)).Count
-if ($n -gt 0) {
-    Copy-Item $cfg "$cfg.bak-$stamp" -Force
-    $text = [regex]::Replace($text, $pattern, [Text.RegularExpressions.MatchEvaluator] { param($m) $m.Groups[1].Value + $lib })
-    [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding($false)))
-    Write-Host "config.txt: $n LucidField line(s) now use the new file (backup: config.txt.bak-$stamp)"
-} else {
-    Write-Host 'config.txt has no LucidField line yet: add the plugin in the Equalizer APO editor from:' -ForegroundColor Yellow
-    Write-Host "  $dll"
+if (Test-Path $cfg) {
+    $text = [IO.File]::ReadAllText($cfg)
+    $pattern = '(?im)^(?:\uFEFF)?([ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+)("[^"\r\n]*(?:LucidField|ClearXTC)[^"\r\n]*"|[^\s"]*(?:LucidField|ClearXTC)[^\s"]*)'
+    $lib = if ($dll -match '\s') { '"' + $dll + '"' } else { $dll }
+    $n = ([regex]::Matches($text, $pattern)).Count
+    if ($n -gt 0) {
+        Copy-Item $cfg "$cfg.bak-$stamp" -Force
+        $text = [regex]::Replace($text, $pattern, [Text.RegularExpressions.MatchEvaluator] { param($m) $m.Groups[1].Value + $lib })
+        $tmpCfg = "$cfg.tmp-$stamp"
+        [IO.File]::WriteAllText($tmpCfg, $text, (New-Object Text.UTF8Encoding($false)))
+        try { [IO.File]::Replace($tmpCfg, $cfg, $null) } catch {
+            [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding($false)))
+            Remove-Item $tmpCfg -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem $configDir -File -Filter 'config.txt.bak-*' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Force -ErrorAction SilentlyContinue
+        Write-Host "config.txt: $n LucidField line(s) now use the new file (backup: config.txt.bak-$stamp)"
+    } else {
+        Write-Host 'config.txt has no LucidField line yet: add the plugin in the Equalizer APO editor from:' -ForegroundColor Yellow
+        Write-Host "  $dll"
+    }
+}
+
+# Reconcile any stale updater state left from an older background check/stage
+$updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
+if (Test-Path $updStateFile) {
+    try {
+        $uLines = [IO.File]::ReadAllLines($updStateFile) | ForEach-Object {
+            if ($_ -like 'staged_dir=*') { 'staged_dir=' }
+            elseif ($_ -like 'status=*') { 'status=up_to_date' }
+            elseif ($_ -like 'progress_pct=*') { 'progress_pct=0' }
+            elseif ($_ -like 'just_updated_to=*') { 'just_updated_to=' }
+            elseif ($_ -like 'error_msg=*') { 'error_msg=' }
+            else { $_ }
+        }
+        [IO.File]::WriteAllText($updStateFile, ($uLines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+    } catch {}
 }
 
 # Stop any older tracker companion daemon and update HKCU Run entry if head tracking is enabled
@@ -146,7 +174,7 @@ if (($htEnabled -or $autoUpdateEnabled) -and (Test-Path $newTrackerExe)) {
 }
 
 Start-Sleep -Seconds 3
-$cfgNow = [IO.File]::ReadAllText($cfg)
+$cfgNow = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { '' }
 $oldVstDirs | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Directory } |
     Where-Object { ($_.Name -like 'LucidField*.vst3' -or $_.Name -like 'ClearXTC*.vst3') -and $_.FullName -ne $dst } | ForEach-Object {
     $old = $_

@@ -102,11 +102,42 @@ public static class LucidFieldExplorerLauncher {
     }
 }
 
+function Reset-StaleUpdateState {
+    $updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
+    if (Test-Path $updStateFile) {
+        try {
+            $uLines = [IO.File]::ReadAllLines($updStateFile) | ForEach-Object {
+                if ($_ -like 'staged_dir=*') { 'staged_dir=' }
+                elseif ($_ -like 'status=*') { 'status=up_to_date' }
+                elseif ($_ -like 'progress_pct=*') { 'progress_pct=0' }
+                elseif ($_ -like 'just_updated_to=*') { 'just_updated_to=' }
+                elseif ($_ -like 'error_msg=*') { 'error_msg=' }
+                else { $_ }
+            }
+            [IO.File]::WriteAllText($updStateFile, ($uLines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+        } catch {}
+    }
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Source', "`"$Source`"", '-FromUser'
+    if (-not (Test-Path (Join-Path $Source 'Contents\x86_64-win\LucidField.vst3'))) {
+        Write-Host "LucidField.vst3 not found at $Source" -ForegroundColor Red
+        exit 1
+    }
+    if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { [string]::IsNullOrEmpty($_.Path) -or $_.Path -like '*EqualizerAPO*' }) {
+        Write-Host 'Close the Equalizer APO configuration editor first, then run this again.' -ForegroundColor Yellow
+        exit 1
+    }
+    try {
+        $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Source', "`"$Source`"", '-FromUser'
+    } catch {
+        Write-Host 'Administrator approval was cancelled.' -ForegroundColor Yellow
+        exit 1
+    }
     $code = if ($p) { $p.ExitCode } else { 1 }
     if ($code -eq 0) {
+        Reset-StaleUpdateState
         Sync-LucidFieldTracker (Join-Path (Join-Path $env:CommonProgramFiles 'VST3') 'LucidField.vst3')
     }
     exit $code
@@ -118,7 +149,7 @@ if (-not (Test-Path (Join-Path $Source 'Contents\x86_64-win\LucidField.vst3'))) 
     Write-Host "LucidField.vst3 not found at $Source" -ForegroundColor Red
     Wait-AndExit 1
 }
-if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*EqualizerAPO*' }) {
+if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { [string]::IsNullOrEmpty($_.Path) -or $_.Path -like '*EqualizerAPO*' }) {
     Write-Host 'Close the Equalizer APO configuration editor first, then run this again.' -ForegroundColor Yellow
     Wait-AndExit 1
 }
@@ -128,15 +159,16 @@ if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { $_.Path -l
 }
 
 $dst = Join-Path $env:CommonProgramFiles 'VST3'
+$targetBundle = Join-Path $dst 'LucidField.vst3'
 $copied = $false
 Write-Host 'Stopping Windows Audio...'
 Stop-Service Audiosrv -Force
 Start-Sleep -Seconds 1
 try {
-    New-Item -ItemType Directory -Force $dst | Out-Null
-    Copy-Item -Recurse -Force $Source $dst -ErrorAction Stop
+    New-Item -ItemType Directory -Force $targetBundle | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $Source '*') $targetBundle -ErrorAction Stop
     $copied = $true
-    Write-Host "Installed LucidField.vst3 -> $dst" -ForegroundColor Green
+    Write-Host "Installed LucidField.vst3 -> $targetBundle" -ForegroundColor Green
 } catch {
     Write-Host "Copy failed: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
@@ -145,6 +177,7 @@ try {
 }
 
 if ($copied -and -not $FromUser) {
-    Sync-LucidFieldTracker (Join-Path $dst 'LucidField.vst3')
+    Reset-StaleUpdateState
+    Sync-LucidFieldTracker $targetBundle
 }
 Wait-AndExit $(if ($copied) { 0 } else { 1 })

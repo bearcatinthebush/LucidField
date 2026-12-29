@@ -130,13 +130,15 @@ private:
             winLen = std::max (2, targetWindowSize);
             hold   = holdSamples;
             release = 1.0 - std::exp (-1.0 / releaseSamples);
+            targets.assign ((size_t) winLen, 1.0f);
+            avg.assign ((size_t) avgLen, 1.0f);
             reset();
         }
 
         void reset() noexcept
         {
-            targets.assign ((size_t) winLen, 1.0f);
-            avg.assign ((size_t) avgLen, 1.0f);
+            std::fill (targets.begin(), targets.end(), 1.0f);
+            std::fill (avg.begin(), avg.end(), 1.0f);
             sum = (double) avgLen; held = 1.0;
             tPos = aPos = active = wait = 0;
         }
@@ -160,7 +162,13 @@ private:
 
             if ((double) h <= held) { held = h; wait = hold; }
             else if (wait > 0)      --wait;
-            else                    held = std::min ((double) h, held + (1.0 - held) * release);
+            else
+            {
+                held = std::min ((double) h, held + (1.0 - held) * release);
+                // Prevent IEEE 754 double fixed-point stall (~1 - 3.2e-13) from permanently disabling isUnityIdle() / sleep
+                if ((double) h >= 1.0 && held >= 1.0 - 1.0e-7)
+                    held = 1.0;
+            }
             sum += held - avg[(size_t) aPos];
             avg[(size_t) aPos] = (float) held;
             if (++aPos >= avgLen) aPos = 0;
@@ -335,8 +343,9 @@ private:
                 {
                     // the clamp is for the one case the look-ahead cannot foresee: bass that held a peak down is taken
                     // back for another peak that comes later in the window
-                    yl = std::clamp (yl - (1.0f - sL) * bl, -ceiling / g, ceiling / g);
-                    yr = std::clamp (yr - (1.0f - sR) * br, -ceiling / g, ceiling / g);
+                    const float lim = g > 1.0e-9f ? ceiling / g : 1.0e9f;
+                    yl = std::clamp (yl - (1.0f - sL) * bl, -lim, lim);
+                    yr = std::clamp (yr - (1.0f - sR) * br, -lim, lim);
                     minShare = std::min (minShare, std::min (sL, sR));
                 }
             }

@@ -45,7 +45,7 @@ inline const std::vector<cd>& fftTwiddlesFwd64k()
 {
     static const std::vector<cd> table = []
     {
-        constexpr size_t kMaxN = 65536;
+        constexpr size_t kMaxN = 131072;
         std::vector<cd> t (kMaxN);
         for (size_t len = 2; len <= kMaxN; len <<= 1)
         {
@@ -71,12 +71,12 @@ inline void fft (std::vector<cd>& a, bool inverse)
     }
     const auto& pre = fftTwiddlesFwd64k();
     std::vector<cd> tw;
-    if (n > 65536)
+    if (n > 131072)
         tw.resize (n / 2);
     for (size_t len = 2; len <= n; len <<= 1)
     {
         const size_t half = len / 2;
-        if (len <= 65536)
+        if (len <= 131072)
         {
             const cd* __restrict tp = pre.data() + half;
             if (! inverse)
@@ -3978,6 +3978,9 @@ inline Result design (const Params& p)
             HR[(size_t) k] = -dm + ds * HR[(size_t) k];
         }
     };
+    // Save pre-XTCR front spectra so off-center poses anchor sub-bass to pre-XTCR Front and apply XTCR exactly ONCE
+    const std::vector<cd> HpreXtcrL = Hraw;
+    const std::vector<cd> HpreXtcrR = HrawR;
     if (useXtcr)
     {
         auto realizedOf = [&] (const std::vector<float>& h)
@@ -4092,10 +4095,10 @@ inline Result design (const Params& p)
                 const size_t b0 = (size_t) (b + 1e-6);
                 const double fb = std::max (0.0, b - double (b0));
                 auto val = [&] (const std::vector<cd>& h) { return b0 + 1 < h.size() ? (1.0 - fb) * h[b0] + fb * h[b0 + 1] : cd (1.0); };
-                // Anchor deep modal sub-bass smoothly to the LF05 142 ms Front response (preserving room-mode tail on legacy LF03/LF04 poses)
+                // Anchor deep modal sub-bass smoothly to pre-XTCR LF05 142 ms Front (avoiding double XTCR cascade!)
                 const double wPose = fk <= loHz ? 0.0 : fk >= loHz + spanHz ? 1.0 : 0.5 - 0.5 * std::cos (kPi * (fk - loHz) / spanHz);
-                dstL[(size_t) k] = (1.0 - wPose) * Hraw[(size_t) k]  + wPose * val (sL);
-                dstR[(size_t) k] = (1.0 - wPose) * HrawR[(size_t) k] + wPose * val (sR);
+                dstL[(size_t) k] = (1.0 - wPose) * HpreXtcrL[(size_t) k] + wPose * val (sL);
+                dstR[(size_t) k] = (1.0 - wPose) * HpreXtcrR[(size_t) k] + wPose * val (sR);
             }
         };
 
@@ -4220,12 +4223,12 @@ inline Result design (const Params& p)
                     }
                     std::vector<cd> pHL, pHR;
                     resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR, cp.kind, cp.preLF05);
+                    applyXtcrCascade (pHL, pHR);   // apply XTCR once BEFORE crossToNatural (HfrontRealL/R already carry 1x XTCR)
                     if (naturalTop)
                     {
                         crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
                         crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                     }
-                    applyXtcrCascade (pHL, pHR);
                     const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
                     const int posePrePasses = willMatchTone ? 2 : -1;
                     pf.hd  = firFrom (pHL, apCone, posePrePasses, &pf.hdBass);
@@ -4297,7 +4300,7 @@ inline Result design (const Params& p)
                     pf.yawDeg = yawDeg;
                     if (! p.curvesOnly)
                     {
-                        std::vector<cd> pHL = Hraw, pHR = HrawR;
+                        std::vector<cd> pHL = HpreXtcrL, pHR = HpreXtcrR;
                         for (int k = 1; k < Hn; ++k)
                         {
                             const double fk = double (k) * fs / double (N);
@@ -4317,15 +4320,15 @@ inline Result design (const Params& p)
                                 const double ang   = std::clamp (std::arg (ratio), -0.90, 0.90) * wBand;
                                 return base * std::polar (std::pow (10.0, magDb / 20.0), ang);
                             };
-                            pHL[(size_t) k] = applyDelta (Hraw[(size_t) k],  tL, fL);
-                            pHR[(size_t) k] = applyDelta (HrawR[(size_t) k], tR, fR);
+                            pHL[(size_t) k] = applyDelta (HpreXtcrL[(size_t) k], tL, fL);
+                            pHR[(size_t) k] = applyDelta (HpreXtcrR[(size_t) k], tR, fR);
                         }
+                        applyXtcrCascade (pHL, pHR);
                         if (naturalTop)
                         {
                             crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
                             crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         }
-                        applyXtcrCascade (pHL, pHR);
                         pf.hd  = firFrom (pHL, apCone, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, apCone, -1, &pf.hdBassR);
                     }
@@ -4439,11 +4442,11 @@ inline Result design (const Params& p)
                     {
                         auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
                         auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
-                        crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
-                        crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         if (sideTone)
                             for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                         applyXtcrCascade (pHL, pHR);
+                        crossToNatural (pHL, cohUseL, HfrontRealL.empty() ? nullptr : &HfrontRealL);
+                        crossToNatural (pHR, cohUseR, HfrontRealR.empty() ? nullptr : &HfrontRealR);
                         pf.hd  = firFrom (pHL, apCone, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, apCone, -1, &pf.hdBassR);
                     }

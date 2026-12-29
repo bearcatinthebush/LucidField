@@ -11,6 +11,9 @@ struct Webcam
     ClearXtcProcessor& proc;
     int64_t lastFrame = 0, seenMs = 0;
     float   distCm = 90.0f;                  // how far away it is
+    float   lensT  = xtc::ht::kDefaultTanHalfHfov2;
+    float   lensK1 = 0.0f;
+    float   aspect = 9.0f / 16.0f;
     xtc::ht::ControlBlock ctrl {};
     // true with a new picture of a tracked face
     bool read (xtc::aim::HeadReading& out)
@@ -21,6 +24,14 @@ struct Webcam
             return false;
         lastFrame = p.frameMs;
         seenMs = now;
+        if (p.frameWidth > 0 && p.frameHeight > 0)
+            aspect = std::clamp ((float) p.frameHeight / (float) p.frameWidth, 0.35f, 1.5f);
+        xtc::ht::PosePrecisionBlock prec {};
+        if (proc.getHeadTrackPrecision (prec) && prec.lensTanHalfHfov2 > 0.5f)
+        {
+            lensT  = xtc::ht::clampTanHalfHfov2 (prec.lensTanHalfHfov2);
+            lensK1 = xtc::ht::clampRadialK1 (prec.lensRadialK1);
+        }
         distCm = xtc::ht::webcamDistanceCm (p, ctrl);
         out = { p.rawCx, p.rawCy, p.rawFaceW, p.rawYawDeg };
         return true;
@@ -75,7 +86,12 @@ void EarAimPanel::stop()
         return;
     worker.join();
     stopTimer();
-    if (phase.load() != (int) Phase::done && ! trackingWasOn)
+    // Close stop() vs Phase::done race: if work() finished just before stop() joined and timerCallback() never applied it,
+    // cancel the pending template snapshot and restore original tracking state cleanly.
+    const bool unconsumedDone = finished.exchange (false) && phase.load() == (int) Phase::done;
+    if (unconsumedDone)
+        proc.cancelHeadTrackPendingTemplateSnapshot();
+    if ((phase.load() != (int) Phase::done || unconsumedDone) && ! trackingWasOn)
         proc.setHeadTrackingEnabled (false);
     phase = (int) Phase::idle;
     playing = -1;
@@ -110,6 +126,11 @@ void EarAimPanel::work (std::string device)
 
     // where the head is now: capture a fresh frontal template first, then average one second of steady pictures on it
     Webcam cam { proc };
+    {
+        const auto pcfg = xtc::ht::loadPersistedConfig (ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString());
+        cam.lensT  = pcfg.lensTanHalfHfov2;
+        cam.lensK1 = pcfg.lensRadialK1;
+    }
     HeadReading ref, r;
     bool pendingTplSent = false;
     auto abortPending = [&] (Phase p, const juce::String& msg)
@@ -136,7 +157,9 @@ void EarAimPanel::work (std::string device)
                     seen.clear();
                     continue;
                 }
-                if (! seen.empty() && std::abs (movedUs (seen.front(), r, false, cam.distCm, 1.0f)) > 30.0) seen.clear();
+                const float rDist = xtc::ht::calibratedDistanceCm ((float) r.cx, (float) r.cy, (float) r.width, cam.lensT, cam.lensK1, cam.aspect);
+                if (! seen.empty() && std::abs (movedUs (seen.front(), r, false, rDist, 1.0f, kHalfAngleDeg, kSpeakerDistCm, cam.lensT, cam.lensK1, cam.aspect)) > 30.0)
+                    seen.clear();
                 if (seen.empty()) from = now;
                 seen.push_back (r);
             }
@@ -155,8 +178,12 @@ void EarAimPanel::work (std::string device)
     const bool mir = ctrl.mirrorX != 0;
     const double spkAngle = (double) proc.getSpeakerHalfAngleDeg();
     const double spkDist  = (double) proc.getSpeakerDistCm();
+    // Compute metric camera distance directly from the fresh `ref` (not stale backupPcfg.cameraDistCm frozen during pending.active)
+    const float refDistCm = xtc::ht::calibratedDistanceCm ((float) ref.cx, (float) ref.cy, (float) ref.width,
+                                                           cam.lensT, cam.lensK1, cam.aspect);
 
-    Run trials (probe, ref, mir, cam.distCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt(), spkAngle, spkDist);
+    Run trials (probe, ref, mir, refDistCm, ctrl.acousticScaleFactor, (uint32_t) juce::Random::getSystemRandom().nextInt(),
+                spkAngle, spkDist, cam.lensT, cam.lensK1, cam.aspect);
     std::string error;
     bool played = false;
     {

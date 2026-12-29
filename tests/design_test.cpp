@@ -1267,6 +1267,97 @@ int main (int argc, char** argv)
             }
             check (fadeClean, "3.5-24 kHz fade band stays strictly inside tapered envelope cone without cancellation notches");
         }
+
+        // v1.13.2 regression checks:
+        //   1) applyClosedLoopToCachedSpectrum exact 2x2 Mid-Side cascade (dm + ds*hL, -dm + ds*hR)
+        //   2) Off-center XTPM pose receives XTCR exactly ONCE (not DeltaC^2) when designing with closedLoopResidual
+        {
+            CachedPoseSpectrum sp;
+            sp.binHz = 10.0;
+            sp.hL = { cd (1.2, 0.3), cd (0.8, -0.4) };
+            sp.hR = { cd (0.9, -0.2), cd (1.1, 0.5) };
+            ClosedLoopResidual cl;
+            cl.valid = true;
+            cl.binHz = 10.0;
+            cl.deltaL = { cd (1.10,  0.15), cd (0.95, -0.10) };
+            cl.deltaR = { cd (0.90, -0.05), cd (1.05,  0.20) };
+            auto spRef = sp;
+            meas::applyClosedLoopToCachedSpectrum (sp, cl);
+            bool clCascadeOk = true;
+            for (size_t k = 0; k < sp.hL.size(); ++k)
+            {
+                const cd dm = 0.5 * (cl.deltaL[k] - cl.deltaR[k]);
+                const cd ds = 0.5 * (cl.deltaL[k] + cl.deltaR[k]);
+                const cd wantL =  dm + ds * spRef.hL[k];
+                const cd wantR = -dm + ds * spRef.hR[k];
+                if (std::abs (sp.hL[k] - wantL) > 1.0e-12 || std::abs (sp.hR[k] - wantR) > 1.0e-12)
+                    clCascadeOk = false;
+            }
+
+            MeasuredSet msCl = setLong;
+            Params pBase;
+            pBase.sampleRate = 48000.0;
+            pBase.headModel = kMeasuredOriginalIndex;
+            pBase.halfAngleDeg = 25.9;
+            pBase.fitIterations = kOwnEarsFitIterations;
+            pBase.maxBoostDb = 6.0;
+            pBase.minGainDb = kFineFloorDb;
+            pBase.bassEnvelopeDb = 12.0;
+            pBase.finePerEar = true;
+            pBase.measured = &msCl;
+
+            const auto pfFit = precomputeDefaultFine (msCl.front, msCl.longFront, 48000.0);
+            CachedPoseSpectrum cp;
+            cp.kind = 4u; cp.xCm = 0.0f; cp.zCm = 0.0f; cp.yawDeg = 0.0f; cp.truePose = false;
+            cp.binHz = pfFit.binHz; cp.hL = pfFit.hL; cp.hR = pfFit.hR;
+            msCl.cachedPoses = { cp };
+
+            pBase.applyClosedLoopResidual = false;
+            const auto rNoCl = design (pBase);
+
+            const int nBins = 4097;
+            msCl.closedLoopResidual.valid = true;
+            msCl.closedLoopResidual.binHz = 48000.0 / 8192.0;
+            msCl.closedLoopResidual.deltaL.assign ((size_t) nBins, cd (1.0, 0.0));
+            msCl.closedLoopResidual.deltaR.assign ((size_t) nBins, cd (1.0, 0.0));
+            for (int k = 0; k < nBins; ++k)
+            {
+                const double f = (double) k * msCl.closedLoopResidual.binHz;
+                if (f >= 250.0 && f <= 900.0)
+                {
+                    // Smooth raised-cosine -2.16 dB attenuation peaking at 575 Hz (strictly inside [-9, +6] dB envelope)
+                    const double u = (f - 250.0) / (900.0 - 250.0);
+                    const double w = 0.5 * (1.0 - std::cos (2.0 * kPi * u));
+                    const double g = 1.0 - 0.22 * w;
+                    msCl.closedLoopResidual.deltaL[(size_t) k] = cd (g, 0.0);
+                    msCl.closedLoopResidual.deltaR[(size_t) k] = cd (g, 0.0);
+                }
+            }
+            pBase.applyClosedLoopResidual = true;
+            const auto rCl = design (pBase);
+            bool singleXtcrOk = ! rCl.poseBank.empty() && ! rNoCl.poseBank.empty()
+                             && rCl.poseBank[0].hd.size() == rCl.hd.size();
+            double frontGainDb = 0.0, poseGainDb = 0.0;
+            if (singleXtcrOk)
+            {
+                auto magAtHz = [&] (const std::vector<float>& h, double hz)
+                {
+                    cd acc (0.0, 0.0);
+                    for (size_t n = 0; n < h.size(); ++n)
+                        acc += (double) h[n] * std::polar (1.0, -2.0 * kPi * hz * (double) n / 48000.0);
+                    return std::abs (acc);
+                };
+                frontGainDb = 20.0 * std::log10 (std::max (1e-9, magAtHz (rCl.hd, 575.0)) / std::max (1e-9, magAtHz (rNoCl.hd, 575.0)));
+                poseGainDb  = 20.0 * std::log10 (std::max (1e-9, magAtHz (rCl.poseBank[0].hd, 575.0)) / std::max (1e-9, magAtHz (rNoCl.poseBank[0].hd, 575.0)));
+                // Single-application XTCR: both front & off-center pose move by ~-2.16 dB (vs -4.32 dB under DeltaC^2!)
+                singleXtcrOk = (frontGainDb < -1.5 && frontGainDb > -2.8)
+                            && (std::abs (poseGainDb - frontGainDb) < 0.25);
+            }
+            std::printf ("  [v1.13.2 XTCR] clCascade=%d front575=%+.2fdB pose575=%+.2fdB diff=%.2fdB ok=%d\n",
+                         clCascadeOk ? 1 : 0, frontGainDb, poseGainDb, std::abs (poseGainDb - frontGainDb),
+                         (clCascadeOk && singleXtcrOk) ? 1 : 0);
+            check (clCascadeOk && singleXtcrOk, "v1.13.2: exact 2x2 Mid-Side XTCR cascade & single-application off-center XTCR");
+        }
         std::filesystem::remove_all (dir);
     }
 

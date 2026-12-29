@@ -256,16 +256,19 @@ void ResponseView::setCurves (ClearXtcProcessor::Curves c)
         band[b] = (v.size() & 1u) != 0u ? *mid : 0.5f * (*std::max_element (v.begin(), mid) + *mid);
     }
 
-    // How far the filter may go: 6 dB either way, 12 dB between 100 and 300 Hz, nothing above 6 kHz
+    // Match actual LF04/LF06 DSP magnitude envelope: +6/-9 dB midband, +12/-12 dB at 100-300 Hz,
+    // smoothly tapering to 0 dB (unity magnitude) across 1000-1562.5 Hz (high-band phase extension stays 0.00 dB).
     limitHigh.clear();
     limitLow.clear();
     for (const float f : curves.f)
     {
         auto ramp = [f] (float a, float b) { return juce::jlimit (0.0f, 1.0f, std::log (juce::jmax (f, 1.0f) / a) / std::log (b / a)); };
-        float e = 6.0f + 6.0f * juce::jmin (ramp (50.0f, 100.0f), 1.0f - ramp (300.0f, 600.0f));
-        e *= 0.5f * (1.0f + std::cos (juce::MathConstants<float>::pi * ramp (3500.0f, 6000.0f)));
-        limitHigh.push_back (e);
-        limitLow.push_back (-e);
+        const float bassBump = juce::jmin (ramp (50.0f, 100.0f), 1.0f - ramp (300.0f, 600.0f));
+        const float hiBase   = 6.0f + 6.0f * bassBump;
+        const float loBase   = -juce::jmax (9.0f, hiBase);
+        const float taper    = 0.5f * (1.0f + std::cos (juce::MathConstants<float>::pi * ramp (1000.0f, 1562.5f)));
+        limitHigh.push_back (hiBase * taper);
+        limitLow.push_back  (loBase * taper);
     }
     fitRange();
     repaint();
@@ -963,12 +966,13 @@ void ResponseView::paint (juce::Graphics& g)
     }
 
     const char* names[] = { "저음", "중음", "중고음" };
+    const float numPx = column < 98 ? 24.0f : 30.0f;
     for (int b = 0; b < 3; ++b)
     {
         const float x = x0 + (float) (b * column);
         ui::say (g, ui::font (12.0f), ui::sub(), K (names[b]), x, 23.0f);
         if (curves.sep.empty()) continue;                      // the filter is still being computed
-        const float w = ui::say (g, ui::font (30.0f, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (band[b], 1), x, 59.0f);
+        const float w = ui::say (g, ui::font (numPx, Weight::light).withExtraKerningFactor (-0.025f), ui::ink(), ui::number (band[b], 1), x, 59.0f);
         ui::say (g, ui::font (12.5f), ui::sub(), "dB", x + w + 4.0f, 59.0f);
     }
 
@@ -1357,7 +1361,16 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     float uRawCx = pose.rawCx, uRawCy = pose.rawCy, uRawW = pose.rawFaceW;
     if (fresh && std::abs (lensK1) >= 1.0e-5f)
         xtc::ht::undistortNormPose (pose.rawCx, pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRawCx, uRawCy, uRawW);
-    const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, uRawCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT)
+    float latRefCx = uRawCx;
+    if (havePrec && (htPrec->flags & 8u) != 0u && std::isfinite (htPrec->reserved[0])
+        && htPrec->reserved[0] >= 0.02f && htPrec->reserved[0] <= 0.98f)
+    {
+        float uRCx = htPrec->reserved[0], uRCy = pose.rawCy, uRW = pose.rawFaceW;
+        if (std::abs (lensK1) >= 1.0e-5f)
+            xtc::ht::undistortNormPose (htPrec->reserved[0], pose.rawCy, pose.rawFaceW, lensT, lensK1, fAsp, uRCx, uRCy, uRW);
+        latRefCx = uRCx;
+    }
+    const float x       = fresh ? xtc::ht::trustedLateralCm (pose.xCm, pose.zCm, z, latRefCx, ctrl.mirrorX != 0, ctrl.acousticScaleFactor, lensT)
                                 : engineFollows ? t.trackXCm : 0.0f;
     const float yaw     = (fresh ? pose.yawDeg : engineFollows ? t.trackYawDeg : 0.0f)
                         + (float) xtc::lookingAtCameraDeg (x, z, camDist);
@@ -1408,7 +1421,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     float up = 0.0f;
     if (fresh && seat.hasZero)
     {
-        const float z0          = xtc::ht::distanceByFaceCm (seat.zeroFaceW, lensT);
+        const float z0          = xtc::ht::calibratedDistanceCm (seat.zeroCx, seat.zeroCy, seat.zeroFaceW, lensT, lensK1, fAsp);
         const float roomYawDeg  = pose.yawDeg + (float) xtc::lookingAtCameraDeg (pose.xCm, pose.zCm, z0);
         const float trustedZ    = havePrec
                                 ? xtc::ht::trustedDepthConcordantCm (pose.zCm, z0, roomYawDeg, htPrec->nodDeg,
@@ -1429,8 +1442,18 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         lastHabitsReadMs = juce::Time::currentTimeMillis();
         const auto hf = ClearXtcProcessor::getHabitsFile();
-        if (! hf.existsAsFile() || ! xtc::habits::ListeningHabits::parse (hf.loadFileAsString().toStdString(), habits))
+        if (! hf.existsAsFile())
+        {
             habits = {};
+        }
+        else
+        {
+            std::string raw;
+            xtc::habits::ListeningHabits parsed {};
+            if (xtc::ht::readTextFileResilient (hf.getFullPathName().toStdString(), raw)
+                && xtc::habits::ListeningHabits::parse (raw, parsed))
+                habits = parsed;
+        }
     }
     if (fresh)
         lastFaceCut = xtc::ht::faceCutAt (pose.faceBox);
@@ -1458,18 +1481,24 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
         }
         for (int s = 0; s < 9; ++s) add (hudStageArc[s], 0.015f);
         add (xCm, 0.2f); add (zCm, 0.2f); add (yawDeg, 1.0f);
-        look << (int) engineState() << ' ' << (int) tel.poseBins << ' ' << (int) hasCurveSep;
+        add (proc.getSpeakerHalfAngleDeg(), 0.2f);
+        look << (int) engineState() << ' ' << (int) tel.poseBins << ' ' << (int) hasCurveSep << ' ' << (int) tel.earsPositions;
     }
     else if (tab == Tab::position)
     {
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
         add (proc.getSpeakerHalfAngleDeg(), 0.2f); add (proc.getSpeakerDistCm(), 2.0f);
-        look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60);
+        look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60)
+             << ' ' << (int) seat.hasZero << ' ' << (int) tel.earsPositions;
     }
     else
+    {
+        const auto m = positionMessage();
         look << (int) cameraRuns() << (int) (pose.meanLuma < 32.0f) << (int) std::lround (pose.fps) << ' ' << (int) pose.frameWidth << ' '
-             << (int) xtc::ht::cameraSeesNothing (pose) << (int) trackerAlive << (int) pose.status;
+             << (int) xtc::ht::cameraSeesNothing (pose) << (int) trackerAlive << (int) pose.status << ' '
+             << (int) seat.hasZero << ' ' << m.text << m.more;
+    }
     if (look != drawn || newPicture)
     {
         drawn = look;
@@ -2414,8 +2443,9 @@ void ClearXtcEditor::openProfileMenu()
     const bool hasNewer = ! cachedUpdateState.latestVersion.empty()
                        && xtc::ver::isNewerStable (cachedUpdateState.latestVersion, LUCIDFIELD_VERSION_STR);
     const juce::String latestLabel = "v" + juce::String::fromUTF8 (cachedUpdateState.latestVersion.c_str());
-    if (updateBusy.load() || cachedUpdateState.status == "downloading")
-        menu.addItem (2030, latestLabel + K (" 업데이트 다운로드 중... (") + juce::String (cachedUpdateState.progressPct) + "%)", false, false);
+    if (updateState->busy.load (std::memory_order_acquire) || (hasNewer && cachedUpdateState.status == "downloading"))
+        menu.addItem (2030, (hasNewer ? latestLabel + K (" 업데이트 다운로드 중... (") + juce::String (cachedUpdateState.progressPct) + "%)"
+                                      : K ("업데이트 확인 중...")), false, false);
     else if (hasNewer && cachedUpdateState.status == "waiting_editor_close")
         menu.addItem (2030, latestLabel + K (" 준비 완료 (편집기 닫으면 자동 적용)"), false, false);
     else if (hasNewer && (cachedUpdateState.status == "available" || cachedUpdateState.status == "ready_admin" || cachedUpdateState.status == "error"))
@@ -2497,6 +2527,10 @@ void ClearXtcEditor::openProfileMenu()
                                 xtc::updater::setAutoUpdateEnabled (sigDir, next);
                                 if (next)
                                     xtc::updater::clearTrackerUserExited (sigDir);
+                               #if JUCE_WINDOWS
+                                xtc::ht::syncTrackerAutostartRegistry (safe->proc.isHeadTrackingEnabled() || next,
+                                                                       xtc::ht::findTrackerExePath());
+                               #endif
                                 safe->tell (next ? K ("자동 업데이트를 켰어요. 새 버전이 나오면 백그라운드에서 자동으로 적용해요.")
                                                  : K ("자동 업데이트를 껐어요. 새 버전 알림만 띄워 드릴게요."));
                             }
@@ -2681,11 +2715,8 @@ void ClearXtcEditor::toggleAudition()
 
 void ClearXtcEditor::stopUpdateWorker()
 {
-    updateCancel = true;
-    if (updateThread.joinable())
-        updateThread.join();
-    updateCancel = false;
-    updateBusy = false;
+    if (updateState != nullptr)
+        updateState->cancel.store (true, std::memory_order_release);
 }
 
 void ClearXtcEditor::startUpdateCheck (bool manual)
@@ -2697,37 +2728,36 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
             tell (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."));
         return;
     }
-    if (updateBusy.exchange (true))
+    if (updateState->busy.exchange (true, std::memory_order_acq_rel))
         return;
-    if (updateThread.joinable())
-        updateThread.join();
-    updateCancel = false;
+    updateState->cancel.store (false, std::memory_order_release);
     if (manual)
         tell (K ("최신 버전을 확인하고 있어요..."));
 
     const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    auto state = updateState;
     juce::Component::SafePointer<ClearXtcEditor> safeThis (this);
-    updateThread = std::thread ([this, safeThis, sig, manual]
+    std::thread ([state, safeThis, sig, manual]
     {
-        auto postNotice = [this] (const juce::String& msg, bool warn)
+        struct BusyReset { std::shared_ptr<UpdateWorkerState> s; ~BusyReset() { s->busy.store (false, std::memory_order_release); } } guard { state };
+        auto postNotice = [&state] (const juce::String& msg, bool warn)
         {
-            const std::lock_guard<std::mutex> lk (updateNoticeLock);
-            pendingUpdateNotice = msg;
-            pendingUpdateWarns  = warn;
-            hasPendingUpdateNotice = true;
+            const std::lock_guard<std::mutex> lk (state->noticeLock);
+            state->pendingNotice    = msg;
+            state->pendingWarns     = warn;
+            state->hasPendingNotice = true;
         };
         xtc::updater::ReleaseInfo info;
         bool hasUpd = false;
         std::string err;
         auto st = xtc::updater::loadUpdateState (sig);
-        const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &updateCancel);
+        const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &state->cancel);
         st.lastCheckMs = xtc::ht::nowEpochMs();
         if (! ok)
         {
-            if (manual && ! updateCancel.load())
+            if (manual && ! state->cancel.load (std::memory_order_acquire))
                 postNotice (juce::String::fromUTF8 (err.c_str()), true);
             xtc::updater::saveUpdateState (sig, st);
-            updateBusy = false;
             return;
         }
         st.latestVersion = info.normalizedVer;
@@ -2741,7 +2771,6 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
             xtc::updater::saveUpdateState (sig, st);
             if (manual)
                 postNotice (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."), false);
-            updateBusy = false;
             return;
         }
         st.status = "available";
@@ -2753,16 +2782,17 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
         {
             postNotice (K ("새 버전 v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
                         + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
-            updateBusy = false;
             return;
         }
-        updateBusy = false;
+        if (state->cancel.load (std::memory_order_acquire))
+            return;
+        state->busy.store (false, std::memory_order_release);
         juce::MessageManager::callAsync ([safeThis, manual]
         {
             if (safeThis != nullptr)
                 safeThis->startUpdateInstall (manual);
         });
-    });
+    }).detach();
    #else
     (void) manual;
    #endif
@@ -2772,30 +2802,32 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
 {
    #if JUCE_WINDOWS
     if (xtc::updater::isNetworkUpdateDisabled()) return;
-    if (updateBusy.exchange (true)) return;
-    if (updateThread.joinable())
-        updateThread.join();
-    updateCancel = false;
+    if (updateState->busy.exchange (true, std::memory_order_acq_rel)) return;
+    updateState->cancel.store (false, std::memory_order_release);
 
-    const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    const std::string sig     = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
+    const std::string mapPath = ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString();
     xtc::updater::clearTrackerUserExited (sig);
     const std::string hostExe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName().toStdString();
+    xtc::ht::ControlBlock cCur {}; xtc::ht::PoseBlock pCur {};
+    proc.getHeadTrackState (cCur, pCur);
+    const DWORD liveTrackerPid = (pCur.heartbeatMs > 0 && (xtc::ht::nowEpochMs() - pCur.heartbeatMs) < 3000) ? pCur.trackerPid : 0;
+    const bool isStandaloneWrapper = (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone);
+    auto state = updateState;
 
-    updateThread = std::thread ([this, sig, hostExe, allowAdminPrompt]
+    std::thread ([state, sig, mapPath, hostExe, liveTrackerPid, isStandaloneWrapper, allowAdminPrompt]
     {
-        auto postNotice = [this] (const juce::String& msg, bool warn)
+        struct BusyReset { std::shared_ptr<UpdateWorkerState> s; ~BusyReset() { s->busy.store (false, std::memory_order_release); } } guard { state };
+        auto postNotice = [&state] (const juce::String& msg, bool warn)
         {
-            const std::lock_guard<std::mutex> lk (updateNoticeLock);
-            pendingUpdateNotice = msg;
-            pendingUpdateWarns  = warn;
-            hasPendingUpdateNotice = true;
+            const std::lock_guard<std::mutex> lk (state->noticeLock);
+            state->pendingNotice    = msg;
+            state->pendingWarns     = warn;
+            state->hasPendingNotice = true;
         };
         auto st = xtc::updater::loadUpdateState (sig);
         if (st.latestVersion.empty() || ! xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
-        {
-            updateBusy = false;
             return;
-        }
         const juce::String verLbl = "v" + juce::String::fromUTF8 (st.latestVersion.c_str());
         std::filesystem::path stageDir;
         std::error_code ec;
@@ -2809,12 +2841,28 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
         else
         {
             xtc::updater::ReleaseInfo info;
-            info.valid         = ! st.zipUrl.empty() && ! st.zipName.empty();
-            info.tagName       = "v" + st.latestVersion;
-            info.normalizedVer = st.latestVersion;
-            info.zipName       = st.zipName;
-            info.zipUrl        = st.zipUrl;
-            info.zipSha256     = st.zipSha256;
+            if (! xtc::updater::isHex64 (st.zipSha256) || st.zipUrl.empty() || st.zipName.empty())
+            {
+                bool hasUpd = false; std::string chkErr;
+                if (xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, chkErr, &state->cancel) && hasUpd)
+                {
+                    st.latestVersion = info.normalizedVer;
+                    st.zipName       = info.zipName;
+                    st.zipUrl        = info.zipUrl;
+                    st.zipSha256     = info.zipSha256;
+                    st.lastCheckMs   = xtc::ht::nowEpochMs();
+                    xtc::updater::saveUpdateState (sig, st);
+                }
+            }
+            else
+            {
+                info.valid         = true;
+                info.tagName       = "v" + st.latestVersion;
+                info.normalizedVer = st.latestVersion;
+                info.zipName       = st.zipName;
+                info.zipUrl        = st.zipUrl;
+                info.zipSha256     = st.zipSha256;
+            }
 
             st.status = "downloading";
             st.progressPct = 0;
@@ -2830,15 +2878,14 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
                     xtc::updater::saveUpdateState (sig, st);
                     postNotice (verLbl + K (" 다운로드 중... ") + juce::String (pct) + "%", false);
                 },
-                &updateCancel, dlErr);
+                &state->cancel, dlErr);
             if (! dlOk)
             {
                 st.status   = "error";
                 st.errorMsg = dlErr;
                 xtc::updater::saveUpdateState (sig, st);
-                if (! updateCancel.load())
+                if (! state->cancel.load (std::memory_order_acquire))
                     postNotice (juce::String::fromUTF8 (dlErr.c_str()), true);
-                updateBusy = false;
                 return;
             }
             st.stagedDir   = xtc::updater::utf8FromWide (stageDir.wstring());
@@ -2846,9 +2893,8 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
             xtc::updater::saveUpdateState (sig, st);
         }
 
-        xtc::ht::ControlBlock cCur {}; xtc::ht::PoseBlock pCur {};
-        proc.getHeadTrackState (cCur, pCur);
-        const DWORD liveTrackerPid = (pCur.heartbeatMs > 0 && (xtc::ht::nowEpochMs() - pCur.heartbeatMs) < 3000) ? pCur.trackerPid : 0;
+        if (state->cancel.load (std::memory_order_acquire))
+            return;
 
         const auto topo = xtc::updater::detectInstallTopology (hostExe);
         if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
@@ -2858,7 +2904,6 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
             if (! allowAdminPrompt)
             {
                 postNotice (verLbl + K (" 업데이트가 준비되었어요. 프로필 메뉴에서 관리자 승인으로 설치할 수 있어요."), false);
-                updateBusy = false;
                 return;
             }
             if (xtc::updater::isEqualizerApoEditorRunning())
@@ -2866,15 +2911,15 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
                 st.status = "waiting_editor_close";
                 xtc::updater::saveUpdateState (sig, st);
                 postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫은 뒤 트레이에서 설치해 주세요."), false);
-                updateBusy = false;
                 return;
             }
+            if (liveTrackerPid != 0)
+                xtc::updater::requestGracefulTrackerStop (sig);
             std::string err;
             if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, true, err))
                 postNotice (K ("LucidField ") + verLbl + K ("으로 업데이트되었어요."), false);
             else
                 postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            updateBusy = false;
             return;
         }
 
@@ -2886,25 +2931,26 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
                 xtc::updater::saveUpdateState (sig, st);
                 // Ensure tracker daemon is running so it applies the staged update within 2 s of Editor.exe closing
                 xtc::ht::HeadTrackSharedMap tmpShm;
-                tmpShm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), false);
+                tmpShm.open (mapPath, false);
                 xtc::ht::ensureTrackerProcessState (true, tmpShm, true, false);
                 postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫는 즉시 자동 설치돼요."), false);
-                updateBusy = false;
                 return;
             }
+            if (liveTrackerPid != 0)
+                xtc::updater::requestGracefulTrackerStop (sig);
             std::string err;
             if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, false, err))
                 postNotice (verLbl + K (" 업데이트를 적용하고 있어요..."), false);
             else
                 postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            updateBusy = false;
             return;
         }
 
         if (topo.kind == xtc::updater::InstallKind::standaloneOnly)
         {
-            const bool isStandaloneApp = topo.hasStandaloneExe
-                                      && (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone);
+            const bool isStandaloneApp = topo.hasStandaloneExe && isStandaloneWrapper;
+            if (liveTrackerPid != 0)
+                xtc::updater::requestGracefulTrackerStop (sig);
             std::string err;
             const DWORD uiPid = isStandaloneApp ? GetCurrentProcessId() : 0;
             const std::string relaunch = isStandaloneApp ? topo.standaloneExePath : std::string();
@@ -2917,13 +2963,11 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
             }
             else
                 postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            updateBusy = false;
             return;
         }
 
         postNotice (K ("자동 설치 경로를 찾지 못했어요. GitHub Releases에서 직접 설치해 주세요."), true);
-        updateBusy = false;
-    });
+    }).detach();
    #else
     (void) allowAdminPrompt;
    #endif
@@ -2933,11 +2977,11 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
 {
    #if JUCE_WINDOWS
     {
-        const std::lock_guard<std::mutex> lk (updateNoticeLock);
-        if (hasPendingUpdateNotice)
+        const std::lock_guard<std::mutex> lk (updateState->noticeLock);
+        if (updateState->hasPendingNotice)
         {
-            hasPendingUpdateNotice = false;
-            tell (pendingUpdateNotice, pendingUpdateWarns);
+            updateState->hasPendingNotice = false;
+            tell (updateState->pendingNotice, updateState->pendingWarns);
         }
     }
     const int64_t nowMs = xtc::ht::nowEpochMs();
@@ -2946,14 +2990,26 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
     lastUpdateStatePollMs = nowMs;
 
     const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
-    cachedUpdateState = xtc::updater::loadUpdateState (sig);
+    if (! reconciledUpdateState)
+    {
+        reconciledUpdateState = true;
+        cachedUpdateState = xtc::updater::reconcileUpdateState (sig, LUCIDFIELD_VERSION_STR,
+                                                                ! updateState->busy.load (std::memory_order_acquire));
+    }
+    else
+    {
+        cachedUpdateState = xtc::updater::loadUpdateState (sig);
+    }
 
     if (! showedJustUpdatedNotice && ! cachedUpdateState.justUpdatedTo.empty()
         && xtc::ver::compare (cachedUpdateState.justUpdatedTo, LUCIDFIELD_VERSION_STR) == 0
         && helperText.isEmpty())
     {
         showedJustUpdatedNotice = true;
-        tell (K ("LucidField v") + juce::String::fromUTF8 (cachedUpdateState.justUpdatedTo.c_str()) + K ("으로 자동 업데이트되었어요."));
+        const juce::String justVer = juce::String::fromUTF8 (cachedUpdateState.justUpdatedTo.c_str());
+        cachedUpdateState.justUpdatedTo.clear();
+        xtc::updater::saveUpdateState (sig, cachedUpdateState);
+        tell (K ("LucidField v") + justVer + K ("으로 자동 업데이트되었어요."));
     }
     else if (! notifiedAvailableVersion && cachedUpdateState.status == "available"
              && ! xtc::updater::isAutoUpdateEnabled (sig)

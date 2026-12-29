@@ -295,12 +295,18 @@ private:
     juce::String helperResult;                                  // what the thread has to say at its end
     bool helperResultWarns = false;
 
-    // Non-blocking background updater (0 ms UI thread blocking; syncs via LucidField-update-state.txt)
-    std::thread updateThread;
-    std::atomic<bool> updateCancel { false }, updateBusy { false };
-    std::mutex updateNoticeLock;
-    juce::String pendingUpdateNotice;
-    bool pendingUpdateWarns = false, hasPendingUpdateNotice = false;
+    // Non-blocking detached background updater (0 ms UI thread blocking on close; syncs via LucidField-update-state.txt)
+    struct UpdateWorkerState
+    {
+        std::atomic<bool> cancel { false };
+        std::atomic<bool> busy   { false };
+        std::mutex        noticeLock;
+        juce::String      pendingNotice;
+        bool              pendingWarns = false;
+        bool              hasPendingNotice = false;
+    };
+    std::shared_ptr<UpdateWorkerState> updateState = std::make_shared<UpdateWorkerState>();
+    bool reconciledUpdateState = false;
     bool startupUpdateCheckDone = false, notifiedAvailableVersion = false, showedJustUpdatedNotice = false;
     int64_t lastUpdateStatePollMs = 0;
     xtc::updater::UpdateState cachedUpdateState {};

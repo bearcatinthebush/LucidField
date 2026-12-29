@@ -20,6 +20,18 @@
 
 ---
 
+## 2026-12-29 주요 업데이트 (`v1.13.2` · 전 영역 정밀 감사 수정 & DSP·헤드트래킹·업데이터 강화)
+- **실시간 DSP·오디오 안전성·성능 강화 (`Source/Limiter.h`, `Source/DynamicConvolver.h`, `Source/RoomEqEngine.h`, `Source/ContentPhaseGuard.h`, `Source/EngineBridge.h`, `Source/XtcDesign.h`):**
+  - **리미터 아이들 복귀 복구 & 고샘플레이트/NaN 방어:** `Limiter::GainWindow`의 IEEE-754 고정소수점 드리프트 정체를 수정해 무음 구간 `engineSleeping` 0% CPU 전환을 복구했고, `ContentPhaseGuard` 30 Hz HPF를 `double` 정밀도로 승격해 192/384 kHz 극점 드리프트를 제거했습니다. `DynamicSideConvolver`의 Stage-2 최대 파티션을 `64 → 128`로 확장해 352.8/384 kHz 65536탭 절단을 해소했고, `SpeakerWavefrontTracker`에 `NaN` 방어 클램프와 샘플레이트 불변 슬루 레이트를 적용했습니다.
+  - **x64 SSE2 복소 MAC 벡터화 & 131072-pt FFT 테이블:** `DynamicSideConvolver`와 `DynamicRoomConvolver` Stage-1/Stage-2 주파수 영역 누적에 기준선 x64 SSE2 4-레인 복소 MAC을 도입하고, `fftTwiddlesFwd64k`를 `131072`까지 확장해 44.1 kHz 리샘플링과 오디오 스레드 컨볼루션 부하를 줄였습니다.
+  - **오프센터 `XTCR` 이중 적용(`ΔC²`) 수정 & 3-뱅크 락프리 스왑 강화:** `XtcDesign` 오프센터 포즈(`XTPM`·구형 5자세·합성 Z)에서 2차 폐루프 잔차(`XTCR`)가 두 번 곱해지던 버그를 수정했고, `DynamicSideConvolver`에 `writerMutex` + 슬롯 가드 + `pos2 == kB2` 동기 뱅크 전환과 `RoomEqEngine` 슬립-웨이크 무음 잔류 0화를 적용했습니다. `EngineBridge` 텔레메트리 시퀀스 락도 원자적 CAS 비차단 게시와 16 ms 스로틀로 경합을 제거했습니다.
+- **헤드트래킹·광학·프로필·측정 정밀도 및 동시성 강화 (`Source/HeadTrackBridge.h`, `tools/HeadFit.h`, `tools/xtc_tracker.cpp`, `Source/EarProfiles.h`, `Source/EarAim.h`, `Source/PluginProcessor.*`, `Source/Measure.h`, `Source/ClosedLoop.h`, `Source/RoomXRay.h`):**
+  - **데드락·크로스스레드 레이스·크로스프로세스 경합 제거:** `prepareToPlay`/`saveGuiCurvesCache` AB-BA 락 역전, 백그라운드 `run()` 스레드의 오디오 상태 직접 변이, `HeadTrackSharedMap::writeControl` 크로스프로세스 RMW 유실, `EarProfiles` 멀티프로세스 레이스를 모두 해소했습니다. `HeadTrackBridge` 프리뷰 리스 갱신은 락프리 원자 교환으로 전환했습니다.
+  - **광학/트래킹 일관성 및 반응성 강화:** `OneEuroFilter` 2프레임 이동 감지와 예측 리드 게이트 분리, `lumaUnstable`의 횡/요(`xyRel`)·깊이(`zRel`) 분리, `HeadFit` `PictureFit` 단위 가림/상안면 비율 보존, `RoomKeeper` 회전 룸 좌표(`prec.reserved[0]`)의 `AUDIODG`·패널·트레이·가이드 측정 전 구간 동기화, `calibratedDistanceCm()` 및 `EarAim` 배럴 왜곡 역변환 정합, `heldYCm` 프레임 기준 미분 정밀화를 적용했습니다.
+  - **측정·폐루프·방 진단 보강:** `Measure::applyClosedLoopToCachedSpectrum`의 정확한 2×2 Mid-Side 캐스케이드 복원, `ClosedLoop` HDMI/eARC keep-alive 및 `analyzeLiveVerify` L/R 스왑 피크 창 수정, `MeasureAudio` MMCSS/QPC 갭 보정/스톨 워치독 통일, `RoomXRay` 96/192 kHz FFT 확장 및 What-If 반사체 상호배타 게이트를 적용했습니다.
+- **UI·업데이터·패키징 하드닝 (`Source/PluginEditor.*`, `Source/AppUpdater.h`, `CMakeLists.txt`, `tools/LucidFieldTracker.rc.in`, `deploy_eqapo.ps1`, `install*.ps1`, `.github/workflows/build.yml`):**
+  - `WinHTTP` 수동 5홉 리다이렉트 호스트 검증, `reconcileUpdateState` 자동 정리, 비차단 백그라운드 업데이터 워커(창 닫기 시 0 ms), 트래커 정상 종료 신호(`LucidField-tracker-stop.flag`), `LucidFieldTracker.exe` `VERSIONINFO` 리소스 내장, 필터 탭 `한도` 점선 실제 DSP(`+6/−9 dB`, `100–300 Hz ±12 dB`, `1.0–1.56 kHz` 테이퍼) 동기화, 설치 스크립트 원자적 교체·중첩 복사 방지·백업 3개 자동 정리 및 CI 태그-버전 일치 게이트를 추가했습니다.
+
 ## 2026-12-29 주요 업데이트 (`v1.13.1` · 37차 정밀 검수 5건 전수 수정 & 정확도 최우선 3단계 헤드트래킹 고도화)
 - **37차 검수 5건 전수 수정 (`37-1`~`37-5`):**
   - **`37-1` 비가관측 `RoomKeeper` 초점거리 오염 차단 & 자가 치유:** 무회전 상태에서 `RoomKeeper` 초점거리 역주입으로 `Elgato Facecam MK.2`(`177.5 cm`)가 `239.95 cm`로 팽창하던 문제를 원천 차단하고, 음속 실측 출처(`lens_acoustic=1`) 게이트와 부팅 즉시 자가 치유 + `RoomAnchor` `≥ 8°` 회전 가드를 적용했습니다.
@@ -34,7 +46,7 @@
   - `HeadFit`이 수렴된 야코비안을 재사용해 추가 영상 샘플링 없이(`< 5 µs`) 눈·눈썹 강체 상안면 스케일 비율(`upperScaleRatio`)과 하안면 가림 플래그를 64바이트 ABI 불변 `PosePrecisionBlock`으로 전송하고, `trustedDepthConcordantCm()` 3중 자(전체·상안면·검출 박스) 정합으로 말하기·턱괴기 허위 깊이는 `-96%` 차단하면서 실제 `+8/+10 cm` 앞숙임·기대기 오차를 `-39~-54%` 줄였습니다.
   - `OneEuroFilter`에 프레임 신뢰도(`lumaUnstable`, `HeadFit::like`, `lowerOccluded`, `faceCutAt`) 가중치를 통합해 정상 정지·이동은 `100%` 비트 동일하게 유지하면서 3프레임 노출 플래시·가림 글리치(`+3.8 cm`)를 `2.94 → 0.05 cm (-98%)` 억제했습니다. 오디오 스레드의 `heldYCm`도 무편향 적응 필터로 정지 수직 흔들림 `-60%`, `+10 cm` 일어남 응답 `60 → 10 ms`를 달성했습니다.
 - **3단계 — 카메라 실제 시야각(`HFOV`) & 1차 방사 배럴 왜곡(`k1`) 자동 보정 (`Source/HeadTrackBridge.h`, `tools/RoomKeeper.h`, `Source/Measure.h`, `tools/xtc_tracker.cpp`):**
-  - 8자세 측정(`LeanFwd/Desk`·`Shift-L/R`)의 경험적 베이즈 소프트-임계 `HFOV` 추정 및 릿지 정규화 방사 왜곡 `k1` 추정과 `RoomKeeper` 배경 코너 기반 `focal` 자동 추출을 결합해 기본 84° 웹캠은 무회귀로 유지하면서 60° 협각 및 85–95° 광각·배럴 렌즈(`k1 = -0.14`)의 깊이·가장자리 오차를 `53–79%` 줄였습니다.
+  - 8자세 측정(`LeanFwd/Desk`·`Shift-L/R`)의 경험적 베이즈 소프트-임계 `HFOV` 추정 및 릿지 정규화 방사 왜곡 `k1` 추정으로 음속 기준 렌즈 파라미터(`lens_acoustic=1`)를 자동 보정하고, `RoomKeeper`는 웹캠이 실제로 `≥ 8°` 이상 회전했을 때만 내부 룸 추적 초점거리를 갱신해 기본 84° 웹캠은 무회귀로 유지하면서 60° 협각 및 85–95° 광각·배럴 렌즈(`k1 = -0.14`)의 깊이·가장자리 오차를 `53–79%` 줄였습니다.
 
 ## 2026-12-29 주요 업데이트 (`v1.12.0` · 우측 3탭 대칭 개편 · 외부 DLL 0 네이티브 자동 업데이트)
 - **우측 패널 `신호 모니터`·`출력 점검` 제거 & 3×3 대칭 UI 완성 (`Source/PluginEditor.h/.cpp`, `tools/xtc_tracker.cpp`):**
@@ -432,14 +444,14 @@
 - 최악 머리·최악 주파수 기준 크로스토크: −7.3 dB (1.6 kHz 부근)
 
 ## 파라미터
-화면: 위는 `좌·우 체감음`, `귀 측정`, 밝은 화면과 어두운 화면을 바꾸는 단추, 왼쪽은 분리도와 그래프, 오른쪽은 `위치`, `신호 모니터`, `카메라`, 아래는 XTC와 헤드트래킹 스위치, 출력입니다.
+화면: 위는 프로필 메뉴, `입체 체감음`, `귀 측정`, 밝은 화면과 어두운 화면을 바꾸는 단추, 왼쪽은 `분리도`·`필터`·`방 진단`, 오른쪽은 `위치`·`음장`·`카메라`, 아래는 XTC와 헤드트래킹 스위치, 출력입니다.
 
 패널의 출력은 돌리는 노브가 아니라 숫자 칸입니다.
 - 숫자를 누르고 새 값을 입력한 뒤 Enter를 누르면 됩니다(쉼표도 됨, 범위를 넘으면 끝값으로 맞춤).
 - 양옆의 − / + 버튼은 한 번 누를 때마다 0.5 dB씩 바꾸고, 누르고 있으면 계속 바뀝니다.
 - 숫자 칸 위에서 마우스 휠을 돌려도 같은 단위로 바뀝니다.
 
-- 스피커 배치(각도·거리): 프로필 메뉴 및 시스템 트레이의 **스피커 배치**에서 프리셋(표준 `25.9° · 2.0 m`, 좁은 다이폴 `15° · 2.0 m`, 책상 니어필드 `30° · 0.9 m`, 정삼각 `30° · 2.0 m`, 넓은 거실 `35° · 2.5 m`) 또는 직접 입력(`8–55°`, `45–500 cm`)을 프로필별로 설정할 수 있습니다(기본값 `25.9° / 200 cm`). DAW 호스트 파라미터(`APVTS`)는 `Output` 1개만 유지하며, 예전 저장 상태의 각도 파라미터는 읽을 때 무시합니다.
+- 스피커 배치(각도·거리): 귀 측정(`8자세`·`빠른 정면`)의 음속 ITD와 다점 이동 기하에서 **스피커 반각과 거리를 자동 인식**해 프로필별로 저장하며 별도 수동 입력이 필요 없습니다(`위치` 탭 상단에 자동 인식 결과 표시). DAW 호스트 파라미터(`APVTS`)는 `Output` 1개만 유지하며, 예전 저장 상태의 각도 파라미터는 읽을 때 무시합니다.
   아래는 각도 설정이 있던 때의 참고입니다. 한쪽 각도 = asin((스피커 사이 거리 / 2) / 스피커까지 거리)이고, 거리는 앉은 자세에서 정수리 가운데부터 고음 콘 가운데까지 잽니다.
   `tools/tuning_study --angle` 결과(대형 머리 반지름 기준으로 스케일링한 18명, 처음 보는 귀, 1–3.5 kHz 중앙값)입니다.
   - 정확할 때 −12.2 dB, ±3° 틀리면 최대 2.5 dB, ±6° 틀리면 최대 4.6 dB를 잃습니다.
@@ -447,8 +459,8 @@
 - 듣는 거리는 설정이 필요 없습니다(`tools/tuning_study --distance`, 강체 구 모델).
   측정 거리(1.2 m)와 달리 0.5 m에 앉아도 차이는 최대 2 dB이고, 그마저 이미 −20 dB 이상 지워지는 곳에서만 생깁니다.
   실제로는 사람마다 다른 귀 모양 때문에 −10~−16 dB에서 막히므로 거리 차이는 묻힙니다.
-- 필터 엔진 (**`실측 방 반사 상쇄`**, 단일 최적 엔진): 하위 3개 필터(`자연 ±3 dB`, `균형 ±6 dB`, `근접 + 저음`)와 `Ear Filter`(`ears`) 선택 매개변수를 없애고, 내 귀 인이어 측정값으로만 만드는 단일 최적 엔진 **`실측 방 반사 상쇄`**(좌·우 2×2 결합 역산 + 85 ms 3대역 시간-주파수 방 반사·정재파 제어 + ADMM, 4096탭, 사이드 한도 ±6 dB / 100–300 Hz 저음 ±12 dB, `LF03` 캐시)만 항상 작동합니다. 센터(L+R)는 전 대역 0 dB 순수 지연으로 통과합니다. 측정 파일이 없으면 XTC 없이 순수 지연만 통과하며, 예전 저장 상태(`ears`, `head`, `angle` 등)를 읽을 때는 삭제된 항목을 자동으로 버리고 `Output`(출력 음량)만 그대로 유지합니다.
-- 실시간 신호 모니터 및 체감·검증 도구(v4 개편 및 버그 수정, 2026-12-20): Equalizer APO-XT에서는 패널(`Editor.exe`, 또는 격리 호스트 `EqualizerAPOHost.exe --edit-pipe`)과 실제 소리를 내는 엔진(`audiodg.exe`, `LOCAL SERVICE`)이 분리되어 있으며, `Editor.exe`는 열린 VST 패널에 루프백 미리듣기 스트림(`PanelFeedEngine`)을 주입하고 무음 입력 시 플러그인 잔향 꼬리가 나오면 스피커로 다시 재생(`Panel monitor`)하는 특성이 있습니다. ClearXTC는 패널이 열려 있을 때 `PanelFeedEngine` 미리듣기 출력을 무음으로 격리해 에코·피드백 루프를 원천 차단하고, 항상 `C:\ProgramData\ClearXTC\ClearXTC-live-v4.bin` 공유 메모리 브리지(`Source/EngineBridge.h`)를 통해 실제 `audiodg.exe`의 측정 파일 로드 여부, 전원 켜짐 여부(`kFlagEngineNotRunning`), 출력 이득 기준이 통일된 실시간 **센터(L+R)** / **사이드(L−R)** / **실제 XTC 상쇄파(wet−dry)** / **리미터 보호량**만 직결 표시합니다. 위의 `좌·우 체감음`으로 방 정재파를 자극하는 순음 없이 부드러운 광대역(150 Hz–4.2 kHz) 핑크 노이즈를 왼쪽 → 가운데 → 오른쪽으로 재생하며 공간 확장을 비교할 수 있고, `신호 모니터`의 `출력 점검`으로 −70 dBFS 연속 유지 단일 스트림에서 배경 재생음 유무를 먼저 확인한 뒤 버퍼 언더런 없이 반대 채널 상쇄파(dB)와 센터(`hLL+hLR`, `hRL+hRR`) 순수 지연 잔차를 검증합니다. 측정 파일 교체 시에는 상위 `config` 폴더의 `LOCAL SERVICE` 읽기 권한 상속을 자동으로 보장합니다(`ensureParentAclInheritance`).
+- 필터 엔진 (**`실측 방 반사 상쇄`**, 단일 최적 엔진): 하위 3개 필터(`자연 ±3 dB`, `균형 ±6 dB`, `근접 + 저음`)와 `Ear Filter`(`ears`) 선택 매개변수를 없애고, 내 귀 인이어 측정값으로만 만드는 단일 최적 엔진 **`실측 방 반사 상쇄`**(좌·우 2×2 결합 역산 + 85–171 ms 3대역 시간-주파수 방 반사·정재파 제어 + ADMM, 8192탭(171 ms) 저역 룸모드 꼬리, 사이드 한도 `+6/−9 dB` / 100–300 Hz 저음 `±12 dB`, `LF06` 캐시)만 항상 작동합니다. 센터(L+R)는 전 대역 0 dB 순수 지연으로 통과합니다. 측정 파일이 없으면 XTC 없이 순수 지연만 통과하며, 예전 저장 상태(`ears`, `head`, `angle` 등)를 읽을 때는 삭제된 항목을 자동으로 버리고 `Output`(출력 음량)만 그대로 유지합니다.
+- 실시간 음장 레이더 및 체감 도구(`v1.12.0` 3×3 대칭 UI 개편): Equalizer APO-XT에서는 패널(`Editor.exe`, 또는 격리 호스트 `EqualizerAPOHost.exe --edit-pipe`)과 실제 소리를 내는 엔진(`audiodg.exe`, `LOCAL SERVICE`)이 분리되어 있으며, `Editor.exe`는 열린 VST 패널에 루프백 미리듣기 스트림(`PanelFeedEngine`)을 주입하고 무음 입력 시 플러그인 잔향 꼬리가 나오면 스피커로 다시 재생(`Panel monitor`)하는 특성이 있습니다. LucidField는 패널이 열려 있을 때 `PanelFeedEngine` 미리듣기 출력을 무음으로 격리해 에코·피드백 루프를 원천 차단하고, `C:\ProgramData\LucidField\LucidField-live-v4.bin` 공유 메모리 브리지(`Source/EngineBridge.h`)를 통해 실제 `audiodg.exe`의 측정 파일 로드 여부, 전원 켜짐 여부(`kFlagEngineNotRunning`), 3대역 음상 레이더·대역별 실효 분리도·리미터 보호량을 직결 표시합니다. 위의 `입체 체감음`으로 부드러운 광대역 핑크 노이즈 좌/가운데/우 및 360° 입체 회전음을 재생하며 공간 확장을 비교할 수 있고, 디지털 루프백 검증은 CLI 도구 `loopback_check.exe`로 수행합니다. 측정 파일 교체 시에는 상위 `config` 폴더의 `LOCAL SERVICE` 읽기 권한 상속을 자동으로 보장합니다(`ensureParentAclInheritance`).
 - Output: 출력
 - XTC 비교 (같은 음량): 화면 아래의 `XTC` 스위치로 XTC만 끄고 켜며 비교합니다. 끈 동안에도 출력(Output) 이득은 그대로 걸리고 지연도 같아서, 바뀌는 것은 XTC뿐입니다(가운데 소리는 켜고 꺼도 음량까지 완전히 같음, 20 ms 크로스페이드). 끈 쪽도 XTC 쪽과 같은 리미터(−0.3 dB)를 거칩니다. 패널이 `C:\ProgramData\ClearXTC`에 `ClearXTC-compare-off.flag`(만료 시각)를 두면, 실제 소리를 내는 오디오 엔진의 ClearXTC도 0.1초 안에 따라 끕니다. 엔진이 따라 끄면 `신호 모니터`에 "XTC 꺼짐"이라고 나옵니다. 패널을 닫으면 XTC가 다시 켜지고, 패널이 갑자기 꺼져도 8초 안에 저절로 켜집니다. 측정 중에는 측정이 우선입니다(이득 1).
   - 처음 판(3447752)은 이 파일을 EQ APO 설정 폴더에 두고 2초마다 갱신했는데, 끈 동안 2초마다 "틱" 소리가 났습니다. EQ APO는 설정 폴더(하위 폴더 포함)의 파일이 하나라도 바뀌면 설정을 통째로 다시 읽고 플러그인을 새로 만듭니다. 설정 폴더의 관계없는 파일을 6번 고쳐 보니 6번 모두 audiodg에 새 ClearXTC 스레드가 생겼고, 아무것도 안 고친 6번은 0번이었습니다. 그래서 실행 중에 바뀌는 파일(비교·측정 신호, 엔진 상태)은 설정 폴더 밖 `C:\ProgramData\ClearXTC`에 둡니다(`ClearXtcProcessor::getSignalFolder`). 또 새로 만들어진 ClearXTC가 첫 블록부터 비교·측정 상태를 따르게 했습니다(예전에는 몇십 ms 동안 XTC를 켠 채 시작).
@@ -814,8 +826,8 @@ HRTF 데이터 다시 만들기(테스트·도구용, 플러그인에는 안 들
 
 ## 고도화 확장 기능 (2026-12-20 추가)
 - **큰 음악에서 전체가 눌리는 것을 1 dB 안으로** (`Source/Limiter.h`, `Source/XtcDesign.h`의 `addedBassFilter`, 2026-12-23): XTC는 옆 소리의 100–300 Hz를 최대 12 dB 키웁니다. 큰 음악이 리미터에 닿는 까닭이 이것인데, 예전에는 그때마다 목소리와 기타까지 전체가 출렁였습니다. 이제 전체는 1 dB까지만 낮추고, 더 넘치는 만큼은 넘친 스피커에서 XTC가 더한 저음만 잠깐 덜어 냅니다. 크게 누른 완성본을 출력 −3 dB로 틀 때 전체가 눌리는 양이 최대 3.7 → 1.0 dB, 1 dB 넘게 눌린 시간이 45 → 3%입니다(평균은 1.1 → 0.8 dB, 실제 플러그인으로 잼). 한계 아래에서는 비트 단위로 투명하고 지연은 늘지 않습니다. 저음에서 다 덜어 내면 전체는 안 눌리지만 옆 자리에서 좌우 나뉨이 1–2 dB 줄어서, 예전보다 줄지 않는 몫으로 나눴습니다(측정 자리 여섯, 100 Hz–1 kHz, 계산. 옆 소리로 낸 45 Hz 한 음만 있을 때는 예외로 최대 0.8 dB 줍니다). 대신 넘치는 동안 저음의 크기는 예전보다 빠르게 움직입니다.
-- **폐루프 보정은 뺐습니다** (2026-12-24): 필터를 켠 채 정면을 한 번 더 재어 필터를 고치던 단계입니다. 방과 귀까지의 소리길은 필터를 켜고 재나 끄고 재나 같아서 새로 알게 되는 것이 없습니다. 실제로 녹음한 다섯 번을 견주면, 고친 필터의 나뉨은 고치기 전보다 +0.1, −1.5, −2.3, +0.5, −0.4 dB였습니다(250–1000 Hz, 셋째 말고는 고치는 데 쓰지 않은 녹음에서 채점). 귀 측정 한 번이면 되고, 정면만 다시 잴 때는 `빠른 정면`을 씁니다. 연구용 명령 `xtc_measure refine`은 남겨 두었습니다.
-- **120 Hz 광학 헤드트래킹 및 추가 지연 0 ms 무착색 다점 동적 XTC** (`tools/xtc_tracker.cpp`, `Source/HeadTrackBridge.h`, `Source/DynamicConvolver.h`, 2026-12-21): 외부 DLL 없이 Windows 기본 Media Foundation(`IMF2DBuffer` 지원) + `Windows.Media.FaceAnalysis` + 5점 서브픽셀 ZNCC 광학 추적기로 최대 120 Hz에서 청취자 3차원 자세(`가로 x cm · 앞뒤 z cm · 고개 회전 yaw°`)를 추정하고, 공유 메모리 시퀀스 락으로 `audiodg.exe` 오디오 엔진에 락프리로 전달합니다(트래킹을 켜면 재부팅 후에도 동작하도록 현재 사용자 로그인 자동 실행 `HKCU\...\Run\ClearXTC Tracker`가 등록되며, 끄면 즉시 해제됩니다). 오디오 스레드는 기존 9.5 ms 지연을 전혀 늘리지 않고(리미터 미리보기 예산 안의 16샘플을 공유해 추가 지연 0 ms), **32탭 카이저 창 싱크(Windowed-Sinc) 다상 분수 지연 추적기**(`SpeakerWavefrontTracker`, 20 Hz–16 kHz 전 소수 지연 진폭 편차 ±0.01 dB 이내 + 도플러 방지 속도 제한)와 2단계 무지연 분할 컨볼버(`DynamicSideConvolver`, 3중 락프리 포즈 뱅크)로 센터 음색 흔들림 없이 다점 4096탭 필터를 실시간 보간합니다.
+- **원스톱 2차 폐루프 잔차 보정(`XTCR`)** (`Source/ClosedLoop.h`, `v1.11.0` 정식 통합): 초기 단일 스윕 버전(2026-12-24)은 일반화 이득이 없어 잠시 제외했다가, 교차검증 게이트·가역 잔차 구조(`XTCR`, 원복 가능)와 14.9초 고속 시퀀스를 도입해 USB 직결 `[정밀 측정]`/`[빠른 정면]`에 자동 통합했습니다.
+- **120 Hz 광학 헤드트래킹 및 추가 지연 0 ms 무착색 다점 동적 XTC** (`tools/xtc_tracker.cpp`, `Source/HeadTrackBridge.h`, `Source/DynamicConvolver.h`, 2026-12-21): 외부 DLL 없이 Windows 기본 Media Foundation(`IMF2DBuffer` 지원) + `Windows.Media.FaceAnalysis` + 5점 서브픽셀 ZNCC 광학 추적기로 최대 120 Hz에서 청취자 4차원 자세(`가로 x cm · 높이 y cm · 앞뒤 z cm · 고개 회전 yaw°`)를 추정하고, 공유 메모리 시퀀스 락으로 `audiodg.exe` 오디오 엔진에 락프리로 전달합니다(트래킹 또는 자동 업데이트를 켜면 재부팅 후에도 동작하도록 현재 사용자 로그인 자동 실행 `HKCU\...\Run\LucidField Tracker`가 등록됩니다). 오디오 스레드는 기존 9.5 ms 지연을 전혀 늘리지 않고(리미터 미리보기 예산 안의 16샘플을 공유해 추가 지연 0 ms), **32탭 카이저 창 싱크(Windowed-Sinc) 다상 분수 지연 추적기**(`SpeakerWavefrontTracker`, 20 Hz–16 kHz 전 소수 지연 진폭 편차 ±0.01 dB 이내 + 도플러 방지 속도 제한)와 2단계 무지연 분할 컨볼버(`DynamicSideConvolver`, SSE2 벡터화 + 락프리 포즈 뱅크)로 센터 음색 흔들림 없이 다점 8192탭(171 ms) 필터를 실시간 보간합니다.
 - **7구역 다점 인이어 측정(`XTPM`) · 음향 자기 보정 · 무틱 후보 미리듣기** (`Source/Measure.h`, `Source/MeasurePanel.cpp`, 2026-12-21): `8자세` 측정(정면 2회, 좌·우 고개 회전, 상체 앞숙임, 좌·우 자리 이동, 책상 자세, 약 1분 50초) 시 정면 기준 필터 성능을 깎지 않고 분리 보존하면서 6구역 오프센터 전달함수 역필터(`XTPM` 트레일러)를 함께 생성하며, 양 귀 도달 시간차로 각 구역의 실제 이동 거리(`cm`)와 회전 각도(`°`) 및 주요 반사음 시간대를 자동 진단합니다. `빠른 정면`(약 40초)과 예전 5자세, 7자세 녹음도 `녹음 파일 열기`로 자동 판별하고, 적용 전 현재 필터와 새 후보를 끊김 없이 비교하는 `미리 듣기`를 지원합니다.
 - **귀로 영점 맞추기** (`Source/EarAim.h`, `Source/EarAimPanel.cpp`, `tests/ear_aim_test.cpp`, 2026-12-22): 웹캠은 머리가 얼마나 움직였는지는 알지만 필터에 맞는 자리가 어디인지는 모릅니다. 헤드트래킹을 켜고 `위치`의 `귀로 맞추기`를 누르고 평소처럼 앉아 두 소리 중 어느 쪽이 더 떨리는지 답하면(보통 16번, 1분 남짓) 그 자리를 계산해 웹캠 영점에 넣습니다. 한 번만 하면 됩니다.
   - 원리: 한 채널에는 배음 묶음을, 다른 채널에는 4 Hz 높은 같은 묶음을 필터에 통과시켜 틉니다. 다 지우지 못한 크로스토크가 짝을 만나면 4 Hz로 떨립니다. 오른쪽 스피커를 60 μs 이르게 한 소리와 늦게 한 소리가 똑같이 떨리는 지연이 지금 머리에 필요한 지연입니다.
