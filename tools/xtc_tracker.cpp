@@ -3602,16 +3602,6 @@ struct TrayActions
                                                enabled ? "1" : "0");
     }
 
-    static bool isDeepBassEnabled (const std::string& sigFolder)
-    {
-        return readBoolFlag (sigFolder, "LucidField-deepbass.flag", false);
-    }
-
-    static bool setDeepBassEnabled (const std::string& sigFolder, bool enabled)
-    {
-        return writeBoolFlag (sigFolder, "LucidField-deepbass.flag", enabled);
-    }
-
     static bool isPhaseGuardEnabled (const std::string& sigFolder)
     {
         return readBoolFlag (sigFolder, "LucidField-guard.txt", false);
@@ -5003,12 +4993,7 @@ int runSelfTest()
             shm.readControl (ctrlOff);
             const auto cfgOff = xtc::ht::loadPersistedConfig (sig);
 
-            // 5. v1.5.0 LF05 + Carbon 29-4: deep-bass flag, trusted concordant coach + SeatZero parity & 0.6 cm hysteresis
-            const bool dbDef = TrayActions::isDeepBassEnabled (sig);
-            TrayActions::setDeepBassEnabled (sig, true);
-            const bool dbOn  = TrayActions::isDeepBassEnabled (sig);
-            TrayActions::setDeepBassEnabled (sig, false);
-            const bool lf05FlagsOk = ! dbDef && dbOn && ! TrayActions::isDeepBassEnabled (sig);
+            // 5. v1.12.0 phase-guard flag + Carbon 29-4: trusted concordant coach + SeatZero parity & 0.6 cm hysteresis
             const bool pgDef = TrayActions::isPhaseGuardEnabled (sig);
             TrayActions::setPhaseGuardEnabled (sig, true);
             const bool pgOn = TrayActions::isPhaseGuardEnabled (sig);
@@ -5052,11 +5037,11 @@ int runSelfTest()
 
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
-            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, LF05+guard flags, 29-4 coach & clean disable",
+            check ("trayActions: lease non-fighting, measuring guard, profile+geometry switch, SeatZero adoption, guard flag, 29-4 coach & clean disable",
                    shmOk && active1 && renew1 && ! activeAfterClear && yieldedCleanly
                    && blockedWhileMeas && swOk && stampAfter > stampBefore && earsNow == "EARS_ALPHA_V1"
                    && std::abs (cfgA.speakerHalfAngleDeg - 25.9f) < 0.05f && std::abs (cfgA.speakerDistCm - 200.0f) < 0.5f && ! cfgA.speakerGeometryManual
-                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && lf05FlagsOk && pgFlagOk && coach29_4Ok);
+                   && ctrlAfter.customZeroToken >= 1u && recTok >= 2u && seatAdoptedOk && ctrlOff.enabled == 0u && ! cfgOff.enabled && pgFlagOk && coach29_4Ok);
         }
 
         // 6. v1.12.0 Native AppUpdater offline verification (SemVer, JSON/SHA256SUMS, BCrypt tamper reject, atomic config.txt hot-swap, idle daemon heartbeat)
@@ -5622,7 +5607,6 @@ private:
     static constexpr UINT     kCmdToggleXtc        = 100;
     static constexpr UINT     kCmdToggleHt         = 101;
     static constexpr UINT     kCmdRecenter         = 102;
-    static constexpr UINT     kCmdToggleDeepBass   = 104;
     static constexpr UINT     kCmdTogglePhaseGuard = 105;
     static constexpr UINT     kCmdUpdateAction     = 106;
     static constexpr UINT     kCmdToggleAutoUpdate = 107;
@@ -5912,14 +5896,10 @@ private:
         AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
-        // v1.5.0 LF05 + v1.12.0 phase guard acoustic engine toggles
-        const bool dbOn  = TrayActions::isDeepBassEnabled (sigFolder);
+        // v1.12.0 phase guard toggle
         const bool pgOn  = TrayActions::isPhaseGuardEnabled (sigFolder);
-        const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW (menu, MF_STRING | lf05Dis | (dbOn ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
-        AppendMenuW (menu, MF_STRING | lf05Dis | (pgOn ? MF_CHECKED : MF_UNCHECKED),
+        AppendMenuW (menu, MF_STRING | ((measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0) | (pgOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdTogglePhaseGuard, utf8W ("역위상 보호 (인공 역위상 완화)").c_str());
 
         // Listener profile submenu
@@ -6007,11 +5987,6 @@ private:
                 recenterDueMs = 0;
             else if (htOn)
                 recenterDueMs = xtc::ht::nowEpochMs() + 3000;
-            refreshTrayVisuals (h);
-        }
-        else if (cmd == kCmdToggleDeepBass && hasEars && ! measuring)
-        {
-            TrayActions::setDeepBassEnabled (sigFolder, ! dbOn);
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdTogglePhaseGuard && hasEars && ! measuring)
