@@ -1913,7 +1913,6 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     auto makeLiveClosedLoopOpts = [&] (const juce::File& earsFile)
     {
         xtc::closedloop::RuntimeDesignOpts opts;
-        opts.highBandAllPass      = proc.isAllPassHighEnabled();
         opts.extendedBassTail     = true;
         opts.delay48k             = 384;
         opts.roomInvariantMix     = (double) proc.getRoomInvariantMix();
@@ -2946,7 +2945,6 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
 
                 // CRITICAL: fresh measurement starts at age=0h -> AUDIODG.EXE runs roomInvariantMix=0.0!
                 xtc::closedloop::RuntimeDesignOpts inlineClOpts;
-                inlineClOpts.highBandAllPass      = proc.isAllPassHighEnabled();
                 inlineClOpts.extendedBassTail     = true;
                 inlineClOpts.delay48k             = 384;
                 inlineClOpts.roomInvariantMix     = 0.0;

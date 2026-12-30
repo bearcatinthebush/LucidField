@@ -1092,7 +1092,6 @@ void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& o
 
     const bool headLive  = stageIn.trackingOn && stageIn.headSeen;
     const bool multiPose = headLive && (stageIn.tel.poseBins > 1 || ! poseAnchors.empty());
-    const bool apHighOn  = ! stageIn.fromEngine || (f & kFlagEngineNotRunning) != 0u || (f & kFlagAllPassHighOn) != 0u;
     const bool guardOn   = (f & kFlagPhaseGuardOn) != 0u;
     const float guardShare = guardOn ? juce::jlimit (0.15f, 1.0f, stageIn.tel.phaseGuardShare) : 1.0f;
 
@@ -1108,10 +1107,10 @@ void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& o
         }
     }
 
-    // Sweet-spot radii: untracked static vs Quick-Front wavefront tracking vs multi-pose + dynamic high-band phase lock
+    // Sweet-spot radii: untracked static vs Quick-Front wavefront tracking vs multi-pose
     const float rOff[3]   = { 18.0f, 8.5f, 4.2f };
-    const float rWave[3]  = { 34.0f, 18.0f, apHighOn ? 14.0f : 5.5f };
-    const float rMulti[3] = { 44.0f, 30.0f, apHighOn ? 18.0f : 8.0f };
+    const float rWave[3]  = { 34.0f, 18.0f, 5.5f };
+    const float rMulti[3] = { 44.0f, 30.0f, 8.0f };
 
     for (int b = 0; b < 3; ++b)
     {
@@ -1133,8 +1132,6 @@ void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& o
         float keep = juce::jlimit (0.0f, 1.0f, zeroPenalty * distFactor * yawPenalty);
         if (b < 2 && guardShare < 0.99f)
             keep *= guardShare;
-        if (b == 2 && ! apHighOn && (! liveVerify.valid || liveVerify.allPassHi))
-            keep *= 0.25f;
         outSep[b] = effOff + keep * (curveOnSep[b] - effOff);
     }
 }
@@ -2673,7 +2670,6 @@ void ClearXtcEditor::openProfileMenu()
             menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
         }
         menu.addSeparator();
-        menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
         const bool secNow = proc.isSecondListenerDetected();
         menu.addItem (2027, secNow ? K ("2인 청취 자동 완화 · 2인 감지 중") : K ("2인 청취 자동 완화 (웹캠 감지)"),
                       true, proc.isDualZoneEnabled());
@@ -2771,13 +2767,6 @@ void ClearXtcEditor::openProfileMenu()
                                 }
                                 else if (err.isNotEmpty())
                                     safe->tell (err, true);
-                            }
-                            else if (choice == 2020)
-                            {
-                                const bool next = ! safe->proc.isAllPassHighEnabled();
-                                safe->proc.setAllPassHighEnabled (next);
-                                safe->tell (next ? K ("고역 위상 확장(1.25–5.2 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
-                                                 : K ("고역 위상 확장을 껐어요. 1.25 kHz 이상을 자연 통과로 되돌렸어요."));
                             }
                             else if (choice == 2027)
                             {

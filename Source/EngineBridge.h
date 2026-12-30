@@ -37,8 +37,7 @@ enum EngineFlags : uint32_t
     kFlagHeadTrackLocked  = 1u << 7,
     kFlagCandidateAbOn    = 1u << 8,
     kFlagPhaseGuardOn     = 1u << 9,
-    kFlagAllPassHighOn    = 1u << 10,
-    // bit 11 reserved (deep-bass); bits 12..13 reserved (3D Room EQ); bit 14 reserved (world-stage)
+    // bit 10 reserved (high-band extension of versions 1.5 to 1.17); bit 11 reserved (deep-bass); bits 12..13 reserved (3D Room EQ); bit 14 reserved (world-stage)
     kFlagDualZoneOn       = 1u << 15,
     kFlagSecondListener   = 1u << 16
 };

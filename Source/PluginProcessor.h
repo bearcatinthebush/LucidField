@@ -67,11 +67,6 @@ public:
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
 
-    // LF06 Hybrid 60 ms + 6 ms Direct-Sound All-Pass High-Band (1.25-5.2 kHz, |H|=1.000, default ON)
-    bool isAllPassHighEnabled() const { return allPassHighEnabled.load (std::memory_order_relaxed); }
-    void setAllPassHighEnabled (bool enable, bool persist = true);
-    static juce::File getAllPassHighFile();
-
     // v1.17.0: Automatic 2-Person Listener Detection & Opt-In Safe Stage Softening (default OFF)
     bool isDualZoneEnabled() const { return dualZoneEnabled.load (std::memory_order_relaxed); }
     void setDualZoneEnabled (bool enable, bool persist = true);
@@ -104,7 +99,6 @@ public:
         bool    valid      = false;
         int64_t measuredMs = 0;
         int     activeTaps = 0;
-        bool    allPassHi  = true;
         float   band100[3] = {};    // 0-100 ms room-included: 125-400 / 400-1.6k / 1.6-3.5k Hz
         float   band6[3]   = {};    // 0-6 ms direct sound:    125-400 / 400-1.6k / 1.6-3.5k Hz
         float   core100    = 0.0f;  // 250-1000 Hz, 0-100 ms
@@ -225,7 +219,6 @@ private:
     void checkMeasuringFlag();
     void checkCompareFlag();
     void checkPhaseGuardFlag();
-    void checkAllPassHighFlag();
     void checkDualZoneFlag();
     void checkMicCalFiles (bool forceReload = false);
     std::vector<xtc::RoomEqPoseMap> buildEffectiveRoomEqMapsLocked (const xtc::MeasuredSet& activeSet,
@@ -264,7 +257,6 @@ private:
     xtc::dyn::ContentPhaseGuard phaseGuard;
     float dualXtcScale = 1.0f;
     std::atomic<bool> phaseGuardEnabled { false };
-    std::atomic<bool> allPassHighEnabled { true };
     std::atomic<bool> dualZoneEnabled { false };
     std::atomic<bool> liveSecondListener { false };
     std::atomic<bool> simSecondListener { false };
@@ -565,7 +557,7 @@ private:
     xtc::ht::ControlBlock cachedAudioCtrl {};
     bool    hasCachedAudioCtrl = false;
     float   heldXCm = 0.0f, heldYCm = 0.0f, heldYVel = 0.0f, heldZCm = 0.0f, heldYawDeg = 0.0f, heldRoomYawDeg = 0.0f;
-    bool    hasSentPose = false, sentHiBand = false, sentAlign = false, sentHpOn = false;
+    bool    hasSentPose = false, sentHiBand = false, sentAlign = false;
     float   sentXCm = 0.0f, sentYCm = 0.0f, sentZCm = 0.0f, sentYawDeg = 0.0f;
     bool    hasSentWavefront = false;
     float   sentWaveXCm = 0.0f, sentWaveZCm = 0.0f;
@@ -577,7 +569,6 @@ private:
     int64_t lastHabitSampleMs = 0, lastHabitSaveMs = 0;
 
     xtc::dyn::DynamicSideConvolver dynamicConvolver;
-    xtc::dyn::DynamicHighPhaseConvolver highPhaseConvolver; // v1.14.0 zero-latency 1.3-5.2 kHz dynamic phase-lock delta
     xtc::dyn::SpeakerWavefrontTracker wavefrontTracker;
     xtc::dyn::DynamicSideConvolver bassConvolver;           // v1.14.0 directional 90-350 Hz upper bass branch
     xtc::dyn::SpeakerWavefrontTracker bassTracker;

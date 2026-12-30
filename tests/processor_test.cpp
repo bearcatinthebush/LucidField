@@ -4351,70 +4351,53 @@ int main()
                             check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && auto28_1Ok && migManualOk && xtpgV2AutoOk && candGeomOk && wasMan && nowAuto,
                                    "v1.3.3: Carbon 28th fixes (28-1 acoustic triangulation/yaw/off-axis, 28-2 manual migration/XTPG v2, 28-3 candidate geom sync) pass");
 
-                            // [v1.5.0 LF05] All-pass high-band toggle (default ON), fixed 456 smp low-latency
-                            // with exact 0.000 mono centre parity, telemetry flags, and active pose anchors for 3D radar
+                            // [v1.5.0 LF05] Fixed 456 smp latency, exact mono centre, active pose anchors for the 3D radar, and the flag file
+                            // of the high-band extension (versions 1.5 to 1.17): neither read nor touched, the sound is the same with 1 and 0
                             {
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
-                                ClearXtcProcessor cp5;
-                                cp5.prepareToPlay (48000.0, 480);
-                                setParam (cp5, "output", 0.0f);
-                                settle (cp5, 480);
-                                const bool apDefaultOn  = cp5.isAllPassHighEnabled();
-                                const int  latStd       = cp5.getLatencySamples();
-                                bool ext5 = false;
-                                const auto telStd = cp5.getLiveTelemetry (ext5);
-                                const bool telStdOk = (telStd.flags & xtc::bridge::kFlagAllPassHighOn) != 0;
-                                const auto anchors = cp5.getActivePoseAnchors();
-
-                                // Toggle all-pass OFF -> latency stays fixed at 456 smp and telemetry reflects OFF
-                                auto pumpEvents = [] ()
+                                const auto oldFlag = ClearXtcProcessor::getSignalFolder().getChildFile ("LucidField-allpass.flag");
+                                int  latStd = 0;
+                                size_t nAnchors = 0;
+                                float monoErr = 0.0f, sideDiff = 0.0f, sidePeak = 0.0f;
+                                bool flagUntouched = true;
+                                juce::AudioBuffer<float> sideFirst;
+                                for (const char* text : { "1", "0" })
                                 {
-                                    MSG msg {};
-                                    while (PeekMessageW (&msg, nullptr, 0, 0, PM_REMOVE))
+                                    oldFlag.replaceWithText (text);
+                                    oldFlag.setLastModificationTime (juce::Time (2025, 5, 6, 7, 8, 9));
+                                    const auto stamp = oldFlag.getLastModificationTime();
+                                    ClearXtcProcessor cp5;
+                                    cp5.prepareToPlay (48000.0, 480);
+                                    setParam (cp5, "output", 0.0f);
+                                    settle (cp5, 480);
+                                    latStd   = cp5.getLatencySamples();
+                                    nAnchors = cp5.getActivePoseAnchors().size();
+                                    juce::AudioBuffer<float> imp (2, 12000);
+                                    imp.clear();
+                                    imp.setSample (0, 0, 0.5f);
+                                    imp.setSample (1, 0, 0.5f);
+                                    const auto impOut = run (cp5, imp, 480);
+                                    for (int i = 0; i < impOut.getNumSamples(); ++i)
                                     {
-                                        TranslateMessage (&msg);
-                                        DispatchMessageW (&msg);
+                                        const float expected = (i == latStd) ? 0.5f : 0.0f;
+                                        monoErr = std::max ({ monoErr,
+                                                              std::abs (impOut.getSample (0, i) - expected),
+                                                              std::abs (impOut.getSample (1, i) - expected) });
                                     }
-                                };
-                                const int vApBefore = cp5.getCurveVersion();
-                                cp5.setAllPassHighEnabled (false);
-                                for (int w = 0; w < 200 && cp5.getCurveVersion() == vApBefore; ++w)
-                                {
-                                    pumpEvents();
-                                    juce::Thread::sleep (20);
+                                    imp.clear();
+                                    imp.setSample (0, 0, 0.4f);
+                                    imp.setSample (1, 0, -0.4f);
+                                    const auto sideOut = run (cp5, imp, 480);
+                                    if (sideFirst.getNumSamples() == 0) sideFirst = sideOut;
+                                    for (int c = 0; c < 2; ++c)
+                                        for (int i = 0; i < sideOut.getNumSamples(); ++i)
+                                        {
+                                            sideDiff = std::max (sideDiff, std::abs (sideOut.getSample (c, i) - sideFirst.getSample (c, i)));
+                                            sidePeak = std::max (sidePeak, std::abs (sideOut.getSample (c, i)));
+                                        }
+                                    flagUntouched = flagUntouched && oldFlag.loadFileAsString() == juce::String (text) && oldFlag.getLastModificationTime() == stamp;
                                 }
-                                pumpEvents();
-                                settle (cp5, 480);
-                                const int latApOff = cp5.getLatencySamples();
-                                const auto telOff = cp5.getLiveTelemetry (ext5);
-                                const bool telOffOk = (telOff.flags & xtc::bridge::kFlagAllPassHighOn) == 0;
-
-                                // Verify pure LTI mono centre (L = R) impulse lands at exact latApOff = 456 with 0.000 error
-                                juce::AudioBuffer<float> imp (2, 2400);
-                                imp.clear();
-                                imp.setSample (0, 0, 0.5f);
-                                imp.setSample (1, 0, 0.5f);
-                                const auto impOut = run (cp5, imp, 480);
-                                float monoErr = 0.0f;
-                                for (int i = 0; i < impOut.getNumSamples(); ++i)
-                                {
-                                    const float expected = (i == latApOff) ? 0.5f : 0.0f;
-                                    monoErr = std::max ({ monoErr,
-                                                          std::abs (impOut.getSample (0, i) - expected),
-                                                          std::abs (impOut.getSample (1, i) - expected) });
-                                }
-
-                                // Toggle back to default (all-pass ON -> 456 smp)
-                                const int vApOff = cp5.getCurveVersion();
-                                cp5.setAllPassHighEnabled (true);
-                                for (int w = 0; w < 200 && cp5.getCurveVersion() == vApOff; ++w)
-                                {
-                                    pumpEvents();
-                                    juce::Thread::sleep (20);
-                                }
-                                pumpEvents();
-                                settle (cp5, 480);
-                                const int latBack = cp5.getLatencySamples();
+                                oldFlag.deleteFile();
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", activeEars.getFullPathName().toRawUTF8());
 
                                 // [v1.5.1 29-2] Profile-isolated room-history.bin: switching profiles swaps per-listener history without leaking
@@ -4444,12 +4427,10 @@ int main()
                                     histIsoOk = swBackAlpha && alphaRestored && swToBeta && betaClean;
                                 }
 
-                                std::printf ("[v1.5.0/v1.5.1 LF05+29th] apDef=%d lat=(%d->%d->%d) monoErr456=%.2e tel=(%d/%d) anchors=%zu histIso=%d\n",
-                                             apDefaultOn ? 1 : 0, latStd, latApOff, latBack,
-                                             monoErr, telStdOk ? 1 : 0, telOffOk ? 1 : 0, anchors.size(), histIsoOk ? 1 : 0);
-                                check (apDefaultOn && latStd == 456 && latApOff == 456 && latBack == 456
-                                       && monoErr < 1e-5f && telStdOk && telOffOk && ! anchors.empty() && histIsoOk,
-                                       "v1.5.0/v1.5.1 LF05 all-pass flag, fixed 456 smp latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
+                                std::printf ("[v1.5.0/v1.5.1 LF05+29th] lat=%d monoErr456=%.2e oldFlag=(side diff %.1e of %.2f, untouched=%d) anchors=%zu histIso=%d\n",
+                                             latStd, monoErr, sideDiff, sidePeak, flagUntouched ? 1 : 0, nAnchors, histIsoOk ? 1 : 0);
+                                check (latStd == 456 && monoErr < 1e-5f && sideDiff == 0.0f && sidePeak > 0.1f && flagUntouched && nAnchors > 0 && histIsoOk,
+                                       "v1.5.0/v1.5.1 LF05 fixed 456 smp latency & 0.000 mono parity, old high-band flag file ignored, anchors & profile room-history isolation");
 
                                 // [v1.5.2/v1.5.3 30th+31st] Equalizer APO warm open (<150ms, GFC3 fast Init, 65536-smp AnalysisThread <25ms) + sleep wake parity
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
@@ -4546,13 +4527,15 @@ int main()
                                 const auto ancWarm = cpWarm.getActivePoseAnchors();
                                 juce::Thread::sleep (120);   // well past run() tick 0 (15 ms) — must NOT trigger redundant reload!
                                 const int vAfterTick0 = cpWarm.getCurveVersion();
-                                // Lazy load on toggle: flipping AllPass must lazily load myEars and redesign curves!
-                                cpWarm.setAllPassHighEnabled (false);
+                                // Lazy load on a change: another loudspeaker geometry must lazily load myEars and redesign the curves!
+                                const float angWarm = cpWarm.getSpeakerHalfAngleDeg(), distWarm = cpWarm.getSpeakerDistCm();
+                                const bool manWarm = cpWarm.isSpeakerGeometryManual();
+                                cpWarm.setSpeakerGeometry (angWarm + 4.0f, distWarm, true);
                                 for (int w = 0; w < 200 && cpWarm.getCurveVersion() <= vAfterTick0; ++w)
                                     juce::Thread::sleep (15);
                                 const int vAfterToggle = cpWarm.getCurveVersion();
                                 const auto cAfterToggle = cpWarm.getCurves();
-                                cpWarm.setAllPassHighEnabled (true);
+                                cpWarm.setSpeakerGeometry (angWarm, distWarm, manWarm);
                                 // Lazy load on makeAimProbe + setSpeakerGeometryAuto from a fresh warm panel
                                 SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
                                 ClearXtcProcessor cpWarm2;
@@ -4566,7 +4549,7 @@ int main()
                                 std::printf ("[v1.5.2 30th GUI] warmMs=%.2f v=(open=%d,tick0=%d,tog=%d) pts=%zu anc=%zu probe=%d ok=%d\n",
                                              warmMs, vAfterOpen, vAfterTick0, vAfterToggle, cWarm.f.size(), ancWarm.size(),
                                              lazyProbe.valid() ? 1 : 0, fix30GuiOk ? 1 : 0);
-                                check (fix30GuiOk, "v1.5.2 30th Equalizer APO warm open (<150ms, zero tick-0 reload) & lazy reload on toggle/aim/geom");
+                                check (fix30GuiOk, "v1.5.2 30th Equalizer APO warm open (<150ms, zero tick-0 reload) & lazy reload on geometry change/aim/geom");
 
                                 // [v1.6.0 LF06] End-to-end 4x True-Peak (dBTP) protection at 0 ms added latency (exact 456 smp @ 48 kHz)
                                 {
@@ -5363,8 +5346,7 @@ int main()
             // v1.14.0 runtime regression checks:
             //   1) LookaheadLimiter 2-band Sub-First preserves directional 165 Hz upper bass over 55 Hz sub & stays <= ceiling
             //   2) DynamicSideConvolver::processTriple matches 3 independent convolvers (< 1e-6) across irregular blocks
-            //   3) DynamicHighPhaseConvolver matches direct 1024-tap linear convolution (< 1e-5) & bypasses at center (0.0f)
-            //   4) ClearXtcProcessor keeps APVTS=1 & 0.000 dB exact pure-delay mono center
+            //   3) ClearXtcProcessor keeps APVTS=1 & 0.000 dB exact pure-delay mono center
             {
                 const double fs = 48000.0;
                 // 1) 2-band Sub-First Limiter test
@@ -5454,43 +5436,7 @@ int main()
                                                (double) std::abs (bL[i] - rbL[i]), (double) std::abs (bR[i] - rbR[i]),
                                                (double) std::abs (cL[i] - rcL[i]), (double) std::abs (cR[i] - rcR[i]) });
 
-                // 3) DynamicHighPhaseConvolver accuracy + exact center zero bypass
-                auto hpcPtr = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
-                auto& hpc = *hpcPtr;
-                hpc.prepare (fs);
-                std::vector<std::vector<float>> dL (5), dR (5);   // halfSpan=2 -> slots 0..4, center=2 empty
-                dL[3].assign (1024, 0.0f); dR[3].assign (1024, 0.0f);
-                dL[3][17] = 0.4f;  dL[3][240] = -0.35f; dL[3][700] = 0.15f;
-                dR[3][29] = -0.3f; dR[3][240] =  0.25f; dR[3][820] = -0.12f;
-                hpc.loadTable (12, 2, dL, dR, 0);
-                // Center bypass (0 us -> slot 2 empty)
-                hpc.setTargetDelayUs (true, 0.0f);
-                hpc.snapToTarget();
-                std::vector<float> hp0L (512, 0.0f), hp0R (512, 0.0f);
-                hpc.processAdd (xIn.data(), hp0L.data(), hp0R.data(), 512);
-                float maxCenterAdd = 0.0f;
-                for (int i = 0; i < 512; ++i) maxCenterAdd = std::max ({ maxCenterAdd, std::abs (hp0L[i]), std::abs (hp0R[i]) });
-                // Off-center slot 3 (+12 us) vs direct linear convolution across irregular block sizes
-                hpc.reset();
-                hpc.setTargetDelayUs (true, 12.0f);
-                hpc.snapToTarget();
-                std::vector<float> hpL (Nt, 0.0f), hpR (Nt, 0.0f);
-                for (int pos = 0, bi = 0; pos < Nt; ++bi)
-                {
-                    const int m = std::min (blkSeq[bi % 6], Nt - pos);
-                    hpc.processAdd (xIn.data() + pos, hpL.data() + pos, hpR.data() + pos, m);
-                    pos += m;
-                }
-                double maxHpErr = 0.0;
-                for (int i = 0; i < Nt; ++i)
-                {
-                    double refL = 0.0, refR = 0.0;
-                    const int km = std::min (i + 1, 1024);
-                    for (int k = 0; k < km; ++k) { refL += xIn[i - k] * dL[3][k]; refR += xIn[i - k] * dR[3][k]; }
-                    maxHpErr = std::max ({ maxHpErr, std::abs ((double) hpL[i] - refL), std::abs ((double) hpR[i] - refR) });
-                }
-
-                // 4) APVTS=1 + 0.000 dB exact pure-delay mono center invariant
+                // 3) APVTS=1 + 0.000 dB exact pure-delay mono center invariant
                 const auto p14Sig = juce::File::getSpecialLocation (juce::File::tempDirectory)
                                         .getChildFile ("LucidField_v1140_sig_" + juce::String (juce::Time::currentTimeMillis()));
                 p14Sig.createDirectory();
@@ -5514,43 +5460,16 @@ int main()
                 SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                 p14Sig.deleteRecursively();
 
-                std::printf ("[v1.14.0] lim2(sub=%.2f,up=%.2f,pk=%.3f,idle=%d) tripleErr=%.1e hp(ctr=%.1e,err=%.1e) monoOk=%d\n",
+                std::printf ("[v1.14.0] lim2(sub=%.2f,up=%.2f,pk=%.3f,idle=%d) tripleErr=%.1e monoOk=%d\n",
                              minSubShare, minUpShare, maxOutPeak, lim2IdleOk ? 1 : 0,
-                             maxTripleErr, maxCenterAdd, maxHpErr, mono14Ok ? 1 : 0);
-                check (lim2Ok && maxTripleErr < 1.0e-5 && maxCenterAdd == 0.0f && maxHpErr < 2.0e-5 && mono14Ok,
-                       "v1.14.0: 2-band Sub-First Limiter, processTriple, DynamicHighPhaseConvolver, and APVTS/mono invariants");
+                             maxTripleErr, mono14Ok ? 1 : 0);
+                check (lim2Ok && maxTripleErr < 1.0e-5 && mono14Ok,
+                       "v1.14.0: 2-band Sub-First Limiter, processTriple, and APVTS/mono invariants");
 
                 // 38th audit runtime regressions:
-                //   38-4: DynamicHighPhaseConvolver supports full 9728-tap @ 384 kHz Deep Bass without 6144-tap truncation
                 //   38-1: eqApoGuiHost saves LucidField-curves-v1.bin even while external AUDIODG.EXE telemetry is live
                 {
-                    auto hpc384Ptr = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
-                    auto& hpc384 = *hpc384Ptr;
-                    hpc384.prepare (384000.0);
-                    std::vector<std::vector<float>> dL384 (3), dR384 (3);
-                    dL384[2].assign (9728, 0.0f); dR384[2].assign (9728, 0.0f);
-                    dL384[2][25]   =  0.50f; dL384[2][9000] =  0.25f;
-                    dR384[2][25]   = -0.25f; dR384[2][9000] = -0.125f;
-                    hpc384.loadTable (12, 1, dL384, dR384, 16);
-                    hpc384.loadTable (12, 1, dL384, dR384, 16);
-                    hpc384.loadTable (12, 1, dL384, dR384, 16);
-                    hpc384.reset();
-                    hpc384.setTargetDelayUs (true, 12.0f);
-                    hpc384.snapToTarget();
-                    const int N384 = 9300;
-                    std::vector<float> imp384 (N384, 0.0f), oL384 (N384, 0.0f), oR384 (N384, 0.0f);
-                    imp384[0] = 1.0f;
-                    for (int pos = 0; pos < N384; pos += 256)
-                    {
-                        const int m = std::min (256, N384 - pos);
-                        hpc384.processAdd (imp384.data() + pos, oL384.data() + pos, oR384.data() + pos, m);
-                    }
-                    const bool hp384Ok = std::abs (oL384[25 + 16]   -  0.50f)   < 1.0e-5f
-                                      && std::abs (oR384[25 + 16]   - (-0.25f))  < 1.0e-5f
-                                      && std::abs (oL384[9000 + 16] -  0.25f)    < 1.0e-5f
-                                      && std::abs (oR384[9000 + 16] - (-0.125f)) < 1.0e-5f;
-
-                    // 38-1: eqApoGuiHost cache update while external AUDIODG.EXE telemetry is live (allPassHigh toggle ON -> OFF)
+                    // 38-1: eqApoGuiHost cache update while external AUDIODG.EXE telemetry is live (another loudspeaker geometry)
                     const auto gui38Dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
                                               .getChildFile ("LucidField_38_gui_" + juce::String (juce::Time::currentTimeMillis()));
                     gui38Dir.createDirectory();
@@ -5564,7 +5483,8 @@ int main()
                         SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
 
                         SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
-                        ClearXtcProcessor::Curves cOffSaved;
+                        ClearXtcProcessor::Curves cNewSaved;
+                        float ang38 = 0.0f;
                         {
                             ClearXtcProcessor guiProc;
                             std::unique_ptr<juce::AudioProcessorEditor> ed (guiProc.createEditor());
@@ -5572,7 +5492,8 @@ int main()
                             for (int w = 0; w < 100 && guiProc.getCurves().f.empty(); ++w)
                                 juce::Thread::sleep (15);
                             const int vBefore = guiProc.getCurveVersion();
-                            guiProc.setAllPassHighEnabled (false, true);
+                            ang38 = guiProc.getSpeakerHalfAngleDeg() + 4.0f;
+                            guiProc.setSpeakerGeometry (ang38, guiProc.getSpeakerDistCm(), false);   // a hand-set angle skips the curves cache on purpose
                             for (int w = 0; w < 200; ++w)
                             {
                                 if (guiProc.getCurveVersion() > vBefore && ! guiProc.getCurves().f.empty())
@@ -5580,19 +5501,19 @@ int main()
                                 run (*engProc, impulse (480, 10, 0.1f, -0.1f), 480);
                                 juce::Thread::sleep (15);
                             }
-                            cOffSaved = guiProc.getCurves();
+                            cNewSaved = guiProc.getCurves();
                         }
                         engProc.reset();
                         {
                             ClearXtcProcessor guiWarm;
-                            const bool warmHit = (guiWarm.getCurveVersion() == 1) && ! guiWarm.isAllPassHighEnabled();
+                            const bool warmHit = (guiWarm.getCurveVersion() == 1) && std::abs (guiWarm.getSpeakerHalfAngleDeg() - ang38) < 0.05f;
                             const auto cWarm   = guiWarm.getCurves();
                             float maxSepDiff = 999.0f;
-                            if (! cWarm.sep.empty() && cWarm.sep.size() == cOffSaved.sep.size())
+                            if (! cWarm.sep.empty() && cWarm.sep.size() == cNewSaved.sep.size())
                             {
                                 maxSepDiff = 0.0f;
                                 for (size_t i = 0; i < cWarm.sep.size(); ++i)
-                                    maxSepDiff = std::max (maxSepDiff, std::abs (cWarm.sep[i] - cOffSaved.sep[i]));
+                                    maxSepDiff = std::max (maxSepDiff, std::abs (cWarm.sep[i] - cNewSaved.sep[i]));
                             }
                             guiCacheOk = warmHit && ! cWarm.f.empty() && (maxSepDiff < 1.0e-3f);
                         }
@@ -5601,17 +5522,14 @@ int main()
                     SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                     gui38Dir.deleteRecursively();
 
-                    std::printf ("[38th Audit] hp384_9728=%d guiCacheApOff=%d\n",
-                                 hp384Ok ? 1 : 0, guiCacheOk ? 1 : 0);
-                    check (hp384Ok && guiCacheOk,
-                           "38th audit: 384 kHz 9728-tap HighPhaseConvolver and eqApoGuiHost curves cache write while engine live");
+                    std::printf ("[38th Audit] guiCacheNewGeometry=%d\n", guiCacheOk ? 1 : 0);
+                    check (guiCacheOk, "38th audit: eqApoGuiHost curves cache write while engine live");
                 }
 
                 // Full-audit DSP & HUD regressions:
                 //   (1) ContentPhaseGuard settles cleanly to exact 1.0 at both 48 kHz & 192 kHz (no float32 stall)
                 //   (2) Limiter subShare 16 ms hold + rearmTol gives <0.05% THD on loud 35 Hz sub-bass
-                //   (3) DynamicHighPhaseConvolver continuous slot interpolation + smooth >600 us cosine taper
-                //   (4) LiveStageMeter hard-pan L produces 0.0% center ghost lobe & decays cleanly during processBlockBypassed
+                //   (3) LiveStageMeter hard-pan L produces 0.0% center ghost lobe & decays cleanly during processBlockBypassed
                 {
                     bool pgSettleOk = true;
                     for (double srPg : { 48000.0, 192000.0 })
@@ -5668,34 +5586,7 @@ int main()
                     const double thd35Pct = measureLim35Thd (1.65f);   // +4.6 dB overload (old 8 ms was 1.044%; now ~0.056%)
                     const bool lim35Ok = (thd35Pct < 0.10);
 
-                    // 3) DynamicHighPhaseConvolver continuous midpoint interp (slot 1.5 -> 0.5*(s1+s2)) + >600 us smooth taper
-                    auto hpcC = std::make_unique<xtc::dyn::DynamicHighPhaseConvolver>();
-                    hpcC->prepare (48000.0);
-                    const int halfC = 50; // +-600 us
-                    std::vector<std::vector<float>> hpTabL ((size_t) (2 * halfC + 1)), hpTabR ((size_t) (2 * halfC + 1));
-                    hpTabL[(size_t) (halfC + 1)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 1)].assign (1024, 0.0f);
-                    hpTabL[(size_t) (halfC + 2)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 2)].assign (1024, 0.0f);
-                    hpTabL[(size_t) (halfC + 50)].assign (1024, 0.0f); hpTabR[(size_t) (halfC + 50)].assign (1024, 0.0f);
-                    hpTabL[(size_t) (halfC + 1)][32]  = 0.20f; hpTabR[(size_t) (halfC + 1)][32]  = -0.20f;
-                    hpTabL[(size_t) (halfC + 2)][32]  = 0.60f; hpTabR[(size_t) (halfC + 2)][32]  = -0.60f;
-                    hpTabL[(size_t) (halfC + 50)][32] = 0.80f; hpTabR[(size_t) (halfC + 50)][32] = -0.80f;
-                    hpcC->loadTable (12, halfC, hpTabL, hpTabR, 0);
-                    hpcC->reset();
-                    hpcC->setTargetDelayUs (true, 18.0f);   // exact midpoint between slot +1 (12 us) and +2 (24 us)
-                    hpcC->snapToTarget();
-                    std::vector<float> i1 (256, 0.0f), o1L (256, 0.0f), o1R (256, 0.0f);
-                    i1[0] = 1.0f;
-                    hpcC->processAdd (i1.data(), o1L.data(), o1R.data(), 256);
-                    const bool lerpOk = std::abs (o1L[32] - 0.40f) < 1.0e-4f && std::abs (o1R[32] + 0.40f) < 1.0e-4f;
-                    // Far beyond +-600 us (750 us >= 740 us -> tapered cleanly to 0 wet)
-                    hpcC->reset();
-                    hpcC->setTargetDelayUs (true, 750.0f);
-                    hpcC->snapToTarget();
-                    std::vector<float> o2L (256, 0.0f), o2R (256, 0.0f);
-                    hpcC->processAdd (i1.data(), o2L.data(), o2R.data(), 256);
-                    const bool taperOk = std::abs (o2L[32]) < 1.0e-5f && std::abs (o2R[32]) < 1.0e-5f;
-
-                    // 4) LiveStageMeter hard-pan L ghost lobe == 0 & bypassed decay
+                    // 3) LiveStageMeter hard-pan L ghost lobe == 0 & bypassed decay
                     auto pStg = make (48000.0, 480, [] (juce::AudioProcessor& a)
                     {
                         setParam (a, "output", 0.0f);
@@ -5723,11 +5614,11 @@ int main()
                     const auto tByp = cpStg.getLiveTelemetry (extS);
                     const bool bypDecayOk = (tByp.stageArc[0] < tHardL.stageArc[0] * 0.25f);
 
-                    std::printf ("[Audit DSP+HUD] pgSettle=%d thd35=%.4f%%(ok=%d) hpLerp=%.3f(ok=%d) hpTaper=%d ghost=(L=%.3f,C=%.4f,ok=%d) bypDecay=%d\n",
-                                 pgSettleOk ? 1 : 0, thd35Pct, lim35Ok ? 1 : 0, o1L[32], lerpOk ? 1 : 0,
-                                 taperOk ? 1 : 0, tHardL.stageArc[0], tHardL.stageArc[4], zeroGhostOk ? 1 : 0, bypDecayOk ? 1 : 0);
-                    check (pgSettleOk && lim35Ok && lerpOk && taperOk && zeroGhostOk && bypDecayOk,
-                           "Audit DSP+HUD: PhaseGuard 192k settle, 35Hz 0% THD limiter, HighPhase interp+taper, 0% ghost HUD & bypassed decay");
+                    std::printf ("[Audit DSP+HUD] pgSettle=%d thd35=%.4f%%(ok=%d) ghost=(L=%.3f,C=%.4f,ok=%d) bypDecay=%d\n",
+                                 pgSettleOk ? 1 : 0, thd35Pct, lim35Ok ? 1 : 0,
+                                 tHardL.stageArc[0], tHardL.stageArc[4], zeroGhostOk ? 1 : 0, bypDecayOk ? 1 : 0);
+                    check (pgSettleOk && lim35Ok && zeroGhostOk && bypDecayOk,
+                           "Audit DSP+HUD: PhaseGuard 192k settle, 35Hz 0% THD limiter, 0% ghost HUD & bypassed decay");
 
                     // 5) Unified Negative dB, Real-Measured-First Persistence & Carbon 39-2..39-6 Verification
                     {
@@ -5765,12 +5656,24 @@ int main()
                                                  && std::abs (rv.getDisplayedBandSep (1) - rv.getLiveFrontBandSep (1)) < 1.0e-4f
                                                  && std::abs (rv.getDisplayedBandSep (2) - rv.getLiveFrontBandSep (2)) < 1.0e-4f;
 
-                            // 39-2: Toggling allPassHigh invalidates stale live-verify cleanly; toggling back restores it!
-                            const bool origAp = cpStg.isAllPassHighEnabled();
-                            cpStg.setAllPassHighEnabled (! origAp, false);
+                            // 39-2: a result measured with the high-band extension of versions 1.5 to 1.17 (fourth number 1) belongs to
+                            //       another sound: it is not shown. The same line with 0 is
+                            const auto lvFile = ClearXtcProcessor::getLiveVerifyResultFile();
+                            const auto lvNow  = lvFile.loadFileAsString();
+                            juce::StringArray lvLines;
+                            lvLines.addLines (lvNow);
+                            for (auto& ln : lvLines)
+                            {
+                                auto num = juce::StringArray::fromTokens (ln, " ", "");
+                                if (num.size() > 5 && num[0] == "2" && num[3] == "0") { num.set (3, "1"); ln = num.joinIntoString (" "); }
+                            }
+                            const auto lvOld  = lvLines.joinIntoString ("\n");
+                            lvFile.replaceWithText (lvOld);
+                            cpStg.refreshLiveVerifyRecord();
                             ceUni->refreshUiNow();
-                            const bool modeInvalidOk = ! cpStg.getLiveVerifyRecord().valid && ! rv.isShowingMeasuredSep();
-                            cpStg.setAllPassHighEnabled (origAp, false);
+                            const bool modeInvalidOk = lvOld != lvNow && ! cpStg.getLiveVerifyRecord().valid && ! rv.isShowingMeasuredSep();
+                            lvFile.replaceWithText (lvNow);
+                            cpStg.refreshLiveVerifyRecord();
                             ceUni->refreshUiNow();
                             const bool modeRestoreOk = cpStg.getLiveVerifyRecord().valid && rv.isShowingMeasuredSep()
                                                     && std::abs (rv.getDisplayedBandSep (0) - (-15.6f)) < 0.02f;
@@ -5805,7 +5708,6 @@ int main()
                             rv.computeLiveBandSepForTest (sSeat, oSeat, actSeat);
                             const bool seatOffPenOk = actSeat && sSeat[1] < 10.0f;
 
-                            // 39-5: DynamicHighPhaseConvolver holds curDelayUs steady during fade-out (zero Doppler exit chirp)
                             // 39-6: ContentPhaseGuard flushes stale biquad/evidence state cleanly after OFF fade completes
                             xtc::dyn::ContentPhaseGuard cpg39;
                             cpg39.prepare (48000.0);

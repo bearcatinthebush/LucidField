@@ -3602,16 +3602,6 @@ struct TrayActions
                                                enabled ? "1" : "0");
     }
 
-    static bool isAllPassHighEnabled (const std::string& sigFolder)
-    {
-        return readBoolFlag (sigFolder, "LucidField-allpass.flag", true);
-    }
-
-    static bool setAllPassHighEnabled (const std::string& sigFolder, bool enabled)
-    {
-        return writeBoolFlag (sigFolder, "LucidField-allpass.flag", enabled);
-    }
-
     static bool isDeepBassEnabled (const std::string& sigFolder)
     {
         return readBoolFlag (sigFolder, "LucidField-deepbass.flag", false);
@@ -5013,17 +5003,12 @@ int runSelfTest()
             shm.readControl (ctrlOff);
             const auto cfgOff = xtc::ht::loadPersistedConfig (sig);
 
-            // 5. v1.5.0 LF05 + Carbon 29-4: all-pass/deep-bass flags, trusted concordant coach + SeatZero parity & 0.6 cm hysteresis
-            const bool apDef = TrayActions::isAllPassHighEnabled (sig);
+            // 5. v1.5.0 LF05 + Carbon 29-4: deep-bass flag, trusted concordant coach + SeatZero parity & 0.6 cm hysteresis
             const bool dbDef = TrayActions::isDeepBassEnabled (sig);
-            TrayActions::setAllPassHighEnabled (sig, false);
             TrayActions::setDeepBassEnabled (sig, true);
-            const bool apOff = ! TrayActions::isAllPassHighEnabled (sig);
             const bool dbOn  = TrayActions::isDeepBassEnabled (sig);
-            TrayActions::setAllPassHighEnabled (sig, true);
             TrayActions::setDeepBassEnabled (sig, false);
-            const bool lf05FlagsOk = apDef && ! dbDef && apOff && dbOn
-                                  && TrayActions::isAllPassHighEnabled (sig) && ! TrayActions::isDeepBassEnabled (sig);
+            const bool lf05FlagsOk = ! dbDef && dbOn && ! TrayActions::isDeepBassEnabled (sig);
             const bool pgDef = TrayActions::isPhaseGuardEnabled (sig);
             TrayActions::setPhaseGuardEnabled (sig, true);
             const bool pgOn = TrayActions::isPhaseGuardEnabled (sig);
@@ -5637,7 +5622,6 @@ private:
     static constexpr UINT     kCmdToggleXtc        = 100;
     static constexpr UINT     kCmdToggleHt         = 101;
     static constexpr UINT     kCmdRecenter         = 102;
-    static constexpr UINT     kCmdToggleAllPass    = 103;
     static constexpr UINT     kCmdToggleDeepBass   = 104;
     static constexpr UINT     kCmdTogglePhaseGuard = 105;
     static constexpr UINT     kCmdUpdateAction     = 106;
@@ -5929,13 +5913,10 @@ private:
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
         // v1.5.0 LF05 + v1.12.0 phase guard acoustic engine toggles
-        const bool apOn  = TrayActions::isAllPassHighEnabled (sigFolder);
         const bool dbOn  = TrayActions::isDeepBassEnabled (sigFolder);
         const bool pgOn  = TrayActions::isPhaseGuardEnabled (sigFolder);
         const UINT lf05Dis = (measuring || ! hasEars) ? (MF_DISABLED | MF_GRAYED) : 0;
         AppendMenuW (menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW (menu, MF_STRING | lf05Dis | (apOn ? MF_CHECKED : MF_UNCHECKED),
-                     kCmdToggleAllPass, utf8W ("고역 위상 확장 (1.25–5.2 kHz)").c_str());
         AppendMenuW (menu, MF_STRING | lf05Dis | (dbOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleDeepBass, utf8W ("초정밀 저역 (지연 13.5 ms)").c_str());
         AppendMenuW (menu, MF_STRING | lf05Dis | (pgOn ? MF_CHECKED : MF_UNCHECKED),
@@ -6026,11 +6007,6 @@ private:
                 recenterDueMs = 0;
             else if (htOn)
                 recenterDueMs = xtc::ht::nowEpochMs() + 3000;
-            refreshTrayVisuals (h);
-        }
-        else if (cmd == kCmdToggleAllPass && hasEars && ! measuring)
-        {
-            TrayActions::setAllPassHighEnabled (sigFolder, ! apOn);
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdToggleDeepBass && hasEars && ! measuring)

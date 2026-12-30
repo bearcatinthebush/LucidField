@@ -16,7 +16,6 @@ constexpr const char* kLegacyMyEarsFileName  = "ClearXTC-my-ears.xtch";
 constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
-constexpr const char* kAllPassHighFileName   = "LucidField-allpass.flag";
 constexpr const char* kDualZoneFileName      = "LucidField-dualzone.flag";
 constexpr const char* kRoomHistoryFileName   = "room-history.bin";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
@@ -163,7 +162,6 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkMeasuringFlag();
     checkCompareFlag();
     checkPhaseGuardFlag();
-    checkAllPassHighFlag();
     checkDualZoneFlag();
     checkMicCalFiles (true);
     checkCandidateAbFile();
@@ -234,7 +232,6 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.enableTrackedHiBand = false;   // the 6-9 kHz extension lowered the side sound by 1-1.6 dB at 5-8 kHz without separating better (2026-12-23)
     p.sideToneMatch       = xtc::kSideToneMatch;
     p.sideNaturalHz       = xtc::kSideNaturalHz;
-    p.highBandAllPass     = allPassHighEnabled.load (std::memory_order_relaxed);
     p.delay48k            = xtc::Params().delay48k;
     p.roomInvariantMix    = (double) roomInvariantMixVal.load (std::memory_order_relaxed);
     p.synthAnalyticZ      = true;
@@ -426,32 +423,19 @@ void ClearXtcProcessor::redesign (bool loadNow)
             bassBank.push_back (std::move (bItem));
             subBank.push_back (std::move (sItem));
         }
-        // Stage all 4 convolver banks into idle slots BEFORE publishing, then commit atomically under bankCommitSeq
-        // so dynamicConvolver, bassConvolver, subConvolver, highPhaseConvolver, splitBass, and centreDelay swap on the exact same sample!
+        // Stage all 3 convolver banks into idle slots BEFORE publishing, then commit atomically under bankCommitSeq
+        // so dynamicConvolver, bassConvolver, subConvolver, splitBass, and centreDelay swap on the exact same sample!
         const int sMain = dynamicConvolver.stagePoseBank (bank, nullptr, r.latency, -1, useSplit);
         const int sBass = bassConvolver.stagePoseBank (bassBank, &dynamicConvolver, r.latency, sMain, useSplit);
         const int sSub  = subConvolver.stagePoseBank  (subBank,  &dynamicConvolver, r.latency, sMain, useSplit);
-        int sHp = -1;
-        if (r.highPhaseTable.tapLen > 0 && ! r.highPhaseTable.deltaL.empty())
-        {
-            const int wantPeak = std::max (0, r.latency - borrowedLookahead);
-            sHp = highPhaseConvolver.stageTable (r.highPhaseTable.stepUs, r.highPhaseTable.halfSpan,
-                                                 r.highPhaseTable.deltaL, r.highPhaseTable.deltaR,
-                                                 wantPeak - r.highPhaseTable.peakTap);
-        }
-        else
-        {
-            sHp = highPhaseConvolver.stageClearTable();
-        }
         bankCommitSeq.fetch_add (1ull, std::memory_order_seq_cst);   // odd: pause audio swap boundary during ~20 ns publish
         dynamicConvolver.commitStagedBank (sMain);
         bassConvolver.commitStagedBank (sBass);
         subConvolver.commitStagedBank (sSub);
-        highPhaseConvolver.commitStagedBank (sHp);
         splitBassPreDelay.store (useSplit, std::memory_order_release);
         subBandEnabled.store (true, std::memory_order_release);
         pendingXtcDelaySamples.store (r.latency, std::memory_order_release);
-        bankCommitSeq.fetch_add (1ull, std::memory_order_seq_cst);   // even: all 4 banks + delay ready atomically
+        bankCommitSeq.fetch_add (1ull, std::memory_order_seq_cst);   // even: all 3 banks + delay ready atomically
     }
     roomEqPoseCount.store ((int) activeSet.roomEqPoses.size(), std::memory_order_relaxed);
 
@@ -554,7 +538,6 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
 {
     LiveVerifyRecord found {};
     const std::string earsId = getCurrentEarsFingerprint();
-    const bool wantAp    = allPassHighEnabled.load (std::memory_order_relaxed);
     if (! earsId.empty())
     {
         const auto vf = getLiveVerifyResultFile();
@@ -589,8 +572,9 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
                                              >> c100    >> c6);
                     }
                 }
-                // Only accept standard-latency records (dbI == 0) measured without legacy 3D Room EQ (rmMode == 0)
-                if (parsed && id == earsId && dbI == 0 && (apI != 0) == wantAp && rmMode == 0
+                // Only accept standard-latency records (dbI == 0) measured without the high-band extension of versions
+                // 1.5 to 1.17 (apI == 0) and without legacy 3D Room EQ (rmMode == 0)
+                if (parsed && id == earsId && dbI == 0 && apI == 0 && rmMode == 0
                     && std::isfinite (b100[0]) && std::isfinite (b100[1]) && std::isfinite (b100[2])
                     && std::isfinite (b6[0])   && std::isfinite (b6[1])   && std::isfinite (b6[2])
                     && std::isfinite (c100)    && std::isfinite (c6))
@@ -598,7 +582,6 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
                     found.valid      = true;
                     found.measuredMs = ts;
                     found.activeTaps = taps;
-                    found.allPassHi  = (apI != 0);
                     for (int i = 0; i < 3; ++i) { found.band100[i] = b100[i]; found.band6[i] = b6[i]; }
                     found.core100    = c100;
                     found.core6      = c6;
@@ -613,7 +596,6 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
         changed = (liveVerifyRecord.valid != found.valid)
                || (liveVerifyRecord.measuredMs != found.measuredMs)
                || (liveVerifyRecord.activeTaps != found.activeTaps)
-               || (liveVerifyRecord.allPassHi != found.allPassHi)
                || std::abs (liveVerifyRecord.band100[0] - found.band100[0]) > 0.01f
                || std::abs (liveVerifyRecord.band100[1] - found.band100[1]) > 0.01f
                || std::abs (liveVerifyRecord.band100[2] - found.band100[2]) > 0.01f
@@ -635,7 +617,6 @@ bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
     if (earsId.empty()) return false;
 
     LiveVerifyRecord toSave = rec;
-    toSave.allPassHi  = allPassHighEnabled.load (std::memory_order_relaxed);
     if (toSave.activeTaps <= 0)
         toSave.activeTaps = activeFilterTaps.load (std::memory_order_relaxed);
     if (toSave.measuredMs <= 0)
@@ -645,8 +626,8 @@ bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
     {
         char buf[320];
         std::snprintf (buf, sizeof (buf),
-                       "2 %s 0 %d 0 %d %lld %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f",
-                       id.c_str(), r.allPassHi ? 1 : 0, r.activeTaps,
+                       "2 %s 0 0 0 %d %lld %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f",
+                       id.c_str(), r.activeTaps,
                        (long long) r.measuredMs,
                        r.band100[0], r.band100[1], r.band100[2],
                        r.band6[0],   r.band6[1],   r.band6[2],
@@ -675,7 +656,7 @@ bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
             if ((iss >> ver >> id >> dbI >> apI) && (ver == 1 || ver == 2 || ver == 3))
             {
                 if (ver >= 2 && ! (iss >> rmMode)) continue;
-                if (id == earsId && dbI == 0 && (apI != 0) == toSave.allPassHi && rmMode == 0)
+                if (id == earsId && dbI == 0 && apI == 0 && rmMode == 0)
                     continue;
                 outLines.add (ln);
             }
@@ -762,7 +743,6 @@ bool ClearXtcProcessor::writeSignalFile (const juce::File& file, const juce::Str
 juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().getChildFile (kMeasuringFileName); }
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
-juce::File ClearXtcProcessor::getAllPassHighFile()   { return getSignalFolder().getChildFile (kAllPassHighFileName); }
 juce::File ClearXtcProcessor::getDualZoneFile()      { return getSignalFolder().getChildFile (kDualZoneFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 
@@ -1067,7 +1047,6 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     mix ((uint64_t) std::llround (targetRate));
     mix ((uint64_t) std::llround (getSpeakerHalfAngleDeg() * 20.0f));
     mix ((uint64_t) std::llround (getSpeakerDistCm() * 2.0f));
-    mix (allPassHighEnabled.load (std::memory_order_relaxed) ? 1ull : 0ull);
     return h == 0 ? 1ull : h;
 }
 
@@ -2313,20 +2292,17 @@ void ClearXtcProcessor::setEnginePose (float xCm, float zCm, float yawDeg, bool 
     const float spkDist  = useCandGeom ? candDistCm.load (std::memory_order_relaxed)
                                        : cfgSpeakerDistCm.load (std::memory_order_relaxed);
     const bool spkChanged = std::abs (spkAngle - sentSpkHalfAngle) > 0.05f || std::abs (spkDist - sentSpkDistCm) > 0.5f;
-    const bool hpOn = align && allPassHighEnabled.load (std::memory_order_relaxed);
-    const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign || hpOn != sentHpOn
+    const bool updateWave = bypassHysteresis || ! hasSentWavefront || align != sentAlign
                          || returningToZero || spkChanged
                          || std::abs (xCm - sentWaveXCm) > 0.025f || std::abs (zCm - sentWaveZCm) > 0.08f;
     if (updateWave)
     {
-        hasSentWavefront = true; sentAlign = align; sentHpOn = hpOn;
+        hasSentWavefront = true; sentAlign = align;
         sentWaveXCm = xCm; sentWaveZCm = zCm;
         sentSpkHalfAngle = spkAngle; sentSpkDistCm = spkDist;
         wavefrontTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
         bassTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
         subTracker.setHeadOffset (align, xCm, zCm, (double) spkDist, (double) spkAngle);
-        const float hpUs = hpOn ? (float) (xtc::headDelaySeconds ((double) xCm, (double) zCm, (double) spkDist, (double) spkAngle) * 1.0e6) : 0.0f;
-        highPhaseConvolver.setTargetDelayUs (hpOn, hpUs);
     }
 }
 
@@ -2707,7 +2683,6 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (liveHtLocked.load (std::memory_order_relaxed))  fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
-    if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
     if (dualZoneEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDualZoneOn;
     if (liveSecondListener.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagSecondListener;
     t.flags          = fl;
@@ -2789,7 +2764,6 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
                                     | (measureBypass.load() ? xtc::bridge::kFlagMeasuring : 0u)
                                     | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u)
                                     | (phaseGuardEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagPhaseGuardOn : 0u)
-                                    | (allPassHighEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagAllPassHighOn : 0u)
                                     | (dualZoneEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagDualZoneOn : 0u)
                                     | (liveSecondListener.load (std::memory_order_relaxed) ? xtc::bridge::kFlagSecondListener : 0u);
             inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
@@ -2817,7 +2791,6 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (liveHtLocked.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagHeadTrackLocked;
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
-    if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
     if (dualZoneEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDualZoneOn;
     if (liveSecondListener.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagSecondListener;
     t.flags          = fl;
@@ -2969,49 +2942,6 @@ void ClearXtcProcessor::setPhaseGuardEnabled (bool enable, bool persist)
     if (persist)
         writeSignalFile (getPhaseGuardFile(), enable ? "1" : "0");
     phaseGuardEnabled.store (enable, std::memory_order_relaxed);
-}
-
-void ClearXtcProcessor::checkAllPassHighFlag()
-{
-    const juce::ScopedLock sl (dspFlagLock);
-    const auto f = getAllPassHighFile();
-    if (f == juce::File()) return;
-    bool want = true;
-    if (f.existsAsFile())
-    {
-        std::string raw;
-        if (! xtc::ht::readTextFileResilient (f.getFullPathName().toStdString(), raw))
-            return;   // preserve current state across transient Windows sharing contention
-        const auto t = juce::String::fromUTF8 (raw.c_str()).trim();
-        if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
-            want = false;
-        else if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
-            want = true;
-        else
-            return;
-    }
-    if (allPassHighEnabled.exchange (want, std::memory_order_acq_rel) != want)
-    {
-        refreshLiveVerifyRecord();
-        dirty = true;
-    }
-}
-
-void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
-{
-    bool prev = enable;
-    {
-        const juce::ScopedLock sl (dspFlagLock);
-        if (persist)
-            writeSignalFile (getAllPassHighFile(), enable ? "1" : "0");
-        prev = allPassHighEnabled.exchange (enable, std::memory_order_acq_rel);
-    }
-    if (prev != enable)
-    {
-        refreshLiveVerifyRecord();
-        dirty = true;
-        notify();
-    }
 }
 
 void ClearXtcProcessor::checkDualZoneFlag()
@@ -3432,7 +3362,6 @@ void ClearXtcProcessor::run()
             checkCompareFlag();
             checkMeasuringFlag();
             checkPhaseGuardFlag();
-            checkAllPassHighFlag();
             checkDualZoneFlag();
             checkMicCalFiles();
             checkCandidateAbFile();
@@ -3537,7 +3466,6 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     dynamicConvolver.prepare (sampleRate);
-    highPhaseConvolver.prepare (sampleRate);
     bassConvolver.prepare (sampleRate);
     subConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
@@ -3556,7 +3484,6 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     audioChainPrepared = true;
     redesign (true);
     dynamicConvolver.reset();
-    highPhaseConvolver.reset();
     bassConvolver.reset();
     subConvolver.reset();
     hasSentPose = false;
@@ -3628,8 +3555,6 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
 
     limiter.prepareWithSamples (sampleRate, limLookahead);
     dynamicConvolver.prepare (sampleRate);
-    highPhaseConvolver.prepare (sampleRate);
-    highPhaseConvolver.clearTable();
     bassConvolver.prepare (sampleRate);
     subConvolver.prepare (sampleRate);
     borrowedLookahead = xtc::kSideNaturalHz > 0.0 ? xtc::dyn::SpeakerWavefrontTracker::lowAlignLookahead (sampleRate) : 0;
@@ -3697,7 +3622,6 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     splitBassPreDelay.store (useSplit, std::memory_order_release);
     subBandEnabled.store (false, std::memory_order_release);
     dynamicConvolver.reset();
-    highPhaseConvolver.reset();
     bassConvolver.reset();
     subConvolver.reset();
     activeFilterTaps.store ((int) cachedGuiCenterHd.size(), std::memory_order_relaxed);
@@ -3903,7 +3827,6 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         dynamicConvolver.snapWeightsToTarget();
         bassConvolver.snapWeightsToTarget();
         subConvolver.snapWeightsToTarget();
-        highPhaseConvolver.snapToTarget();
     }
 
     double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
@@ -3924,7 +3847,6 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         wavefrontTracker.snapToTarget();
         bassTracker.snapToTarget();
         subTracker.snapToTarget();
-        highPhaseConvolver.snapToTarget();
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
         outGain.setCurrentAndTargetValue (wantOutGain);
         dryGain.setCurrentAndTargetValue (dryGain.getTargetValue());
@@ -3968,7 +3890,6 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                 sideRefDelay.reset();
                 bypassDelay.reset();
                 dynamicConvolver.clearSignalHistory();
-                highPhaseConvolver.clearSignalHistory();
                 bassConvolver.clearSignalHistory();
                 subConvolver.clearSignalHistory();
                 wavefrontTracker.clearSignalHistory();
@@ -4125,7 +4046,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             {
                 delayXfadeFrom = appliedXtcDelaySamples > 0 ? appliedXtcDelaySamples : delaySwapLat;
                 delayXfadeTo   = delaySwapLat;
-                delayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB1;   // 39-5: match Stage-1 & HighPhase 64-sample swap
+                delayXfadeRem  = xtc::dyn::DynamicSideConvolver::kB1;   // 39-5: match the Stage-1 64-sample swap
                 appliedXtcDelaySamples = delaySwapLat;
             }
             const float rawL = L[pos + i];
@@ -4193,21 +4114,19 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
                 dynamicConvolver.snapWeightsToTarget();
                 bassConvolver.snapWeightsToTarget();
                 if (useSub) subConvolver.snapWeightsToTarget();
-                highPhaseConvolver.snapToTarget();
                 bassTracker.snapToTarget();
                 if (useSub) subTracker.snapToTarget();
             }
             if (useSub)
-                dynamicConvolver.processTriple (dIn, sbL, sbR, bassConvolver, upL, upR, subConvolver, subL, subR, m, &highPhaseConvolver, &bankCommitSeq);
+                dynamicConvolver.processTriple (dIn, sbL, sbR, bassConvolver, upL, upR, subConvolver, subL, subR, m, &bankCommitSeq);
             else
-                dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, upL, upR, m, &highPhaseConvolver, &bankCommitSeq);
+                dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, upL, upR, m, &bankCommitSeq);
             if (maxAbsSide <= 1.0e-15f)
             {
                 sideSilentSamples += m;
                 if (sideSilentSamples >= sideDrainNeed)
                 {
                     dynamicConvolver.clearSignalHistory();
-                    highPhaseConvolver.clearSignalHistory();
                     bassConvolver.clearSignalHistory();
                     bassTracker.clearSignalHistory();
                     if (useSub)
