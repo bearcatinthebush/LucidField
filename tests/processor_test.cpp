@@ -150,6 +150,15 @@ void useRealEars()   // points the plugin (and the signal files) at the syntheti
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", realEarsFile().getFullPathName().toRawUTF8());
 }
 
+// No measurement at all. Never by clearing the variable: the plugin then takes the ear file that is in use on this computer and
+// writes into C:\ProgramData\LucidField
+void useNoEars()
+{
+    const auto none = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_test_nobody").getChildFile ("none.xtch");
+    none.getParentDirectory().createDirectory();
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", none.getFullPathName().toRawUTF8());
+}
+
 // a button anywhere below `root` by its text (toggledOnly: only a selected one)
 juce::TextButton* findButton (juce::Component& root, const juce::String& text, bool toggledOnly = false)
 {
@@ -1034,7 +1043,7 @@ int main()
         const int latency = probe->getLatencySamples();
         SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", file.getSiblingFile ("does_not_exist.xtch").getFullPathName().toRawUTF8());
         const auto noFile = sideIR();
-        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+        useNoEars();
         file.deleteFile();
         // the side impulse (0.25, -0.25) unprocessed: the same impulse, delayed by the full latency
         auto passErr = [&] (const juce::AudioBuffer<float>& b)
@@ -1188,7 +1197,7 @@ int main()
             check (p->getName() == "LucidField" && loaded && r.hd.size() == 4096 && ! r.hdR.empty() && lr > 1e-3
                    && eL < 1e-4 && eR < 1e-4 && leftOutDb < -55.0 && hiBandDelta < 1e-4 && monoErr < 1e-6 && monoTrkErr < 1e-6 && lat == 456,
                    "LucidField 4096-tap LF03 engine matches xtc::design, keeps the same filter while tracked at the zero pose, and preserves pure mono delay");
-            SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+            useNoEars();
             file2.deleteFile();
         }
 
@@ -1522,7 +1531,7 @@ int main()
                          (int) renewals, bad, reads, keptOn ? "yes" : "NO", ended ? "yes" : "no");
             check (started && renewals > 100 && reads > 1000 && bad == 0 && keptOn && ended, "measuring flag renewal never reads as 'not measuring'");
         }
-        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+        useNoEars();
     }
     if (mine())
     {
@@ -4843,10 +4852,21 @@ int main()
                                                 ClearXtcProcessor cpHeal;
                                                 cpHeal.setSpeakerGeometryAuto();
                                                 const float healedAng = cpHeal.getSpeakerHalfAngleDeg();
+                                                // Written by a measurement in nine poses, 12 degrees off is no mistake (2026-12-31): that one stays
+                                                rfBad.autoHalfAngleDeg = (double) healedAng - 12.0;
+                                                for (size_t q = 0; q < rfBad.cachedPoses.size(); ++q)
+                                                    rfBad.cachedPoses[q].kind = 1u + (uint32_t) (q % 7);
+                                                const auto fOwn = profRoot.getChildFile ("own_ang.xtch");
+                                                const bool wOwn = xtc::meas::writeXtch (fOwn.getFullPathName().toStdString(), rfBad);
+                                                SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", fOwn.getFullPathName().toRawUTF8());
+                                                ClearXtcProcessor cpOwn;
+                                                cpOwn.setSpeakerGeometryAuto();
+                                                const float ownAng = cpOwn.getSpeakerHalfAngleDeg();
                                                 const bool v19ProcOk = wBad && taps19 == xtc::kFineExtendedBassTaps48k
-                                                                    && healedAng > 20.0f && healedAng < 40.0f;
-                                                std::printf ("[v1.9.0 proc] activeTaps=%d lat=%d healedAng=%.1f (was 17.1) ok=%d\n",
-                                                             taps19, lat18, healedAng, v19ProcOk ? 1 : 0);
+                                                                    && healedAng > 20.0f && healedAng < 40.0f
+                                                                    && wOwn && std::abs (ownAng - (healedAng - 12.0f)) < 0.05f;
+                                                std::printf ("[v1.9.0 proc] activeTaps=%d lat=%d healedAng=%.1f (was 17.1) ownAng=%.1f ok=%d\n",
+                                                             taps19, lat18, healedAng, ownAng, v19ProcOk ? 1 : 0);
                                                 check (v19ProcOk, "v1.9.0: 8192-tap live engine activeTaps & Woodworth self-heal of corrupted 17.1 deg auto-angle");
                                             }
 
@@ -6164,7 +6184,7 @@ int main()
     }
 
     mine (true);
-    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", nullptr);
+    useNoEars();
     realEarsFile().deleteFile();
     std::printf (failures ? "\nPROCESSOR TESTS FAILED (%d)\n" : "\nALL PROCESSOR TESTS PASSED\n", failures);
     return failures;

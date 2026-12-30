@@ -5366,7 +5366,8 @@ int runSelfTest()
                                      && std::abs (pcHealed.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f
                                      && std::abs (pcHealed.lensRadialK1) < 1.0e-5f
                                      && std::abs (pcHealed.cameraDistCm - xtc::ht::distanceByFaceCm (0.06168f)) < 0.2f;
-                // 40-1 on lens_acoustic=1 + EarProfiles::loadProfileHeadTrack + reftpl.bin 39-1 heal!
+                // A profile's scale and lens that a measurement has solved stay (they belong to its half-angle, 2026-12-31), the 0.72 beside
+                // them is healed. The same two unsolved are healed as well. And the 39-1 heal of reftpl.bin
                 bool profHealOk = false, tplHealOk = false;
                 {
                     const auto pDir = tmp13 / "profiles" / "default";
@@ -5378,10 +5379,20 @@ int runSelfTest()
                     xtc::profiles::ProfileHeadTrack pht;
                     bool pHealed = false;
                     profHealOk = xtc::profiles::loadProfileHeadTrack (pDir, pht, &pHealed) && pHealed
-                              && ! pht.lensAcousticCalibrated
-                              && std::abs (pht.acousticScaleFactor - 0.85f) < 1.0e-4f
+                              && pht.lensAcousticCalibrated
+                              && std::abs (pht.acousticScaleFactor - 0.705633f) < 1.0e-5f
                               && std::abs (pht.faceDepthScale - 1.0f) < 1.0e-4f
-                              && std::abs (pht.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f;
+                              && std::abs (pht.lensTanHalfHfov2 - 1.18433f) < 1.0e-5f;
+                    {
+                        std::ofstream o (pDir / "headtrack-profile.cfg", std::ios::binary | std::ios::trunc);
+                        o << "version=1\nhas_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.0591\ncamera_dist_cm=234.243\nacoustic_scale=0.705633\nlens_tan_hfov2=1.18433\nlens_k1=0\nlens_acoustic=0\n";
+                    }
+                    xtc::profiles::ProfileHeadTrack phtOld;
+                    pHealed = false;
+                    profHealOk = profHealOk && xtc::profiles::loadProfileHeadTrack (pDir, phtOld, &pHealed) && pHealed
+                              && ! phtOld.lensAcousticCalibrated
+                              && std::abs (phtOld.acousticScaleFactor - 0.85f) < 1.0e-4f
+                              && std::abs (phtOld.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f;
 
                     const std::string pBadTpl = (tmp13 / "bad_ds.bin").u8string();
                     xtc::ht::RefFaceSize badSz; badSz.shape = 1.25f; badSz.depthScale = 0.72f;

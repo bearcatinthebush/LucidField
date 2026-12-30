@@ -259,7 +259,7 @@ Result run (const Setting& set)
             const auto p = look();
             auto& r = seen[(size_t) progress.zoneIndex][(size_t) progress.take];
             r.x += p.xCm; r.z += p.zCm; r.yaw += p.yawDeg;
-            r.cx += 0.52 - (at.x + aside) / (1.498 * 184.0);
+            r.cx += 0.52 - (at.x + aside) * set.camScale / (1.498 * 184.0);         // the picture that p.xCm comes from
             r.cy += 0.60 - at.y / (1.498 * (9.0 / 16.0) * 184.0);
             ++r.n;
         }

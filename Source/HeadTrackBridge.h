@@ -1448,7 +1448,11 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     }
     // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && rawLensT < 1.26) configs
     // Test rawLensT (before 37-1 resets cfg.lensTanHalfHfov2) so legacy lens_acoustic=0 spiral files also heal scale!
-    if (cfg.acousticScaleFactor > 0.1f && cfg.acousticScaleFactor < 0.74f && rawLensT < 1.26f)
+    // Not a scale that a measurement has solved (lens_acoustic=1; 0.65 is the least it can come to): that one is half of a pair with
+    // the loudspeakers' half-angle. Until 2026-12-31 it was healed as well, in the moment the measurement was put to use: 0.85
+    // beside the angle solved for 0.71, a fifth too much for every step to the side.
+    if (cfg.acousticScaleFactor > 0.1f && rawLensT < 1.26f
+        && cfg.acousticScaleFactor < (cfg.lensAcousticCalibrated ? 0.65f : 0.74f))
     {
         cfg.lensTanHalfHfov2       = kDefaultTanHalfHfov2;
         cfg.lensRadialK1           = 0.0f;

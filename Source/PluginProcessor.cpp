@@ -2097,14 +2097,7 @@ void ClearXtcProcessor::setSpeakerGeometryAuto()
         {
             if (myEars.hasAutoGeometry)
             {
-                double ang = myEars.autoHalfAngleDeg;
-                if (myEars.frontItdUs >= 90.0)
-                {
-                    const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
-                    if (std::abs (ang - angItd) > 10.0)
-                        ang = angItd;
-                }
-                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
+                autoAng  = xtc::ht::clampSpeakerHalfAngle ((float) xtc::storedHalfAngleDeg (myEars));
                 autoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
             }
             else if (myEars.frontItdUs >= 90.0)
@@ -3260,15 +3253,7 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
     const int64_t measMs = histEpochMs > 0 ? histEpochMs : t.toMilliseconds();
     myEarsMeasuredEpochMs.store (measMs, std::memory_order_relaxed);
     const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measMs) / 3600000.0);
-    float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
-    // v1.17.0: Visual-acoustic room-state modulation:
-    //   - Live room visually unchanged (sim >= 0.90) -> cap age dilution at 0.35 so sharp same-room XTC stays crisp
-    //   - Live room visually changed (0 <= sim < 0.78) -> engage matched multi-day invariant pool immediately (>= 0.75)
-    if (histCount > 0 && curVisSim >= 0.0f)
-    {
-        if (curVisSim >= 0.90f)      invMix = std::min (invMix, 0.35f);
-        else if (curVisSim < 0.78f)  invMix = std::max (invMix, 0.75f);
-    }
+    const float invMix = histCount > 0 ? xtc::meas::roomInvariantMixFor (ageHours, curVisSim) : 0.0f;
     roomHistoryCount.store (histCount, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
     ClosedLoopInfo freshCl {};
@@ -3303,15 +3288,8 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
         loadedNonEmpty = ! myEars.empty();
         if (loadedNonEmpty && myEars.hasAutoGeometry)
         {
-            double ang = myEars.autoHalfAngleDeg;
-            if (myEars.frontItdUs >= 90.0)
-            {
-                const double angItd = xtc::woodworthAngleDegFromItdUs (myEars.frontItdUs);
-                if (std::abs (ang - angItd) > 10.0)
-                    ang = angItd;
-            }
             loadedHasAuto  = true;
-            loadedAutoAng  = xtc::ht::clampSpeakerHalfAngle ((float) ang);
+            loadedAutoAng  = xtc::ht::clampSpeakerHalfAngle ((float) xtc::storedHalfAngleDeg (myEars));
             loadedAutoDist = xtc::ht::clampSpeakerDistCm    ((float) myEars.autoDistCm);
         }
     }
@@ -3508,10 +3486,7 @@ void ClearXtcProcessor::run()
             if (measMs > 0)
             {
                 const double ageHours = std::max (0.0, (double) (nowMs - measMs) / 3600000.0);
-                float wantMix         = (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0);
-                const float curSim    = cachedCurVisSim.load (std::memory_order_relaxed);
-                if (curSim >= 0.90f)                  wantMix = std::min (wantMix, 0.35f);
-                else if (curSim >= 0.0f && curSim < 0.78f) wantMix = std::max (wantMix, 0.75f);
+                const float  wantMix  = xtc::meas::roomInvariantMixFor (ageHours, cachedCurVisSim.load (std::memory_order_relaxed));
                 if (std::abs (wantMix - roomInvariantMixVal.load (std::memory_order_relaxed)) >= 0.05f)
                 {
                     roomInvariantMixVal.store (wantMix, std::memory_order_relaxed);

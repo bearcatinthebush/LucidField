@@ -2786,68 +2786,60 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             out.frontItdAngle      = (float) itdAng;
         }
     }
-    // Always auto-estimate speaker geometry directly from the in-ear measurement (9-pose triangulation or Quick Front ITD)
+    // Where the loudspeakers stand and how the webcam's picture counts are solved together, or both stay as they are (solvePlacement)
     {
-        double estAng = spkAngle, estDist = spkDistCm;
-        const double capScale = sessionMatches ? (double) liveSession.scaleAtCapture : (double) proc.getHeadTrackAcousticScale();
-        const float  capLensT = sessionMatches ? liveSession.lensTanHalfHfov2AtCapture : xtc::ht::kDefaultTanHalfHfov2;
-        const float  capLensK = sessionMatches ? liveSession.lensRadialK1AtCapture : 0.0f;
-        const float  capAsp   = sessionMatches ? liveSession.frameAspectAtCapture : (9.0f / 16.0f);
-        const bool   capLensCal = sessionMatches && (std::abs (capLensT - xtc::ht::kDefaultTanHalfHfov2) > 0.01f || std::abs (capLensK) > 0.002f);
-        bool gotDist = false;
-        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist, capLensT, capLensK, capAsp, capLensCal))
+        WebcamSettings at;
+        if (sessionMatches)
+            at = { liveSession.mirrorXAtCapture, liveSession.scaleAtCapture, liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
+                   liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture, liveSession.frameAspectAtCapture };
+        else
+            at.scale = proc.getHeadTrackAcousticScale();
+
+        PlacementInUse inUse;
+        const auto cfgNow      = xtc::ht::loadPersistedConfig (sigFolderUtf8);
+        inUse.halfAngleDeg     = spkAngle;
+        inUse.distCm           = spkDistCm;
+        inUse.scale            = cfgNow.acousticScaleFactor;
+        inUse.lensTanHalfHfov2 = cfgNow.lensTanHalfHfov2;
+        inUse.lensRadialK1     = cfgNow.lensRadialK1;
+        // The usual angle beside a file that has none of its own says nothing about where the loudspeakers stood
+        if (RawFile now; baseFile != juce::File() && baseFile.existsAsFile() && readXtch (U (baseFile.getFullPathName()), now)
+                         && (now.hasAutoGeometry || std::abs (spkAngle - (double) xtc::ht::kDefaultSpeakerHalfAngleDeg) > 0.05))
+            inUse.frontItdUs = frontMeanItdUs (now);
+
+        const auto placed  = solvePlacement (a, optZones, at, inUse);
+        effectiveSpkAngle  = placed.halfAngleDeg;
+        effectiveSpkDistCm = placed.distCm;
+        if (sessionMatches)
+            out.calibration = placed.webcam;
+        if (placed.valid)
         {
             out.autoGeomValid = true;
-            out.autoSpkAngle  = (float) estAng;
-            out.autoSpkDistCm = (float) estDist;
-            effectiveSpkAngle  = estAng;
-            effectiveSpkDistCm = estDist;
-            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-            if (gotDist)
-                text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
-            else
-                text << S (format ("스피커 반각 자동 인식: %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            out.autoSpkAngle  = (float) placed.halfAngleDeg;
+            out.autoSpkDistCm = (float) placed.distCm;
         }
-        else if (out.frontItdAngleValid)
+        else if (placed.byFront)
         {
-            // Keep out.autoGeomValid = false for ITD-only Quick Front so an existing 8-pose shift-calibrated angle
+            // Keep out.autoGeomValid = false for a Quick Front so an existing 8-pose shift-calibrated angle
             // is preserved when adopting poses, while relocated setups / new profiles cleanly apply frontItdAngle.
-            effectiveSpkAngle  = (double) out.frontItdAngle;
-            recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-            text << S (format ("스피커 반각 자동 인식(정면 ITD): %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            out.frontItdAngleValid = true;
+            out.frontItdAngle      = (float) placed.halfAngleDeg;
+        }
+
+        if (placed.bySteps && placed.gotDist)
+            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+        else if (placed.bySteps)
+            text << S (format ("스피커 반각 자동 인식: %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+        else if (placed.valid || placed.byFront)
+        {
+            const char* how = inUse.frontItdUs <= 0.0                          ? "스피커 반각 자동 인식(정면 ITD): %.1f° · 거리 %.2f m\n"
+                            : std::abs (effectiveSpkAngle - spkAngle) < 0.05 ? "스피커 반각은 쓰던 값 그대로: %.1f° · 거리 %.2f m (이번 측정만으로는 알 수 없어요)\n"
+                                                                             : "스피커가 옮겨진 만큼 반각을 고쳤어요: %.1f° · 거리 %.2f m\n";
+            text << S (format (how, effectiveSpkAngle, effectiveSpkDistCm * 0.01));
         }
     }
     if (sessionMatches)
     {
-        out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
-                                                 liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
-                                                 liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture,
-                                                 liveSession.frameAspectAtCapture);
-        // If a non-default lens (e.g. 60/95 deg webcam) was just calibrated on a first run, refine speaker geometry & optical pose once!
-        if (out.calibration.lensCalibrated && a.protocol == Protocol::tracking7)
-        {
-            double refAng = effectiveSpkAngle, refDist = effectiveSpkDistCm;
-            bool gotDist2 = false;
-            if (estimateSpeakerGeometry (a, optZones, refAng, refDist, refAng, refDist, (double) out.calibration.newScale, &gotDist2,
-                                         out.calibration.lensTanHalfHfov2, out.calibration.lensRadialK1,
-                                         liveSession.frameAspectAtCapture, /*lensCalibrated=*/true)
-                && (std::abs (refAng - effectiveSpkAngle) > 0.25 || (gotDist2 && std::abs (refDist - effectiveSpkDistCm) > 2.5)))
-            {
-                out.autoGeomValid  = true;
-                out.autoSpkAngle   = (float) refAng;
-                out.autoSpkDistCm  = (float) refDist;
-                effectiveSpkAngle  = refAng;
-                effectiveSpkDistCm = refDist;
-                recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
-                // 41-3: Pass actual capture-time lens baseline so Step 2 lensRatio and cal.lensCalibrated stay intact for use()/saveAsNewProfile()!
-                out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
-                                                               liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
-                                                               liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture,
-                                                               liveSession.frameAspectAtCapture);
-                text << S (format ("광각·협각 렌즈 보정 후 배치 재정밀화: 반각 %.1f° · 거리 %.2f m\n",
-                                   effectiveSpkAngle, effectiveSpkDistCm * 0.01));
-            }
-        }
         const bool hadCalBeforeOld = out.calibration.applied;
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
 

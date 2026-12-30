@@ -581,8 +581,10 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         out.faceDepthScale = 1.0f;
         if (outHealed != nullptr) *outHealed = true;
     }
-    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && rawLensT < 1.26) profile snapshots
-    if (out.acousticScaleFactor > 0.1f && out.acousticScaleFactor < 0.74f && rawLensT < 1.26f)
+    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && rawLensT < 1.26) profile snapshots, but not what a
+    // measurement has solved together with the loudspeakers' half-angle (as in xtc::ht::loadPersistedConfig)
+    if (out.acousticScaleFactor > 0.1f && rawLensT < 1.26f
+        && out.acousticScaleFactor < (out.lensAcousticCalibrated ? 0.65f : 0.74f))
     {
         out.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
         out.lensRadialK1           = 0.0f;

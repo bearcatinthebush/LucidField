@@ -366,6 +366,13 @@ struct CachedPoseSpectrum
 // Only the pooled fit (Params::finePerEar) uses them; they are never heads of their own.
 constexpr const char* kEarlierPrefix = "Earlier";
 
+// Woodworth spherical-head ITD of a loudspeaker at this half-angle (adult mean head radius 8.9 cm -> ~231 us at 25.9 deg)
+inline double woodworthItdUs (double angleDeg) noexcept
+{
+    const double rad = angleDeg * kPi / 180.0;
+    return (8.9 / 34300.0) * (rad + std::sin (rad)) * 1.0e6;
+}
+
 // Woodworth spherical-head ITD inverse (adult mean head radius 8.9 cm -> ~231 us at 25.9 deg).
 inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
 {
@@ -380,6 +387,12 @@ inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
     }
     return 0.5 * (lo + hi);
 }
+
+// The loudspeakers' half-angle and the webcam's scale are one pair: a step to the side is made up for by scale * sin (angle),
+// and a measurement solves the two together (meas::solvePlacement). Whoever changes one of them alone lets the sound run ahead
+// of the head or lag behind it. The angle may differ from what the arrival times say by up to 16 degrees, of which 85 % count.
+constexpr double kStepsVsItdMaxDeg = 16.0;
+constexpr double kStepsAngleShare  = 0.85;
 
 struct ClosedLoopResidual
 {
@@ -948,6 +961,20 @@ struct MeasuredSet
         return std::polar (std::exp (lm), ph);
     }
 };
+
+// The half-angle written in an ear file, as it is to be used. Only one that its measurement cannot have come to gives way to the
+// arrival times: the narrow 45 s scans of v1.8.0 (poses from kind 16 on) wrote 17.1 for some 30 degrees. A measurement in nine poses
+// may come to 13.6 degrees off, and these arrival times differ from its own by up to 9. (Until 2026-12-31 the scans' limit held for both.)
+inline double storedHalfAngleDeg (const MeasuredSet& ears) noexcept
+{
+    if (ears.frontItdUs < 90.0)
+        return ears.autoHalfAngleDeg;
+    bool scan = false;
+    for (const auto& q : ears.cachedPoses)
+        scan = scan || q.kind >= 16u;
+    const double byItd = woodworthAngleDegFromItdUs (ears.frontItdUs);
+    return std::abs (ears.autoHalfAngleDeg - byItd) > (scan ? 10.0 : kStepsAngleShare * kStepsVsItdMaxDeg + 0.4) ? byItd : ears.autoHalfAngleDeg;
+}
 
 inline float ownEarPositionWeight (int n);
 inline double ownEarPerEarWeight (int position);

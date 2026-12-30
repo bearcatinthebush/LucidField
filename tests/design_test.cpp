@@ -5438,23 +5438,42 @@ int main (int argc, char** argv)
             }
             drift40_1 = std::abs (lastAng - firstAng);
 
-            // (40-1b) HeadTrackBridge spiral auto-heal
+            // (40-1b) HeadTrackBridge spiral auto-heal: of values that no measurement has solved, or that none can come to. A solved
+            //         scale stays: it is half of a pair with the loudspeakers' half-angle (2026-12-31)
             const auto dir40 = std::filesystem::temp_directory_path() / "clearxtc_carbon40_test";
             std::filesystem::remove_all (dir40);
             std::filesystem::create_directories (dir40);
+            const auto loadWith = [&] (const char* scale, const char* solved, bool& healed)
             {
-                std::ofstream outCfg (dir40 / "LucidField-headtrack.cfg", std::ios::trunc);
-                outCfg << "enabled=1\nhas_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.0591\n"
-                       << "camera_dist_cm=234.243\nacoustic_scale=0.705633\n"
-                       << "lens_tan_hfov2=1.18433\nlens_k1=0\nlens_acoustic=1\n";
+                {
+                    std::ofstream outCfg (dir40 / "LucidField-headtrack.cfg", std::ios::trunc);
+                    outCfg << "enabled=1\nhas_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.0591\n"
+                           << "camera_dist_cm=234.243\nacoustic_scale=" << scale << "\n"
+                           << "lens_tan_hfov2=1.18433\nlens_k1=0\nlens_acoustic=" << solved << "\n";
+                }
+                bool loaded = false;
+                const auto cfg = xtc::ht::loadPersistedConfig (dir40.u8string(), &loaded, &healed);
+                healed = healed && loaded;
+                return cfg;
+            };
+            bool healOk = true;
+            for (const auto& bad : { std::make_pair ("0.705633", "0"), std::make_pair ("0.60", "1") })
+            {
+                bool healed40 = false;
+                const auto healedCfg = loadWith (bad.first, bad.second, healed40);
+                healOk = healOk && healed40
+                      && std::abs (healedCfg.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1e-4f
+                      && ! healedCfg.lensAcousticCalibrated
+                      && std::abs (healedCfg.acousticScaleFactor - 0.85f) < 1e-4f
+                      && healedCfg.cameraDistCm > 170.0f && healedCfg.cameraDistCm < 200.0f;
             }
-            bool cfgLoaded40 = false, healed40 = false;
-            const auto healedCfg = xtc::ht::loadPersistedConfig (dir40.u8string(), &cfgLoaded40, &healed40);
-            const bool healOk = cfgLoaded40 && healed40
-                             && std::abs (healedCfg.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1e-4f
-                             && ! healedCfg.lensAcousticCalibrated
-                             && std::abs (healedCfg.acousticScaleFactor - 0.85f) < 1e-4f
-                             && healedCfg.cameraDistCm > 170.0f && healedCfg.cameraDistCm < 200.0f;
+            {
+                bool touched = false;
+                const auto solved = loadWith ("0.705633", "1", touched);
+                healOk = healOk && ! touched && solved.lensAcousticCalibrated
+                      && std::abs (solved.acousticScaleFactor - 0.705633f) < 1e-5f
+                      && std::abs (solved.lensTanHalfHfov2 - 1.18433f) < 1e-5f && std::abs (solved.cameraDistCm - 234.243f) < 1e-2f;
+            }
             fix40_1Ok = gotA && gotD && std::abs (ang40_1 - 33.2) < 1.2 && drift40_1 < 0.05
                      && std::abs (dist40_1 - trueDist) < 12.0 && healOk;
 
@@ -5839,6 +5858,132 @@ int main (int argc, char** argv)
 
         std::printf ("  [v1.17.0] xtrhV4=%d\n", xtrhV4Ok ? 1 : 0);
         check (xtrhV4Ok, "v1.17.0: XTRH v4 visual room-state fingerprint round-trip & mismatched room-state filtering");
+    }
+
+    // ---- 2026-12-31: half-angle and webcam scale are one pair; fresh ears stay without the earlier days ----------------------------
+    {
+        // Loudspeakers at 28 degrees and 190 cm; a webcam at 185 cm that takes everything for 1/0.86 as far as it is; a listener whose
+        // arrival times read as 39 degrees by the average head. What a step to the side needs is scale * sin (angle)
+        const double sinA = std::sin (28.0 * kPi / 180.0), cosA = std::cos (28.0 * kPi / 180.0), dist = 190.0, camera = 185.0, trueScale = 0.86;
+        const double truePair = trueScale * sinA;
+        const auto   itd = [] (double rad) { return woodworthItdUs (39.0) / (28.0 * kPi / 180.0 + std::sin (28.0 * kPi / 180.0)) * (rad + std::sin (rad)); };
+        const auto   pairOf = [] (double scale, double angleDeg) { return scale * std::sin (angleDeg * kPi / 180.0); };
+
+        struct State { double angleDeg, distCm, scale, lensT; };
+        const auto measure = [&] (const State& now, double itdOfFileInUse, double soundOfSteps, bool webcam, bool faceInSteps, double lensT)
+        {
+            const double x[9] = { 0, 0, 0, 0, 0, -15, 15, 0, 0 }, z[9] = { 0, 0, 0, 16, 0, 0, 0, 34, -10 };
+            meas::Analysis a;
+            a.protocol = meas::Protocol::tracking7; a.fs = 48000.0; a.commonTime = true;
+            a.frontIdx0 = 0; a.frontIdx1 = 4; a.frontMeanItdUs = itd (28.0 * kPi / 180.0); a.frontItdDiffUs = 0.0;
+            a.pos.resize (9);
+            std::vector<meas::OpticalZoneSample> seen (webcam ? 9 : 0);
+            const double shownAt = camera / trueScale;                          // the camera distance that the zero's face width stands for
+            for (size_t k = 0; k < 9; ++k)
+            {
+                const double rL = std::hypot (dist * sinA + x[k], dist * cosA - z[k]), rR = std::hypot (dist * sinA - x[k], dist * cosA - z[k]);
+                a.pos[k].ok       = true;
+                a.pos[k].acSumCm  = 2.0 * dist - rL - rR;
+                a.pos[k].acDiffCm = (rL - rR) * (k == 5 || k == 6 ? soundOfSteps : 1.0);
+                a.pos[k].itdL     = itd (std::atan2 (dist * sinA + x[k], dist * cosA - z[k]));
+                a.pos[k].itdR     = itd (std::atan2 (dist * sinA - x[k], dist * cosA - z[k]));
+                if (! webcam) continue;
+                auto& s = seen[k];
+                s.camValid = faceInSteps || (k != 5 && k != 6);
+                s.rawFaceW = (float) (16.4 * trueScale / (lensT * (camera - z[k])));
+                s.rawCx    = (float) (0.5 - x[k] / (lensT * (camera - z[k])));
+                s.rawCy    = 0.5f;
+                s.meanXCm  = (float) (x[k] / trueScale * now.scale * now.lensT / lensT);          // what the tracker showed at that time
+                s.meanZCm  = (float) (z[k] / trueScale * std::clamp (now.scale, 0.75, 1.10));
+            }
+            meas::WebcamSettings at;
+            at.scale = (float) now.scale;  at.lensTanHalfHfov2 = (float) now.lensT;
+            at.camDistCm = (float) (shownAt * lensT / now.lensT);
+            meas::PlacementInUse inUse;
+            inUse.halfAngleDeg = now.angleDeg;  inUse.distCm = now.distCm;  inUse.frontItdUs = itdOfFileInUse;
+            inUse.scale = (float) now.scale;    inUse.lensTanHalfHfov2 = (float) now.lensT;
+            return meas::solvePlacement (a, seen, at, inUse);
+        };
+        const double itdHere = itd (28.0 * kPi / 180.0);
+        const auto after = [] (const meas::Placement& p) { return State { p.halfAngleDeg, p.distCm, p.webcam.newScale, p.webcam.lensTanHalfHfov2 }; };
+
+        // Whatever is in use, a good measurement brings the right pair; and the same one again brings the same
+        double worstPair = 0.0, worstAgain = 0.0, worstTurn = 0.0;
+        for (const auto& start : { State { 25.9, 200.0, 1.0, 1.498 }, State { 38.3, 170.0, 0.85, 1.498 }, State { 24.0, 186.0, 0.66, 1.99 },
+                                   State { 28.84, 186.0, 0.85, 1.498 } })
+            for (double lensT : { 1.498, 1.155, 2.10 })
+                for (double itdInUse : { 0.0, itdHere })
+                {
+                    const auto first = measure (start, itdInUse, 1.0, true, true, lensT);
+                    worstPair = std::max (worstPair, std::abs (pairOf (first.webcam.newScale, first.halfAngleDeg) / truePair - 1.0));
+                    if (! first.valid || ! first.bySteps || first.kept || ! first.webcam.scaleCalibrated) worstPair = 9.0;
+                    auto now = after (first);
+                    for (int again = 0; again < 5; ++again) now = after (measure (now, itdHere, 1.0, true, true, lensT));
+                    worstAgain = std::max (worstAgain, std::abs (pairOf (now.scale, now.angleDeg) / pairOf (first.webcam.newScale, first.halfAngleDeg) - 1.0));
+                    worstTurn  = std::max (worstTurn, std::abs (now.angleDeg - first.halfAngleDeg));
+                }
+
+        // Steps that tell nothing: sound of another width than the picture's, no face in them, no webcam. Both halves stay in use
+        bool keptOk = true;
+        for (const auto& now : { State { 28.84, 186.0, 0.85, 1.498 }, State { 29.65, 190.0, 0.70, 1.18 } })
+            for (int how = 0; how < 3; ++how)
+            {
+                const auto p = measure (now, 1.05 * itdHere, how == 0 ? 0.45 : 1.0, how != 2, how == 0, 1.498);
+                keptOk = keptOk && p.valid && p.kept && ! p.bySteps && std::abs (p.halfAngleDeg - now.angleDeg) < 1.0e-9
+                      && (how == 2 || (std::abs (p.webcam.newScale - now.scale) < 1.0e-6 && ! p.webcam.scaleCalibrated && ! p.webcam.lensCalibrated));
+            }
+        // Loudspeakers moved from 35 to 28 degrees meanwhile, no webcam: the angle goes with the arrival times. The very first
+        // measurement has nothing but them
+        const auto moved = measure ({ 35.0, 186.0, 0.85, 1.498 }, itd (35.0 * kPi / 180.0), 1.0, false, false, 1.498);
+        const auto firstEver = measure ({ 25.9, 200.0, 1.0, 1.498 }, 0.0, 1.0, false, false, 1.498);
+        const bool movedOk = moved.valid && std::abs (moved.halfAngleDeg - 28.0) < 0.5 && firstEver.valid && std::abs (firstEver.halfAngleDeg - 39.0) < 0.1;
+
+        // What an ear file says about the angle: kept as far as a measurement can come to it, else (narrow scans) by the arrival times
+        const double by340 = woodworthAngleDegFromItdUs (340.0);
+        const auto stored = [] (double angleDeg, double itdUs, uint32_t kind)
+        {
+            MeasuredSet ears;
+            ears.autoHalfAngleDeg = angleDeg;  ears.frontItdUs = itdUs;
+            ears.cachedPoses.resize (1);  ears.cachedPoses[0].kind = kind;
+            return storedHalfAngleDeg (ears);
+        };
+        const bool storedOk = stored (by340 - 13.9, 340.0, 5) == by340 - 13.9 && stored (by340 + 13.9, 340.0, 5) == by340 + 13.9
+                           && stored (by340 - 14.5, 340.0, 5) == by340        && stored (17.1, 0.0, 5) == 17.1
+                           && stored (by340 - 9.9, 340.0, 20) == by340 - 9.9  && stored (by340 - 10.1, 340.0, 20) == by340
+                           && std::abs (woodworthAngleDegFromItdUs (woodworthItdUs (31.0)) - 31.0) < 1.0e-5;
+
+        // The arrival times of the file in use: of its own front only
+        bool itdOk = false;
+        {
+            meas::RawFile f;
+            f.version = 2; f.fs = 48000; f.taps = 512;
+            for (const auto& [name, lag] : { std::make_pair (std::string ("MyEars-1"), 15), std::make_pair (std::string ("MyEars-5"), 15),
+                                             std::make_pair (std::string ("MyEars-6"), 5), std::make_pair (std::string (kEarlierPrefix) + "1", 9) })
+            {
+                meas::RawSubject q;
+                q.name = name; q.az = { 30.0f, -30.0f };
+                q.l.assign (2, std::vector<float> (512, 0.0f)); q.r = q.l;
+                q.l[0][64] = q.r[1][64] = 1.0f; q.r[0][(size_t) (64 + lag)] = q.l[1][(size_t) (64 + lag)] = 0.6f;
+                f.subjects.push_back (q);
+            }
+            const double us = meas::frontMeanItdUs (f);
+            itdOk = std::abs (us - 15.0 / 48000.0 * 1.0e6) < 6.0 && meas::frontMeanItdUs (meas::RawFile {}) == 0.0;
+        }
+
+        // Days are mixed by the age of the ears alone, less while the room looks the same; never more because it looks different
+        const auto near1 = [] (float v, double want) { return std::abs ((double) v - want) < 1.0e-4; };
+        const bool mixOk = near1 (meas::roomInvariantMixFor (0.1, 0.20f), 0.0) && near1 (meas::roomInvariantMixFor (6.0, 0.0f), 0.0)
+                        && near1 (meas::roomInvariantMixFor (12.0, 0.50f), 0.5) && near1 (meas::roomInvariantMixFor (12.0, -1.0f), 0.5)
+                        && near1 (meas::roomInvariantMixFor (18.0, 0.80f), 1.0) && near1 (meas::roomInvariantMixFor (50.0, 0.95f), 0.35)
+                        && near1 (meas::roomInvariantMixFor (8.0, 0.95f), 2.0 / 12.0);
+
+        std::printf ("  [2026-12-31] pair off by %.2f %%, again %.2f %% / %.2f deg, kept=%d moved=%.1f first=%.1f stored=%d itd=%d mix=%d\n",
+                     100.0 * worstPair, 100.0 * worstAgain, worstTurn, keptOk ? 1 : 0, moved.halfAngleDeg, firstEver.halfAngleDeg,
+                     storedOk ? 1 : 0, itdOk ? 1 : 0, mixOk ? 1 : 0);
+        check (worstPair < 0.02 && worstAgain < 0.01 && worstTurn < 0.5, "a measurement solves half-angle and webcam scale together, and says the same again");
+        check (keptOk && movedOk, "steps that tell nothing leave half-angle and scale in use; moved loudspeakers go by the arrival times");
+        check (storedOk && itdOk, "a half-angle that a measurement can come to is used as it is stored");
+        check (mixOk, "fresh ears are not mixed with earlier days, whatever the room looks like");
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

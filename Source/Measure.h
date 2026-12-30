@@ -1623,6 +1623,7 @@ struct UnifiedOpticalCalibration
     bool  mirrorX         = false;
     bool  scaleCalibrated = false;
     bool  scaleRefused    = false;
+    bool  scaleReset      = false;     // back to 1: the one in use was out of all reason, and the measurement did not tell another
     float oldScale        = 1.0f;
     float newScale        = 1.0f;
     bool  faceDepthCalibrated = false;
@@ -1640,6 +1641,22 @@ struct UnifiedOpticalCalibration
     int   validZones      = 0;
     int   shakyZones      = 0;
     std::string summaryLog;
+};
+
+// The webcam's settings while it watched a measurement
+struct WebcamSettings
+{
+    bool  mirrorX = false;
+    float scale = 1.0f, camDistCm = 90.0f, faceDepthScale = 1.0f;
+    float lensTanHalfHfov2 = 1.498f, lensRadialK1 = 0.0f, frameAspect = 9.0f / 16.0f;
+};
+
+// What is in use when a measurement comes in: where the loudspeakers stand and how the webcam's picture counts
+struct PlacementInUse
+{
+    double halfAngleDeg = 25.9, distCm = 200.0;
+    double frontItdUs   = 0.0;                      // of the ear file in use (frontMeanItdUs); 0 = there is none yet
+    float  scale = 1.0f, lensTanHalfHfov2 = 1.498f, lensRadialK1 = 0.0f;
 };
 
 // Recomputes estXCm / estZCm / estYawDeg from stored angle-independent acoustic path shifts via exact 2-circle trilateration.
@@ -1699,6 +1716,19 @@ inline double woodworthAngleDegFromItdUs (double itdUsVal) noexcept
     return xtc::woodworthAngleDegFromItdUs (itdUsVal);
 }
 
+// The loudspeakers' half-angle when a measurement's steps to the side do not tell it (no webcam, the face lost, or an answer too
+// far off to be believed). The arrival times alone go by the head of an average listener: this user's loudspeakers stand at 26 to
+// 29 degrees and read as 37.5 to 40. What they do tell is whether the loudspeakers have been moved since the measurement in use.
+// From day to day they differ by up to 6 % with nothing moved; so within 8 % the angle in use stays, and beyond it goes with them.
+inline double halfAngleSince (const PlacementInUse& inUse, double itdNowUs) noexcept
+{
+    if (inUse.frontItdUs < 90.0 || ! (inUse.halfAngleDeg >= 8.0 && inUse.halfAngleDeg <= 55.0))
+        return 0.0;
+    const double times = itdNowUs / inUse.frontItdUs;
+    return std::abs (times - 1.0) <= 0.08 ? inUse.halfAngleDeg
+                                          : std::clamp (woodworthAngleDegFromItdUs (woodworthItdUs (inUse.halfAngleDeg) * times), 10.0, 50.0);
+}
+
 // Auto-estimates speaker half-angle and distance from a 9-pose ear measurement without requiring manual tape-measure input:
 //   1) Half-angle: stabilizes Shift-L/R depth with speed-of-sound acSumCm (immune to yaw rawFaceW bloat!) and subtracts
 //      off-axis (zeroCx - 0.5) * z0New pinhole origin under real lens HFOV/k1 optics, then blends (0.75 shift + 0.25 Woodworth ITD prior).
@@ -1709,8 +1739,10 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                                      double& outAngleDeg, double& outDistCm,
                                      double opticalScale = 1.0, bool* outGotDist = nullptr,
                                      float lensTanHalfHfov2 = 1.498f, float lensRadialK1 = 0.0f,
-                                     float frameAspect = 9.0f / 16.0f, bool lensCalibrated = false)
+                                     float frameAspect = 9.0f / 16.0f, bool lensCalibrated = false,
+                                     double withoutStepsDeg = 0.0, bool* outFromSteps = nullptr)     // halfAngleSince; 0 = by the ITD
 {
+    if (outFromSteps != nullptr) *outFromSteps = false;
     outAngleDeg = std::clamp (std::abs (curAngle), 8.0, 55.0);
     outDistCm   = std::clamp (curDistCm, 45.0, 500.0);
     if (outGotDist != nullptr) *outGotDist = false;
@@ -1826,18 +1858,19 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                     }
                 }
             }
-            if (shiftValid && std::abs (thetaShift - thetaItd) <= 16.0)
+            if (shiftValid && std::abs (thetaShift - thetaItd) <= kStepsVsItdMaxDeg)
             {
                 // Real human acoustic head radii span ~7.8..10.6 cm (+ low-freq diffraction), so fixed-8.9cm
                 // thetaItd carries +-6..12 deg head-size bias whereas lateral Shift-L/R is head-size-invariant.
-                outAngleDeg = std::clamp (0.85 * thetaShift + 0.15 * thetaItd, 10.0, 50.0);
+                outAngleDeg = std::clamp (kStepsAngleShare * thetaShift + (1.0 - kStepsAngleShare) * thetaItd, 10.0, 50.0);
                 gotAngle    = true;
+                if (outFromSteps != nullptr) *outFromSteps = true;
             }
         }
     }
     if (! gotAngle && thetaItd >= 10.0 && thetaItd <= 50.0)
     {
-        outAngleDeg = std::clamp (thetaItd, 10.0, 50.0);
+        outAngleDeg = std::clamp (withoutStepsDeg > 0.0 ? withoutStepsDeg : thetaItd, 10.0, 50.0);
         gotAngle    = true;
     }
 
@@ -1904,7 +1937,8 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                                                               float faceDepthAtCapture = 1.0f,
                                                               float lensTanHalfHfov2AtCapture = 1.498f,
                                                               float lensRadialK1AtCapture = 0.0f,
-                                                              float frameAspect = 9.0f / 16.0f)
+                                                              float frameAspect = 9.0f / 16.0f,
+                                                              const PlacementInUse* keep = nullptr)   // its scale and lens stay
 {
     UnifiedOpticalCalibration cal;
     cal.mirrorX          = mirrorXAtCapture;
@@ -1915,6 +1949,12 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     cal.lensRadialK1     = std::clamp (std::isfinite (lensRadialK1AtCapture) ? lensRadialK1AtCapture : 0.0f, -0.25f, 0.10f);
     const float safeCamDistAtCapture = std::clamp (std::isfinite (camDistAtCapture) && camDistAtCapture > 1.0f ? camDistAtCapture : 90.0f, 30.0f, 450.0f);
     const float oldLensT = cal.lensTanHalfHfov2;
+    if (keep != nullptr)
+    {
+        cal.newScale         = std::clamp (keep->scale > 0.1f ? keep->scale : 1.0f, 0.35f, 2.8f);
+        cal.lensTanHalfHfov2 = std::clamp (keep->lensTanHalfHfov2, 0.90f, 2.60f);
+        cal.lensRadialK1     = std::clamp (keep->lensRadialK1, -0.25f, 0.10f);
+    }
 
     if (zones.size() != a.pos.size() || zones.empty())
         return cal;
@@ -1925,7 +1965,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
         return cal;
 
     float signMul  = 1.0f;
-    float scaleMul = 1.0f;
+    float scaleMul = cal.newScale / cal.oldScale;
 
     // 1) Refine exact optical zero-point first by averaging all valid Front poses (Zone 0 + Zone 4 for 7-zone, or Zone 0+1 for quickFront2)
     std::vector<size_t> frontIdx = { 0 };
@@ -1997,11 +2037,14 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     //     - HFOV from LeanFwd (k=3) & Desk (k=7) acoustic estZCm vs (1/zw - 1/uw), guarded by SCAD firm threshold
     //       (<=11% default zero-variance preserved; >=19% unbiased exact recovery for 60 deg narrow / 85-95 deg wide).
     //     - Radial k1 from Shift-L/R using undistorted (xu, yu) and off-center rad0 baseline + Ridge (lambda = 0.004).
-    if (a.protocol == Protocol::tracking7 && a.commonTime && cal.hasZero && useZCorr && cal.zeroFaceW > 0.02f)
+    //     Solved from the usual lens and a scale of 1, whatever is in use, so that a take says the same whichever one came before
+    //     it. A take that does not tell the lens (no pose leaned forward, no face near the edge) leaves the one in use.
+    if (keep == nullptr && a.protocol == Protocol::tracking7 && a.commonTime && cal.hasZero && useZCorr && cal.zeroFaceW > 0.02f)
     {
-        float estT = cal.lensTanHalfHfov2, estK1 = cal.lensRadialK1;
-        float scaleForLens = cal.oldScale;
         constexpr float kDefT = 1.498f;
+        float estT = kDefT, estK1 = 0.0f;
+        float scaleForLens = 1.0f;
+        bool  told = false;
         for (int iter = 0; iter < 3; ++iter)
         {
             float zcx, zcy, zw;
@@ -2051,6 +2094,8 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 const float s    = u * u * (3.0f - 2.0f * u);
                 estT = std::clamp (kDefT + s * diff, 0.95f, 2.50f);
             }
+            else
+                estT = cal.lensTanHalfHfov2;                     // not told: the one in use
             double kNum = 0.0, kDen = 0.0;
             const float x0u    = (zcx - 0.5f) * estT, y0u = (zcy - 0.5f) * estT * kFrameAsp;
             const float rad0   = 3.0f * x0u * x0u + y0u * y0u;
@@ -2078,8 +2123,14 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 }
             }
             estK1 = (kDen >= 0.006) ? std::clamp ((float) (kNum / (kDen + 0.004)), -0.22f, 0.08f) : 0.0f;
+            told  = tDen > 160.0 || kDen >= 0.006;
         }
-        if (std::abs (estT - cal.lensTanHalfHfov2) >= 0.04f || std::abs (estK1 - cal.lensRadialK1) >= 0.02f)
+        if (std::abs (estT - kDefT) < 0.04f && std::abs (estK1) < 0.02f)
+        {
+            estT  = kDefT;             // as good as the usual lens
+            estK1 = 0.0f;
+        }
+        if (told && (std::abs (estT - cal.lensTanHalfHfov2) >= 0.002f || std::abs (estK1 - cal.lensRadialK1) >= 0.001f))
         {
             cal.lensTanHalfHfov2 = estT;
             cal.lensRadialK1     = estK1;
@@ -2127,7 +2178,7 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 {
                     if (k >= zones.size() || ! zones[k].camValid || ! a.pos[k].ok) continue;
                     float xCam = (zones[k].meanXCm - x0) * zCorrFor (k) * signMul;
-                    if (cal.lensCalibrated && useZCorr && zones[k].rawFaceW > 0.02f)
+                    if (useZCorr && zones[k].rawFaceW > 0.02f)
                     {
                         // Re-evaluate lateral pose under finalized optics so first-time wide/narrow/barrel takes get exact scale
                         float ukx, uky, ukw;
@@ -2148,17 +2199,19 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                     ratio = (float) (num / den);
             }
             const float candidateScale = cal.oldScale * ratio;
-            cal.scaleRefused = candidateScale < 0.65f || candidateScale > 1.50f;
+            cal.scaleRefused = keep != nullptr || candidateScale < 0.65f || candidateScale > 1.50f;
             if (! cal.scaleRefused)
             {
                 cal.newScale        = std::clamp (candidateScale, 0.65f, 1.50f);
                 scaleMul            = cal.newScale / cal.oldScale;
                 cal.scaleCalibrated = true;
             }
-            else if (cal.oldScale < 0.75f || cal.oldScale > 1.25f)
+            else if (cal.newScale < 0.65f || cal.newScale > 1.25f)
             {
-                // Never leave an out-of-range stale scale (e.g. 1.29) stuck when a take's span is refused
+                // Never leave an out-of-range stale scale (e.g. 1.29) stuck when a take's span is refused. A measurement can come
+                // to 0.65 itself (until 2026-12-31 everything below 0.75 went back to 1 here, away from the angle solved with it)
                 cal.scaleRefused    = false;
+                cal.scaleReset      = true;
                 cal.newScale        = 1.0f;
                 scaleMul            = cal.newScale / cal.oldScale;
                 cal.scaleCalibrated = true;
@@ -2323,6 +2376,79 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     }
     log += "\n";
     return cal;
+}
+
+// Where the loudspeakers stand and how the webcam's picture counts, after a measurement
+struct Placement
+{
+    bool   valid   = false;            // there is a half-angle to put in place of the one in use
+    bool   byFront = false;            // only the front was measured, which tells the half-angle by its arrival times alone
+    bool   bySteps = false;            // the half-angle was told by the steps to the side
+    bool   kept    = false;            // the steps to the side told nothing: half-angle and scale are the ones in use
+    bool   gotDist = false;            // the loudspeakers' distance was measured as well
+    double halfAngleDeg = 25.9, distCm = 200.0;
+    UnifiedOpticalCalibration webcam;
+};
+
+// Solves both, and leaves the poses in `a` reckoned with them. Half-angle and scale are one pair (kStepsVsItdMaxDeg in XtcDesign.h):
+// either both come from this measurement, or both stay as they are in use. Until 2026-12-31 a take whose scale was refused still
+// changed the angle (12-29: 40 degrees beside a scale solved for 33), and each take was solved with the lens that the one before
+// had left, so that the same recording came to 27.8 degrees the first time and to 32.2 the next.
+inline Placement solvePlacement (Analysis& a, const std::vector<OpticalZoneSample>& zones, const WebcamSettings& at,
+                                 const PlacementInUse& inUse)
+{
+    const bool   nine  = a.protocol == Protocol::tracking7;
+    const double since = halfAngleSince (inUse, a.frontMeanItdUs);
+
+    const auto solve = [&] (bool keep)
+    {
+        Placement p;
+        p.kept         = keep;
+        p.halfAngleDeg = inUse.halfAngleDeg;
+        p.distCm       = inUse.distCm;
+        const auto speakers = [&] (float scale, float lensT, float lensK1, bool lensKnown)
+        {
+            double angle = 0.0, dist = 0.0;
+            bool   gotDist = false, bySteps = false;
+            if (! estimateSpeakerGeometry (a, keep ? std::vector<OpticalZoneSample>() : zones, p.halfAngleDeg, p.distCm, angle, dist, scale,
+                                           &gotDist, lensT, lensK1, at.frameAspect, lensKnown, since, &bySteps))
+                return false;
+            if (p.valid && std::abs (angle - p.halfAngleDeg) <= 0.25 && ! (gotDist && std::abs (dist - p.distCm) > 2.5))
+                return false;                                                                          // the same again
+            p.valid = true;  p.bySteps = bySteps;  p.gotDist = gotDist;  p.halfAngleDeg = angle;  p.distCm = dist;
+            recomputeAcousticPoses (a, angle, dist);
+            return true;
+        };
+        const auto webcam = [&]
+        {
+            p.webcam = applyOpticalPoseCalibration (a, zones, at.mirrorX, at.scale, at.camDistCm, at.faceDepthScale,
+                                                    at.lensTanHalfHfov2, at.lensRadialK1, at.frameAspect, keep ? &inUse : nullptr);
+        };
+
+        if (! speakers (at.scale, 1.498f, 0.0f, false) && a.commonTime && a.frontMeanItdUs >= 90.0)
+            if (const double angle = since > 0.0 ? since : woodworthAngleDegFromItdUs (a.frontMeanItdUs); angle >= 10.0 && angle <= 50.0)
+            {
+                p.byFront      = true;
+                p.halfAngleDeg = angle;
+                recomputeAcousticPoses (a, angle, p.distCm);
+            }
+        if (zones.empty())
+            return p;
+        webcam();
+        // So far with the usual lens. The poses have told the webcam's own by now: once more with it. Not where the angle is the
+        // one in use, though: the lens has been reckoned from that angle, and would only pull it along a little with every take
+        const float lensT = p.webcam.lensTanHalfHfov2, lensK1 = p.webcam.lensRadialK1;
+        if (nine && ! keep && p.valid && (p.bySteps || since <= 0.0)
+            && speakers (p.webcam.newScale, lensT, lensK1, std::abs (lensT - 1.498f) > 0.01f || std::abs (lensK1) > 0.002f))
+            webcam();
+        return p;
+    };
+
+    auto p = solve (false);
+    if (nine && since > 0.0 && ! zones.empty() && (! p.webcam.scaleCalibrated || p.webcam.scaleReset))
+        p = solve (true);
+    p.kept = p.kept || (since > 0.0 && zones.empty() && p.valid);
+    return p;
 }
 
 enum class PoseAxis : int
@@ -3336,6 +3462,22 @@ inline bool stripClosedLoopTrailer (const std::string& path,
 
 // ---------------------------------------------------------------------------------------------
 // Taking a new measurement into use
+
+// The front's arrival-time difference between the ears (us) of the file's own measurement, by the ruler that
+// Analysis::frontMeanItdUs comes from. 0 = none in it
+inline double frontMeanItdUs (const RawFile& f)
+{
+    double sum = 0.0;
+    int n = 0;
+    for (const auto& q : f.subjects)
+        if (isFrontSubject (q, f.version) && q.name.rfind (kEarlierPrefix, 0) != 0)
+        {
+            const auto h = frontFromRaw (q).h;
+            sum += itdUs (h[0], h[1], (double) f.fs) + itdUs (h[3], h[2], (double) f.fs);
+            n += 2;
+        }
+    return n > 0 ? std::clamp (sum / (double) n, 100.0, 460.0) : 0.0;
+}
 
 // The front responses (150 ms) of the file's own measurement, without those of earlier sittings in it
 inline std::vector<FrontResponses> ownLongFronts (const RawFile& f)
@@ -4484,6 +4626,15 @@ inline float visFpCosine (const uint8_t a[32], const uint8_t b[32]) noexcept
     }
     if (na < 1.0 || nb < 1.0) return 0.0f;
     return (float) std::clamp (dot / std::sqrt (na * nb), 0.0, 1.0);
+}
+
+// How much of the earlier days' measurements goes into the filters: none while the ears are fresh, all of it from 18 h on, and no
+// more than a third as long as the webcam sees the room as it was then. A room that looks different adds nothing by itself: until
+// 2026-12-31 it brought in 75 % at once, also into ears measured minutes ago, whose own filter is the deepest there is.
+inline float roomInvariantMixFor (double ageHours, float visSim) noexcept
+{
+    const float byAge = (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0);
+    return visSim >= 0.90f ? std::min (byAge, 0.35f) : byAge;
 }
 
 inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms, int64_t* outCurrentEpochMs = nullptr,
