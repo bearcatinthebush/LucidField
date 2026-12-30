@@ -17,15 +17,26 @@ if (-not (Test-Path (Join-Path $Source 'Contents\x86_64-win\LucidField.vst3'))) 
     Write-Error "LucidField.vst3 not found: $Source"
     exit 1
 }
+$Source = (Resolve-Path -LiteralPath $Source).Path
 
 function Reset-StaleUpdateState {
     $progLucid = Join-Path $env:ProgramData 'LucidField'
     New-Item -ItemType Directory -Force $progLucid -ErrorAction SilentlyContinue | Out-Null
     try { & icacls.exe $progLucid /grant '*S-1-5-19:(OI)(CI)(M)' '*S-1-5-32-545:(OI)(CI)(M)' /T /C /Q 2>$null | Out-Null } catch {}
+    Remove-Item -LiteralPath (Join-Path $progLucid 'LucidField-roomeq.flag') -Force -ErrorAction SilentlyContinue
     $updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
     if (Test-Path $updStateFile) {
         try {
-            $uLines = [IO.File]::ReadAllLines($updStateFile) | ForEach-Object {
+            $origLines = [IO.File]::ReadAllLines($updStateFile)
+            foreach ($ol in $origLines) {
+                if ($ol -like 'staged_dir=*') {
+                    $sd = $ol.Substring('staged_dir='.Length).Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($sd) -and ($sd -match 'LucidField-stage-|LucidFieldUpdate') -and (Test-Path -LiteralPath $sd)) {
+                        Remove-Item -LiteralPath $sd -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+            $uLines = $origLines | ForEach-Object {
                 if ($_ -like 'staged_dir=*') { 'staged_dir=' }
                 elseif ($_ -like 'status=*') { 'status=up_to_date' }
                 elseif ($_ -like 'progress_pct=*') { 'progress_pct=0' }

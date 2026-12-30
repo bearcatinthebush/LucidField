@@ -494,8 +494,9 @@ public:
     static constexpr int kB2   = 512;
     static constexpr int kN2   = 1024;
     static constexpr int kK2   = kN2 / 2 + 1;   // 513
-    static constexpr int kMaxP2= 128;           // up to 512 + 128*512 = 66048 taps (8192*8 @ 352.8/384 kHz!)
-    static constexpr int kRing2= 128;           // power of 2 >= kMaxP2
+    static constexpr int kMaxP2    = 128;       // up to 512 + 128*512 = 66048 taps (8192*8 @ 352.8/384 kHz!)
+    static constexpr int kRing2    = 128;       // power of 2 >= kMaxP2
+    static constexpr int kNumBanks = 4;         // 4-slot pool: 1 active + 1 audioReading + 1 poseReading + 1 guaranteed-idle writer slot
 
     using cf = std::complex<float>;
 
@@ -508,6 +509,7 @@ public:
         std::array<PoseFilterTapSet, kMaxPoseBins> meta;
         // Reversed 64-tap head for contiguous dot-product: headRev[m][k] = h[63 - k]
         int      latencySamples = 0;
+        bool     splitBass      = false;
         float headRevL[kMaxPoseBins][kB0] = {};
         float headRevR[kMaxPoseBins][kB0] = {};
         // Stage 1 spectra: [pose][part 0..6][bin 0..64]
@@ -549,12 +551,12 @@ public:
     };
 
     DynamicSideConvolver()
-        : banks (3),
+        : banks (kNumBanks),
           x1Ring (kRing1),
           x2Ring (kRing2),
           s2 (std::make_unique<Stage2Scratch>())
     {
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < kNumBanks; ++i)
         {
             banks[(size_t) i] = std::make_unique<FilterBank>();
             banks[(size_t) i]->allocateOnce();
@@ -592,8 +594,7 @@ public:
         s2->cachedNumP2 = 0;
         s2->cachedH2Gen = 0;
 
-        curAudioBank = activeBank.load (std::memory_order_acquire);
-        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        fetchActiveAndPin();
         auto& b = *banks[(size_t) curAudioBank];
         curWeights.fill (0.0f);     curWeights[0] = 1.0f;
         for (int m = 0; m < kMaxPoseBins; ++m)
@@ -625,8 +626,7 @@ public:
         for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
         pos2 = 0; w2 = 0;
 
-        curAudioBank = activeBank.load (std::memory_order_acquire);
-        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        fetchActiveAndPin();
         const auto& b = *banks[(size_t) curAudioBank];
         readTargetWeights (b, curWeights);
         headCrossfading = false;
@@ -641,8 +641,7 @@ public:
     // Safe only when audio rings are empty (waking from silence): snaps pose weights directly to latest head pose.
     void snapWeightsToTarget() noexcept
     {
-        curAudioBank = activeBank.load (std::memory_order_acquire);
-        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        fetchActiveAndPin();
         const auto& b = *banks[(size_t) curAudioBank];
         if (b.numPoses <= 0)
             return;
@@ -656,35 +655,31 @@ public:
         prevHeadRevR = curHeadRevR;
     }
 
-    // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 3) and swaps atomically
-    // mixLike: a convolver holding filters for the same poses; its corner limits are taken over, so both always mix alike
-    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr, int latencySamples = 0)
+    // Called from designer thread (or prepareToPlay): builds FFT partitions into a guaranteed-idle bank slot (out of 4)
+    // WITHOUT publishing it yet, so multi-convolver chains can stage all banks and commit atomically.
+    int stagePoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr,
+                       int latencySamples = 0, int mixLikeBankIdx = -1, bool splitBass = false)
     {
         std::lock_guard<std::mutex> writeLk (writerMutex);
+        const int curIdx     = activeBank.load (std::memory_order_seq_cst);
+        const int readingIdx = audioReadingBank.load (std::memory_order_seq_cst);
+        const int poseIdx    = poseReadingBank.load (std::memory_order_seq_cst);
         int nextIdx = -1;
-        for (int spin = 0; spin < 64 && nextIdx < 0; ++spin)
-        {
-            const int curIdx     = activeBank.load (std::memory_order_acquire);
-            const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
-            const int poseIdx    = poseReadingBank.load (std::memory_order_acquire);
-            for (int c = 0; c < 3; ++c)
-                if (c != curIdx && c != readingIdx && c != poseIdx) { nextIdx = c; break; }
-            if (nextIdx < 0)
-                std::this_thread::yield();
-        }
+        for (int c = 0; c < kNumBanks; ++c)
+            if (c != curIdx && c != readingIdx && c != poseIdx) { nextIdx = c; break; }
         if (nextIdx < 0)
         {
-            const int curIdx     = activeBank.load (std::memory_order_acquire);
-            const int readingIdx = audioReadingBank.load (std::memory_order_acquire);
-            for (int c = 0; c < 3; ++c)
+            // Defensive fallback (pigeonhole with 4 slots & 3 readers guarantees loop above always succeeds)
+            for (int c = 0; c < kNumBanks; ++c)
                 if (c != curIdx && c != readingIdx) { nextIdx = c; break; }
-            if (nextIdx < 0) nextIdx = (curIdx + 1) % 3;
+            if (nextIdx < 0) nextIdx = (curIdx + 1) % kNumBanks;
         }
         auto& b = *banks[(size_t) nextIdx];
 
         const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
         b.numPoses = M;
         b.latencySamples = latencySamples;
+        b.splitBass = splitBass;
         int maxLen = 0;
         for (int m = 0; m < M; ++m)
             maxLen = std::max ({ maxLen, (int) poses[(size_t) m].hd.size(), (int) poses[(size_t) m].hdR.size() });
@@ -756,7 +751,10 @@ public:
         for (float& g : b.cornerGamma) g = 1.0f;
         if (mixLike != nullptr)
         {
-            const auto& like = *mixLike->banks[(size_t) mixLike->activeBank.load (std::memory_order_acquire)];
+            const int likeIdx = (mixLikeBankIdx >= 0 && mixLikeBankIdx < kNumBanks)
+                              ? mixLikeBankIdx
+                              : mixLike->activeBank.load (std::memory_order_acquire);
+            const auto& like = *mixLike->banks[(size_t) likeIdx];
             std::copy (std::begin (like.cornerGamma), std::end (like.cornerGamma), std::begin (b.cornerGamma));
         }
         else if (b.blend.points <= 0 && M > 2 && maxLen > 0)
@@ -882,7 +880,20 @@ public:
                                lastPoseYCm.load (std::memory_order_relaxed));
 
         b.generation = nextBankGen.fetch_add (1u, std::memory_order_relaxed) + 1u;
-        activeBank.store (nextIdx, std::memory_order_release);
+        return nextIdx;
+    }
+
+    void commitStagedBank (int stagedIdx) noexcept
+    {
+        if (stagedIdx >= 0 && stagedIdx < kNumBanks)
+            activeBank.store (stagedIdx, std::memory_order_seq_cst);
+    }
+
+    // Convenience single-convolver load + publish (wraps stagePoseBank + commitStagedBank).
+    void loadPoseBank (const std::vector<PoseFilterTapSet>& poses, const DynamicSideConvolver* mixLike = nullptr,
+                       int latencySamples = 0, bool splitBass = false)
+    {
+        commitStagedBank (stagePoseBank (poses, mixLike, latencySamples, -1, splitBass));
     }
 
     int getNumPoses() const noexcept
@@ -894,6 +905,7 @@ public:
     bool isCold() const noexcept                 { return cachedH1Gen == 0; }
     int  getCurrentBankLatency() const noexcept  { return banks[(size_t) curAudioBank]->latencySamples; }
     int  getPendingBankLatency() const noexcept  { return banks[(size_t) activeBank.load (std::memory_order_acquire)]->latencySamples; }
+    bool isCurrentBankSplitBass() const noexcept { return banks[(size_t) curAudioBank]->splitBass; }
     bool hasPendingBankSwap() const noexcept     { return activeBank.load (std::memory_order_acquire) != curAudioBank; }
 
     // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
@@ -906,33 +918,44 @@ public:
         lastPoseTrackedHi.store (trackedHiBand, std::memory_order_relaxed);
         lastPoseCamDistCm.store (cameraDistCm, std::memory_order_relaxed);
 
-        const int bIdx = activeBank.load (std::memory_order_acquire);
-        ScopedSlotGuard guard (poseReadingBank, bIdx);
+        // Publish-confirm hazard handshake guarantees writer never recycles bIdx while seeding weights
+        int bIdx = activeBank.load (std::memory_order_seq_cst);
+        for (;;)
+        {
+            poseReadingBank.store (bIdx, std::memory_order_seq_cst);
+            const int confirm = activeBank.load (std::memory_order_seq_cst);
+            if (confirm == bIdx) break;
+            bIdx = confirm;
+        }
         seedBankTargetWeights (*banks[(size_t) bIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
-        const int audIdx = audioReadingBank.load (std::memory_order_acquire);
-        if (audIdx >= 0 && audIdx < 3 && audIdx != bIdx)
-            seedBankTargetWeights (*banks[(size_t) audIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
+        const int audIdx = audioReadingBank.load (std::memory_order_seq_cst);
+        if (audIdx >= 0 && audIdx < kNumBanks && audIdx != bIdx)
+        {
+            poseReadingBank.store (audIdx, std::memory_order_seq_cst);
+            if (audioReadingBank.load (std::memory_order_seq_cst) == audIdx)
+                seedBankTargetWeights (*banks[(size_t) audIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
+        }
+        poseReadingBank.store (-1, std::memory_order_seq_cst);
     }
 
     // Processes `n` mono side input samples `inSide[0..n-1]` -> stereo side outputs `outL[0..n-1], outR[0..n-1]`
     void process (const float* inSide, float* outL, float* outR, int n) noexcept
     {
         if (n <= 0) return;
-        const int reqIdx = activeBank.load (std::memory_order_acquire);
         if (cachedH1Gen == 0)
         {
-            curAudioBank = reqIdx;
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            fetchActiveAndPin();
             const auto& cb0 = *banks[(size_t) curAudioBank];
             if (cb0.numPoses > 0)
                 coldStartBank (cb0);
         }
         else
         {
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
         }
 
-        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
+        if (banks[(size_t) curAudioBank]->numPoses <= 0
+            && banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses <= 0)
         {
             std::memset (outL, 0, (size_t) n * sizeof (float));
             std::memset (outR, 0, (size_t) n * sizeof (float));
@@ -942,12 +965,9 @@ public:
         for (int i = 0; i < n; ++i)
         {
             // Because kB2 (512) == 8 * kB1 (64), pos2 == kB2 ALWAYS coincides with pos1 == kB1:
-            // latching curAudioBank -> reqIdx here transitions Direct Head, Stage 1, and Stage 2 coherently with crossfading!
-            if (pos2 == kB2 && curAudioBank != reqIdx)
-            {
-                curAudioBank = reqIdx;
-                audioReadingBank.store (curAudioBank, std::memory_order_release);
-            }
+            // re-read & pin activeBank via seq_cst handshake right at the swap boundary (never uses a stale reqIdx!).
+            if (pos2 == kB2 && activeBank.load (std::memory_order_acquire) != curAudioBank)
+                fetchActiveAndPin();
             const auto& b = *banks[(size_t) curAudioBank];
 
             // Trigger Stage 1 (every 64 samples, right before sample pos1==0 of the new 64-sample sub-block)
@@ -998,35 +1018,36 @@ public:
     template <typename HighPhaseT = std::nullptr_t>
     void processPair (const float* inSide, float* outL, float* outR,
                       DynamicSideConvolver& companion, float* compL, float* compR, int n,
-                      HighPhaseT* highPhase = nullptr) noexcept
+                      HighPhaseT* highPhase = nullptr,
+                      const std::atomic<uint64_t>* commitSeq = nullptr) noexcept
     {
         if (n <= 0) return;
-        const int reqIdx  = activeBank.load (std::memory_order_acquire);
-        const int cReqIdx = companion.activeBank.load (std::memory_order_acquire);
+        const bool coldCanSwap = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
         if (cachedH1Gen == 0)
         {
-            curAudioBank = reqIdx;
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            if (coldCanSwap) fetchActiveAndPin();
+            else             audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
             const auto& b0 = *banks[(size_t) curAudioBank];
             if (b0.numPoses > 0) coldStartBank (b0);
         }
         else
         {
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
         }
         if (companion.cachedH1Gen == 0)
         {
-            companion.curAudioBank = cReqIdx;
-            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+            if (coldCanSwap) companion.fetchActiveAndPin();
+            else             companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_seq_cst);
             const auto& cb0 = *companion.banks[(size_t) companion.curAudioBank];
             if (cb0.numPoses > 0) companion.coldStartBank (cb0);
         }
         else
         {
-            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_seq_cst);
         }
 
-        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
+        if (banks[(size_t) curAudioBank]->numPoses <= 0
+            && banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses <= 0)
         {
             std::memset (outL,  0, (size_t) n * sizeof (float));
             std::memset (outR,  0, (size_t) n * sizeof (float));
@@ -1038,17 +1059,16 @@ public:
         for (int i = 0; i < n; ++i)
         {
             const bool atStage2Boundary = (pos2 == kB2);
+            bool swapAllowed = false;
             if (atStage2Boundary)
             {
-                if (curAudioBank != reqIdx)
+                swapAllowed = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
+                if (swapAllowed)
                 {
-                    curAudioBank = reqIdx;
-                    audioReadingBank.store (curAudioBank, std::memory_order_release);
-                }
-                if (companion.curAudioBank != cReqIdx)
-                {
-                    companion.curAudioBank = cReqIdx;
-                    companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_release);
+                    if (activeBank.load (std::memory_order_acquire) != curAudioBank)
+                        fetchActiveAndPin();
+                    if (companion.activeBank.load (std::memory_order_acquire) != companion.curAudioBank)
+                        companion.fetchActiveAndPin();
                 }
             }
             const auto& b  = *banks[(size_t) curAudioBank];
@@ -1063,7 +1083,7 @@ public:
                 if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
                 {
                     if (highPhase != nullptr)
-                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary);
+                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary && swapAllowed);
                 }
                 pos1 = 0;
                 companion.pos1 = 0;
@@ -1130,30 +1150,31 @@ public:
     void processTriple (const float* inSide, float* outL, float* outR,
                         DynamicSideConvolver& comp1, float* c1L, float* c1R,
                         DynamicSideConvolver& comp2, float* c2L, float* c2R, int n,
-                        HighPhaseT* highPhase = nullptr) noexcept
+                        HighPhaseT* highPhase = nullptr,
+                        const std::atomic<uint64_t>* commitSeq = nullptr) noexcept
     {
         if (n <= 0) return;
-        auto prime = [] (DynamicSideConvolver& c) noexcept -> int
+        const bool coldCanSwap = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
+        auto prime = [coldCanSwap] (DynamicSideConvolver& c) noexcept
         {
-            const int rIdx = c.activeBank.load (std::memory_order_acquire);
             if (c.cachedH1Gen == 0)
             {
-                c.curAudioBank = rIdx;
-                c.audioReadingBank.store (c.curAudioBank, std::memory_order_release);
+                if (coldCanSwap) c.fetchActiveAndPin();
+                else             c.audioReadingBank.store (c.curAudioBank, std::memory_order_seq_cst);
                 const auto& b0 = *c.banks[(size_t) c.curAudioBank];
                 if (b0.numPoses > 0) c.coldStartBank (b0);
             }
             else
             {
-                c.audioReadingBank.store (c.curAudioBank, std::memory_order_release);
+                c.audioReadingBank.store (c.curAudioBank, std::memory_order_seq_cst);
             }
-            return rIdx;
         };
-        const int reqIdx   = prime (*this);
-        const int c1ReqIdx = prime (comp1);
-        const int c2ReqIdx = prime (comp2);
+        prime (*this);
+        prime (comp1);
+        prime (comp2);
 
-        if (banks[(size_t) curAudioBank]->numPoses <= 0 && banks[(size_t) reqIdx]->numPoses <= 0)
+        if (banks[(size_t) curAudioBank]->numPoses <= 0
+            && banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses <= 0)
         {
             std::memset (outL, 0, (size_t) n * sizeof (float));
             std::memset (outR, 0, (size_t) n * sizeof (float));
@@ -1167,22 +1188,18 @@ public:
         for (int i = 0; i < n; ++i)
         {
             const bool atStage2Boundary = (pos2 == kB2);
+            bool swapAllowed = false;
             if (atStage2Boundary)
             {
-                if (curAudioBank != reqIdx)
+                swapAllowed = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
+                if (swapAllowed)
                 {
-                    curAudioBank = reqIdx;
-                    audioReadingBank.store (curAudioBank, std::memory_order_release);
-                }
-                if (comp1.curAudioBank != c1ReqIdx)
-                {
-                    comp1.curAudioBank = c1ReqIdx;
-                    comp1.audioReadingBank.store (comp1.curAudioBank, std::memory_order_release);
-                }
-                if (comp2.curAudioBank != c2ReqIdx)
-                {
-                    comp2.curAudioBank = c2ReqIdx;
-                    comp2.audioReadingBank.store (comp2.curAudioBank, std::memory_order_release);
+                    if (activeBank.load (std::memory_order_acquire) != curAudioBank)
+                        fetchActiveAndPin();
+                    if (comp1.activeBank.load (std::memory_order_acquire) != comp1.curAudioBank)
+                        comp1.fetchActiveAndPin();
+                    if (comp2.activeBank.load (std::memory_order_acquire) != comp2.curAudioBank)
+                        comp2.fetchActiveAndPin();
                 }
             }
             const auto& b   = *banks[(size_t) curAudioBank];
@@ -1199,7 +1216,7 @@ public:
                 if constexpr (! std::is_same_v<HighPhaseT, std::nullptr_t>)
                 {
                     if (highPhase != nullptr)
-                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary);
+                        highPhase->stepSharedBlock64 (x1Ring[(size_t) w1].data(), atStage2Boundary && swapAllowed);
                 }
                 pos1 = 0;
                 comp1.pos1 = 0;
@@ -1760,6 +1777,23 @@ private:
         stepStage2WithSharedRing (b, x2Ring, w2);
     }
 
+    // Wait-free seq_cst hazard-pointer publish-confirm handshake for audio-thread bank switching
+    int fetchActiveAndPin() noexcept
+    {
+        int idx = activeBank.load (std::memory_order_seq_cst);
+        for (;;)
+        {
+            audioReadingBank.store (idx, std::memory_order_seq_cst);
+            const int confirm = activeBank.load (std::memory_order_seq_cst);
+            if (confirm == idx)
+            {
+                curAudioBank = idx;
+                return idx;
+            }
+            idx = confirm;
+        }
+    }
+
     std::vector<std::unique_ptr<FilterBank>> banks;
     std::mutex            writerMutex;
     std::atomic<uint64_t> nextBankGen { 0 };
@@ -2295,6 +2329,7 @@ public:
     static constexpr int kK        = kN / 2 + 1;   // 65 complex bins
     static constexpr int kMaxParts = 160;          // up to 10240 taps (covers up to 384 kHz Deep Bass)
     static constexpr int kMaxSlots = 105;          // up to 101 slots (+-600 us @ 12 us step)
+    static constexpr int kNumBanks = 4;            // 4-slot pool eliminates writer/audio UAF races
     using cf = std::complex<float>;
 
     struct SlotFilter
@@ -2339,6 +2374,7 @@ public:
         prevBlk.fill (0.0f);
         curBlk.fill (0.0f);
         for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+        xRingZeroed = true;
         curH0RevL.fill (0.0f); curH0RevR.fill (0.0f);
         prevH0RevL.fill (0.0f); prevH0RevR.fill (0.0f);
         outCurL.fill (0.0f); outCurR.fill (0.0f);
@@ -2357,6 +2393,7 @@ public:
         prevBlk.fill (0.0f);
         curBlk.fill (0.0f);
         for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+        xRingZeroed = true;
         outCurL.fill (0.0f); outCurR.fill (0.0f);
         outPrevL.fill (0.0f); outPrevR.fill (0.0f);
         pos0 = 0; pos = 0; ringW = 0;
@@ -2365,9 +2402,7 @@ public:
 
     void snapToTarget() noexcept
     {
-        const int reqIdx = activeBank.load (std::memory_order_acquire);
-        curAudioBank = reqIdx;
-        audioReadingBank.store (curAudioBank, std::memory_order_release);
+        fetchActiveAndPin();
         const auto& b = *banks[(size_t) curAudioBank];
         bankXfading = false;
         prevMixActive = false;
@@ -2385,17 +2420,17 @@ public:
         refreshCurrentWeights (b);
     }
 
-    // Background designer thread: pre-partitions all deltaL/deltaR slots with sparse active bounds and publishes atomically
-    void loadTable (int stepUs, int halfSpan,
+    // Background designer thread: pre-partitions all deltaL/deltaR slots into an idle slot (out of 4) without publishing yet.
+    int stageTable (int stepUs, int halfSpan,
                     const std::vector<std::vector<float>>& deltaL,
                     const std::vector<std::vector<float>>& deltaR,
                     int shiftSamples = 0)
     {
         const std::lock_guard<std::mutex> lock (loadMutex);
-        const int cur     = activeBank.load (std::memory_order_relaxed);
-        const int reading = audioReadingBank.load (std::memory_order_acquire);
-        int nextIdx = (cur + 1) % 3;
-        for (int c = 0; c < 3; ++c)
+        const int cur     = activeBank.load (std::memory_order_seq_cst);
+        const int reading = audioReadingBank.load (std::memory_order_seq_cst);
+        int nextIdx = (cur + 1) % kNumBanks;
+        for (int c = 0; c < kNumBanks; ++c)
             if (c != cur && c != reading) { nextIdx = c; break; }
 
         auto& b = *banks[(size_t) nextIdx];
@@ -2471,12 +2506,31 @@ public:
             sl.lastPart  = lastNz;
             b.maxTail = std::max (b.maxTail, sl.lastPart);
         }
-        activeBank.store (nextIdx, std::memory_order_release);
+        return nextIdx;
+    }
+
+    int stageClearTable()
+    {
+        return stageTable (12, 0, {}, {});
+    }
+
+    void commitStagedBank (int stagedIdx) noexcept
+    {
+        if (stagedIdx >= 0 && stagedIdx < kNumBanks)
+            activeBank.store (stagedIdx, std::memory_order_seq_cst);
+    }
+
+    void loadTable (int stepUs, int halfSpan,
+                    const std::vector<std::vector<float>>& deltaL,
+                    const std::vector<std::vector<float>>& deltaR,
+                    int shiftSamples = 0)
+    {
+        commitStagedBank (stageTable (stepUs, halfSpan, deltaL, deltaR, shiftSamples));
     }
 
     void clearTable()
     {
-        loadTable (12, 0, {}, {});
+        commitStagedBank (stageClearTable());
     }
 
     // Audio-thread lock-free pose update (dTauUs > 0 when head shifted right, matching headDelaySeconds * 1e6)
@@ -2490,22 +2544,36 @@ public:
     // (0 forward FFTs, exact lockstep bank swap at pos2 == 512 with clickless 64-sample crossfade).
     void stepSharedBlock64 (const cf* newX1Spec65, bool allowBankSwap) noexcept
     {
-        const int reqIdx = activeBank.load (std::memory_order_acquire);
+        const int reqPeek = activeBank.load (std::memory_order_acquire);
         const bool curHas = (banks[(size_t) curAudioBank]->numSlots > 0);
-        const bool reqHas = (banks[(size_t) reqIdx]->numSlots > 0);
+        const bool reqHas = (banks[(size_t) reqPeek]->numSlots > 0);
         if (! curHas && ! reqHas)
         {
+            if (! xRingZeroed)
+            {
+                for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+                ringW = 0;
+                xRingZeroed = true;
+            }
             curMixActive = prevMixActive = bankXfading = false;
             return;
         }
-        // Always push into xRing (~40 ns memcpy) so re-enabling after center/off never replays stale ring history!
+        // On transition from empty/disabled bank to populated bank, ensure ring has no stale audio before pushing current block
+        if (! curHas && ! xRingZeroed)
+        {
+            for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+            ringW = 0;
+            xRingZeroed = true;
+        }
+        // Always push into xRing (~40 ns memcpy) while active so re-enabling after center/off never replays stale ring history!
         std::memcpy (xRing[(size_t) ringW].data(), newX1Spec65, (size_t) kK * sizeof (cf));
         ringW = (ringW + 1) % kMaxParts;
+        xRingZeroed = false;
 
         bankXfading = false;
         prevMixActive = false;
 
-        if (curAudioBank != reqIdx && (allowBankSwap || ! curHas))
+        if (curAudioBank != reqPeek && (allowBankSwap || ! curHas))
         {
             // Seamless 64-sample crossfade across live bank swap (e.g. Deep Bass or All-Pass toggle)
             if (curHas && curMixActive)
@@ -2517,10 +2585,13 @@ public:
                 prevMixActive = true;
                 bankXfading   = true;
             }
-            curAudioBank = reqIdx;
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
-            if (! reqHas)
+            fetchActiveAndPin();
+            const bool newHas = (banks[(size_t) curAudioBank]->numSlots > 0);
+            if (! newHas)
             {
+                for (auto& x : xRing) x.fill (cf (0.0f, 0.0f));
+                ringW = 0;
+                xRingZeroed = true;
                 curMixActive = false;
                 curS0 = curS1 = -1; curW0 = curW1 = 0.0f;
                 outCurL.fill (0.0f); outCurR.fill (0.0f);
@@ -2537,7 +2608,7 @@ public:
         }
         else
         {
-            audioReadingBank.store (curAudioBank, std::memory_order_release);
+            audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
         }
 
         const auto& b = *banks[(size_t) curAudioBank];
@@ -2545,6 +2616,17 @@ public:
         {
             curMixActive = false;
             return;
+        }
+
+        // Snapshot previous active weights so moving head / wet fade crossfades linearly across 64 samples (zero block-edge click!)
+        const bool  oldMixActive = curMixActive;
+        const int   oldS0 = curS0, oldS1 = curS1;
+        const float oldW0 = curW0, oldW1 = curW1;
+        std::array<float, kB> oldH0RevL {}, oldH0RevR {};
+        if (! bankXfading && oldMixActive)
+        {
+            oldH0RevL = curH0RevL;
+            oldH0RevR = curH0RevR;
         }
 
         float tgtUs = 0.0f, wantWet = 0.0f;
@@ -2560,6 +2642,28 @@ public:
         if (wantWet > 1.0e-5f && std::abs (curDelayUs - tgtUs) < 0.05f) curDelayUs = tgtUs;
 
         refreshCurrentWeights (b);
+        if (! bankXfading)
+        {
+            const bool weightsChanged = (curMixActive != oldMixActive)
+                                     || (curMixActive && (curS0 != oldS0 || curS1 != oldS1
+                                                          || std::abs (curW0 - oldW0) > 1.0e-5f
+                                                          || std::abs (curW1 - oldW1) > 1.0e-5f));
+            if (weightsChanged)
+            {
+                if (oldMixActive)
+                {
+                    prevH0RevL = oldH0RevL;
+                    prevH0RevR = oldH0RevR;
+                    evalTailMix (b, oldS0, oldW0, oldS1, oldW1, outPrevL, outPrevR);
+                    prevMixActive = true;
+                }
+                else
+                {
+                    prevMixActive = false;
+                }
+                bankXfading = true;
+            }
+        }
         if (curMixActive)
             evalTailMix (b, curS0, curW0, curS1, curW1, outCurL, outCurR);
         else if (bankXfading)
@@ -2815,13 +2919,30 @@ private:
         std::memcpy (dstR.data(), tdR.data() + kB, (size_t) kB * sizeof (float));
     }
 
+    int fetchActiveAndPin() noexcept
+    {
+        int idx = activeBank.load (std::memory_order_seq_cst);
+        for (;;)
+        {
+            audioReadingBank.store (idx, std::memory_order_seq_cst);
+            const int confirm = activeBank.load (std::memory_order_seq_cst);
+            if (confirm == idx)
+            {
+                curAudioBank = idx;
+                return idx;
+            }
+            idx = confirm;
+        }
+    }
+
     double sr = 48000.0;
     float  glideAlpha = 0.09f;
     std::mutex loadMutex;
-    std::array<std::unique_ptr<PhaseBank>, 3> banks;
+    std::array<std::unique_ptr<PhaseBank>, kNumBanks> banks;
     std::atomic<int> activeBank { 0 };
     std::atomic<int> audioReadingBank { 0 };
     int curAudioBank = 0;
+    bool xRingZeroed = true;
 
     std::atomic<bool>  targetActive { false };
     std::atomic<float> targetDelayUs { 0.0f };

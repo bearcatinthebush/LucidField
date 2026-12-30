@@ -88,6 +88,8 @@ void EarAimPanel::start (const juce::String& outputDevice)
     repaint();
     worker = std::thread ([this, dev = outputDevice.toStdString()] { work (dev); });
     startTimerHz (30);
+    if (isShowing())
+        grabKeyboardFocus();
 }
 
 void EarAimPanel::stop()

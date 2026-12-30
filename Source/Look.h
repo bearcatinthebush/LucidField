@@ -400,7 +400,19 @@ public:
             g.setColour (ink());
             g.fillEllipse (r.getX() + 11.0f, r.getCentreY() - 2.5f, 5.0f, 5.0f);
         }
-        sayIn (g, font (12.5f, item.isTicked ? Weight::medium : Weight::regular), item.isEnabled ? ink() : mute(), item.text, r.getX() + 24.0f, r.getCentreY() + 0.38f * 12.5f, r.getWidth() - 34.0f);
+        const bool hasSub = (item.subMenu != nullptr);
+        sayIn (g, font (12.5f, item.isTicked ? Weight::medium : Weight::regular), item.isEnabled ? ink() : mute(),
+               item.text, r.getX() + 24.0f, r.getCentreY() + 0.38f * 12.5f, r.getWidth() - (hasSub ? 46.0f : 34.0f));
+        if (hasSub)
+        {
+            const float cx = r.getRight() - 15.0f, cy = r.getCentreY();
+            juce::Path chev;
+            chev.startNewSubPath (cx - 2.5f, cy - 3.5f);
+            chev.lineTo (cx + 1.5f, cy);
+            chev.lineTo (cx - 2.5f, cy + 3.5f);
+            g.setColour (item.isEnabled ? mute() : off());
+            g.strokePath (chev, juce::PathStrokeType (1.35f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+        }
     }
 
     juce::Rectangle<int> getTooltipBounds (const juce::String& text, juce::Point<int> at, juce::Rectangle<int> parent) override

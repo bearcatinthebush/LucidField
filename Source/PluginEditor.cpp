@@ -427,7 +427,8 @@ void ResponseView::mouseMove (const juce::MouseEvent& e)
     {
         const auto ea = etcArea();
         const float frac = juce::jlimit (0.0f, 1.0f, (e.position.x - ea.getX()) / juce::jmax (1.0f, ea.getWidth()));
-        now = juce::jlimit (0, xtc::xray::Report::kEtcBins - 1, (int) std::lround (frac * (float) (xtc::xray::Report::kEtcBins - 1)));
+        const float ms   = frac * 25.0f;
+        now = juce::jlimit (0, xtc::xray::Report::kEtcBins - 1, (int) std::lround (ms / xtc::xray::Report::kEtcStepMs));
     }
     else if (hasFile && tab == 2 && roomReport.valid && roomSubView == 1 && roomEqSnap.valid && roomEqPlotArea().expanded (4.0f).contains (e.position))
     {
@@ -462,11 +463,13 @@ juce::String ResponseView::getTooltip()
     if (! hasFile) return {};
     if (tab == 2 && roomReport.valid)
     {
-        if (at.y <= 68)
+        if (at.y <= 68 && at.x >= ui::kReach)
         {
             const int b = (at.x - ui::kReach) / juce::jmax (1, column);
-            if (roomSubView == 1 && roomEqSnap.valid)
+            if (roomSubView == 1)
             {
+                if (! roomEqSnap.valid)
+                    return {};
                 if (b == 0)
                 {
                     juce::String tip = K ("32–420 Hz 기준 곡선 대비 최대 공진 피크 ") + ui::number (roomEqSnap.rawPeakDb, 1, true)
@@ -481,6 +484,7 @@ juce::String ResponseView::getTooltip()
                          + K (" dB (Dirac ART·하우스 커브 등 완만한 성향은 기준 곡선으로 보존)");
                 if (b == 2)
                     return K ("150–400 Hz 기준 곡선 대비 실측 룸 커브 편차(표준편차): ") + ui::number (roomEqSnap.rawStdHiDb, 2) + " dB";
+                return {};
             }
             if (b == 0)
             {
@@ -688,7 +692,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
             if (b == 0) { pL.startNewSubPath (px, yl); pR.startNewSubPath (px, yr); fill.startNewSubPath (px, ea.getBottom()); fill.lineTo (px, juce::jmin (yl, yr)); }
             else        { pL.lineTo (px, yl); pR.lineTo (px, yr); fill.lineTo (px, juce::jmin (yl, yr)); }
         }
-        fill.lineTo (ea.getRight(), ea.getBottom());
+        fill.lineTo (xMs ((float) (xtc::xray::Report::kEtcBins - 1) * xtc::xray::Report::kEtcStepMs), ea.getBottom());
         fill.closeSubPath();
         g.setColour (ui::wash());
         g.fillPath (fill);
@@ -1669,6 +1673,7 @@ void SidePanel::startAim()
     aimPanel.setVisible (true);
     updateChildren();
     aimPanel.start (device);
+    aimPanel.grabKeyboardFocus();
 }
 
 void SidePanel::stopAim()
@@ -1709,6 +1714,7 @@ void SidePanel::updateChildren()
     ui::style (zeroButton, (count > 0 ? ! zeroIsSeat : seat.off || zeroOutOfReach || zeroMissing) ? Kind::filled : Kind::quiet);
     ui::style (aimButton, count > 0 && zeroIsSeat ? Kind::filled : Kind::quiet);
     zeroButton.setEnabled (trackingOn);
+    aimButton.setEnabled (seat.off || tel.earsPositions > 0 || proc.getMyEarsPositions() > 0);
     mirrorSwitch.setOn (ctrl.mirrorX != 0);
 }
 
@@ -2668,7 +2674,6 @@ void ClearXtcEditor::openProfileMenu()
         }
         menu.addSeparator();
         menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
-        menu.addItem (2021, K ("초정밀 저역 (지연 13.5 ms)"), true, proc.isDeepBassEnabled());
         menu.addItem (2025, K ("역위상 보호 (인공 역위상 완화)"), true, proc.isPhaseGuardEnabled());
         menu.addSeparator();
         menu.addItem (1001, K ("새 이름으로 복제 저장..."));
@@ -2770,13 +2775,6 @@ void ClearXtcEditor::openProfileMenu()
                                 safe->proc.setAllPassHighEnabled (next);
                                 safe->tell (next ? K ("고역 위상 확장(1.25–5.2 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
                                                  : K ("고역 위상 확장을 껐어요. 1.25 kHz 이상을 자연 통과로 되돌렸어요."));
-                            }
-                            else if (choice == 2021)
-                            {
-                                const bool next = ! safe->proc.isDeepBassEnabled();
-                                safe->proc.setDeepBassEnabled (next);
-                                safe->tell (next ? K ("초정밀 저역 모드(지연 13.5 ms)를 켰어요. 100–500 Hz 분리도가 깊어져요.")
-                                                 : K ("표준 저지연 모드(지연 9.5 ms)로 되돌렸어요."));
                             }
                             else if (choice == 2025)
                             {
@@ -3062,7 +3060,12 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
     juce::Component::SafePointer<ClearXtcEditor> safeThis (this);
     std::thread ([state, safeThis, sig, manual]
     {
-        struct BusyReset { std::shared_ptr<UpdateWorkerState> s; ~BusyReset() { s->busy.store (false, std::memory_order_release); } } guard { state };
+        struct BusyReset
+        {
+            std::shared_ptr<UpdateWorkerState> s;
+            bool armed = true;
+            ~BusyReset() { if (armed) s->busy.store (false, std::memory_order_release); }
+        } guard { state };
         auto postNotice = [&state] (const juce::String& msg, bool warn)
         {
             const std::lock_guard<std::mutex> lk (state->noticeLock);
@@ -3109,6 +3112,7 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
         }
         if (state->cancel.load (std::memory_order_acquire))
             return;
+        guard.armed = false;
         state->busy.store (false, std::memory_order_release);
         juce::MessageManager::callAsync ([safeThis, manual]
         {
@@ -3265,9 +3269,17 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
             }
             if (liveTrackerPid != 0)
                 xtc::updater::requestGracefulTrackerStop (sig);
+            const bool isStandaloneApp = topo.hasStandaloneExe && isStandaloneWrapper;
+            const DWORD uiPid = isStandaloneApp ? GetCurrentProcessId() : 0;
+            const std::string relaunch = isStandaloneApp ? topo.standaloneExePath : std::string();
             std::string err;
-            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, false, err))
-                postNotice (verLbl + K (" 업데이트를 적용하고 있어요..."), false);
+            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, uiPid, relaunch, false, err))
+            {
+                if (isStandaloneApp)
+                    juce::MessageManager::callAsync ([] { juce::JUCEApplicationBase::quit(); });
+                else
+                    postNotice (verLbl + K (" 업데이트를 적용하고 있어요..."), false);
+            }
             else
                 postNotice (juce::String::fromUTF8 (err.c_str()), true);
             return;
@@ -3569,6 +3581,10 @@ void ClearXtcEditor::timerCallback()
     if (const int v = proc.getCurveVersion(); v != lastVersion)
     {
         lastVersion = v;
+        const auto mc = proc.getDualMicCal();
+        uint64_t bHL = 0, bHR = 0;
+        proc.getCurrentEarsMicCalHashes (bHL, bHR);
+        view.setMicCalSummary (mc.mask(), mc.hashL(), mc.hashR(), proc.getCurrentEarsMicCalMask(), bHL, bHR);
         view.setClosedLoopInfo (proc.getClosedLoopInfo());
         view.setCurves (proc.getCurves());
         view.setPoseAnchors (proc.getActivePoseAnchors());

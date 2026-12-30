@@ -136,6 +136,7 @@ private:
     void showLog (bool);
     Scene sceneNow() const;
     Scene::Note poseHint (int pose) const;
+    Scene::Note poseHintFor (xtc::meas::Protocol proto, int pose, float maxFrontZ = 7.5f) const;
     Scene::Note webcamNote() const;
     juce::String statusLine() const;
     void refresh();                                        // draws again if anything on it is different
@@ -155,6 +156,7 @@ private:
     juce::TextEditor log;
     std::unique_ptr<juce::FileChooser> chooser;
     int leftEnd = 0, rightStart = 0;                       // of the two columns
+    int buttonsTopY = 336;                                 // top Y of the bottom action button block (keeps notes/poses overlap-free)
     float scale = 1.0f;                                    // of the distances down the left column
     juce::Rectangle<float> pictureArea;
     juce::String drawn, deviceName;

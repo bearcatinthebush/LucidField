@@ -557,16 +557,21 @@ void MeasurePanel::setPreviewing (bool on)
 // What to change about the pose, while the webcam sees one that is not the wanted one (xtc::meas::PoseAutoTriggerState::update)
 MeasurePanel::Scene::Note MeasurePanel::poseHint (int k) const
 {
+    return poseHintFor (seq.protocol, k, 7.5f);
+}
+
+MeasurePanel::Scene::Note MeasurePanel::poseHintFor (xtc::meas::Protocol proto, int k, float maxFrontZ) const
+{
     using Axis = xtc::meas::PoseAxis;
     if (! guidedSeen.load())     return { K ("얼굴이 보이지 않아요. 잠시 뒤에 이대로 이어서 재요."), true };
     if (guidedOnTarget.load())   return { K ("좋아요. 그대로 멈춰 주세요.") };
-    const auto t = xtc::meas::targetSpecForZone (seq.protocol, k);
+    const auto t = xtc::meas::targetSpecForZone (proto, k);
     const float x = guidedX.load(), z = guidedZ.load(), turn = guidedYaw.load();
     const auto sideways = [x] { return x > 0.0f ? K ("조금 더 왼쪽으로 오세요.") : K ("조금 더 오른쪽으로 오세요."); };
     switch (t.axis)
     {
         case Axis::front:
-            if (std::abs (z) > 4.5f)              return { z > 0.0f ? K ("조금 더 뒤로 앉으세요.") : K ("조금 더 앞으로 앉으세요.") };
+            if (std::abs (z) > maxFrontZ)         return { z > 0.0f ? K ("조금 더 뒤로 앉으세요.") : K ("조금 더 앞으로 앉으세요.") };
             if (std::abs (x) > t.maxCrossX)       return { sideways() };
             return { K ("고개를 정면으로 돌리세요.") };
         case Axis::yawLeft:
@@ -851,7 +856,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             say (K ("남은 잔차를 정밀 보정할게요. 정면 영점에서 잠시 멈춰 주세요."));
             if (guidedByCam.load())
             {
-                const auto hint = poseHint (4);
+                const auto hint = poseHintFor (xtc::meas::Protocol::tracking7, 4, 6.5f);
                 say (hint.text, hint.warn);
                 if (guidedSeen.load())
                 {
@@ -1106,21 +1111,31 @@ void MeasurePanel::paint (juce::Graphics& g)
                 ui::warnDot (g, x0 - 13.0f, y + 14.0f, 13.0f);
             y += ui::sayBlock (g, 13.0f, n.warn ? ui::ink() : ui::sub(), n.text, { x0, y, w, 20.0f }, 1.6f) + 4.0f;
         }
+        const float contentLimit = (float) buttonsTopY - 12.0f;
         const bool showResultRadar = ! worker.joinable() && outcome == Outcome::measured && result.isContinuousScan && ! result.scanPoints.empty();
         if (showResultRadar)
         {
             const float rTop = juce::jmax (y + 6.0f, down (218.0f));
-            const float rBot = down (320.0f);
+            const float rBot = juce::jmin (down (320.0f), contentLimit);
             if (rBot - rTop >= 48.0f)
                 paintScanRadar (g, rTop, rBot - rTop);
         }
         else
         {
-            const float gaugeY = juce::jmax (y + 18.0f, down (212.0f));
-            if (s.gauge)
+            const float posesY = juce::jmin (juce::jmax (y + 18.0f, down (270.0f)), contentLimit - 24.0f);
+            float gaugeY = juce::jmax (y + 16.0f, down (212.0f));
+            if (s.poses > 0 && s.numbers == 0)
+                gaugeY = juce::jmin (gaugeY, posesY - 44.0f);
+            else
+                gaugeY = juce::jmin (gaugeY, contentLimit - 24.0f);
+            if (s.gauge && gaugeY >= y + 6.0f)
                 paintGauge (g, s, gaugeY);
             if (s.poses > 0 && s.numbers == 0)
-                paintPoses (g, s, juce::jmax (s.gauge ? gaugeY + 46.0f : y + 18.0f, down (270.0f)));
+            {
+                const float pY = juce::jmin (juce::jmax (s.gauge ? gaugeY + 44.0f : y + 16.0f, down (270.0f)), contentLimit - 24.0f);
+                if (pY >= y + 4.0f)
+                    paintPoses (g, s, pY);
+            }
         }
     }
 
@@ -1254,10 +1269,14 @@ void MeasurePanel::resized()
     ui::placeWords (logButton, getWidth() - kEdge, getHeight() - 40, true);
     ui::placeWords (micCalButton, logButton.getX() - 16, getHeight() - 40, true);
 
-    const int top = (int) down (100.0f) - 24, row = (int) down (336.0f);
-    log.setBounds (kEdge, top, leftEnd - kEdge, row - 18 - top);
+    const int top = (int) down (100.0f) - 24;
+    const int footerLimitY = getHeight() - 64;   // safely above the bottom footer strip & divider line
+    int row = (int) down (336.0f);
     if (namingProfile)
     {
+        row = juce::jmin (row, footerLimitY - 36);
+        buttonsTopY = row;
+        log.setBounds (kEdge, top, leftEnd - kEdge, juce::jmax (40, buttonsTopY - 14 - top));
         const int saveW = 84, cancelW = 84;
         const int editW = juce::jmax (140, leftEnd - kEdge - saveW - cancelW - 16);
         profileNameEdit.setBounds (kEdge, row + 2, editW, 32);
@@ -1266,26 +1285,49 @@ void MeasurePanel::resized()
     }
     else
     {
+        std::vector<juce::TextButton*> ordered;
+        for (auto* b : { &useButton, &newProfileButton, &previewButton, &zeroButton, &doneButton,
+                         usbReady() ? &usbButton : &startButton, usbReady() ? &startButton : &usbButton,
+                         &clearRefineButton, &stopButton })
+            if (b->isVisible()) ordered.push_back (b);
+        if (outcome == Outcome::played)
+        {
+            if (openButton.isVisible())  ordered.push_back (&openButton);
+            if (againButton.isVisible()) ordered.push_back (&againButton);
+        }
+        else
+        {
+            if (againButton.isVisible()) ordered.push_back (&againButton);
+            if (openButton.isVisible())  ordered.push_back (&openButton);
+        }
+        // Pre-measure wrapped height so multi-row button blocks & refineOnlyButton never straddle the footer divider!
+        int simX = kEdge, simRows = ordered.empty() ? 0 : 1;
+        for (auto* b : ordered)
+        {
+            const int bw = juce::jmax (104, (int) std::ceil (ui::textWidth (ui::font (12.5f, Weight::medium), b->getButtonText())) + 34);
+            if (simX > kEdge && simX + bw > leftEnd) { simX = kEdge; ++simRows; }
+            simX += bw + 8;
+        }
+        const int blockH = (simRows > 0 ? (simRows * 36 + (simRows - 1) * 8) : 0)
+                         + (refineOnlyButton.isVisible() ? 24 : 0);
+        row = juce::jmax ((int) down (240.0f), juce::jmin (row, footerLimitY - blockH));
+        buttonsTopY = row;
+        log.setBounds (kEdge, top, leftEnd - kEdge, juce::jmax (40, buttonsTopY - 14 - top));
+
         x = kEdge;
         int curRow = row;
-        auto placeWrap = [&] (juce::TextButton& b)
+        for (auto* b : ordered)
         {
-            if (! b.isVisible()) return;
-            const int bw = juce::jmax (104, (int) std::ceil (ui::textWidth (ui::font (12.5f, Weight::medium), b.getButtonText())) + 34);
+            const int bw = juce::jmax (104, (int) std::ceil (ui::textWidth (ui::font (12.5f, Weight::medium), b->getButtonText())) + 34);
             if (x > kEdge && x + bw > leftEnd)
             {
                 x = kEdge;
                 curRow += 44;
             }
-            x = placeButton (b, x, curRow);
-        };
-        for (auto* b : { &useButton, &newProfileButton, &previewButton, &zeroButton, &doneButton, usbReady() ? &usbButton : &startButton, usbReady() ? &startButton : &usbButton, &clearRefineButton, &stopButton })
-            placeWrap (*b);
-        // [녹음 파일 열기] comes first once there is a recording to open
-        if (outcome == Outcome::played) { placeWrap (openButton); placeWrap (againButton); }
-        else                            { placeWrap (againButton); placeWrap (openButton); }
+            x = placeButton (*b, x, curRow);
+        }
         if (refineOnlyButton.isVisible())
-            ui::placeWords (refineOnlyButton, kEdge, curRow + 56);
+            ui::placeWords (refineOnlyButton, kEdge, (simRows > 0 ? curRow + 48 : curRow + 12));
     }
 }
 
@@ -1409,6 +1451,7 @@ void MeasurePanel::chooseMicCalFile (bool isRight)
                               else if (err.isNotEmpty())
                               {
                                   safe->addLog (K ("마이크 보정 파일 읽기 실패: ") + err);
+                                  safe->showLog (true);
                               }
                           });
 }
@@ -1866,7 +1909,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         xtc::closedloop::RuntimeDesignOpts opts;
         opts.highBandAllPass      = proc.isAllPassHighEnabled();
         opts.extendedBassTail     = true;
-        opts.delay48k             = proc.isDeepBassEnabled() ? xtc::kDeepDelay48k : 384;
+        opts.delay48k             = 384;
         opts.roomInvariantMix     = (double) proc.getRoomInvariantMix();
         opts.halfAngleDegOverride = (double) proc.getSpeakerHalfAngleDeg();
         opts.distCmOverride       = (double) proc.getSpeakerDistCm();
@@ -2402,12 +2445,15 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         out.micCalMask     = vRep.micCalMask;
 
         // 39-2: Persist real-ear measured XTC cancellation ONLY when verification passed (!vRep.weak),
-        // webcam zero is not displaced from the measured seat (!seatSt.off), and tracked posture is within front sweet spot.
-        const auto seatSt      = proc.getSeatZeroState();
-        const bool zeroAtSeat  = ! seatSt.off;
-        const bool onFrontSeat = zeroAtSeat
-                              && (! verifyPosture.valid || ! verifyPosture.htOn
-                                  || (verifyPosture.htLocked && std::abs (verifyPosture.xCm) < 5.0f && std::abs (verifyPosture.zCm) < 18.0f));
+        // posture metadata is known (or captured live via USB), webcam zero is not displaced (when HT is ON),
+        // and tracked posture is within the front sweet spot.
+        const bool htActive     = verifyPosture.valid ? verifyPosture.htOn : proc.isHeadTrackingEnabled();
+        const auto seatSt       = proc.getSeatZeroState();
+        const bool zeroAtSeat   = ! htActive || ! seatSt.off;
+        const bool postureKnown = verifyPosture.valid || (job == Job::checkUsb);
+        const bool onFrontSeat  = postureKnown && zeroAtSeat
+                               && (! verifyPosture.valid || ! verifyPosture.htOn
+                                   || (verifyPosture.htLocked && std::abs (verifyPosture.xCm) < 5.0f && std::abs (verifyPosture.zCm) < 18.0f));
         const bool freshForEars = (job != Job::analyze) || (wavModMs == 0) || ! baseFile.existsAsFile()
                                || (wavModMs >= baseFile.getLastModificationTime().toMilliseconds() - 300000LL);
         if (out.xtcWasOn && out.good && onFrontSeat && freshForEars && baseFile.existsAsFile())
@@ -2741,8 +2787,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         const float  capLensT = sessionMatches ? liveSession.lensTanHalfHfov2AtCapture : xtc::ht::kDefaultTanHalfHfov2;
         const float  capLensK = sessionMatches ? liveSession.lensRadialK1AtCapture : 0.0f;
         const float  capAsp   = sessionMatches ? liveSession.frameAspectAtCapture : (9.0f / 16.0f);
+        const bool   capLensCal = sessionMatches && (std::abs (capLensT - xtc::ht::kDefaultTanHalfHfov2) > 0.01f || std::abs (capLensK) > 0.002f);
         bool gotDist = false;
-        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist, capLensT, capLensK, capAsp))
+        if (estimateSpeakerGeometry (a, optZones, estAng, estDist, estAng, estDist, capScale, &gotDist, capLensT, capLensK, capAsp, capLensCal))
         {
             out.autoGeomValid = true;
             out.autoSpkAngle  = (float) estAng;
@@ -2770,6 +2817,31 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                                                  liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
                                                  liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture,
                                                  liveSession.frameAspectAtCapture);
+        // If a non-default lens (e.g. 60/95 deg webcam) was just calibrated on a first run, refine speaker geometry & optical pose once!
+        if (out.calibration.lensCalibrated && a.protocol == Protocol::tracking7)
+        {
+            double refAng = effectiveSpkAngle, refDist = effectiveSpkDistCm;
+            bool gotDist2 = false;
+            if (estimateSpeakerGeometry (a, optZones, refAng, refDist, refAng, refDist, (double) out.calibration.newScale, &gotDist2,
+                                         out.calibration.lensTanHalfHfov2, out.calibration.lensRadialK1,
+                                         liveSession.frameAspectAtCapture, /*lensCalibrated=*/true)
+                && (std::abs (refAng - effectiveSpkAngle) > 0.25 || (gotDist2 && std::abs (refDist - effectiveSpkDistCm) > 2.5)))
+            {
+                out.autoGeomValid  = true;
+                out.autoSpkAngle   = (float) refAng;
+                out.autoSpkDistCm  = (float) refDist;
+                effectiveSpkAngle  = refAng;
+                effectiveSpkDistCm = refDist;
+                recomputeAcousticPoses (a, effectiveSpkAngle, effectiveSpkDistCm);
+                // 41-3: Pass actual capture-time lens baseline so Step 2 lensRatio and cal.lensCalibrated stay intact for use()/saveAsNewProfile()!
+                out.calibration = applyOpticalPoseCalibration (a, optZones, liveSession.mirrorXAtCapture, liveSession.scaleAtCapture,
+                                                               liveSession.camDistAtCapture, liveSession.faceDepthScaleAtCapture,
+                                                               liveSession.lensTanHalfHfov2AtCapture, liveSession.lensRadialK1AtCapture,
+                                                               liveSession.frameAspectAtCapture);
+                text << S (format ("광각·협각 렌즈 보정 후 배치 재정밀화: 반각 %.1f° · 거리 %.2f m\n",
+                                   effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            }
+        }
         const bool hadCalBeforeOld = out.calibration.applied;
         out.calibration.applied = out.calibration.applied && ! out.old;       // the webcam may look from somewhere else by now
 
@@ -2878,7 +2950,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 xtc::closedloop::RuntimeDesignOpts inlineClOpts;
                 inlineClOpts.highBandAllPass      = proc.isAllPassHighEnabled();
                 inlineClOpts.extendedBassTail     = true;
-                inlineClOpts.delay48k             = proc.isDeepBassEnabled() ? xtc::kDeepDelay48k : 384;
+                inlineClOpts.delay48k             = 384;
                 inlineClOpts.roomInvariantMix     = 0.0;
                 inlineClOpts.halfAngleDegOverride = effectiveSpkAngle;
                 inlineClOpts.distCmOverride       = effectiveSpkDistCm;

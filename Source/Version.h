@@ -6,7 +6,7 @@
 #include <string>
 
 #ifndef LUCIDFIELD_VERSION_STR
-#define LUCIDFIELD_VERSION_STR "1.14.0"
+#define LUCIDFIELD_VERSION_STR "1.15.0"
 #endif
 
 namespace xtc::ver
@@ -99,11 +99,15 @@ inline std::string normalize (const std::string& raw)
     return std::to_string (v.major) + "." + std::to_string (v.minor) + "." + std::to_string (v.patch);
 }
 
-// Returns true strictly when remoteTag is a valid non-prerelease version strictly greater than localVer.
+// Returns true strictly when remoteTag is a valid non-prerelease version strictly greater than localVer
+// (including upgrading a prerelease like 1.15.0-rc1 to the final 1.15.0 release).
 inline bool isNewerStable (const std::string& remoteTag, const std::string& localVer) noexcept
 {
     const auto r = parse (remoteTag);
     const auto l = parse (localVer);
-    return r.valid && ! r.prerelease && l.valid && compare (r, l) > 0;
+    if (! r.valid || r.prerelease || ! l.valid)
+        return false;
+    const int cmp = compare (r, l);
+    return cmp > 0 || (cmp == 0 && l.prerelease);
 }
 } // namespace xtc::ver

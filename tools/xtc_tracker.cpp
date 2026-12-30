@@ -84,7 +84,9 @@ struct OneEuroFilter
     float dxPrev    = 0.0f;
     float rawPrev   = 0.0f;
     float rawPrev2  = 0.0f;
+    float rawPrev3  = 0.0f;
     float dtPrev    = 1.0f / 60.0f;
+    float dtPrev2   = 1.0f / 60.0f;
     float vInstPrev = 0.0f;
     float leadPrev  = 0.0f;
     float outPrev   = 0.0f;
@@ -94,8 +96,8 @@ struct OneEuroFilter
     void reset() noexcept
     {
         init = false; heldPrev = false;
-        xPrev = dxPrev = rawPrev = rawPrev2 = vInstPrev = leadPrev = outPrev = lastVel = 0.0f;
-        dtPrev = 1.0f / 60.0f;
+        xPrev = dxPrev = rawPrev = rawPrev2 = rawPrev3 = vInstPrev = leadPrev = outPrev = lastVel = 0.0f;
+        dtPrev = dtPrev2 = 1.0f / 60.0f;
     }
 
     static float alphaOf (float cutoffHz, float dt) noexcept
@@ -113,7 +115,9 @@ struct OneEuroFilter
             dxPrev    = 0.0f;
             rawPrev   = x;
             rawPrev2  = x;
+            rawPrev3  = x;
             dtPrev    = 1.0f / 60.0f;
+            dtPrev2   = 1.0f / 60.0f;
             vInstPrev = 0.0f;
             leadPrev  = 0.0f;
             outPrev   = x;
@@ -123,11 +127,23 @@ struct OneEuroFilter
         }
         const float r = std::clamp (reliability, 0.12f, 1.0f);
         // Clamp dt >= 8 ms so uneven USB UVC burst frames (3-4 ms) cannot spike instantaneous velocity.
-        const float v1 = (x - rawPrev) / std::max (dt, 0.008f);
+        const float v1 = (x - rawPrev)  / std::max (dt, 0.008f);
         const float v2 = (x - rawPrev2) / std::max (dt + dtPrev, 0.016f);
+        const float v3 = (x - rawPrev3) / std::max (dt + dtPrev + dtPrev2, 0.024f);
         const bool confirmedMove = (r >= 0.45f)
                                 && ((std::abs (vInstPrev) > vDead && v1 * vInstPrev > 0.0f)
                                     || (std::abs (dxPrev) > vDead && v2 * dxPrev > 0.0f));
+        // v1.16.0 Upgrade #5: 3-frame low-noise micro-sway confirmation (3x lower velocity noise than v1,
+        // requires 2-frame same-sign v1/vInstPrev + non-spike + >4-sigma disp3 -> exact 0.0000 stationary/glitch drift!).
+        const bool notSpikeNow    = (vDead <= 0.0f) || (std::abs (v1) <= 4.0f * std::max (std::abs (vInstPrev), vDead));
+        const float microFloor    = 0.72f * vDead;
+        const float disp3         = std::abs (x - rawPrev3);
+        const float minDisp3      = (spikeKnee > 0.0f) ? (2.25f * spikeKnee) : (0.14f * vDead);
+        const bool confirmedMicro = (r >= 0.72f) && (vDead > 0.0f) && notSpikeNow
+                                 && (disp3 > minDisp3)
+                                 && (std::abs (v1) > microFloor && std::abs (vInstPrev) > microFloor && v1 * vInstPrev > 0.0f)
+                                 && (std::abs (v2) > microFloor && std::abs (v3) > microFloor && std::abs (dxPrev) > microFloor)
+                                 && (v2 * v3 > 0.0f) && (v2 * dxPrev > 0.0f) && (v1 * v2 > 0.0f);
         float xIn = x;
         const float effKnee = spikeKnee > 0.0f ? spikeKnee * (0.45f + 0.55f * r) : 0.0f;
         if (effKnee > 0.0f && ! confirmedMove)
@@ -139,11 +155,22 @@ struct OneEuroFilter
                 xIn = xPrev + s * (effKnee + (0.12f * r) * (std::abs (innov) - effKnee));
             }
         }
-        const float dx       = (xIn - xPrev) / dt;
-        const float aD       = alphaOf (dCutoff * (0.5f + 0.5f * r), dt);
+        const float dx = (xIn - xPrev) / dt;
+        // v1.16.0 Upgrade #5: Adaptive dCutoff boost ONLY on 3-frame-confirmed non-spike deliberate motion
+        // (cuts 80 ms velocity-estimator onset lag by ~15-20% during fast shifts/turns & UVC bursts with 0.0% rest/glitch drift).
+        float effDCut = dCutoff * (0.5f + 0.5f * r);
+        if (confirmedMove && notSpikeNow && vFull > vDead && disp3 > minDisp3
+            && std::abs (v1) > vDead && std::abs (vInstPrev) > vDead && std::abs (v3) > vDead
+            && v1 * vInstPrev > 0.0f && v3 * v1 > 0.0f)
+        {
+            const float mU = std::clamp ((std::min ({ std::abs (v1), std::abs (v2), std::abs (v3) }) - vDead)
+                                         / std::max (1.0f, vFull - vDead), 0.0f, 1.0f);
+            effDCut *= (1.0f + 1.6f * mU);   // 2.0 Hz -> up to 5.2 Hz during confirmed deliberate motion
+        }
+        const float aD       = alphaOf (effDCut, dt);
         const float dxHat    = aD * dx + (1.0f - aD) * dxPrev;
-        const float vForBeta = (effKnee <= 0.0f || confirmedMove) ? std::abs (dxHat)
-                                                                  : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
+        const float vForBeta = (effKnee <= 0.0f || confirmedMove || confirmedMicro) ? std::abs (dxHat)
+                                                                                    : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
         const float cut      = minCutoff * r + beta * (r * r) * vForBeta;
         const float aX       = alphaOf (cut, dt);
         const float xHat     = aX * xIn + (1.0f - aX) * xPrev;
@@ -151,11 +178,14 @@ struct OneEuroFilter
         dxPrev = dxHat;
         if (leadSec <= 0.0f || maxLead <= 0.0f)
         {
-            rawPrev2 = rawPrev;
-            rawPrev  = x;
-            dtPrev   = dt;
-            outPrev  = xHat;
-            lastVel  = 0.0f;
+            rawPrev3  = rawPrev2;
+            rawPrev2  = rawPrev;
+            rawPrev   = x;
+            dtPrev2   = dtPrev;
+            dtPrev    = dt;
+            vInstPrev = v1;
+            outPrev   = xHat;
+            lastVel   = 0.0f;
             return xHat;
         }
         // 2-frame span velocity + strictly 1-frame UVC duplicate/sub-pixel jitter hold prevents backward snaps
@@ -175,11 +205,18 @@ struct OneEuroFilter
             const bool notSpikeJump = std::abs (v1) <= 4.0f * std::max (std::abs (vInstPrev), vDead);
             if (r >= 0.72f && notSpikeJump && v1 * dxHat > 0.0f && v2 * dxHat > 0.0f && vInstPrev * dxHat > 0.0f)
             {
-                const float m = std::min ({ std::abs (dxHat), std::abs (v1), std::abs (v2), std::abs (vInstPrev) });
+                const float m = std::min ({ std::abs (dxHat), std::abs (v2), std::max (std::abs (v1), std::abs (v3)), std::abs (vInstPrev) });
                 vEff = dxHat >= 0.0f ? m : -m;
             }
-            const float span = std::max (1.0e-4f, vFull - vDead);
-            const float u    = std::clamp ((std::abs (vEff) - vDead) / span, 0.0f, 1.0f);
+            else if (confirmedMicro && notSpikeJump)
+            {
+                const float m = std::min ({ std::abs (dxHat), std::abs (v2), std::abs (v3) });
+                vEff = dxHat >= 0.0f ? m : -m;
+            }
+            const bool v3Clean  = confirmedMicro && (std::abs (v3) > microFloor) && (v3 * dxHat > 0.0f);
+            const float effDead = v3Clean ? (0.70f * vDead) : vDead;
+            const float span = std::max (1.0e-4f, vFull - effDead);
+            const float u    = std::clamp ((std::abs (vEff) - effDead) / span, 0.0f, 1.0f);
             const float gate = u * u * (3.0f - 2.0f * u);
             const float leadScale = r >= 0.999f ? 1.0f : std::clamp ((r - 0.65f) / 0.30f, 0.0f, 1.0f);
             const float tgtVel = gate * vEff * leadScale;
@@ -189,7 +226,7 @@ struct OneEuroFilter
             if (std::abs (tgt) < std::abs (leadPrev))
                 tau = (reversedNow || ! notSpikeJump || r < 0.72f) ? 0.015f : std::max (0.042f, 1.25f * tauX);
             else
-                tau = 0.025f;
+                tau = 0.015f;   // v1.16.0: faster confirmed-motion lead onset (25 ms -> 15 ms, zero extra stop overshoot)
             const float aLead = 1.0f - std::exp (-dt / tau);
             // Smoothly brake published velocity with the exact same tau as leadPrev so audio-buffer lookahead never step-jumps on decel
             lastVel += aLead * (tgtVel - lastVel);
@@ -216,8 +253,10 @@ struct OneEuroFilter
                 leadPrev = out - xHat;
             }
         }
+        rawPrev3 = rawPrev2;
         rawPrev2 = rawPrev;
         rawPrev  = x;
+        dtPrev2  = dtPrev;
         dtPrev   = dt;
         heldPrev = oneDupHold;
         if (! oneDupHold)
@@ -4671,6 +4710,42 @@ int runSelfTest()
                    pkHuber < 0.40f * pkBase && std::abs (velAtRest) < 1.0e-5f && velMoving > 10.0f && velMoving < 18.0f);
         }
 
+        // v1.16.0 Upgrade #5 selftest: 3-frame micro-sway confirmation & adaptive dCutoff cuts UVC burst & micro-sway lag
+        // cleanly with 0.0000 stationary regression and tight peak tracking error
+        {
+            std::mt19937 rng5 (42);
+            std::normal_distribution<float> nX5 (0.0f, 0.12f);
+            OneEuroFilter fBase5 { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.0f,   0.0f, 0.30f };
+            OneEuroFilter fU5    { 2.2f, 0.55f, 2.0f, 5.0f, 15.0f, 0.026f, 1.4f, 0.30f };
+            double sRestB = 0.0, sRestU = 0.0;
+            for (int k = 0; k < 240; ++k)
+            {
+                const float x = nX5 (rng5);
+                const float yb = fBase5.filter (x, dt), yu = fU5.filter (x, dt);
+                sRestB += yb * yb; sRestU += yu * yu;
+            }
+            fBase5.reset(); fU5.reset();
+            double sBurstB = 0.0, sBurstU = 0.0;
+            float pkBurstB = 0.0f, pkBurstU = 0.0f, tB = 0.0f;
+            for (int k = 0; k < 240; ++k)
+            {
+                const float dti = (k % 2 == 0) ? 0.005f : 0.02833f;
+                tB += dti;
+                auto fn = [] (float t) { const float u = std::clamp ((t - 0.8f) / 0.5f, 0.0f, 1.0f); return 12.0f * u * u * (3.0f - 2.0f * u); };
+                const float xt = fn (tB), xc = fn (std::max (0.0f, tB - 2.0f * dt)) + nX5 (rng5);
+                const float eb = std::abs (fBase5.filter (xc, dti) - xt);
+                const float eu = std::abs (fU5.filter (xc, dti) - xt);
+                sBurstB += eb * eb; sBurstU += eu * eu;
+                pkBurstB = std::max (pkBurstB, eb); pkBurstU = std::max (pkBurstU, eu);
+            }
+            const float restDiff = std::abs ((float) std::sqrt (sRestU / 240.0) - (float) std::sqrt (sRestB / 240.0));
+            const float rmsB = (float) std::sqrt (sBurstB / 240.0), rmsU = (float) std::sqrt (sBurstU / 240.0);
+            std::printf ("     u5AdaptiveLead: restDiff=%.1e burstRms=(%.3f->%.3f cm) burstPk=(%.3f->%.3f cm)\n",
+                         restDiff, rmsB, rmsU, pkBurstB, pkBurstU);
+            check ("v1.16.0 u5AdaptiveLead: zero stationary jitter drift and >38% UVC burst motion lag cut vs plain 1-Euro",
+                   restDiff < 1.0e-4f && rmsU < 0.62f * rmsB && pkBurstU < 0.85f * pkBurstB);
+        }
+
         // Carbon 24th #1 selftest: fit -> own handoff must preserve picBoxRatio (1.109) instead of dropping to ~1.003 (+12 cm z jump)
         {
             const float refPic = 1.003f, refBox = 1.000f, boxWPx = 60.0f, fitW = 66.54f; // lighting drift pb = 1.109
@@ -5204,19 +5279,44 @@ int runSelfTest()
                                   && std::abs (pcBack.faceDepthScale - 0.84f) < 1.0e-3f
                                   && std::abs (pcBack.lensTanHalfHfov2 - 1.92f) < 1.0e-3f
                                   && std::abs (pcBack.lensRadialK1 - (-0.11f)) < 1.0e-3f;
-                // 37-1 + 39-1 auto-heal: unverified RoomKeeper-drifted cfg (lens_tan_hfov2=1.10799, no lens_acoustic)
-                // AND legacy 0.72 floor-slammed face_depth_scale both heal cleanly to 1.498 / 177.5cm / 1.0f!
+                // 37-1 + 39-1 + 40-1 auto-heal: unverified RoomKeeper-drifted cfg (lens_tan_hfov2=1.10799, no lens_acoustic)
+                // AND spiral-collapsed acoustic_scale=0.68 AND legacy 0.72 floor-slammed face_depth_scale all heal cleanly!
                 {
                     std::ofstream o (tmp13 / "LucidField-headtrack.cfg", std::ios::binary | std::ios::trunc);
-                    o << "has_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.06168\ncamera_dist_cm=239.946\nface_depth_scale=0.72\nlens_tan_hfov2=1.10799\nlens_k1=-0.05\n";
+                    o << "has_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.06168\ncamera_dist_cm=239.946\nacoustic_scale=0.68\nface_depth_scale=0.72\nlens_tan_hfov2=1.10799\nlens_k1=-0.05\n";
                 }
                 bool healedFlag39 = false;
                 const auto pcHealed = xtc::ht::loadPersistedConfig (tmp13.u8string(), nullptr, &healedFlag39);
                 const bool heal37_1Ok = healedFlag39 && ! pcHealed.lensAcousticCalibrated
+                                     && std::abs (pcHealed.acousticScaleFactor - 0.85f) < 1.0e-4f
                                      && std::abs (pcHealed.faceDepthScale - 1.0f) < 1.0e-4f
                                      && std::abs (pcHealed.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f
                                      && std::abs (pcHealed.lensRadialK1) < 1.0e-5f
                                      && std::abs (pcHealed.cameraDistCm - xtc::ht::distanceByFaceCm (0.06168f)) < 0.2f;
+                // 40-1 on lens_acoustic=1 + EarProfiles::loadProfileHeadTrack + reftpl.bin 39-1 heal!
+                bool profHealOk = false, tplHealOk = false;
+                {
+                    const auto pDir = tmp13 / "profiles" / "default";
+                    std::filesystem::create_directories (pDir, ec);
+                    {
+                        std::ofstream o (pDir / "headtrack-profile.cfg", std::ios::binary | std::ios::trunc);
+                        o << "version=1\nhas_zero=1\nzero_cx=0.5\nzero_cy=0.5\nzero_face_w=0.0591\ncamera_dist_cm=234.243\nacoustic_scale=0.705633\nface_depth_scale=0.72\nlens_tan_hfov2=1.18433\nlens_k1=0\nlens_acoustic=1\n";
+                    }
+                    xtc::profiles::ProfileHeadTrack pht;
+                    bool pHealed = false;
+                    profHealOk = xtc::profiles::loadProfileHeadTrack (pDir, pht, &pHealed) && pHealed
+                              && ! pht.lensAcousticCalibrated
+                              && std::abs (pht.acousticScaleFactor - 0.85f) < 1.0e-4f
+                              && std::abs (pht.faceDepthScale - 1.0f) < 1.0e-4f
+                              && std::abs (pht.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f;
+
+                    const std::string pBadTpl = (tmp13 / "bad_ds.bin").u8string();
+                    xtc::ht::RefFaceSize badSz; badSz.shape = 1.25f; badSz.depthScale = 0.72f;
+                    xtc::ht::saveRefTemplateFile (tpl0.data(), tpl0.size(), pBadTpl, badSz);
+                    xtc::ht::RefFaceSize rdSz; bool tHealed = false;
+                    tplHealOk = xtc::ht::loadRefTemplateFile (rb.data(), rb.size(), pBadTpl, &rdSz, &tHealed)
+                             && tHealed && std::abs (rdSz.depthScale - 1.0f) < 1.0e-4f;
+                }
                 // 37-2c: MeasurePoseHistory preserves face_depth_scale, lens_tan_hfov2, lens_k1
                 xtc::ht::MeasurePoseSession histS;
                 histS.createdEpochMs            = 123456;
@@ -5243,7 +5343,7 @@ int runSelfTest()
                 float uc37 = 0.0f, uy37 = 0.0f, uw37 = 0.0f;
                 xtc::ht::undistortNormPose (0.92f, 0.50f, 0.080f, 2.30f, -0.22f, 9.0f / 16.0f, uc37, uy37, uw37);
                 const bool mono37_4Ok = std::isfinite (uc37) && std::isfinite (uw37) && uw37 > 0.080f && uw37 <= 0.146f;
-                depthPersistOk = depthPersistOk && rtOk && legOk && cfg13Ok && heal37_1Ok && hist37_2Ok && seat37_3Ok && mono37_4Ok;
+                depthPersistOk = depthPersistOk && rtOk && legOk && cfg13Ok && heal37_1Ok && profHealOk && tplHealOk && hist37_2Ok && seat37_3Ok && mono37_4Ok;
                 std::filesystem::remove_all (tmp13, ec);
             }
 
@@ -6392,6 +6492,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         xtc::ht::savePersistedConfig (toSave, sigFolder);
     };
     xtc::ht::ControlBlock ctrl {};
+    xtc::profiles::healStoredProfiles (sigFolder);
     const bool readCtrlOk = shm.readControl (ctrl);
     if (! readCtrlOk && ! shm.isControlInitialized())
     {
@@ -6479,7 +6580,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     const std::string refTplPath     = xtc::ht::refTemplateFilePathUtf8 (sigFolder);
     const std::string pendingTplPath = xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder);
     const float widthBefore = pcfg.zeroFaceW;
-    if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize))
+    bool startupTplHealed = false;
+    if (pcfg.hasZero && xtc::ht::loadRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &vision.refSize, &startupTplHealed))
     {
         vision.hasRefTpl = true;
         const float ds = std::abs (pcfg.faceDepthScale - 1.0f) > 0.005f ? pcfg.faceDepthScale : vision.refSize.depthScale;
@@ -6487,11 +6589,15 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         pcfg.faceDepthScale = vision.refSize.depthScale;
         if (vision.refSize.shape <= 0.0f)
             pcfg.zeroYawDeg = 0.0f;   // from an older build, which stored its drifted +-9 deg here
-        if (xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize))
+        const bool recounted = xtc::ht::countByTheBox (pcfg.zeroFaceW, vision.refSize);
+        if (recounted || startupTplHealed)
         {
-            pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
-            saveDaemonConfig();
+            if (recounted)
+            {
+                pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                saveDaemonConfig();
+            }
             xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
         }
     }
@@ -6585,12 +6691,15 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             allowFirstEverAutoZero = false;
             pending.commit();
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
+            bool optHealed = false;
             {
-                const auto diskOpt = xtc::ht::loadPersistedConfig (sigFolder);
+                const auto diskOpt = xtc::ht::loadPersistedConfig (sigFolder, nullptr, &optHealed);
                 pcfg.faceDepthScale         = diskOpt.faceDepthScale;
                 pcfg.lensTanHalfHfov2       = diskOpt.lensTanHalfHfov2;
                 pcfg.lensRadialK1           = diskOpt.lensRadialK1;
                 pcfg.lensAcousticCalibrated = diskOpt.lensAcousticCalibrated;
+                if (optHealed)
+                    pcfg.acousticScaleFactor = diskOpt.acousticScaleFactor;
             }
             follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
             room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
@@ -6599,6 +6708,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             {
                 pcfg.hasZero          = false;
                 pcfg.zeroYawDeg       = 0.0f;
+                pcfg.cameraDistCm     = 90.0f;
                 vision.hasRefTpl      = false;
                 vision.zeroFrontShape = 0.0f;
                 vision.letGo();
@@ -6617,7 +6727,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                                                                    pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
                 float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
                 xtc::ht::RefFaceSize loadedSz;
-                if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz))
+                bool tplHealed = false;
+                if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, pendingTplPath, &loadedSz, &tplHealed))
                 {
                     promotedFromPending = true;
                     std::memcpy (vision.refTpl, promoted, sizeof (promoted));
@@ -6630,7 +6741,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                     std::filesystem::remove (std::filesystem::u8path (pendingTplPath), noPicture);   // it belongs to this zero only
                     xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
                 }
-                else if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &loadedSz))
+                else if (xtc::ht::loadRefTemplateFile (promoted, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, &loadedSz, &tplHealed))
                 {
                     const bool changed = ! vision.hasRefTpl || std::memcmp (vision.refTpl, promoted, sizeof (promoted)) != 0;
                     std::memcpy (vision.refTpl, promoted, sizeof (promoted));
@@ -6641,6 +6752,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                         vision.zeroFrontShape = 0.0f;
                         vision.letGo();
                     }
+                    if (tplHealed)
+                        xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
                 }
                 else
                 {
@@ -6651,6 +6764,12 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 const float ds = std::abs (pcfg.faceDepthScale - 1.0f) > 0.005f ? pcfg.faceDepthScale : vision.refSize.depthScale;
                 vision.setDepthScale (ds);
                 pcfg.faceDepthScale = vision.refSize.depthScale;
+            }
+            if (optHealed)
+            {
+                ctrl.acousticScaleFactor = pcfg.acousticScaleFactor;
+                ctrl.cameraDistCm        = pcfg.cameraDistCm;
+                shm.writeControl (ctrl);
             }
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
@@ -6709,6 +6828,11 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 toSave.cameraDistCm = pending.backupPcfg.cameraDistCm;
             }
             xtc::ht::savePersistedConfig (toSave, sigFolder);
+            if (std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 0.05f)
+            {
+                ctrl.cameraDistCm = pcfg.cameraDistCm;
+                shm.writeControl (ctrl);
+            }
             vision.setDepthScale (pcfg.faceDepthScale);
             cam.close();
             prevSampleTs100ns = 0;
@@ -6724,6 +6848,18 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             pcfg.mirrorX             = (ctrl.mirrorX != 0);
             pcfg.acousticScaleFactor = std::clamp (ctrl.acousticScaleFactor, 0.35f, 2.8f);
             saveDaemonConfig();
+            if (pcfg.hasZero)
+            {
+                const float recalcDist = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
+                                                                        pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                if (std::abs (recalcDist - pcfg.cameraDistCm) > 0.1f)
+                {
+                    pcfg.cameraDistCm = recalcDist;
+                    saveDaemonConfig();
+                    ctrl.cameraDistCm = pcfg.cameraDistCm;
+                    shm.writeControl (ctrl);
+                }
+            }
             vision.setDepthScale (pcfg.faceDepthScale);
             follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
             room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);

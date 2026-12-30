@@ -1122,11 +1122,40 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
         pr.itdR = itdUs (pr.rFromR, pr.lFromR, fs);
         pr.ildL = energyDb (rl.ear[1], sl, sl + (size_t) (pre + win)) - energyDb (rl.ear[0], sl, sl + (size_t) (pre + win));
         pr.ildR = energyDb (rr.ear[0], sr, sr + (size_t) (pre + win)) - energyDb (rr.ear[1], sr, sr + (size_t) (pre + win));
-        const double sig = energyDb (rl.ear[0], sl, sl + (size_t) (pre + win));
-        const size_t nHi = rl.peak[0] > (size_t) (0.05 * fs) ? rl.peak[0] - (size_t) (0.05 * fs) : 0;
-        const size_t nLo = rl.peak[0] > (size_t) (0.25 * fs) ? rl.peak[0] - (size_t) (0.25 * fs) : 0;
-        const double noise = nHi > nLo ? energyDb (rl.ear[0], nLo, nHi) : -120.0;
-        pr.snr = sig - noise;
+        // Symmetric L/R SNR using a sliding-min noise floor inside [-145 ms, -55 ms] before direct peak:
+        // stays strictly clear of the 2nd harmonic distortion impulse (-240.8 ms for a 2.4 s 20 Hz-20 kHz log sweep).
+        auto earSnrDb = [&] (const std::vector<double>& ear, size_t pk, size_t start) -> double
+        {
+            const size_t nWin   = (size_t) std::max (1, pre + win);
+            const size_t nOffHi = (size_t) std::lround (0.145 * fs);
+            const size_t nOffLo = (size_t) std::lround (0.055 * fs);
+            const size_t nStep  = std::max<size_t> (1, nWin / 4);
+            double sigE = 0.0;
+            for (size_t i = start; i < start + nWin && i < ear.size(); ++i)
+                sigE += ear[i] * ear[i];
+            double noiE = 1.0e30;
+            if (pk > nOffHi && pk > nOffLo + nWin)
+            {
+                const size_t nStart = pk - nOffHi;
+                const size_t nEnd   = pk - nOffLo;
+                for (size_t st = nStart; st + nWin <= nEnd; st += nStep)
+                {
+                    double e = 0.0;
+                    for (size_t i = 0; i < nWin; ++i)
+                        e += ear[st + i] * ear[st + i];
+                    if (e < noiE) noiE = e;
+                }
+            }
+            if (noiE >= 1.0e29)
+            {
+                noiE = 0.0;
+                const size_t fb = pk > (size_t) (0.10 * fs) ? pk - (size_t) (0.10 * fs) : 0;
+                for (size_t i = 0; i < nWin && fb + i < ear.size(); ++i)
+                    noiE += ear[fb + i] * ear[fb + i];
+            }
+            return 10.0 * std::log10 ((sigE + 1e-30) / (noiE + 1e-30));
+        };
+        pr.snr = std::min (earSnrDb (rl.ear[0], rl.peak[0], sl), earSnrDb (rr.ear[1], rr.peak[1], sr));
         pr.peakDb = 20.0 * std::log10 (std::max (rl.level, rr.level) + 1e-12);
         pr.overOthers = overOtherSoundsDb (rl.ear[1], rl.peak[0], rr.ear[0], rr.peak[1], fs, s.sweepSec);
         a.pos.push_back (std::move (pr));
@@ -1680,7 +1709,7 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                                      double& outAngleDeg, double& outDistCm,
                                      double opticalScale = 1.0, bool* outGotDist = nullptr,
                                      float lensTanHalfHfov2 = 1.498f, float lensRadialK1 = 0.0f,
-                                     float frameAspect = 9.0f / 16.0f)
+                                     float frameAspect = 9.0f / 16.0f, bool lensCalibrated = false)
 {
     outAngleDeg = std::clamp (std::abs (curAngle), 8.0, 55.0);
     outDistCm   = std::clamp (curDistCm, 45.0, 500.0);
@@ -1689,9 +1718,15 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
         return false;
 
     const double thetaItd = woodworthAngleDegFromItdUs (a.frontMeanItdUs);
-    const double effScale = std::clamp (opticalScale > 0.1 ? opticalScale : 1.0, 0.55, 1.80);
-    const double lensT    = std::clamp (std::isfinite (lensTanHalfHfov2) && lensTanHalfHfov2 > 0.5f ? (double) lensTanHalfHfov2 : 1.498, 0.90, 2.60);
-    const float  lensK1   = std::clamp (std::isfinite (lensRadialK1) ? lensRadialK1 : 0.0f, -0.25f, 0.10f);
+    const double rawScale = std::clamp (opticalScale > 0.1 ? opticalScale : 1.0, 0.55, 1.80);
+    const double rawLensT = std::clamp (std::isfinite (lensTanHalfHfov2) && lensTanHalfHfov2 > 0.5f ? (double) lensTanHalfHfov2 : 1.498, 0.90, 2.60);
+    const float  rawLensK = std::clamp (std::isfinite (lensRadialK1) ? lensRadialK1 : 0.0f, -0.25f, 0.10f);
+    // 40-1: Guard against spiral-corrupted (scale < 0.74 && lensT < 1.26) capture state BEFORE radial undistortion
+    const bool   spiralBad   = (rawScale < 0.74 && rawLensT < 1.26);
+    const double effScale    = spiralBad ? 0.85  : rawScale;
+    const double lensT       = spiralBad ? 1.498 : rawLensT;
+    const float  lensK1      = spiralBad ? 0.0f  : rawLensK;
+    const bool   lensCalSafe = spiralBad ? false : lensCalibrated;
     const float  fAsp     = std::clamp (std::isfinite (frameAspect) ? frameAspect : (9.0f / 16.0f), 0.35f, 1.5f);
     auto undistortOpt = [lensT, lensK1, fAsp] (float rx, float ry, float rw, float& ox, float& oy, float& ow) noexcept
     {
@@ -1738,8 +1773,6 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             undistortOpt (zones[6].rawCx, zones[6].rawCy, zones[6].rawFaceW, u6x, u6y, u6w);
             const double zeroFw = sumFw / (double) nF;
             const double zeroCx = sumCx / (double) nF;
-            // 40-1: Guard against spiral-corrupted (scale < 0.74 && lensT < 1.26) capture state
-            const double physLensT = (effScale < 0.74 && lensT < 1.26) ? 1.498 : lensT;
             const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
             double cosIter = std::cos (std::clamp (thetaItd, 18.0, 42.0) * kPi / 180.0);
             double thetaShift = thetaItd;
@@ -1747,7 +1780,8 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             for (int iter = 0; iter < 3; ++iter)
             {
                 // Scale-free true physical camera distance Z0 = dZ / (1 - w0/wk) from Desk/LeanFwd pinhole magnification!
-                // Completely independent of stale effScale and assumed 16.4 cm face width -> zero multi-run feedback spiral.
+                // When lensT is not yet acoustically calibrated, infer tUse = (16.4*effScale)/(z0Phys*zeroFw) so
+                // unknown camera HFOV (60..95 deg) cancels out identically on first measurement while keeping scale-free depth ratios!
                 double z0Num = 0.0, z0Den = 0.0;
                 for (size_t kFwd : { (size_t) Sequence::kDeskPose, size_t (3) })
                 {
@@ -1769,13 +1803,16 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                     }
                 }
                 const double z0Phys = (z0Den > 0.0) ? (z0Num / z0Den)
-                                                    : (std::clamp (16.4 / (physLensT * zeroFw), 30.0, 450.0) * effScale);
+                                                    : (std::clamp (16.4 / (lensT * zeroFw), 30.0, 450.0) * effScale);
+                const double tUse   = (z0Den > 0.0 && ! lensCalSafe)
+                                    ? std::clamp (16.4 / std::max (1.0, z0Phys * zeroFw), 0.90, 2.60)
+                                    : lensT;
                 const double zAc5   = std::clamp (a.pos[5].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
                 const double zAc6   = std::clamp (a.pos[6].acSumCm / (2.0 * std::max (0.5, cosIter)), -45.0, 60.0);
                 const double z5     = std::clamp (z0Phys - zAc5, 30.0, 450.0);
                 const double z6     = std::clamp (z0Phys - zAc6, 30.0, 450.0);
-                const double x5Opt  = physLensT * (((double) u5x - 0.5) * z5 - (zeroCx - 0.5) * z0Phys);
-                const double x6Opt  = physLensT * (((double) u6x - 0.5) * z6 - (zeroCx - 0.5) * z0Phys);
+                const double x5Opt  = tUse * (((double) u5x - 0.5) * z5 - (zeroCx - 0.5) * z0Phys);
+                const double x6Opt  = tUse * (((double) u6x - 0.5) * z6 - (zeroCx - 0.5) * z0Phys);
                 const double optSpanCm = std::abs (x6Opt - x5Opt);
                 shiftValid = false;
                 if (optSpanCm >= 8.0 && acDiffSpanCm >= 3.5)
@@ -2922,7 +2959,8 @@ struct RawFile
     std::vector<RawSubject> subjects;
     std::vector<FrontResponses> longFront;
     double cachedBinHz = 0.0;
-    bool   cachedTagLegacy = false;
+    bool   cachedTagLegacy = false;   // true when XTCF != current kFineCacheTag (triggers LF06 Front rebuild)
+    bool   cachedPreLF04   = false;   // 41-4: true ONLY for pre-LF04 ("LF03") files lacking bassLeadPhasor
     std::vector<cd> cachedHL, cachedHR;
     std::vector<CachedPoseSpectrum> cachedPoses;
     ClosedLoopResidual closedLoop;
@@ -3004,22 +3042,32 @@ inline bool readXtch (const std::string& path, RawFile& out)
                     uint32_t fver = 0, ftag = 0, nBins = 0;
                     double binHz = 0.0;
                     bool cfOk = rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
-                             && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy)
-                             && binHz > 0.0 && nBins > 0 && nBins <= 65536;
+                             && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF05 || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy)
+                             && std::isfinite (binHz) && binHz > 0.0 && nBins > 0 && nBins <= 131073;
                     if (cfOk)
                     {
                         std::vector<float> buf ((size_t) nBins * 4);
                         cfOk = rd (buf.data(), buf.size() * 4);
                         if (cfOk)
                         {
-                            out.cachedBinHz = binHz;
-                            out.cachedTagLegacy = (ftag != kFineCacheTag);   // stale LF03 OR LF04 must rebuild LF05 Front
-                            out.cachedHL.resize (nBins);
-                            out.cachedHR.resize (nBins);
-                            for (uint32_t k = 0; k < nBins; ++k)
+                            bool finOk = true;
+                            for (float v : buf) if (! std::isfinite (v)) { finOk = false; break; }
+                            if (finOk)
                             {
-                                out.cachedHL[k] = { buf[2 * k], buf[2 * k + 1] };
-                                out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
+                                out.cachedBinHz     = binHz;
+                                out.cachedTagLegacy = (ftag != kFineCacheTag);   // stale LF03/LF04/LF05 must rebuild LF06 Front
+                                out.cachedPreLF04   = (ftag == kFineCacheTagLegacy);   // 41-4: only LF03 lacks bassLeadPhasor
+                                out.cachedHL.resize (nBins);
+                                out.cachedHR.resize (nBins);
+                                for (uint32_t k = 0; k < nBins; ++k)
+                                {
+                                    out.cachedHL[k] = { buf[2 * k], buf[2 * k + 1] };
+                                    out.cachedHR[k] = { buf[2 * (nBins + k)], buf[2 * (nBins + k) + 1] };
+                                }
+                            }
+                            else
+                            {
+                                cfOk = false;
                             }
                         }
                     }
@@ -3030,22 +3078,29 @@ inline bool readXtch (const std::string& path, RawFile& out)
                     uint32_t pver = 0, ptag = 0, nPoses = 0;
                     bool posesOk = rd (&pver, 4) && rd (&ptag, 4) && rd (&nPoses, 4)
                                 && (pver == 1 || pver == 2 || pver == 3)
-                                && (ptag == kFineCacheTag || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
+                                && (ptag == kFineCacheTag || ptag == kFineCacheTagLF05 || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
                                 && nPoses > 0 && nPoses <= 32;
                     for (uint32_t m = 0; posesOk && m < nPoses; ++m)
                     {
                         CachedPoseSpectrum cp;
                         cp.truePose  = pver >= 2;
                         cp.legacyTag = (ptag == kFineCacheTagLegacy);
-                        cp.preLF05   = (ptag != kFineCacheTag);
+                        cp.preLF05   = (ptag == kFineCacheTagLegacy || ptag == kFineCacheTagLF04);
                         uint32_t pBins = 0;
                         if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                             || (pver >= 3 && ! rd (&cp.yCm, 4))
                             || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
-                            || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
+                            || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm)
+                            || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
+                            || ! std::isfinite (cp.binHz) || ! (cp.binHz > 0.0)
+                            || pBins == 0 || pBins > 131073)
                         { posesOk = false; break; }
                         std::vector<float> pbuf ((size_t) pBins * 4);
                         if (! rd (pbuf.data(), pbuf.size() * 4))
+                        { posesOk = false; break; }
+                        bool pFinOk = true;
+                        for (float v : pbuf) if (! std::isfinite (v)) { pFinOk = false; break; }
+                        if (! pFinOk)
                         { posesOk = false; break; }
                         cp.hL.resize (pBins);
                         cp.hR.resize (pBins);
@@ -3092,7 +3147,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                     if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
                         && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
                         && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
-                        && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 65536u)
+                        && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 131073u)
                     {
                         std::vector<float> rbuf ((size_t) rBins * 4);
                         if (rd (rbuf.data(), rbuf.size() * 4))
@@ -3211,7 +3266,7 @@ inline bool writeXtch (const std::string& path, const RawFile& f)
         }
         if (f.closedLoop.valid && ! f.closedLoop.deltaL.empty()
             && f.closedLoop.deltaL.size() == f.closedLoop.deltaR.size()
-            && f.closedLoop.deltaL.size() <= 65536u && f.closedLoop.binHz > 0.0)
+            && f.closedLoop.deltaL.size() <= 131073u && f.closedLoop.binHz > 0.0)
         {
             const uint32_t rBins = (uint32_t) f.closedLoop.deltaL.size();
             const double   rHz   = f.closedLoop.binHz;
@@ -3815,7 +3870,8 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
             }
             s.legacyTag = false;
         };
-        auto front = [] (const RawFile& f) { CachedPoseSpectrum s; s.binHz = f.cachedBinHz; s.hL = f.cachedHL; s.hR = f.cachedHR; s.legacyTag = f.cachedTagLegacy; return s; };
+        // 41-4: Lift bass phase ONLY for genuine pre-LF04 ("LF03") Front caches (LF04/LF05 already carry 1x bassLeadPhasor!)
+        auto front = [] (const RawFile& f) { CachedPoseSpectrum s; s.binHz = f.cachedBinHz; s.hL = f.cachedHL; s.hR = f.cachedHR; s.legacyTag = f.cachedPreLF04; return s; };
         auto oldFront = front (b);
         auto newFront = front (a);
         if (oldFront.legacyTag) liftBass (oldFront);
@@ -4225,13 +4281,19 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                 uint32_t flags = 0, pBins = 0;
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.yCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || ! rd (&flags, 4) || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
-                    || cp.binHz <= 0.0 || pBins == 0 || pBins > 65536)
+                    || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm)
+                    || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
+                    || ! std::isfinite (cp.binHz) || ! (cp.binHz > 0.0)
+                    || pBins == 0 || pBins > 131073)
                     return ! out.empty();
                 cp.truePose  = (flags & 1u) != 0u;
                 cp.legacyTag = (flags & 2u) != 0u;
                 std::vector<float> pbuf ((size_t) pBins * 4);
                 if (! rd (pbuf.data(), pbuf.size() * 4))
                     return ! out.empty();
+                for (float v : pbuf)
+                    if (! std::isfinite (v))
+                        return ! out.empty();
                 cp.hL.resize (pBins);
                 cp.hR.resize (pBins);
                 for (uint32_t k = 0; k < pBins; ++k)
@@ -5228,12 +5290,14 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             }
         }
     }
-    // Purely acoustic forward-pose ITD expansion distance triangulation across centered, symmetric forward frames
-    // (dz >= 12 cm, |dx| <= 5.5 cm, acoustic L/R ITD asymmetry delta <= 145 us so off-center/yawed frames never blow up distance)
+    // Purely acoustic exact closed-form forward-pose ITD expansion distance triangulation across centered, symmetric forward frames
+    // d0 = (0.5*acSumCm) / (1 - sinA/sinFwd) — zero small-angle bias + 40-1 both-ear +8 us expansion guard + Fisher leverage weight
     if (haveItdPrior && frontMeanItd >= 100.0)
     {
         const double angRad = useAngle * kPi / 180.0;
         const double sinA = std::sin (angRad), cosA = std::cos (angRad), f0 = angRad + sinA;
+        const double scanFrontItdL = frontMeanItd + 0.5 * frontItdDiff;
+        const double scanFrontItdR = frontMeanItd - 0.5 * frontItdDiff;
         double wDistSum = 0.0, wSum = 0.0;
         for (const auto& c : cands)
         {
@@ -5241,9 +5305,12 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
             const double dxCm = c.acDiffCm / (2.0 * std::max (0.15, sinA));
             const double meanI = 0.5 * (c.itdL + c.itdR);
             const double dItdDiff = std::abs ((c.itdL - c.itdR) - frontItdDiff);
-            if (dzCm < 12.0 || dzCm > 65.0 || std::abs (dxCm) > 5.5 || std::abs (c.yawDeg) > 12.0 || dItdDiff > 145.0)
+            const double yawItdAllow = (std::abs (c.yawDeg) + std::abs (dxCm) * 0.4) * (frontMeanItd / std::max (12.0, useAngle));
+            if (dzCm < 12.0 || dzCm > 65.0 || std::abs (dxCm) > 5.5 || std::abs (c.yawDeg) > 12.0 || dItdDiff > 145.0
+                || c.itdL <= scanFrontItdL + 8.0 - yawItdAllow || c.itdR <= scanFrontItdR + 8.0 - yawItdAllow)
                 continue;
-            if (c.itdL < 60.0 || c.itdR < 60.0 || meanI <= frontMeanItd * 1.03 || meanI > frontMeanItd * 1.85)
+            const double dMeanItd = meanI - frontMeanItd;
+            if (c.itdL < 60.0 || c.itdR < 60.0 || dMeanItd <= std::max (8.0, 0.03 * frontMeanItd) || meanI > frontMeanItd * 1.85)
                 continue;
             const double targetF = f0 * (meanI / frontMeanItd);
             double lo = useAngle, hi = 75.0;
@@ -5252,14 +5319,14 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
                 const double m = 0.5 * (lo + hi), mr = m * kPi / 180.0;
                 (mr + std::sin (mr) < targetF ? lo : hi) = m;
             }
-            const double tanFwd = std::tan (0.5 * (lo + hi) * kPi / 180.0);
-            const double denom  = tanFwd * cosA - sinA;
+            const double sinFwd = std::sin (0.5 * (lo + hi) * kPi / 180.0);
+            const double denom  = 1.0 - sinA / std::max (1.0e-4, sinFwd);
             if (denom > 1.0e-3)
             {
-                const double dEst = (tanFwd * dzCm) / denom;
+                const double dEst = (0.5 * c.acSumCm) / denom;
                 if (dEst >= 55.0 && dEst <= 360.0)
                 {
-                    const double w = dzCm * dzCm;
+                    const double w = dMeanItd * dMeanItd;
                     wDistSum += w * dEst;
                     wSum     += w;
                 }

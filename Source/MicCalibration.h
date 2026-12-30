@@ -82,6 +82,17 @@ struct MicCalCurve
         std::vector<Row> rows;
         rows.reserve (256);
 
+        auto parseDoubleStrict = [] (const std::string& tok, double& outVal) -> bool
+        {
+            if (tok.empty()) return false;
+            char* endPtr = nullptr;
+            const double v = std::strtod (tok.c_str(), &endPtr);
+            if (endPtr != tok.c_str() + tok.size() || ! std::isfinite (v))
+                return false;
+            outVal = v;
+            return true;
+        };
+
         std::istringstream in (rawText.substr (startPos));
         std::string line;
         while (std::getline (in, line))
@@ -97,20 +108,39 @@ struct MicCalCurve
             if (! ((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.'))
                 continue;
 
-            // Replace commas / semicolons with spaces for universal CSV/TSV/space parsing
-            std::string clean = line.substr (p);
-            for (char& ch : clean)
-                if (ch == ',' || ch == ';' || ch == '\t') ch = ' ';
+            // Strict tokenization on whitespace / comma / semicolon; stop at inline '#' or '//' comments.
+            // Rejects unprefixed date/range headers like "2026-12-29" or "20-20k Hz" that stream >> would misparse.
+            std::vector<std::string> toks;
+            toks.reserve (4);
+            size_t i = p;
+            while (i < line.size())
+            {
+                while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == ',' || line[i] == ';')) ++i;
+                if (i >= line.size()) break;
+                if (line[i] == '#' || (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/'))
+                    break;
+                const size_t start = i;
+                while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != ',' && line[i] != ';'
+                       && line[i] != '#' && ! (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/'))
+                    ++i;
+                toks.emplace_back (line.substr (start, i - start));
+                if (toks.size() > 3) break;
+            }
+            if (toks.size() < 2 || toks.size() > 3) continue;
 
-            std::istringstream ls (clean);
             double f = 0.0, m = 0.0, ph = 0.0;
-            if (! (ls >> f >> m)) continue;
-            if (! std::isfinite (f) || ! std::isfinite (m)) continue;
-            if (f < 1.0 || f > 120000.0 || m < -80.0 || m > 160.0) continue;
+            if (! parseDoubleStrict (toks[0], f) || ! parseDoubleStrict (toks[1], m))
+                continue;
+            if (f < 1.0 || f > 120000.0 || m < -80.0 || m > 160.0)
+                continue;
 
             bool gotPh = false;
-            if (ls >> ph && std::isfinite (ph) && std::abs (ph) <= 7200.0)
+            if (toks.size() == 3)
+            {
+                if (! parseDoubleStrict (toks[2], ph) || std::abs (ph) > 7200.0)
+                    continue;
                 gotPh = true;
+            }
             rows.push_back ({ f, m, gotPh ? ph : 0.0, gotPh });
         }
 
@@ -122,21 +152,32 @@ struct MicCalCurve
 
         std::sort (rows.begin(), rows.end(), [] (const Row& a, const Row& b) { return a.f < b.f; });
 
-        // Merge duplicate frequencies (within 0.01%)
+        // Merge duplicate frequencies (within 0.01%) using exact arithmetic mean (no last-row bias)
+        // and circular-safe phase averaging relative to the first phase sample in each bucket.
         std::vector<Row> merged;
         merged.reserve (rows.size());
-        for (const auto& r : rows)
+        for (size_t idx = 0; idx < rows.size(); )
         {
-            if (! merged.empty() && std::abs (r.f - merged.back().f) <= 1.0e-4 * std::max (1.0, r.f))
+            const double fRef = rows[idx].f;
+            double mSum = rows[idx].m;
+            int    mCnt = 1;
+            double phRef = 0.0, phSum = 0.0;
+            int    phCnt = 0;
+            if (rows[idx].hasPh) { phRef = rows[idx].ph; phSum = rows[idx].ph; phCnt = 1; }
+            size_t j = idx + 1;
+            while (j < rows.size() && std::abs (rows[j].f - fRef) <= 1.0e-4 * std::max (1.0, rows[j].f))
             {
-                merged.back().m = 0.5 * (merged.back().m + r.m);
-                if (r.hasPh && merged.back().hasPh)
-                    merged.back().ph = 0.5 * (merged.back().ph + r.ph);
+                mSum += rows[j].m;
+                ++mCnt;
+                if (rows[j].hasPh)
+                {
+                    if (phCnt == 0) { phRef = rows[j].ph; phSum = rows[j].ph; phCnt = 1; }
+                    else            { phSum += phRef + std::remainder (rows[j].ph - phRef, 360.0); ++phCnt; }
+                }
+                ++j;
             }
-            else
-            {
-                merged.push_back (r);
-            }
+            merged.push_back ({ fRef, mSum / (double) mCnt, phCnt > 0 ? (phSum / (double) phCnt) : 0.0, phCnt > 0 });
+            idx = j;
         }
 
         if (merged.size() < 3 || merged.back().f < merged.front().f * 2.0)
@@ -156,27 +197,66 @@ struct MicCalCurve
         const double midMean = midSum / (double) std::max (1, midCnt);
         const double absOff  = (std::abs (midMean) > 18.0) ? midMean : 0.0;
 
+        // Continuously unwrap measured phase across valid phase rows and interpolate any sparse missing-phase rows
+        // in log2-frequency so wrapped +-180 deg jumps never invert at 0 deg and missing rows never spike to 0 deg.
         int phCount = 0;
+        std::vector<size_t> validPhIdx;
+        validPhIdx.reserve (merged.size());
+        for (size_t k = 0; k < merged.size(); ++k)
+            if (merged[k].hasPh) { ++phCount; validPhIdx.push_back (k); }
+
+        std::vector<double> unwrappedPh (merged.size(), 0.0);
         double phMin = 1e9, phMax = -1e9;
+        if (! validPhIdx.empty())
+        {
+            unwrappedPh[validPhIdx[0]] = merged[validPhIdx[0]].ph;
+            phMin = phMax = unwrappedPh[validPhIdx[0]];
+            for (size_t v = 1; v < validPhIdx.size(); ++v)
+            {
+                const size_t iPrev = validPhIdx[v - 1];
+                const size_t iCur  = validPhIdx[v];
+                const double prev  = unwrappedPh[iPrev];
+                const double cur   = prev + std::remainder (merged[iCur].ph - prev, 360.0);
+                unwrappedPh[iCur]  = cur;
+                phMin = std::min (phMin, cur);
+                phMax = std::max (phMax, cur);
+            }
+            // Fill any sparse missing-phase rows by log2-freq interpolation between nearest valid neighbors
+            for (size_t k = 0; k < validPhIdx.front(); ++k)
+                unwrappedPh[k] = unwrappedPh[validPhIdx.front()];
+            for (size_t v = 0; v + 1 < validPhIdx.size(); ++v)
+            {
+                const size_t i0 = validPhIdx[v];
+                const size_t i1 = validPhIdx[v + 1];
+                if (i1 <= i0 + 1) continue;
+                const double u0 = std::log2 (merged[i0].f);
+                const double u1 = std::log2 (merged[i1].f);
+                for (size_t k = i0 + 1; k < i1; ++k)
+                {
+                    const double t = (u1 > u0 + 1.0e-12)
+                                   ? std::clamp ((std::log2 (merged[k].f) - u0) / (u1 - u0), 0.0, 1.0)
+                                   : 0.0;
+                    unwrappedPh[k] = unwrappedPh[i0] * (1.0 - t) + unwrappedPh[i1] * t;
+                }
+            }
+            for (size_t k = validPhIdx.back() + 1; k < merged.size(); ++k)
+                unwrappedPh[k] = unwrappedPh[validPhIdx.back()];
+        }
+
         freqHz.reserve (merged.size());
         magDb.reserve (merged.size());
         phaseDeg.reserve (merged.size());
         minDb = 1e9;
         maxDb = -1e9;
-        for (const auto& r : merged)
+        for (size_t k = 0; k < merged.size(); ++k)
         {
+            const auto& r = merged[k];
             const double mRel = std::clamp (r.m - absOff, -24.0, 24.0);
             freqHz.push_back (r.f);
             magDb.push_back (mRel);
-            phaseDeg.push_back (r.hasPh ? r.ph : 0.0);
+            phaseDeg.push_back (unwrappedPh[k]);
             minDb = std::min (minDb, mRel);
             maxDb = std::max (maxDb, mRel);
-            if (r.hasPh)
-            {
-                ++phCount;
-                phMin = std::min (phMin, r.ph);
-                phMax = std::max (phMax, r.ph);
-            }
         }
 
         hasPhase = (phCount >= (int) (merged.size() * 8 / 10)) && ((phMax - phMin) > 0.5);
@@ -227,7 +307,8 @@ struct MicCalCurve
         return phaseDeg[i0] * (1.0 - t) + phaseDeg[i1] * t;
     }
 
-    // Compensation gain in dB (-M(f)): clamped safely to [-18, +18] dB with subsonic (<18 Hz) boost guard
+    // Compensation gain in dB (-M(f)): clamped safely to [-18, +18] dB with subsonic (<18 Hz) and
+    // ultrasonic (>min(maxHz, 20 kHz)) boost guards so 96–384 kHz measurements never amplify ultrasonic noise.
     double evalInverseGainDb (double fHz) const noexcept
     {
         if (! valid) return 0.0;
@@ -237,11 +318,19 @@ struct MicCalCurve
             const double w = octaveRamp (std::max (fHz, 1.0), 8.0, 18.0);
             g *= w;
         }
+        const double hiStart = std::min (maxHz > 100.0 ? maxHz : 20000.0, 20000.0);
+        if (fHz > hiStart && g > 0.0)
+        {
+            const double w = 1.0 - octaveRamp (fHz, hiStart, hiStart * 1.25);
+            g *= w;
+        }
         return g;
     }
 
     // Builds causal minimum-phase inverse spectrum H_inv[0..N-1] (Hermitian symmetric, length N power of 2).
-    // If the calibration file includes explicit phase data, applies exact (-magDb, -phaseDeg) instead.
+    // If the calibration file includes explicit phase data, decomposes measured phase into minimum-phase +
+    // excess phase, strips any acausal bulk linear-phase advance (from unreferenced lab propagation delay)
+    // so applyToIrInPlace never suffers circular wrap-around, and applies the remaining causal excess phase cleanly.
     void buildInverseSpectrum (size_t N, double fs, std::vector<cd>& outInv) const
     {
         outInv.assign (N, cd (1.0, 0.0));
@@ -250,23 +339,6 @@ struct MicCalCurve
         const size_t H = N / 2 + 1;
         const double binHz = fs / (double) N;
         const double dbToLn = std::log (10.0) / 20.0;
-
-        if (hasPhase)
-        {
-            outInv[0] = cd (std::pow (10.0, evalInverseGainDb (binHz) / 20.0), 0.0);
-            for (size_t k = 1; k < H - 1; ++k)
-            {
-                const double f   = (double) k * binHz;
-                const double mag = std::pow (10.0, evalInverseGainDb (f) / 20.0);
-                // Smoothly taper phase near DC (<15 Hz) and Nyquist (>0.47*fs) for real impulse symmetry
-                const double phW = octaveRamp (f, 10.0, 18.0) * (1.0 - octaveRamp (f, 0.45 * fs, 0.49 * fs));
-                const double ph  = -evalPhaseDeg (f) * (kPi / 180.0) * phW;
-                outInv[k]        = std::polar (mag, ph);
-                outInv[N - k]    = std::conj (outInv[k]);
-            }
-            outInv[H - 1] = cd (std::pow (10.0, evalInverseGainDb (0.5 * fs) / 20.0), 0.0);
-            return;
-        }
 
         // Real-cepstrum Hilbert transform -> strictly causal minimum-phase inverse (zero pre-ringing!)
         std::vector<cd> logM (N, 0.0);
@@ -286,6 +358,54 @@ struct MicCalCurve
 
         for (size_t k = 0; k < N; ++k)
             outInv[k] = std::exp (logM[k]);
+
+        if (! hasPhase)
+            return;
+
+        // Compute continuous excess inverse phase (already-unwrapped measured inverse phase minus continuous minimum-phase inverse)
+        std::vector<double> exPh (H, 0.0);
+        const double hiStop = std::min (0.45 * fs, (maxHz > 100.0 ? maxHz : 20000.0));
+        for (size_t k = 1; k < H - 1; ++k)
+        {
+            const double f    = (double) k * binHz;
+            const double mpPh = logM[k].imag();
+            exPh[k] = -evalPhaseDeg (f) * (kPi / 180.0) - mpPh;
+        }
+        // Estimate bulk linear phase slope over [300 Hz .. min(8000 Hz, maxHz, 0.4*fs)]:
+        // positive slope d(exPh)/d(omega) > 0 corresponds to a non-causal time advance (from propagation delay in cal file).
+        const double fitLo = std::max (300.0, minHz);
+        const double fitHi = std::min ({ 8000.0, maxHz > 0.0 ? maxHz : 8000.0, 0.40 * fs });
+        double sw = 0.0, sW = 0.0, sP = 0.0, sWW = 0.0, sWP = 0.0;
+        for (size_t k = 1; k < H - 1; ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f < fitLo || f > fitHi) continue;
+            const double om = 2.0 * kPi * f;
+            sw += 1.0; sW += om; sP += exPh[k]; sWW += om * om; sWP += om * exPh[k];
+        }
+        double acausalAdvSec = 0.0;
+        const double denom = sw * sWW - sW * sW;
+        if (sw >= 8.0 && denom > 1.0e-6)
+        {
+            const double slopeSec = (sw * sWP - sW * sP) / denom;
+            if (slopeSec > 0.0)
+                acausalAdvSec = slopeSec;   // strip non-causal advance; keep causal delay & zero-delay excess phase
+        }
+
+        outInv[0]     = cd (std::abs (outInv[0]), 0.0);
+        outInv[H - 1] = cd (std::abs (outInv[H - 1]), 0.0);
+        const double loEdge = (minHz > 0.0) ? minHz : 20.0;
+        const double hiEdge = (maxHz > loEdge) ? maxHz : 20000.0;
+        for (size_t k = 1; k < H - 1; ++k)
+        {
+            const double f        = (double) k * binHz;
+            const double fClamped = std::clamp (f, loEdge, hiEdge);
+            const double phW      = octaveRamp (f, 10.0, 18.0) * (1.0 - octaveRamp (f, hiStop, std::min (0.49 * fs, hiStop * 1.15)));
+            const double exC      = (exPh[k] - acausalAdvSec * (2.0 * kPi * fClamped)) * phW;
+            const double totP     = logM[k].imag() + exC;
+            outInv[k]             = std::polar (std::abs (outInv[k]), totP);
+            outInv[N - k]         = std::conj (outInv[k]);
+        }
     }
 
     // Applies causal minimum-phase inverse to an impulse response in-place (zero wrap-around, zero pre-ringing).

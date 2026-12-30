@@ -37,9 +37,8 @@ enum EngineFlags : uint32_t
     kFlagHeadTrackLocked  = 1u << 7,
     kFlagCandidateAbOn    = 1u << 8,
     kFlagPhaseGuardOn     = 1u << 9,
-    kFlagAllPassHighOn    = 1u << 10,
-    kFlagDeepBass12msOn   = 1u << 11
-    // bits 12..13 reserved (previously 3D Room EQ mode flags)
+    kFlagAllPassHighOn    = 1u << 10
+    // bit 11 reserved (previously 13.5 ms deep-bass mode); bits 12..13 reserved (previously 3D Room EQ mode flags)
 };
 
 struct EngineTelemetry
@@ -193,9 +192,17 @@ public:
         }
         volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&mappedPtr->seq);
         const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
+        uint64_t writeSeq = curSeq + 1ull;
         if ((curSeq & 1ull) != 0ull)
-            return;   // another instance is mid-write; skip non-blockingly on RT thread
-        const uint64_t writeSeq = curSeq + 1ull;
+        {
+            // Reclaim an orphaned odd seqlock left behind if an earlier audiodg.exe crashed mid-publish
+            const bool staleOdd = (mappedPtr->magic != kMagic || mappedPtr->version != kVersion
+                                   || mappedPtr->heartbeatMs <= 0
+                                   || (src.heartbeatMs > 0 && (src.heartbeatMs - mappedPtr->heartbeatMs) > 2500));
+            if (! staleOdd)
+                return;   // another live instance is mid-write; skip non-blockingly on RT thread
+            writeSeq = curSeq + 2ull;   // keep odd while reclaiming via atomic CAS
+        }
         if ((uint64_t) InterlockedCompareExchange64 (seqPtr, (LONG64) writeSeq, (LONG64) curSeq) != curSeq)
             return;
         MemoryBarrier();

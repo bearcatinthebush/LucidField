@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 using namespace xtc;
 
@@ -2442,7 +2443,7 @@ int main (int argc, char** argv)
             auto msAp = ms7;
             msAp.cachedFineHL.clear(); msAp.cachedFineHR.clear();
             Params dpApOff = dp; dpApOff.measured = &msAp; dpApOff.highBandAllPass = false;
-            Params dpApOn  = dp; dpApOn.measured  = &msAp; dpApOn.highBandAllPass  = true;
+            Params dpApOn  = dp; dpApOn.measured  = &msAp; dpApOn.highBandAllPass  = true; dpApOn.highBandDirectMag = false;
             const auto rApOff = design (dpApOff);
             const auto rApOn  = design (dpApOn);
             const auto XoffL = specOf (rApOff.hd), XonL = specOf (rApOn.hd);
@@ -2802,6 +2803,302 @@ int main (int argc, char** argv)
                          maxMagErr5k, maxPh5kCoh, meanPh5kCoh, meanPh5kIncoh, ap5kOk ? 1 : 0,
                          v1CompatOk ? 1 : 0, ms29.historyPoses.size(), poseBassDiff, poseMidDiff, v2PoolOk ? 1 : 0);
             check (ap5kOk && v2PoolOk, "v1.6.0 LF06 hybrid 6ms 1.6-5.2kHz all-pass & XTRH v2 multi-day all-pose invariant bank");
+
+            // ---- [v1.16.0] Upgrades 1-4 Regression: Direct-Mag 1.25-4.8k + LF05->LF06 + HighPhase 4A + Z-Pose 4B ----
+            {
+                bool u12Ok = false, u2TagOk = false, u4HpOk = false, u4ZDipOk = false;
+                const auto ms16 = ms7;
+                Params p16Off;
+                p16Off.sampleRate = fs; p16Off.halfAngleDeg = 30.0; p16Off.distanceM = 1.80;
+                p16Off.headModel = kMeasuredOriginalIndex; p16Off.fitIterations = kOwnEarsFitIterations;
+                p16Off.maxBoostDb = 3.0; p16Off.minGainDb = -3.0; p16Off.bassEnvelopeDb = 6.0;
+                p16Off.finePerEar = true; p16Off.sideToneMatch = kSideToneMatch; p16Off.sideNaturalHz = kSideNaturalHz;
+                p16Off.highBandAllPass = true; p16Off.highBandDirectMag = false;
+                p16Off.delay48k = 384; p16Off.extendedBassTail = true; p16Off.measured = &ms16;
+                Params p16On = p16Off; p16On.highBandDirectMag = true;
+                const auto r16On = design (p16On);
+
+                const int Nv = 8192, Hv = Nv / 2 + 1;
+                const double vBin = fs / (double) Nv;
+                auto specSh = [&] (const std::vector<float>& h, int sh)
+                {
+                    std::vector<cd> X ((size_t) Nv, 0.0);
+                    for (size_t i = 0; i < h.size() && i < (size_t) Nv; ++i)
+                        X[(size_t) (((int) i - sh + Nv) % Nv)] = (double) h[i];
+                    fft (X, false);
+                    return X;
+                };
+                const auto HL = specSh (r16On.hd, r16On.latency), HR = specSh (r16On.hdR, r16On.latency);
+                double maxEnvHi = -99.0, minEnvHi = +99.0, maxMagTop = 0.0, maxMagMid = 0.0;
+                for (int k = 1; k < Hv; ++k)
+                {
+                    const double fk = (double) k * vBin;
+                    const double dL = 20.0 * std::log10 (std::max (std::abs (HL[(size_t) k]), 1e-9));
+                    const double dR = 20.0 * std::log10 (std::max (std::abs (HR[(size_t) k]), 1e-9));
+                    if (fk >= 600.0 && fk <= 8000.0) { maxEnvHi = std::max ({ maxEnvHi, dL, dR }); minEnvHi = std::min ({ minEnvHi, dL, dR }); }
+                    if (fk >= 1600.0 && fk <= 3200.0) maxMagMid = std::max ({ maxMagMid, std::abs (dL), std::abs (dR) });
+                    if (fk >= 5600.0 && fk <= 8000.0) maxMagTop = std::max ({ maxMagTop, std::abs (dL), std::abs (dR) });
+                }
+                const double ctrErr16 = impulseError (r16On.hs, r16On.latency);
+                u12Ok = (ctrErr16 < 1e-6 && maxEnvHi < 3.25 && minEnvHi > -3.35 && maxMagMid > 0.25 && maxMagTop < 0.35);
+
+                // Upgrade 2: LF06 tag constant & LF05 backward-compatibility auto-upgrade keeps XTPM poses
+                u2TagOk = (kFineCacheTag == 0x4C463036u && kFineCacheTagLF05 == 0x4C463035u && ! r16On.poseBank.empty());
+                {
+                    std::vector<char> raw05;
+                    std::ifstream rf05 (std::filesystem::u8path (f7), std::ios::binary);
+                    raw05.assign ((std::istreambuf_iterator<char> (rf05)), std::istreambuf_iterator<char>());
+                    for (size_t i = 0; i + 8 <= raw05.size(); ++i)
+                        if (std::memcmp (raw05.data() + i, "XTCF", 4) == 0 || std::memcmp (raw05.data() + i, "XTPM", 4) == 0)
+                            for (size_t j = i; j + 4 <= std::min (raw05.size(), i + 16); ++j)
+                            {
+                                uint32_t cur = 0; std::memcpy (&cur, raw05.data() + j, 4);
+                                if (cur == kFineCacheTag) { const uint32_t t05 = kFineCacheTagLF05; std::memcpy (raw05.data() + j, &t05, 4); }
+                            }
+                    MeasuredSet msFrom05;
+                    u2TagOk = u2TagOk && loadMeasuredSet (raw05.data(), raw05.size(), msFrom05, true)
+                           && msFrom05.cachedFineHL.empty() && ! msFrom05.cachedPoses.empty();
+                }
+
+                // Upgrade 4A: Direct-Mag HighPhaseTable preserves empty center slot, <-35 dB low-band isolation, and bounded envelope
+                const auto& hp16 = r16On.highPhaseTable;
+                double hpLowLeak = -200.0, hpPeakDb = -99.0;
+                u4HpOk = (hp16.deltaL.size() == 101 && hp16.deltaL[50].empty() && hp16.deltaR[50].empty()
+                       && ! hp16.deltaL[70].empty() && ! hp16.deltaR[70].empty());
+                if (u4HpOk)
+                {
+                    for (int sl : { 25, 75 })
+                    {
+                        const auto DL = specSh (hp16.deltaL[(size_t) sl], hp16.peakTap);
+                        for (int k = 1; k < Hv; ++k)
+                        {
+                            const double fk = (double) k * vBin;
+                            if (fk <= 900.0)
+                                hpLowLeak = std::max (hpLowLeak, 20.0 * std::log10 (std::max (std::abs (DL[(size_t) k]), 1e-12)));
+                            if (fk >= 1200.0 && fk <= 8000.0)
+                                hpPeakDb = std::max (hpPeakDb, 20.0 * std::log10 (std::max (std::abs (HL[(size_t) k] + DL[(size_t) k]), 1e-9)));
+                        }
+                    }
+                    u4HpOk = (hpLowLeak < -35.0 && hpPeakDb < 3.65);
+                }
+
+                // Upgrade 4B: Branch-cut-free Z-pose high-band keeps 50% midpoint Kriging dip > -1.5 dB across 1.6-5.2 kHz
+                double worstZDip16 = 0.0;
+                for (const auto& pf : r16On.poseBank)
+                {
+                    const auto PL = specSh (pf.hd, r16On.latency);
+                    const auto PR = specSh (pf.hdR.empty() ? pf.hd : pf.hdR, r16On.latency);
+                    for (int k = 1; k < Hv; ++k)
+                    {
+                        const double fk = (double) k * vBin;
+                        if (fk < 1600.0 || fk > 5200.0) continue;
+                        for (int e = 0; e < 2; ++e)
+                        {
+                            const cd a = (e == 0 ? HL : HR)[(size_t) k], b = (e == 0 ? PL : PR)[(size_t) k];
+                            const double mMid = std::abs (0.5 * (a + b));
+                            const double mRms = std::sqrt (0.5 * (std::norm (a) + std::norm (b)));
+                            worstZDip16 = std::min (worstZDip16, 20.0 * std::log10 ((mMid + 1e-9) / (mRms + 1e-9)));
+                        }
+                    }
+                }
+                u4ZDipOk = (worstZDip16 > -1.5);
+                std::printf ("  [v1.16.0 U1-U4] ctr=%.1e env=[%+.2f..%+.2f] midMag=%.2f topMag=%.2f | LF06=%d | hp(leak=%+.1f pk=%+.2f) | zMidDip=%+.2fdB [%d%d%d%d]\n",
+                             ctrErr16, minEnvHi, maxEnvHi, maxMagMid, maxMagTop, u2TagOk ? 1 : 0,
+                             hpLowLeak, hpPeakDb, worstZDip16, u12Ok ? 1 : 0, u2TagOk ? 1 : 0, u4HpOk ? 1 : 0, u4ZDipOk ? 1 : 0);
+                check (u12Ok && u2TagOk && u4HpOk && u4ZDipOk,
+                       "v1.16.0 Upgrades 1-4: bounded 1.25-4.8k direct-mag, LF05->LF06 compat, Direct-Mag HighPhase, and branch-cut-free Z-pose Kriging");
+
+                // ---- [Carbon 41st] Regressions (41-1 .. 41-5) ----
+                {
+                    // 41-1: Asymmetric transition-band |mL0 - mR0| > 6 dB must never hit lo > hi UB or 1004 Hz step cliff!
+                    auto msAsym = ms16;
+                    if (! msAsym.longFront.empty())
+                    {
+                        // Strong left-speaker-only 1.5 ms reflection injects large L/R asymmetry across 1000-1560 Hz
+                        const int d15 = (int) std::lround (1.5e-3 * fs);
+                        for (auto& fr : msAsym.longFront)
+                        {
+                            auto orig = fr.h;
+                            for (size_t i = (size_t) d15; i < fr.h[0].size(); ++i)
+                                fr.h[0][i] += 0.55f * orig[0][i - (size_t) d15];
+                        }
+                        msAsym.cachedFineHL.clear(); msAsym.cachedFineHR.clear();
+                    }
+                    Params p41 = p16On;
+                    p41.maxBoostDb = 6.0; p41.minGainDb = -9.0; p41.bassEnvelopeDb = 12.0;
+                    p41.measured = &msAsym;
+                    const auto r41 = design (p41);
+                    const auto H41L = specSh (r41.hd, r41.latency), H41R = specSh (r41.hdR, r41.latency);
+                    double maxStep1004Db = 0.0;
+                    bool fin41 = true;
+                    for (int k = 2; k < Hv; ++k)
+                    {
+                        const double fk = (double) k * vBin;
+                        if (! std::isfinite (H41L[(size_t) k].real()) || ! std::isfinite (H41R[(size_t) k].real())) fin41 = false;
+                        if (fk >= 980.0 && fk <= 1060.0)
+                        {
+                            const double stepL = std::abs (20.0 * std::log10 (std::max (std::abs (H41L[(size_t) k]), 1e-9))
+                                                         - 20.0 * std::log10 (std::max (std::abs (H41L[(size_t) (k - 1)]), 1e-9)));
+                            const double stepR = std::abs (20.0 * std::log10 (std::max (std::abs (H41R[(size_t) k]), 1e-9))
+                                                         - 20.0 * std::log10 (std::max (std::abs (H41R[(size_t) (k - 1)]), 1e-9)));
+                            maxStep1004Db = std::max ({ maxStep1004Db, stepL, stepR });
+                        }
+                    }
+                    const bool ok41_1 = fin41 && maxStep1004Db < 1.25;
+
+                    // 41-2: HighPhaseTable +-12 us slots (s=49, 51) must pass smoothly through Center s=50 without a +-2.8 dB V-jump:
+                    //       1) 1/3-oct smoothed energy V-kink across 1.35-4.8 kHz stays < 0.15 dB
+                    //       2) Where Center |hb| > 2.85 dB, +-12 us never collapses inward on both sides (catches (-0.65, 0, -0.65) dB V-jump!)
+                    double maxOct3VDb = 0.0, maxPeakVJumpDb = 0.0;
+                    const auto& hp41 = r41.highPhaseTable;
+                    if (hp41.deltaL.size() == 101 && ! hp41.deltaL[49].empty() && ! hp41.deltaL[51].empty())
+                    {
+                        const auto DmL = specSh (hp41.deltaL[49], hp41.peakTap);
+                        const auto DpL = specSh (hp41.deltaL[51], hp41.peakTap);
+                        const auto DmR = specSh (hp41.deltaR[49], hp41.peakTap);
+                        const auto DpR = specSh (hp41.deltaR[51], hp41.peakTap);
+                        std::vector<double> e0 ((size_t) Hv, 0.0), em ((size_t) Hv, 0.0), ep ((size_t) Hv, 0.0);
+                        for (int k = 1; k < Hv; ++k)
+                        {
+                            e0[(size_t) k] = std::norm (H41L[(size_t) k]) + std::norm (H41R[(size_t) k]);
+                            em[(size_t) k] = std::norm (H41L[(size_t) k] + DmL[(size_t) k]) + std::norm (H41R[(size_t) k] + DmR[(size_t) k]);
+                            ep[(size_t) k] = std::norm (H41L[(size_t) k] + DpL[(size_t) k]) + std::norm (H41R[(size_t) k] + DpR[(size_t) k]);
+                            const double fk = (double) k * vBin;
+                            if (fk < 1350.0 || fk > 4800.0) continue;
+                            auto magD = [] (cd a, cd b)
+                            {
+                                return 20.0 * std::log10 (std::max (std::abs (a + b), 1e-9))
+                                     - 20.0 * std::log10 (std::max (std::abs (a), 1e-9));
+                            };
+                            for (int ear = 0; ear < 2; ++ear)
+                            {
+                                const cd h  = (ear == 0 ? H41L : H41R)[(size_t) k];
+                                const double hb = 20.0 * std::log10 (std::max (std::abs (h), 1e-9));
+                                const double dm = magD (h, (ear == 0 ? DmL : DmR)[(size_t) k]);
+                                const double dp = magD (h, (ear == 0 ? DpL : DpR)[(size_t) k]);
+                                if (hb > 2.85 && dm < 0.0 && dp < 0.0)
+                                    maxPeakVJumpDb = std::max (maxPeakVJumpDb, std::min (-dm, -dp));
+                                if (hb < -2.85 && dm > 0.0 && dp > 0.0 && fk < 2500.0)
+                                    maxPeakVJumpDb = std::max (maxPeakVJumpDb, std::min (dm, dp));
+                            }
+                        }
+                        octaveMean (e0, 1.0 / 3.0); octaveMean (em, 1.0 / 3.0); octaveMean (ep, 1.0 / 3.0);
+                        for (int k = 1; k < Hv; ++k)
+                        {
+                            const double fk = (double) k * vBin;
+                            if (fk < 1350.0 || fk > 4800.0) continue;
+                            const double dm3 = 10.0 * std::log10 ((em[(size_t) k] + 1e-30) / (e0[(size_t) k] + 1e-30));
+                            const double dp3 = 10.0 * std::log10 ((ep[(size_t) k] + 1e-30) / (e0[(size_t) k] + 1e-30));
+                            maxOct3VDb = std::max (maxOct3VDb, std::abs (0.5 * (dm3 + dp3)));
+                        }
+                    }
+                    const bool ok41_2 = (hp41.deltaL.size() == 101 && maxOct3VDb < 0.15 && maxPeakVJumpDb < 0.15);
+
+                    // 41-4: LF05 XTCF -> cachedTagLegacy=true, cachedPreLF04=false (no 2x bassLeadPhasor in adoptMeasurement!)
+                    //       + 384 kHz XTCR (rBins = 65537) round-trips cleanly through writeXtch / readXtch
+                    bool ok41_4 = false;
+                    {
+                        std::vector<char> raw05;
+                        std::ifstream rf05 (std::filesystem::u8path (f7), std::ios::binary);
+                        raw05.assign ((std::istreambuf_iterator<char> (rf05)), std::istreambuf_iterator<char>());
+                        for (size_t i = 0; i + 8 <= raw05.size(); ++i)
+                            if (std::memcmp (raw05.data() + i, "XTCF", 4) == 0 || std::memcmp (raw05.data() + i, "XTPM", 4) == 0)
+                                for (size_t j = i; j + 4 <= std::min (raw05.size(), i + 16); ++j)
+                                {
+                                    uint32_t cur = 0; std::memcpy (&cur, raw05.data() + j, 4);
+                                    if (cur == kFineCacheTag) { const uint32_t t05 = kFineCacheTagLF05; std::memcpy (raw05.data() + j, &t05, 4); }
+                                }
+                        const auto dir41   = std::filesystem::u8path (f7).parent_path();
+                        const auto pLf05   = (dir41 / "lf05_41_4.xtch").u8string();
+                        const auto pAdopt  = (dir41 / "adopt_41_4.xtch").u8string();
+                        const auto pXtcr384 = (dir41 / "xtcr384_41_4.xtch").u8string();
+                        { std::ofstream o5 (std::filesystem::u8path (pLf05), std::ios::binary); o5.write (raw05.data(), (std::streamsize) raw05.size()); }
+                        meas::RawFile rf5, rfAd, rf384In, rf384Out;
+                        if (meas::readXtch (pLf05, rf5) && rf5.cachedTagLegacy && ! rf5.cachedPreLF04 && ! rf5.cachedPoses.empty())
+                        {
+                            // Adopt identical front from pLf05 onto pLf05: LF05 off-center pose bass phase must stay unchanged (0x extra bassLeadPhasor!)
+                            const auto beforeCp = rf5.cachedPoses[0];
+                            // Strip off-center subjects/poses from a quick-front copy to trigger adoptMeasurement's mixWithNewFront
+                            auto qf = rf5;
+                            qf.cachedPoses.clear();
+                            qf.subjects.erase (std::remove_if (qf.subjects.begin(), qf.subjects.end(),
+                                               [&] (const meas::RawSubject& q) { return ! meas::isFrontSubject (q, qf.version); }), qf.subjects.end());
+                            const auto pQf = (dir41 / "qf_41_4.xtch").u8string();
+                            meas::writeXtch (pQf, qf);
+                            const auto adRes = meas::adoptMeasurement (pQf, pLf05, pAdopt);
+                            double maxBassPhDiff = 99.0;
+                            if (adRes.ok && adRes.keptPoses && meas::readXtch (pAdopt, rfAd) && ! rfAd.cachedPoses.empty())
+                            {
+                                maxBassPhDiff = 0.0;
+                                const auto& afterCp = rfAd.cachedPoses[0];
+                                for (size_t k = 1; k < beforeCp.hL.size() && k < afterCp.hL.size(); ++k)
+                                {
+                                    const double fk = (double) k * beforeCp.binHz;
+                                    if (fk < 90.0 || fk > 220.0) continue;
+                                    const cd rat = afterCp.hL[k] / (std::abs (beforeCp.hL[k]) > 1e-9 ? beforeCp.hL[k] : cd (1.0));
+                                    maxBassPhDiff = std::max (maxBassPhDiff, std::abs (std::arg (rat)));
+                                }
+                            }
+                            // 384 kHz XTCR (65537 bins > old 65536 cap) round-trip
+                            rf384In = rf5;
+                            rf384In.closedLoop.valid = true;
+                            rf384In.closedLoop.binHz = 384000.0 / 131072.0;
+                            rf384In.closedLoop.deltaL.assign (65537u, cd (1.0, 0.0));
+                            rf384In.closedLoop.deltaR.assign (65537u, cd (1.0, 0.0));
+                            rf384In.closedLoop.deltaL[1000] = cd (1.05, 0.02);
+                            const bool rt384 = meas::writeXtch (pXtcr384, rf384In) && meas::readXtch (pXtcr384, rf384Out)
+                                            && rf384Out.closedLoop.valid && rf384Out.closedLoop.deltaL.size() == 65537u
+                                            && std::abs (rf384Out.closedLoop.deltaL[1000] - cd (1.05, 0.02)) < 1e-5;
+                            ok41_4 = (maxBassPhDiff < 0.05 && rt384);
+                        }
+                    }
+
+                    // 41-5: Validated high-band XTCR (+1.6 dB @ 2.2 kHz) must not be clipped back to 3.0 dB (uses 4.2 dB headroom),
+                    //       and ClosedLoop::RuntimeDesignOpts::highBandDirectMag flag propagates cleanly
+                    bool ok41_5 = false;
+                    {
+                        auto msClHi = msAsym;
+                        msClHi.closedLoopResidual.valid = true;
+                        msClHi.closedLoopResidual.binHz = fs / 4096.0;
+                        msClHi.closedLoopResidual.deltaL.assign (2049u, cd (1.0, 0.0));
+                        msClHi.closedLoopResidual.deltaR.assign (2049u, cd (1.0, 0.0));
+                        // Push 1.8-2.8 kHz common-mode magnitude up by +1.5 dB where Front already has strong direct-mag gain
+                        for (size_t k = 1; k < 2049u; ++k)
+                        {
+                            const double fk = (double) k * msClHi.closedLoopResidual.binHz;
+                            const double w = octaveRamp (fk, 1600.0, 2000.0) * (1.0 - octaveRamp (fk, 2600.0, 3200.0));
+                            if (w > 0.0)
+                            {
+                                const double g = std::pow (10.0, 1.5 * w / 20.0);
+                                msClHi.closedLoopResidual.deltaL[k] = cd (g, 0.0);
+                                msClHi.closedLoopResidual.deltaR[k] = cd (g, 0.0);
+                            }
+                        }
+                        Params pClHi = p41; pClHi.measured = &msClHi; pClHi.applyClosedLoopResidual = true;
+                        const auto rClHi = design (pClHi);
+                        const auto HcL = specSh (rClHi.hd, rClHi.latency), HcR = specSh (rClHi.hdR, rClHi.latency);
+                        double maxGainDiff = 0.0, maxPeakHi = 0.0;
+                        for (int k = 1; k < Hv; ++k)
+                        {
+                            const double fk = (double) k * vBin;
+                            if (fk < 2000.0 || fk > 2600.0) continue;
+                            const double baseL = 20.0 * std::log10 (std::max (std::abs (H41L[(size_t) k]), 1e-9));
+                            const double clL   = 20.0 * std::log10 (std::max (std::abs (HcL[(size_t) k]), 1e-9));
+                            const double baseR = 20.0 * std::log10 (std::max (std::abs (H41R[(size_t) k]), 1e-9));
+                            const double clR   = 20.0 * std::log10 (std::max (std::abs (HcR[(size_t) k]), 1e-9));
+                            maxGainDiff = std::max ({ maxGainDiff, clL - baseL, clR - baseR });
+                            maxPeakHi   = std::max ({ maxPeakHi, clL, clR });
+                        }
+                        closedloop::RuntimeDesignOpts rOpts {};
+                        rOpts.highBandDirectMag = false;
+                        ok41_5 = (maxGainDiff > 1.10 && maxPeakHi <= kDirectMagXtcrCapDb + 0.35 && ! rOpts.highBandDirectMag);
+                    }
+                    std::printf ("  [Carbon 41st] 41-1=(step=%.2fdB,ok=%d) 41-2=(oct3V=%.3fdB,pkV=%.3fdB,ok=%d) 41-4=%d 41-5=%d\n",
+                                 maxStep1004Db, ok41_1 ? 1 : 0, maxOct3VDb, maxPeakVJumpDb, ok41_2 ? 1 : 0, ok41_4 ? 1 : 0, ok41_5 ? 1 : 0);
+                    check (ok41_1 && ok41_2 && ok41_4 && ok41_5,
+                           "Carbon 41st (41-1/41-2/41-4/41-5): matchSideTone no-UB/no-cliff, HighPhase +-12us C1 continuity, LF05 cachedPreLF04 + 384k XTCR, & XTCR 4.2dB high-band headroom");
+                }
+            }
 
             // ---- [v1.7.0] Room Acoustic X-Ray & 8-State Counterfactual Simulator ----
             {
@@ -3673,10 +3970,10 @@ int main (int argc, char** argv)
                                 std::nth_element (vals.begin(), vals.begin() + (long) (vals.size() / 2), vals.end());
                                 return vals[vals.size() / 2];
                             };
-                            const double curveDelta = std::abs (medSep400_1200 (rWithCl) - medSep400_1200 (rNoCl));
+                            const double curveDelta = medSep400_1200 (rWithCl) - medSep400_1200 (rNoCl);
                             cl34Ok = rdOk && rWithCl.hd.size() == (size_t) kFineExtendedBassTaps48k
-                                  && poseClDiff > 1.0e-3 && curveDelta < 0.8;
-                            std::printf ("  [v1.9.2 34th] scan=(taps=%u,hist=%zu,offErr=%.2fdeg,mir=%d) pocs=(hiSub300=%.1fdB,lo1.7k=%.1fdB,pTail=%.1e) wf=(act=%d,step=%.4f) cl=(lf04Leg=%d,taps=%zu,pDiff=%.3f,cDelta=%.2fdB) ok=%d\n",
+                                  && poseClDiff > 1.0e-3 && curveDelta < 0.8 && std::abs (curveDelta) < 1.8;
+                            std::printf ("  [v1.9.2 34th] scan=(taps=%u,hist=%zu,offErr=%.2fdeg,mir=%d) pocs=(hiSub300=%.1fdB,lo1.7k=%.1fdB,pTail=%.1e) wf=(act=%d,step=%.4f) cl=(lf04Leg=%d,taps=%zu,pDiff=%.3f,cDelta=%+.2fdB) ok=%d\n",
                                          scanRaw.taps, histList34.size(), offAngErr, repMir.mirrorFlipped ? 1 : 0,
                                          maxHiSub300Db, maxLoAbove1700Db, poseBassTailRatio,
                                          maxAct34, worstStep34,
@@ -4480,7 +4777,7 @@ int main (int argc, char** argv)
                                     //   1) Personal faceDepthScale from Yaw-L/Yaw-R residuals (with +1.0 cm DC offset invariance)
                                     //   2) Empirical-Bayes HFOV (60/95 deg recovery, 74 deg zero false drift) & Ridge radial k1
                                     {
-                                        auto runOptCal = [] (float trueT, float trueK1, float z0True, float yawLeakCm, float dcBiasCm,
+                                        auto runOptCal = [&] (float trueT, float trueK1, float z0True, float yawLeakCm, float dcBiasCm,
                                                              meas::Analysis* outAn = nullptr)
                                         {
                                             meas::Analysis an;
@@ -4518,7 +4815,19 @@ int main (int argc, char** argv)
                                             oz[6] = mkZone (+16.0f,  0.0f,  0.0f,   0.0f);
                                             oz[7] = mkZone (  0.0f, -3.0f, 34.0f,   0.0f);
                                             const auto cal = meas::applyOpticalPoseCalibration (an, oz, false, 1.0f, z0True);
-                                            if (outAn != nullptr) *outAn = an;
+                                            if (outAn != nullptr)
+                                            {
+                                                *outAn = an;
+                                                // 41-3: Re-running applyOpticalPoseCalibration after speaker-geometry refinement MUST pass
+                                                // capture-time lens (1.498, 0.0), NOT pass-1 calibrated lens (which would clear lensCalibrated=false!)
+                                                auto anPass2 = an;
+                                                const auto calPass2Good = meas::applyOpticalPoseCalibration (anPass2, oz, false, 1.0f, z0True, 1.0f, 1.498f, 0.0f, asp);
+                                                auto anPass2Bad = an;
+                                                const auto calPass2Bad  = meas::applyOpticalPoseCalibration (anPass2Bad, oz, false, 1.0f, z0True, 1.0f, cal.lensTanHalfHfov2, cal.lensRadialK1, asp);
+                                                check (calPass2Good.lensCalibrated && std::abs (calPass2Good.lensTanHalfHfov2 - trueT) < 0.08f
+                                                       && ! calPass2Bad.lensCalibrated,
+                                                       "41-3: 2nd-pass optical calibration preserves lensCalibrated when given capture-time lens");
+                                            }
                                             return cal;
                                         };
                                         const float t60 = 2.0f * std::tan (30.0f * (float) (kPi / 180.0));
@@ -4659,7 +4968,8 @@ int main (int argc, char** argv)
             p14.finePerEar      = true;
             p14.sideToneMatch   = kSideToneMatch;
             p14.sideNaturalHz   = kSideNaturalHz;
-            p14.highBandAllPass = true;
+            p14.highBandAllPass   = true;
+            p14.highBandDirectMag = false;   // v1.14.0 strict all-pass regression; v1.16.0 direct-mag mode verified separately below
             p14.measured        = &ms14;
             const auto rBase = design (p14);
 
@@ -5291,6 +5601,192 @@ int main (int argc, char** argv)
                "Room Curve v2: 450 ms FDW, zero desk-comb DC bias & Empirical-Bayes glitch shrinkage");
         check (fix40_1Ok && fix40_2Ok && fix40_3Ok,
                "Carbon 40th (40-1/40-2/40-3): scale-free pinhole geometry + auto-heal, XTRH v3 mic-cal isolation & XTCE v1->v2 readXtch upgrade");
+
+        // Self-audit regressions (v1.15.1):
+        //   (A) MicCal strict tokenization (rejects date/range headers), wrapped +-180 deg phase + causal delay strip, 192 kHz ultrasonic guard
+        //   (B) 384 kHz 65537-bin LFC1 FitCache + orphan XTCE v1 upgrade
+        //   (C) First-run estimateSpeakerGeometry on uncalibrated 60 deg & 95 deg webcams
+        //   (D) DynamicSideConvolver 4-bank concurrent stress + DynamicHighPhaseConvolver no-ghost-burst & smooth glide
+        bool auditMicOk = false, audit384Ok = false, auditCamFovOk = false, auditConvOk = false;
+        {
+            // (A) MicCal hardening
+            const std::string trickyCal =
+                "Calibration Date\n"
+                "2026-12-29\n"
+                "20-20k Hz\n"
+                "1000 -9.0 dB extra\n"
+                "20.0   0.0\n"
+                "100.0  0.0\n"
+                "1000.0 0.0 # valid inline comment\n"
+                "20000.0 -6.0\n";
+            miccal::MicCalCurve cStrict;
+            const bool parsedStrict = cStrict.parseFromText (trickyCal, "tricky.cal");
+            const bool noDateSpike  = parsedStrict && cStrict.freqHz.size() == 4
+                                   && std::abs (cStrict.evalMagDb (2026.0) - (-1.40)) < 0.35
+                                   && std::abs (cStrict.evalMagDb (20.0)) < 0.01;
+            const bool ultraGuardOk = parsedStrict
+                                   && std::abs (cStrict.evalInverseGainDb (20000.0) - 6.0) < 0.05
+                                   && std::abs (cStrict.evalInverseGainDb (40000.0)) < 0.01;
+
+            // 3-column wrapped +-180 deg + 2 ms propagation delay -> causal inverse with zero wrap-around!
+            // Linear 40 Hz grid (20..19980 Hz) gives -28.8 deg/step (< 180 deg) across 40 full +-180 deg wraps.
+            std::ostringstream phCal;
+            for (int i = 0; i < 500; ++i)
+            {
+                const double f = 20.0 + 40.0 * (double) i;
+                const double rawDeg = -360.0 * f * 0.002;   // 2 ms linear propagation delay
+                const double wrappedDeg = std::remainder (rawDeg, 360.0);
+                if (i == 25) phCal << f << " 0.0\n";        // sparse missing phase row (-57.6 deg jump -> unwrappable)
+                else         phCal << f << " 0.0 " << wrappedDeg << "\n";
+            }
+            miccal::MicCalCurve cPh;
+            const bool parsedPh = cPh.parseFromText (phCal.str(), "wrapped_delay.frd");
+            std::vector<double> impPh (4096, 0.0);
+            impPh[256] = 1.0;
+            cPh.applyToIrInPlace (impPh, 48000.0);
+            double preE = 0.0, totE = 0.0;
+            for (size_t i = 0; i < impPh.size(); ++i)
+            {
+                const double e = impPh[i] * impPh[i];
+                totE += e;
+                if (i < 240) preE += e;
+            }
+            const bool phCausalOk = parsedPh && cPh.hasPhase && (preE / std::max (1e-30, totE) < 1.0e-3);
+            auditMicOk = noDateSpike && ultraGuardOk && phCausalOk;
+            if (! auditMicOk)
+                std::printf ("    [micHard diag] date=%d ultra=%d ph=%d preRatio=%.3e\n",
+                             noDateSpike ? 1 : 0, ultraGuardOk ? 1 : 0, phCausalOk ? 1 : 0, preE / std::max (1e-30, totE));
+
+            // (B) 384 kHz 65537-bin LFC1 FitCache + orphan XTCE v1 upgrade
+            const auto tmpDir = std::filesystem::temp_directory_path() / "lucidfield_audit_test";
+            std::filesystem::remove_all (tmpDir);
+            std::filesystem::create_directories (tmpDir);
+            {
+                PooledFit fit384;
+                fit384.binHz = 384000.0 / 131072.0;
+                fit384.hL.assign (65537, cd (0.8, -0.2));
+                fit384.hR.assign (65537, cd (0.7,  0.1));
+                FitCacheKey fk { 0x123456789abcdef0ull, 0xfedcba9876543210ull };
+                const auto cachePath = (tmpDir / "fit384.bin").u8string();
+                storeFitCache (cachePath, fk, fit384);
+                PooledFit fitBack;
+                const bool cache384Ok = loadFitCache (cachePath, fk, fitBack)
+                                     && fitBack.hL.size() == 65537
+                                     && std::abs (fitBack.hL[65536] - cd (0.8, -0.2)) < 1e-5;
+
+                std::vector<FrontResponses> lf1 (1);
+                for (int q = 0; q < 4; ++q) { lf1[0].h[(size_t) q].assign (8192, 0.0f); lf1[0].h[(size_t) q][120] = (q == 0 || q == 3) ? 1.0f : 0.4f; }
+                RoomEqPoseMap orphanDesk {}; orphanDesk.kind = 7u; orphanDesk.midErrDb.fill (4.5f);
+                std::vector<RoomEqPoseMap> orphanMaps = { orphanDesk };
+                uint32_t verOrphan = 1u;
+                upgradeLegacyRoomEqPosesV1ToV2 (lf1, 48000.0, orphanMaps, verOrphan);
+                const bool orphanOk = (verOrphan == 2u && orphanMaps.size() == 1 && orphanMaps[0].kind == 0u);
+                audit384Ok = cache384Ok && orphanOk;
+            }
+            std::filesystem::remove_all (tmpDir);
+
+            // (C) Uncalibrated 60-deg & 95-deg first-run estimateSpeakerGeometry accuracy
+            auto testCamFov = [] (double trueT) -> bool
+            {
+                auto itdDeg = [] (double deg)
+                {
+                    const double r = std::abs (deg) * kPi / 180.0;
+                    return (0.089 / 343.0) * 1.0e6 * (r + std::sin (r));
+                };
+                const double trueAngDeg = 25.9, trueDistCm = 180.0, trueZ0 = 160.0;
+                const double angRad = trueAngDeg * kPi / 180.0, sinA = std::sin (angRad), cosA = std::cos (angRad);
+                const double baseItd = itdDeg (trueAngDeg);
+                meas::Analysis a;
+                a.protocol = meas::Protocol::tracking7; a.commonTime = true;
+                a.frontIdx0 = 0; a.frontIdx1 = 4; a.frontMeanItdUs = baseItd; a.frontItdDiffUs = 0.0;
+                a.pos.resize (9);
+                std::vector<meas::OpticalZoneSample> z (9);
+                auto setZone = [&] (size_t k, double xCm, double zCm)
+                {
+                    a.pos[k].ok = true;
+                    const double zCam = trueZ0 - zCm;
+                    z[k].camValid = true;
+                    z[k].rawFaceW = (float) (16.4 / (trueT * zCam));
+                    z[k].rawCx    = (float) (0.5 - xCm / (trueT * zCam));
+                    z[k].rawCy    = 0.5f;
+                    const double rL = std::hypot (trueDistCm * sinA + xCm, trueDistCm * cosA - zCm);
+                    const double rR = std::hypot (trueDistCm * sinA - xCm, trueDistCm * cosA - zCm);
+                    a.pos[k].acSumCm  = (trueDistCm - rL) + (trueDistCm - rR);
+                    a.pos[k].acDiffCm = (rL - rR);
+                    const double thL = std::atan2 (trueDistCm * sinA + xCm, trueDistCm * cosA - zCm) * 180.0 / kPi;
+                    const double thR = std::atan2 (trueDistCm * sinA - xCm, trueDistCm * cosA - zCm) * 180.0 / kPi;
+                    a.pos[k].itdL = itdDeg (thL);
+                    a.pos[k].itdR = itdDeg (thR);
+                };
+                setZone (0, 0.0, 0.0); setZone (1, 0.0, 0.0); setZone (2, 0.0, 0.0);
+                setZone (3, 0.0, 18.0); setZone (4, 0.0, 0.0);
+                setZone (5, -18.0, 0.0); setZone (6, +18.0, 0.0);
+                setZone (7, 0.0, 35.0); setZone (8, 0.0, -5.0);
+                double outAng = 0.0, outDist = 0.0; bool gotDist = false;
+                const bool ok = meas::estimateSpeakerGeometry (a, z, 25.9, 200.0, outAng, outDist,
+                                                               1.0, &gotDist, 1.498f, 0.0f, 9.0f / 16.0f, false);
+                return ok && gotDist && std::abs (outAng - trueAngDeg) < 0.8 && std::abs (outDist - trueDistCm) < 8.0;
+            };
+            auditCamFovOk = testCamFov (1.155) && testCamFov (2.183);
+
+            // (D) DynamicSideConvolver 4-bank concurrent stress + DynamicHighPhaseConvolver no-ghost-burst
+            {
+                dyn::DynamicSideConvolver cMain, cUp, cSub;
+                dyn::DynamicHighPhaseConvolver cHp;
+                cMain.prepare (48000.0); cUp.prepare (48000.0); cSub.prepare (48000.0); cHp.prepare (48000.0);
+                std::vector<dyn::PoseFilterTapSet> bk (1);
+                bk[0].kind = dyn::kPoseCenter; bk[0].hd.assign (1024, 0.0f); bk[0].hd[384] = 1.0f; bk[0].hdR = bk[0].hd;
+                std::atomic<uint64_t> cSeq { 0 };
+                std::atomic<bool> stopW { false };
+                std::thread writer ([&] ()
+                {
+                    for (int it = 0; it < 120 && ! stopW.load (std::memory_order_relaxed); ++it)
+                    {
+                        bk[0].hd[384] = (it & 1) ? 0.9f : 1.0f;
+                        bk[0].hdR[384] = bk[0].hd[384];
+                        const int sM = cMain.stagePoseBank (bk, nullptr, 384, -1, true);
+                        const int sU = cUp.stagePoseBank   (bk, &cMain,  384, sM, true);
+                        const int sS = cSub.stagePoseBank  (bk, &cMain,  384, sM, true);
+                        cSeq.fetch_add (1ull, std::memory_order_seq_cst);
+                        cMain.commitStagedBank (sM); cUp.commitStagedBank (sU); cSub.commitStagedBank (sS);
+                        cSeq.fetch_add (1ull, std::memory_order_seq_cst);
+                    }
+                });
+                std::vector<float> inB (256, 0.1f), oL (256), oR (256), uL (256), uR (256), sL (256), sR (256);
+                bool finiteStress = true;
+                for (int blk = 0; blk < 200; ++blk)
+                {
+                    cMain.setTargetPose (0.0f, 0.0f, 0.0f, false);
+                    cMain.processTriple (inB.data(), oL.data(), oR.data(), cUp, uL.data(), uR.data(), cSub, sL.data(), sR.data(), 256, &cHp, &cSeq);
+                    for (int i = 0; i < 256; ++i)
+                        if (! std::isfinite (oL[(size_t) i]) || ! std::isfinite (oR[(size_t) i])) { finiteStress = false; break; }
+                }
+                stopW.store (true, std::memory_order_relaxed);
+                writer.join();
+
+                // HighPhase no-ghost-burst after clearTable -> silence -> reload
+                std::vector<std::vector<float>> dL (3), dR (3);
+                dL[0].assign (512, 0.0f); dL[0][192] = 0.5f; dR[0] = dL[0];
+                dL[2].assign (512, 0.0f); dL[2][192] = 0.5f; dR[2] = dL[2];
+                cHp.loadTable (12, 1, dL, dR, 0);
+                cHp.setTargetDelayUs (true, 12.0f);
+                std::vector<float> burst (512, 0.8f), sil (512, 0.0f), hpL (512, 0.0f), hpR (512, 0.0f);
+                cHp.processAdd (burst.data(), hpL.data(), hpR.data(), 512);
+                cHp.clearTable();
+                hpL.assign (512, 0.0f); hpR.assign (512, 0.0f);
+                cHp.processAdd (sil.data(), hpL.data(), hpR.data(), 512);
+                cHp.loadTable (12, 1, dL, dR, 0);
+                hpL.assign (512, 0.0f); hpR.assign (512, 0.0f);
+                cHp.processAdd (sil.data(), hpL.data(), hpR.data(), 512);
+                float maxGhost = 0.0f;
+                for (float v : hpL) maxGhost = std::max (maxGhost, std::abs (v));
+                auditConvOk = finiteStress && (maxGhost < 1.0e-5f);
+            }
+        }
+        std::printf ("  [Self-Audit] micHard=%d fit384+v1=%d camFov60_95=%d conv4Bank+hpGhost=%d\n",
+                     auditMicOk ? 1 : 0, audit384Ok ? 1 : 0, auditCamFovOk ? 1 : 0, auditConvOk ? 1 : 0);
+        check (auditMicOk && audit384Ok && auditCamFovOk && auditConvOk,
+               "Self-audit regressions: MicCal strict/phase/ultrasonic, 384kHz 65537-bin, 60/95deg first-run FOV & 4-bank/HighPhase safety");
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

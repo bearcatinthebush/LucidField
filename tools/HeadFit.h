@@ -669,6 +669,11 @@ private:
         for (int i = 0; i < U; ++i)
         {
             const double pivot = q[i][i];
+            if (! std::isfinite (pivot) || std::abs (pivot) <= 1.0e-15)
+            {
+                for (int k = 0; k < U; ++k) move[k] = 0.0;
+                return;
+            }
             for (int j = i; j <= U; ++j) q[i][j] /= pivot;
             for (int o = 0; o < U; ++o)
                 if (o != i)
@@ -677,7 +682,7 @@ private:
                     for (int j = i; j <= U; ++j) q[o][j] -= g * q[i][j];
                 }
         }
-        for (int i = 0; i < U; ++i) move[i] = q[i][U];
+        for (int i = 0; i < U; ++i) move[i] = std::isfinite (q[i][U]) ? q[i][U] : 0.0;
     }
 
     // 4-DOF (X, Y, SIZE, GAIN) Cauchy-IRLS rigid upper-face (brows/eyes/upper nose bridge, v < -0.02) scale probe.

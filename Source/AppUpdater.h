@@ -294,7 +294,7 @@ inline UpdateState reconcileUpdateState (const std::string& sigFolder, const std
             std::error_code ec;
             const auto sp = std::filesystem::u8path (st.stagedDir);
             const auto low = toLowerWide (sp.wstring());
-            if (low.find (L"lucidfieldupdate") != std::wstring::npos)
+            if (low.find (L"lucidfield-stage-") != std::wstring::npos || low.find (L"lucidfieldupdate") != std::wstring::npos)
                 std::filesystem::remove_all (sp, ec);
             st.stagedDir.clear();
         }
@@ -1221,10 +1221,52 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
         const auto cfgTxt = cfgDir / L"config.txt";
         if (std::filesystem::is_regular_file (cfgTxt, ec) && ! ec)
         {
-            if (canWriteDirectory (cfgDir))
-                topo.kind = InstallKind::eqApoXt;
-            else
-                topo.kind = InstallKind::eqApoAdmin;
+            // Verify Equalizer APO config (or its same-dir Include: files) actually references LucidField/ClearXTC
+            // so Standalone/DAW users who happen to have unrelated Equalizer APO configs aren't misclassified as eqApoXt.
+            bool eqRefsLucid = false;
+            std::vector<std::filesystem::path> seen;
+            auto scanInc = [&] (auto&& self, const std::filesystem::path& fPath, int depth) -> void
+            {
+                if (eqRefsLucid || depth > 3) return;
+                std::error_code sEc;
+                if (! std::filesystem::is_regular_file (fPath, sEc) || sEc) return;
+                const auto canon = std::filesystem::weakly_canonical (fPath, sEc);
+                for (const auto& s : seen) if (toLowerWide (s.wstring()) == toLowerWide (canon.wstring())) return;
+                seen.push_back (canon);
+                std::string txt;
+                if (! xtc::ht::readTextFileResilient (utf8FromWide (canon.wstring()), txt)) return;
+                const std::string low = toLowerAscii (txt);
+                if (low.find ("lucidfield") != std::string::npos || low.find ("clearxtc") != std::string::npos)
+                {
+                    eqRefsLucid = true;
+                    return;
+                }
+                std::istringstream iss (txt);
+                std::string ln;
+                while (std::getline (iss, ln))
+                {
+                    if (! ln.empty() && ln.back() == '\r') ln.pop_back();
+                    size_t i = 0;
+                    while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+                    if (toLowerAscii (ln).compare (i, 8, "include:") == 0)
+                    {
+                        i += 8;
+                        while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+                        std::string inc = ln.substr (i);
+                        while (! inc.empty() && (inc.back() == ' ' || inc.back() == '\t')) inc.pop_back();
+                        if (inc.size() >= 2 && inc.front() == '"' && inc.back() == '"') inc = inc.substr (1, inc.size() - 2);
+                        if (! inc.empty())
+                        {
+                            std::filesystem::path incP = std::filesystem::u8path (inc);
+                            if (incP.is_relative()) incP = canon.parent_path() / incP;
+                            self (self, incP, depth + 1);
+                        }
+                    }
+                }
+            };
+            scanInc (scanInc, cfgTxt, 0);
+            if (eqRefsLucid || (! topo.hasStandaloneExe && ! topo.hasUserVst3))
+                topo.kind = canWriteDirectory (cfgDir) ? InstallKind::eqApoXt : InstallKind::eqApoAdmin;
         }
     }
     if (topo.kind == InstallKind::unknown)
@@ -1613,6 +1655,9 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
     }
     if (! eqCfgFiles.empty() && totalRep == 0)
     {
+        // Clean up the newly copied bundle so aborted runs never leave orphaned 15+ MB bundles behind
+        std::filesystem::remove_all (outNewBundleDir, ec);
+        outNewBundleDir.clear();
         errorOut = "Equalizer APO config.txt에서 LucidField 항목을 찾지 못해 자동 교체를 중단했어요.";
         return false;
     }
@@ -1677,24 +1722,28 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
         std::filesystem::remove_all (bp, rmEc);
     }
 
-    // Prune older config.txt.bak-* files, keeping the 3 most recent backups
-    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> oldBaks;
-    for (const auto& entry : std::filesystem::directory_iterator (eqApoConfigDir, ec))
+    // Prune older *.bak-* files across config.txt and any Include: sub-files, keeping the 3 most recent backups per file
+    for (const auto& fPath : eqCfgFiles)
     {
-        if (! entry.is_regular_file (ec)) continue;
-        const std::wstring fn = toLowerWide (entry.path().filename().wstring());
-        if (fn.rfind (L"config.txt.bak-", 0) == 0)
+        const std::wstring prefix = toLowerWide (fPath.filename().wstring()) + L".bak-";
+        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> oldBaks;
+        for (const auto& entry : std::filesystem::directory_iterator (fPath.parent_path(), ec))
         {
-            std::error_code tEc;
-            oldBaks.push_back ({ entry.last_write_time (tEc), entry.path() });
+            if (! entry.is_regular_file (ec)) continue;
+            const std::wstring fn = toLowerWide (entry.path().filename().wstring());
+            if (fn.rfind (prefix, 0) == 0)
+            {
+                std::error_code tEc;
+                oldBaks.push_back ({ entry.last_write_time (tEc), entry.path() });
+            }
         }
-    }
-    std::sort (oldBaks.begin(), oldBaks.end(),
-               [] (const auto& a, const auto& b) { return a.first > b.first; });
-    for (size_t idx = 3; idx < oldBaks.size(); ++idx)
-    {
-        std::error_code rmEc;
-        std::filesystem::remove (oldBaks[idx].second, rmEc);
+        std::sort (oldBaks.begin(), oldBaks.end(),
+                   [] (const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t idx = 3; idx < oldBaks.size(); ++idx)
+        {
+            std::error_code rmEc;
+            std::filesystem::remove (oldBaks[idx].second, rmEc);
+        }
     }
     return true;
 }
@@ -1967,6 +2016,7 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
         saveUpdateState (sigFolder, st);
         std::error_code ec;
         std::filesystem::remove_all (stageDir, ec);
+        std::filesystem::remove (std::filesystem::u8path (joinPath (sigFolder, "LucidField-roomeq.flag")), ec);
 
         if (! isAdminMode || relaunchNonElevated)
         {

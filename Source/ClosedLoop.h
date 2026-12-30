@@ -100,6 +100,7 @@ inline std::string serializeRawNoCache (const meas::RawFile& f)
 struct RuntimeDesignOpts
 {
     bool        highBandAllPass      = true;
+    bool        highBandDirectMag    = true;   // 41-5: explicit 1:1 parity with Params::highBandDirectMag
     bool        extendedBassTail     = true;
     int         delay48k             = 384;
     double      roomInvariantMix     = 0.0;
@@ -134,6 +135,10 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
         ms.poseHalfAngleDeg = raw.poseHalfAngleDeg;
         ms.poseDistCm       = raw.poseDistCm;
     }
+    // Preserve XTCM mic-cal identity so attachRoomHistoryToMeasuredSet enforces strict 40-2 parity
+    ms.micCalMask  = raw.micCalMask;
+    ms.micCalHashL = raw.micCalHashL;
+    ms.micCalHashR = raw.micCalHashR;
     if (opts.roomInvariantMix > 0.01 && ! opts.roomHistoryPathUtf8.empty())
         meas::attachRoomHistoryToMeasuredSet (opts.roomHistoryPathUtf8, ms);
     if (applyClosedLoop && raw.closedLoop.valid)
@@ -155,8 +160,9 @@ inline bool designFromRawFile (const meas::RawFile& raw, double fs, Result& outR
     p.finePerEar       = true;
     p.sideToneMatch    = kSideToneMatch;   // as in the plugin: this must be the filter that was playing
     p.sideNaturalHz    = kSideNaturalHz;
-    p.highBandAllPass  = opts.highBandAllPass;
-    p.extendedBassTail = opts.extendedBassTail;
+    p.highBandAllPass   = opts.highBandAllPass;
+    p.highBandDirectMag = opts.highBandDirectMag;
+    p.extendedBassTail  = opts.extendedBassTail;
     p.roomInvariantMix = std::clamp (opts.roomInvariantMix, 0.0, 1.0);
     p.applyClosedLoopResidual = applyClosedLoop;
     outRes = design (p);
@@ -1042,8 +1048,9 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     const size_t lead = (size_t) (0.3 * fs);
     if (first < lead + (size_t) (0.02 * fs)) { rep.error = "녹음이 첫 측정음과 거의 동시에 시작됐어요. 조금 더 일찍 녹음을 켜고 다시 재 주세요."; return rep; }
 
-    const int preSmp  = (int) std::lround (meas::kPreMs * 1e-3 * fs);
-    const int win6Smp = (int) std::lround (6.0e-3 * fs);
+    const int preSmp   = (int) std::lround (meas::kPreMs * 1e-3 * fs);
+    const int pre12Smp = (int) std::lround ((0.012 + meas::kPreMs * 1e-3) * fs);   // full 8-12 ms C0 causal pre-delay + 2.5 ms margin
+    const int win6Smp  = (int) std::lround (6.0e-3 * fs);
     int nFft = 8192; while (nFft < (int) std::lround (0.16 * fs)) nFft <<= 1;
     const int H = nFft / 2 + 1;
     const double binHz = fs / (double) nFft;
@@ -1144,7 +1151,41 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         return out;
     };
 
-    double sumSnr = 0.0, maxLvl = 0.0, ipsiLDb = 0.0, ipsiRDb = 0.0;
+    // Symmetric L/R SNR using a sliding-min noise floor strictly inside [-145 ms, -55 ms] before direct peak:
+    // stays clear of the 2nd harmonic distortion impulse (-220.8 ms for a 2.2 s 20 Hz-20 kHz log sweep) and C0 pre-ringing.
+    auto earSnrDb = [&] (const std::vector<double>& ear, size_t pk, size_t start) -> double
+    {
+        const size_t nWin   = (size_t) std::max (1, preSmp + win6Smp);
+        const size_t nOffHi = (size_t) std::lround (0.145 * fs);
+        const size_t nOffLo = (size_t) std::lround (0.055 * fs);
+        const size_t nStep  = std::max<size_t> (1, nWin / 4);
+        double sigE = 0.0;
+        for (size_t i = start; i < start + nWin && i < ear.size(); ++i)
+            sigE += ear[i] * ear[i];
+        double noiE = 1.0e30;
+        if (pk > nOffHi && pk > nOffLo + nWin)
+        {
+            const size_t nStart = pk - nOffHi;
+            const size_t nEnd   = pk - nOffLo;
+            for (size_t st = nStart; st + nWin <= nEnd; st += nStep)
+            {
+                double e = 0.0;
+                for (size_t i = 0; i < nWin; ++i)
+                    e += ear[st + i] * ear[st + i];
+                if (e < noiE) noiE = e;
+            }
+        }
+        if (noiE >= 1.0e29)
+        {
+            noiE = 0.0;
+            const size_t fb = pk > (size_t) (0.10 * fs) ? pk - (size_t) (0.10 * fs) : 0;
+            for (size_t i = 0; i < nWin && fb + i < ear.size(); ++i)
+                noiE += ear[fb + i] * ear[fb + i];
+        }
+        return 10.0 * std::log10 ((sigE + 1e-30) / (noiE + 1e-30));
+    };
+
+    double minSnr = 1.0e9, maxLvl = 0.0, ipsiLDb = 0.0, ipsiRDb = 0.0;
     std::array<double, 9> acc100 {}, acc6 {};
     for (int k = 0; k < spec.pairs; ++k)
     {
@@ -1153,19 +1194,21 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         extractRaw (spec.startL (k), l0, l1, pl0, pl1, lvL);
         extractRaw (spec.startR (k), r0, r1, pr0, pr1, lvR);
         maxLvl = std::max ({ maxLvl, lvL, lvR });
-        const size_t sl = pl0 > (size_t) preSmp ? pl0 - (size_t) preSmp : 0;
-        const size_t sr = pr1 > (size_t) preSmp ? pr1 - (size_t) preSmp : 0;
+        const size_t sl    = pl0 > (size_t) preSmp   ? pl0 - (size_t) preSmp   : 0;
+        const size_t sr    = pr1 > (size_t) preSmp   ? pr1 - (size_t) preSmp   : 0;
+        const size_t sl100 = pl0 > (size_t) pre12Smp ? pl0 - (size_t) pre12Smp : 0;
+        const size_t sr100 = pr1 > (size_t) pre12Smp ? pr1 - (size_t) pre12Smp : 0;
 
         const double eL = engDb (l0, sl, sl + (size_t) (preSmp + win6Smp));
         const double eR = engDb (r1, sr, sr + (size_t) (preSmp + win6Smp));
-        const double nL = engDb (l0, pl0 > (size_t) (0.25 * fs) ? pl0 - (size_t) (0.25 * fs) : 0,
-                                 pl0 > (size_t) (0.05 * fs) ? pl0 - (size_t) (0.05 * fs) : 1);
-        ipsiLDb += eL; ipsiRDb += eR; sumSnr += (eL - nL);
+        ipsiLDb += eL; ipsiRDb += eR;
+        minSnr = std::min ({ minSnr, earSnrDb (l0, pl0, sl), earSnrDb (r1, pr1, sr) });
 
-        const auto b100 = scoreBands (specPow (l0, sl, 100.0), specPow (l1, sl, 100.0),
-                                      specPow (r0, sr, 100.0), specPow (r1, sr, 100.0));
-        const auto b6   = scoreBands (specPow (l0, sl, 6.0),   specPow (l1, sl, 6.0),
-                                      specPow (r0, sr, 6.0),   specPow (r1, sr, 6.0));
+        // Include full 8-12 ms causal pre-delay in the 100 ms in-room spectrum (112 ms total post-sl100) so bass XTC is never hard-chopped
+        const auto b100 = scoreBands (specPow (l0, sl100, 112.0), specPow (l1, sl100, 112.0),
+                                      specPow (r0, sr100, 112.0), specPow (r1, sr100, 112.0));
+        const auto b6   = scoreBands (specPow (l0, sl, 6.0),      specPow (l1, sl, 6.0),
+                                      specPow (r0, sr, 6.0),      specPow (r1, sr, 6.0));
         for (int b = 0; b < 9; ++b) { acc100[(size_t) b] += b100[(size_t) b]; acc6[(size_t) b] += b6[(size_t) b]; }
     }
     const double invP = 1.0 / (double) spec.pairs;
@@ -1176,8 +1219,13 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
         return rep;
     }
 
-    rep.snrDb  = sumSnr * invP;
+    rep.snrDb  = (minSnr < 1.0e8) ? minSnr : 0.0;
     rep.peakDb = 20.0 * std::log10 (maxLvl + 1e-12);
+    if (rep.snrDb < 15.0)
+    {
+        rep.error = "주변 소음이 너무 크거나 마이크 신호가 약해요. 조용한 상태에서 스피커 볼륨을 조금 높여 다시 확인해 주세요.";
+        return rep;
+    }
     for (int b = 0; b < 6; ++b)
     {
         rep.sep100Db[(size_t) b] = acc100[(size_t) b] * invP;
@@ -1490,62 +1538,93 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         return rep;
     }
 
-    // 1) Build closed-loop eardrum transfer spectra Tspec[k] (145 ms for 8192-tap extended bass C0, else 100 ms)
+    // 1) Build closed-loop eardrum transfer spectra:
+    //    - Tspec[k]: full 145 ms (or 100 ms) room window for bass/mid room-mode ILC (< 1.25 kHz) and band reporting
+    //    - TspecHi[k]: 10 ms direct+early-reflection window for high-band (1.25-4.8 kHz) ILC so diffuse 15-145 ms
+    //      reverberation never corrupts high-frequency coherence or residual estimation (v1.16.0 Upgrade #3).
     const int H = nInv / 2 + 1;
     const double binHz = fs / double (nInv);
     const double clGraphMs = ((int) c0.hd.size() > kFineTaps48k * scale) ? (kLongBassTailMs + 3.0) : kLongGraphMs;
-    std::vector<std::array<std::vector<cd>, 4>> Tspec ((size_t) s.pairs);
-    std::vector<double> measLow, measMid, measHigh;
+    constexpr double kClHiWinMs = 10.0;
+    std::vector<std::array<std::vector<cd>, 4>> Tspec ((size_t) s.pairs), TspecHi ((size_t) s.pairs);
+    std::vector<double> measLow, measMid, measHigh, measHighDir;
     const std::vector<cd> ones ((size_t) H, cd (1.0));
     for (int k = 0; k < s.pairs; ++k)
     {
         for (size_t q = 0; q < 4; ++q)
         {
             Tspec[(size_t) k][q].assign ((size_t) nInv, 0.0);
-            for (int i = D0; i < captureLen && (i - D0) < nInv; ++i)
+            TspecHi[(size_t) k][q].assign ((size_t) nInv, 0.0);
+            // Retain full C0 causal pre-delay [0..D0-1] (already cosine-faded in at i=0 by grab()) so low-frequency
+            // bass pre-delay energy is never hard-chopped; the common D0+pre shift cancels identically in rhoL/rhoR.
+            for (int i = 0; i < captureLen && i < nInv; ++i)
             {
                 const double tMs = double (i - D0) / fs * 1e3 - meas::kPreMs;
-                const double u = std::clamp ((clGraphMs - tMs) / 1.5, 0.0, 1.0);
-                Tspec[(size_t) k][q][(size_t) (i - D0)] = (double) caps[(size_t) k].y[q][(size_t) i] * (u * u * (3.0 - 2.0 * u));
+                const double u   = std::clamp ((clGraphMs  - tMs) / 1.5, 0.0, 1.0);
+                const double uHi = std::clamp ((kClHiWinMs - tMs) / 1.5, 0.0, 1.0);
+                const double yv  = (double) caps[(size_t) k].y[q][(size_t) i];
+                Tspec[(size_t) k][q][(size_t) i]   = yv * (u * u * (3.0 - 2.0 * u));
+                TspecHi[(size_t) k][q][(size_t) i] = yv * (uHi * uHi * (3.0 - 2.0 * uHi));
             }
             fft (Tspec[(size_t) k][q], false);
             Tspec[(size_t) k][q].resize ((size_t) H);
+            fft (TspecHi[(size_t) k][q], false);
+            TspecHi[(size_t) k][q].resize ((size_t) H);
         }
-        double bL = 0, bM = 0, bH = 0;
-        evaluateBandSeparations (Tspec[(size_t) k], ones, ones, binHz, bL, bM, bH);
-        measLow.push_back (bL); measMid.push_back (bM); measHigh.push_back (bH);
+        double bL = 0, bM = 0, bH = 0, dL0 = 0, dM0 = 0, dH0 = 0;
+        evaluateBandSeparations (Tspec[(size_t) k],   ones, ones, binHz, bL,  bM,  bH);
+        evaluateBandSeparations (TspecHi[(size_t) k], ones, ones, binHz, dL0, dM0, dH0);
+        measLow.push_back (bL); measMid.push_back (bM); measHigh.push_back (bH); measHighDir.push_back (dH0);
     }
     rep.measLowDb  = 0.5 * (measLow[0]  + measLow.back());
     rep.measMidDb  = 0.5 * (measMid[0]  + measMid.back());
     rep.measHighDb = 0.5 * (measHigh[0] + measHigh.back());
 
-    // 2) Per-pair regularized residual crosstalk ratios rhoL = T_LR / T_LL, rhoR = T_RL / T_RR
+    // 2) Per-pair regularized residual crosstalk ratios: full room window below 1.0 kHz -> 10 ms direct+early window above 1.56 kHz
     std::vector<std::vector<cd>> rhoL ((size_t) s.pairs, std::vector<cd> ((size_t) H, 0.0));
     std::vector<std::vector<cd>> rhoR ((size_t) s.pairs, std::vector<cd> ((size_t) H, 0.0));
     for (int k = 0; k < s.pairs; ++k)
     {
-        double eL0 = 0.0, eR0 = 0.0; int cntE = 0;
+        double eL0 = 0.0, eR0 = 0.0, eL0h = 0.0, eR0h = 0.0; int cntE = 0;
         for (int b = 1; b < H; ++b)
         {
             const double f = double (b) * binHz;
             if (f >= 125.0 && f <= 4000.0)
             {
-                eL0 += std::norm (Tspec[(size_t) k][0][(size_t) b]);
-                eR0 += std::norm (Tspec[(size_t) k][3][(size_t) b]);
+                eL0  += std::norm (Tspec[(size_t) k][0][(size_t) b]);
+                eR0  += std::norm (Tspec[(size_t) k][3][(size_t) b]);
+                eL0h += std::norm (TspecHi[(size_t) k][0][(size_t) b]);
+                eR0h += std::norm (TspecHi[(size_t) k][3][(size_t) b]);
                 ++cntE;
             }
         }
-        const double epsL = 1.0e-3 * (eL0 / std::max (1, cntE)) + 1.0e-18;
-        const double epsR = 1.0e-3 * (eR0 / std::max (1, cntE)) + 1.0e-18;
+        const double epsL  = 1.0e-3 * (eL0  / std::max (1, cntE)) + 1.0e-18;
+        const double epsR  = 1.0e-3 * (eR0  / std::max (1, cntE)) + 1.0e-18;
+        const double epsLh = 1.0e-3 * (eL0h / std::max (1, cntE)) + 1.0e-18;
+        const double epsRh = 1.0e-3 * (eR0h / std::max (1, cntE)) + 1.0e-18;
         auto clampMag = [] (cd z, double lim) { const double m = std::abs (z); return m > lim ? z * (lim / m) : z; };
         for (int b = 0; b < H; ++b)
         {
-            const cd tLL = Tspec[(size_t) k][0][(size_t) b];
-            const cd tRL = Tspec[(size_t) k][1][(size_t) b];
-            const cd tLR = Tspec[(size_t) k][2][(size_t) b];
-            const cd tRR = Tspec[(size_t) k][3][(size_t) b];
-            rhoL[(size_t) k][(size_t) b] = clampMag (tLR * std::conj (tLL) / (std::norm (tLL) + epsL), 0.90);
-            rhoR[(size_t) k][(size_t) b] = clampMag (tRL * std::conj (tRR) / (std::norm (tRR) + epsR), 0.90);
+            const double f = double (b) * binHz;
+            const double wHiWin = octaveRamp (f, 1000.0, 1562.5);
+            const cd tLL = Tspec[(size_t) k][0][(size_t) b], tRL = Tspec[(size_t) k][1][(size_t) b];
+            const cd tLR = Tspec[(size_t) k][2][(size_t) b], tRR = Tspec[(size_t) k][3][(size_t) b];
+            const cd rLoL = clampMag (tLR * std::conj (tLL) / (std::norm (tLL) + epsL), 0.90);
+            const cd rLoR = clampMag (tRL * std::conj (tRR) / (std::norm (tRR) + epsR), 0.90);
+            if (wHiWin <= 0.0)
+            {
+                rhoL[(size_t) k][(size_t) b] = rLoL;
+                rhoR[(size_t) k][(size_t) b] = rLoR;
+            }
+            else
+            {
+                const cd hLL = TspecHi[(size_t) k][0][(size_t) b], hRL = TspecHi[(size_t) k][1][(size_t) b];
+                const cd hLR = TspecHi[(size_t) k][2][(size_t) b], hRR = TspecHi[(size_t) k][3][(size_t) b];
+                const cd rHiL = clampMag (hLR * std::conj (hLL) / (std::norm (hLL) + epsLh), 0.90);
+                const cd rHiR = clampMag (hRL * std::conj (hRR) / (std::norm (hRR) + epsRh), 0.90);
+                rhoL[(size_t) k][(size_t) b] = (1.0 - wHiWin) * rLoL + wHiWin * rHiL;
+                rhoR[(size_t) k][(size_t) b] = (1.0 - wHiWin) * rLoR + wHiWin * rHiR;
+            }
         }
     }
 
@@ -1585,7 +1664,9 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     }
 
     // 4) Zero-C0^-1 1/3-octave smoothed, coherence-gated, damped multiplicative ILC solver
-    auto solveDelta = [&] (const std::vector<size_t>& usePairs, std::vector<cd>& outL, std::vector<cd>& outR)
+    //    When allowHiMag is true (v1.16.0 Upgrade #3, paired with direct-mag cone), extends bounded (+-2.0 dB)
+    //    magnitude correction up to 2.6-3.8 kHz on strictly coherent (coh^2) direct+early bins.
+    auto solveDelta = [&] (const std::vector<size_t>& usePairs, bool allowHiMag, std::vector<cd>& outL, std::vector<cd>& outR)
     {
         outL.assign ((size_t) H, cd (1.0, 0.0));
         outR.assign ((size_t) H, cd (1.0, 0.0));
@@ -1602,6 +1683,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         constexpr double kLambdaIlc = 0.08;
         constexpr double kBetaIlc   = 0.65;
         constexpr double kMaxMagDb  = 2.5;
+        constexpr double kMaxHiMagDb = 2.0;
         constexpr double kMaxAngRad = 0.60;   // ~34 deg
         for (int b = 1; b < H; ++b)
         {
@@ -1617,14 +1699,20 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
             if (std::abs (det) < 1.0e-9) continue;
             const cd dLraw = (a * (2.0 * rL) + rL * (2.0 * rR)) / det;
             const cd dRraw = (rR * (2.0 * rL) + a * (2.0 * rR)) / det;
-            const cd candL = cd (1.0, 0.0) + (kBetaIlc * coh2L[(size_t) b]) * dLraw;
-            const cd candR = cd (1.0, 0.0) + (kBetaIlc * coh2R[(size_t) b]) * dRraw;
+            const double wHiZone = octaveRamp (f, 1100.0, 1550.0);
+            const double cEffL = (1.0 - wHiZone) * coh2L[(size_t) b] + wHiZone * (coh2L[(size_t) b] * coh2L[(size_t) b]);
+            const double cEffR = (1.0 - wHiZone) * coh2R[(size_t) b] + wHiZone * (coh2R[(size_t) b] * coh2R[(size_t) b]);
+            const cd candL = cd (1.0, 0.0) + (kBetaIlc * cEffL) * dLraw;
+            const cd candR = cd (1.0, 0.0) + (kBetaIlc * cEffR) * dRraw;
             const double wSub = octaveRamp (f, 70.0, 115.0);
-            const double wMag = wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0));
+            const double wMag = allowHiMag
+                              ? (wSub * (1.0 - octaveRamp (f, 2600.0, 3800.0)))
+                              : (wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0)));
+            const double magCap = (1.0 - wHiZone) * kMaxMagDb + wHiZone * kMaxHiMagDb;
             const double wPh  = wSub * (1.0 - octaveRamp (f, 3400.0, 4800.0));
             auto boundDelta = [&] (cd z)
             {
-                const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -kMaxMagDb, kMaxMagDb) * wMag;
+                const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -magCap, magCap) * wMag;
                 const double ang = std::clamp (std::arg (z), -kMaxAngRad, kMaxAngRad) * wPh;
                 return std::polar (std::pow (10.0, mDb / 20.0), ang);
             };
@@ -1633,20 +1721,39 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         }
     };
 
-    // 5) Cross-pair LODO unseen verification: train on pair 0 -> test on pair 1, train on pair 1 -> test on pair 0
+    // 5) Cross-pair LODO unseen verification: train on pair 0 -> test on pair 1, train on pair 1 -> test on pair 0.
+    //    Enable high-band magnitude extension (1.25-3.8 kHz) ONLY when cross-pair LODO confirms real unseen gain in 1.6-3.5 kHz!
     std::vector<cd> dL0, dR0, dL1, dR1, dLPool, dRPool;
-    solveDelta ({ 0 }, dL0, dR0);
-    solveDelta ({ (size_t) std::max (0, s.pairs - 1) }, dL1, dR1);
+    bool useHiMag = opts.highBandAllPass && opts.highBandDirectMag;
     double u0Lo = 0, u0Mi = 0, u0Hi = 0, u1Lo = 0, u1Mi = 0, u1Hi = 0;
-    evaluateBandSeparations (Tspec[(size_t) std::max (0, s.pairs - 1)], dL0, dR0, binHz, u0Lo, u0Mi, u0Hi);
-    evaluateBandSeparations (Tspec[0],                                  dL1, dR1, binHz, u1Lo, u1Mi, u1Hi);
+    double u0HiD = 0, u1HiD = 0, dummyA = 0, dummyB = 0;
+    auto evalCrossPair = [&] (bool tryHiMag)
+    {
+        solveDelta ({ 0 }, tryHiMag, dL0, dR0);
+        solveDelta ({ (size_t) std::max (0, s.pairs - 1) }, tryHiMag, dL1, dR1);
+        evaluateBandSeparations (Tspec[(size_t) std::max (0, s.pairs - 1)],   dL0, dR0, binHz, u0Lo, u0Mi, u0Hi);
+        evaluateBandSeparations (Tspec[0],                                    dL1, dR1, binHz, u1Lo, u1Mi, u1Hi);
+        evaluateBandSeparations (TspecHi[(size_t) std::max (0, s.pairs - 1)], dL0, dR0, binHz, dummyA, dummyB, u0HiD);
+        evaluateBandSeparations (TspecHi[0],                                  dL1, dR1, binHz, dummyA, dummyB, u1HiD);
+    };
+    evalCrossPair (useHiMag);
+    double dHiUnseenRoom = 0.5 * ((measHigh.back()    - u0Hi)  + (measHigh[0]    - u1Hi));
+    double dHiUnseenDir  = 0.5 * ((measHighDir.back() - u0HiD) + (measHighDir[0] - u1HiD));
+    if (useHiMag && (dHiUnseenDir < 0.05 || dHiUnseenRoom < -0.10))
+    {
+        useHiMag = false;
+        evalCrossPair (false);
+    }
     const double dLowUnseen = 0.5 * ((measLow.back() - u0Lo) + (measLow[0] - u1Lo));
     const double dMidUnseen = 0.5 * ((measMid.back() - u0Mi) + (measMid[0] - u1Mi));
-    rep.unseenGainDb = 0.45 * dLowUnseen + 0.55 * dMidUnseen;
+    const double dHiValidated = useHiMag ? std::max (0.0, std::min (dHiUnseenRoom, dHiUnseenDir)) : 0.0;
+    rep.unseenGainDb = (dHiValidated >= 0.15)
+                     ? (0.40 * dLowUnseen + 0.45 * dMidUnseen + 0.15 * dHiValidated)
+                     : (0.45 * dLowUnseen + 0.55 * dMidUnseen);
 
     std::vector<size_t> allIdx;
     for (int k = 0; k < s.pairs; ++k) allIdx.push_back ((size_t) k);
-    solveDelta (allIdx, dLPool, dRPool);
+    solveDelta (allIdx, useHiMag, dLPool, dRPool);
 
     double pLo = 0.0, pMi = 0.0, pHi = 0.0;
     for (int k = 0; k < s.pairs; ++k)
@@ -1659,7 +1766,10 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     rep.postLowDb  = pLo * invCnt;
     rep.postMidDb  = pMi * invCnt;
     rep.postHighDb = pHi * invCnt;
-    const double pooledGainDb = 0.45 * (rep.measLowDb - rep.postLowDb) + 0.55 * (rep.measMidDb - rep.postMidDb);
+    const double dHiPooled = useHiMag ? std::max (0.0, rep.measHighDb - rep.postHighDb) : 0.0;
+    const double pooledGainDb = (dHiValidated >= 0.15)
+                              ? (0.40 * (rep.measLowDb - rep.postLowDb) + 0.45 * (rep.measMidDb - rep.postMidDb) + 0.15 * dHiPooled)
+                              : (0.45 * (rep.measLowDb - rep.postLowDb) + 0.55 * (rep.measMidDb - rep.postMidDb));
 
     // 6) Accept and attach reversible "XTCR" trailer ONLY when cross-pair unseen verification proves real gain
     const bool acceptIlc = (rep.unseenGainDb >= 0.20 && dLowUnseen >= -0.35 && dMidUnseen >= -0.35 && pooledGainDb >= 0.20);
@@ -1712,11 +1822,15 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
                 nL =  dm + ds * oL;
                 nR = -dm + ds * oR;
                 const double wSub = octaveRamp (f, 70.0, 115.0);
-                const double wMag = wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0));
+                const double wHiZ = octaveRamp (f, 1100.0, 1550.0);
+                const double wMag = useHiMag
+                                  ? (wSub * (1.0 - octaveRamp (f, 2600.0, 3800.0)))
+                                  : (wSub * (1.0 - octaveRamp (f, 1000.0, 1450.0)));
+                const double mCap = (1.0 - wHiZ) * 2.5 + wHiZ * 2.0;
                 const double wPh  = wSub * (1.0 - octaveRamp (f, 3400.0, 4800.0));
                 auto reClamp = [&] (cd z)
                 {
-                    const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -2.5, 2.5) * wMag;
+                    const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -mCap, mCap) * wMag;
                     const double ang = std::clamp (std::arg (z), -0.60, 0.60) * wPh;
                     return std::polar (std::pow (10.0, mDb / 20.0), ang);
                 };

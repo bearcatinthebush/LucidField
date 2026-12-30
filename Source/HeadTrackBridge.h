@@ -701,8 +701,10 @@ inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::stri
    #endif
 }
 
-inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8, RefFaceSize* outSize = nullptr)
+inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8,
+                                 RefFaceSize* outSize = nullptr, bool* outHealed = nullptr)
 {
+    if (outHealed != nullptr) *outHealed = false;
     if (outTpl == nullptr || expectedCount == 0) return false;
     std::ifstream in (std::filesystem::u8path (filePathUtf8), std::ios::binary);
     if (! in) return false;
@@ -723,8 +725,17 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
                 *v = 1.0f;
         if (! in.read ((char*) &size.front, 4) || ! size.frontRead())
             size.front = RefFaceSize::kFrontNotRead;                    // not in the files of versions before 2026-12-25 03:00
-        if (! in.read ((char*) &size.depthScale, 4) || ! (size.depthScale >= 0.70f && size.depthScale <= 1.35f))
+        float rawDepthScale = 1.0f;
+        if (! in.read ((char*) &rawDepthScale, 4) || ! (rawDepthScale >= 0.70f && rawDepthScale <= 1.35f))
             size.depthScale = 1.0f;                                     // not in files before v1.13.0
+        else if (rawDepthScale <= 0.725f)
+        {
+            // 39-1: Auto-heal legacy floor-slammed 0.72 faceDepthScale inside reftpl.bin too
+            size.depthScale = 1.0f;
+            if (outHealed != nullptr) *outHealed = true;
+        }
+        else
+            size.depthScale = rawDepthScale;
     }
     if (outSize != nullptr)
         *outSize = size;
@@ -1403,8 +1414,9 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         if (outHealed != nullptr)
             *outHealed = true;
     }
-    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && lensTanHalfHfov2 < 1.26) configs
-    if (cfg.acousticScaleFactor > 0.1f && cfg.acousticScaleFactor < 0.74f && cfg.lensTanHalfHfov2 < 1.26f)
+    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && rawLensT < 1.26) configs
+    // Test rawLensT (before 37-1 resets cfg.lensTanHalfHfov2) so legacy lens_acoustic=0 spiral files also heal scale!
+    if (cfg.acousticScaleFactor > 0.1f && cfg.acousticScaleFactor < 0.74f && rawLensT < 1.26f)
     {
         cfg.lensTanHalfHfov2       = kDefaultTanHalfHfov2;
         cfg.lensRadialK1           = 0.0f;
@@ -1715,8 +1727,13 @@ public:
         bool locked = false;
         if (hMtx != nullptr)
         {
-            const DWORD wr = WaitForSingleObject (hMtx, 50);
+            const DWORD wr = WaitForSingleObject (hMtx, 250);
             locked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+            if (! locked)
+            {
+                CloseHandle (hMtx);
+                return false;   // never mutate ControlBlock without holding cross-process writer mutex
+            }
         }
         lp->magic   = kMagic;
         lp->version = kVersion;

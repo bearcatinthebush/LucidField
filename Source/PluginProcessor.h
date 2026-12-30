@@ -67,13 +67,10 @@ public:
     void setPhaseGuardEnabled (bool enable, bool persist = true);
     static juce::File getPhaseGuardFile();
 
-    // LF06 Hybrid 60 ms + 6 ms Direct-Sound All-Pass High-Band (1.25-5.2 kHz, |H|=1.000, default ON) & Ultra-Deep 12 ms Bass Mode (13.5 ms, default OFF)
+    // LF06 Hybrid 60 ms + 6 ms Direct-Sound All-Pass High-Band (1.25-5.2 kHz, |H|=1.000, default ON)
     bool isAllPassHighEnabled() const { return allPassHighEnabled.load (std::memory_order_relaxed); }
     void setAllPassHighEnabled (bool enable, bool persist = true);
     static juce::File getAllPassHighFile();
-    bool isDeepBassEnabled() const { return deepBassEnabled.load (std::memory_order_relaxed); }
-    void setDeepBassEnabled (bool enable, bool persist = true);
-    static juce::File getDeepBassFile();
 
     // Read-only Room Curve data (25-534 Hz 3D position map for Room Diagnosis → "룸 커브")
     int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
@@ -99,7 +96,6 @@ public:
         bool    valid      = false;
         int64_t measuredMs = 0;
         int     activeTaps = 0;
-        bool    deepBass   = false;
         bool    allPassHi  = true;
         float   band100[3] = {};    // 0-100 ms room-included: 125-400 / 400-1.6k / 1.6-3.5k Hz
         float   band6[3]   = {};    // 0-6 ms direct sound:    125-400 / 400-1.6k / 1.6-3.5k Hz
@@ -222,7 +218,6 @@ private:
     void checkCompareFlag();
     void checkPhaseGuardFlag();
     void checkAllPassHighFlag();
-    void checkDeepBassFlag();
     void checkMicCalFiles (bool forceReload = false);
     std::vector<xtc::RoomEqPoseMap> buildEffectiveRoomEqMapsLocked (const xtc::MeasuredSet& activeSet,
                                                                     std::array<float, xtc::kRoomEqBins>* outTargetDb = nullptr) const;
@@ -239,7 +234,7 @@ private:
                              const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
                              const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
                              const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR,
-                             const std::vector<xtc::RoomEqPoseMap>& roomEqPoses) const;
+                             int roomEqPoseCnt) const;
     static juce::File getFitCacheFile();
     static juce::File getGuiCurvesCacheFile();
 
@@ -260,7 +255,6 @@ private:
     xtc::dyn::ContentPhaseGuard phaseGuard;
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<bool> allPassHighEnabled { true };
-    std::atomic<bool> deepBassEnabled { false };
     std::atomic<int>  roomEqPoseCount { 0 };
     juce::CriticalSection dspFlagLock;
     std::atomic<int>  roomHistoryCount { 0 };
@@ -520,8 +514,23 @@ private:
     bool restoringSeat = false;
     SeatZeroState seatState;
     std::atomic<bool> htConfigEnabled { false };
+    std::atomic<uint32_t> cfgZeroSeq { 0 };           // even-seq lock-free snapshot guard for cfgZero* + cfgScale
     std::atomic<bool> cfgHasZero { false };
     std::atomic<float> cfgZeroCx { 0.5f }, cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
+    bool profilesHealedOnce = false;
+    void publishCfgZero (const xtc::ht::PersistedConfig& pcfg) noexcept
+    {
+        const uint32_t s = cfgZeroSeq.load (std::memory_order_relaxed);
+        cfgZeroSeq.store ((s & ~1u) + 1u, std::memory_order_release);
+        std::atomic_thread_fence (std::memory_order_seq_cst);
+        cfgZeroCx.store    (pcfg.zeroCx, std::memory_order_relaxed);
+        cfgZeroCy.store    (pcfg.zeroCy, std::memory_order_relaxed);
+        cfgZeroFaceW.store (pcfg.zeroFaceW, std::memory_order_relaxed);
+        cfgScale.store     (pcfg.acousticScaleFactor, std::memory_order_relaxed);
+        cfgHasZero.store   (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_relaxed);
+        std::atomic_thread_fence (std::memory_order_seq_cst);
+        cfgZeroSeq.store ((s & ~1u) + 2u, std::memory_order_release);
+    }
     std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
     std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
     std::atomic<bool>  cfgSpeakerGeomManual   { false };
@@ -562,7 +571,8 @@ private:
     void setEnginePose (float xCm, float zCm, float yawDeg, bool hiBand, bool align, float yCm = 0.0f, bool bypassHysteresis = false) noexcept;
     int borrowedLookahead = 0;   // samples taken from the (empty) start of the side filters for the low-only alignment
     std::atomic<bool> splitBassPreDelay { false };   // v1.9.0: true when bassConvolver runs full-pre-delay hLo -> causal bassTracker
-    std::atomic<bool> subBandEnabled { false };      // v1.14.0: true in live audio engine (2-band Sub-First limiter); false in Editor.exe AnalysisThread
+    std::atomic<bool> subBandEnabled { false };      // v1.14.0: true in live audio engine (2-band Sub-First limiter)
+    std::atomic<uint64_t> bankCommitSeq { 0 };       // even/odd lock-free fence for atomic 4-convolver bank commits
     std::atomic<int> pendingXtcDelaySamples { 0 };
     int appliedXtcDelaySamples = 0;
     int delayXfadeRem = 0, delayXfadeFrom = 0, delayXfadeTo = 0;
@@ -583,9 +593,6 @@ private:
     bool audioChainPrepared = false;
     double cachedGuiCenterRate = 0.0;
     std::vector<float> cachedGuiCenterHd, cachedGuiCenterHdR, cachedGuiCenterHdBass, cachedGuiCenterHdBassR;
-    bool cachedGuiHasFrontRoomEq = false;
-    int  cachedGuiRoomEqPoseCount = 0;
-    xtc::RoomEqPoseMap cachedGuiFrontRoomEq {};
     int  fullSilentSamples = 0, sideSilentSamples = 0;
     bool engineSleeping = false, convolverSleeping = false;
     std::atomic<double> tailSeconds { 0.1 };

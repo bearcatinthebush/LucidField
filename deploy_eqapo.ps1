@@ -35,24 +35,63 @@ Copy-Item -Recurse -Force (Join-Path $Build '*') $dst
 $dll = Join-Path $dst 'Contents\x86_64-win\LucidField.vst3'
 Write-Host "Installed: $dst"
 
-if (Test-Path $cfg) {
-    $text = [IO.File]::ReadAllText($cfg)
+function Get-EqApoConfigFiles([string]$RootDir, [string]$EntryPath) {
+    $rootFull = [IO.Path]::GetFullPath($RootDir).TrimEnd('\') + '\'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    $stack.Push(@($EntryPath, 0))
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop()
+        $p = [string]$item[0]; $depth = [int]$item[1]
+        if ($depth -gt 3 -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        $full = [IO.Path]::GetFullPath($p)
+        if (-not $full.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $seen.Add($full)) { continue }
+        $list.Add($full)
+        try {
+            $lines = [IO.File]::ReadAllLines($full)
+            foreach ($ln in $lines) {
+                $t = $ln.TrimStart([char]0xFEFF, ' ', "`t")
+                if ($t -match '(?i)^Include:\s*(.+)$') {
+                    $inc = $Matches[1].Trim().Trim('"')
+                    if (-not [string]::IsNullOrWhiteSpace($inc)) {
+                        $incPath = if ([IO.Path]::IsPathRooted($inc)) { $inc } else { Join-Path (Split-Path -Parent $full) $inc }
+                        $stack.Push(@($incPath, ($depth + 1)))
+                    }
+                }
+            }
+        } catch {}
+    }
+    return ,$list
+}
+
+$cfgFiles = Get-EqApoConfigFiles $configDir $cfg
+if ($cfgFiles.Count -gt 0) {
     $pattern = '(?im)^(?:\uFEFF)?([ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+)("[^"\r\n]*(?:LucidField|ClearXTC)[^"\r\n]*"|[^\s"]*(?:LucidField|ClearXTC)[^\s"]*)'
     $lib = if ($dll -match '\s') { '"' + $dll + '"' } else { $dll }
-    $n = ([regex]::Matches($text, $pattern)).Count
-    if ($n -gt 0) {
-        Copy-Item $cfg "$cfg.bak-$stamp" -Force
-        $text = [regex]::Replace($text, $pattern, [Text.RegularExpressions.MatchEvaluator] { param($m) $m.Groups[1].Value + $lib })
-        $tmpCfg = "$cfg.tmp-$stamp"
-        [IO.File]::WriteAllText($tmpCfg, $text, (New-Object Text.UTF8Encoding($false)))
-        try { [IO.File]::Replace($tmpCfg, $cfg, $null) } catch {
-            [IO.File]::WriteAllText($cfg, $text, (New-Object Text.UTF8Encoding($false)))
-            Remove-Item $tmpCfg -Force -ErrorAction SilentlyContinue
+    $totalRep = 0
+    foreach ($fPath in $cfgFiles) {
+        $text = [IO.File]::ReadAllText($fPath)
+        $n = ([regex]::Matches($text, $pattern)).Count
+        if ($n -gt 0) {
+            Copy-Item -LiteralPath $fPath -Destination "$fPath.bak-$stamp" -Force
+            $text = [regex]::Replace($text, $pattern, [Text.RegularExpressions.MatchEvaluator] { param($m) $m.Groups[1].Value + $lib })
+            $tmpCfg = "$fPath.tmp-$stamp"
+            [IO.File]::WriteAllText($tmpCfg, $text, (New-Object Text.UTF8Encoding($false)))
+            try { [IO.File]::Replace($tmpCfg, $fPath, $null) } catch {
+                [IO.File]::WriteAllText($fPath, $text, (New-Object Text.UTF8Encoding($false)))
+                Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+            }
+            $fDir = Split-Path -Parent $fPath
+            $fLeaf = Split-Path -Leaf $fPath
+            Get-ChildItem -LiteralPath $fDir -File -Filter "$fLeaf.bak-*" -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Force -ErrorAction SilentlyContinue
+            Write-Host "$fLeaf`: $n LucidField line(s) now use the new file (backup: $fLeaf.bak-$stamp)"
+            $totalRep += $n
         }
-        Get-ChildItem $configDir -File -Filter 'config.txt.bak-*' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -Skip 3 | Remove-Item -Force -ErrorAction SilentlyContinue
-        Write-Host "config.txt: $n LucidField line(s) now use the new file (backup: config.txt.bak-$stamp)"
-    } else {
+    }
+    if ($totalRep -eq 0) {
         Write-Host 'config.txt has no LucidField line yet: add the plugin in the Equalizer APO editor from:' -ForegroundColor Yellow
         Write-Host "  $dll"
     }
@@ -63,11 +102,21 @@ $progLucid = Join-Path $env:ProgramData 'LucidField'
 New-Item -ItemType Directory -Force $progLucid -ErrorAction SilentlyContinue | Out-Null
 try { & icacls.exe $progLucid /grant '*S-1-5-19:(OI)(CI)(M)' '*S-1-5-32-545:(OI)(CI)(M)' /T /C /Q 2>$null | Out-Null } catch {}
 
-# Reconcile any stale updater state left from an older background check/stage
+# Clean obsolete v1.14 3D Room EQ flag and reconcile any stale updater state + orphaned temp stage folder
+Remove-Item -LiteralPath (Join-Path $progLucid 'LucidField-roomeq.flag') -Force -ErrorAction SilentlyContinue
 $updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
 if (Test-Path $updStateFile) {
     try {
-        $uLines = [IO.File]::ReadAllLines($updStateFile) | ForEach-Object {
+        $origLines = [IO.File]::ReadAllLines($updStateFile)
+        foreach ($ol in $origLines) {
+            if ($ol -like 'staged_dir=*') {
+                $sd = $ol.Substring('staged_dir='.Length).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($sd) -and ($sd -match 'LucidField-stage-|LucidFieldUpdate') -and (Test-Path -LiteralPath $sd)) {
+                    Remove-Item -LiteralPath $sd -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $uLines = $origLines | ForEach-Object {
             if ($_ -like 'staged_dir=*') { 'staged_dir=' }
             elseif ($_ -like 'status=*') { 'status=up_to_date' }
             elseif ($_ -like 'progress_pct=*') { 'progress_pct=0' }
@@ -179,12 +228,16 @@ if (($htEnabled -or $autoUpdateEnabled) -and (Test-Path $newTrackerExe)) {
 }
 
 Start-Sleep -Seconds 3
-$cfgNow = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { '' }
+$cfgNowParts = @()
+foreach ($fPath in $cfgFiles) {
+    if (Test-Path -LiteralPath $fPath) { $cfgNowParts += [IO.File]::ReadAllText($fPath) }
+}
+$cfgNow = $cfgNowParts -join "`n"
 $oldVstDirs | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Directory } |
     Where-Object { ($_.Name -like 'LucidField*.vst3' -or $_.Name -like 'ClearXTC*.vst3') -and $_.FullName -ne $dst } | ForEach-Object {
     $old = $_
     if ($cfgNow.IndexOf($old.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        Write-Host "Kept $($old.Name) (config.txt still uses it)"
+        Write-Host "Kept $($old.Name) (Equalizer APO config still uses it)"
         return
     }
     try {

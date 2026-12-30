@@ -510,8 +510,9 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
     return atomicWriteText (pDir / "headtrack-profile.cfg", o.str());
 }
 
-inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHeadTrack& out)
+inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHeadTrack& out, bool* outHealed = nullptr)
 {
+    if (outHealed != nullptr) *outHealed = false;
     out = ProfileHeadTrack {};
     std::string content;
     if (! xtc::ht::readTextFileResilient (pDir / "headtrack-profile.cfg", content))
@@ -563,13 +564,53 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     }
     else
     {
+        const float healedDist = out.hasZero ? xtc::ht::distanceByFaceCm (out.zeroFaceW, xtc::ht::kDefaultTanHalfHfov2) : out.cameraDistCm;
+        const bool wasDrifted  = std::abs (rawLensT - xtc::ht::kDefaultTanHalfHfov2) > 1.0e-4f
+                              || std::abs (rawLensK1) > 1.0e-5f
+                              || (out.hasZero && std::abs (out.cameraDistCm - healedDist) > 1.0f);
         out.lensTanHalfHfov2 = xtc::ht::kDefaultTanHalfHfov2;
         out.lensRadialK1     = 0.0f;
+        if (out.hasZero)
+            out.cameraDistCm = healedDist;
+        if (wasDrifted && outHealed != nullptr)
+            *outHealed = true;
+    }
+    // 39-1: Auto-heal legacy 0.72 hard-clamp floor slam in profile snapshots
+    if (out.faceDepthScale <= 0.725f)
+    {
+        out.faceDepthScale = 1.0f;
+        if (outHealed != nullptr) *outHealed = true;
+    }
+    // 40-1: Auto-heal feedback-spiral-collapsed (acousticScale < 0.74 && rawLensT < 1.26) profile snapshots
+    if (out.acousticScaleFactor > 0.1f && out.acousticScaleFactor < 0.74f && rawLensT < 1.26f)
+    {
+        out.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
+        out.lensRadialK1           = 0.0f;
+        out.lensAcousticCalibrated = false;
+        out.acousticScaleFactor    = 0.85f;
+        if (out.hasZero && out.zeroFaceW > 0.02f)
+            out.cameraDistCm = xtc::ht::distanceByFaceCm (out.zeroFaceW, out.lensTanHalfHfov2);
+        if (outHealed != nullptr) *outHealed = true;
     }
     if (! out.roomTurn.valid || mCount != 9 || out.roomTurn.roomW < 80 || out.roomTurn.roomH < 60
         || ! (out.roomTurn.focal > 0.3f && out.roomTurn.focal < 1.5f))
         out.roomTurn = RoomTurnSnapshot {};
     return true;
+}
+
+// One-pass self-heal for all stored profile headtrack-profile.cfg files on disk (prevents 39-1/40-1 re-infection on switch).
+inline void healStoredProfiles (const std::string& sigFolder)
+{
+    ProfileProcessLock procLock;
+    const auto st = loadIndex (sigFolder);
+    for (const auto& info : st.list)
+    {
+        const auto pDir = profileDirPath (sigFolder, info.id);
+        ProfileHeadTrack ht;
+        bool healed = false;
+        if (loadProfileHeadTrack (pDir, ht, &healed) && healed)
+            saveProfileHeadTrack (pDir, ht);
+    }
 }
 
 inline std::string makeUniqueName (const ProfileStoreState& st, const std::string& desired, const std::string& ignoreId = {})
@@ -729,7 +770,9 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     {
         if (fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
             snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
-        loadProfileHeadTrack (targetDir, outHt);
+        bool htHealed = false;
+        loadProfileHeadTrack (targetDir, outHt, &htHealed);
+        if (htHealed) saveProfileHeadTrack (targetDir, outHt);
         outHasRefTpl = fileExistsNonEmpty (targetDir / "reftpl.bin");
         return true;
     }
@@ -758,7 +801,10 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     restoreOptional (targetDir / "seat-zero.txt",   std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)));
     restoreOptional (targetDir / "room-history.bin", std::filesystem::u8path (myEarsPathUtf8).parent_path() / "room-history.bin", true);
 
-    loadProfileHeadTrack (targetDir, outHt);
+    bool htHealed = false;
+    loadProfileHeadTrack (targetDir, outHt, &htHealed);
+    if (htHealed)
+        saveProfileHeadTrack (targetDir, outHt);
 
     // Reproject the loaded profile's zero and measured-seat coordinates into the webcam's current room orientation
     // so nudging/rotating the webcam while another profile was active never leaves a 10+ cm stale zero offset!
@@ -773,8 +819,19 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
             if (std::abs (outHt.roomTurn.m[k] - liveTurn.m[k]) > 1.0e-5f) sameTurn = false;
         if (! sameTurn)
         {
-            const float lensT   = outHt.lensAcousticCalibrated ? outHt.lensTanHalfHfov2 : xtc::ht::kDefaultTanHalfHfov2;
-            const float lensK1  = outHt.lensAcousticCalibrated ? outHt.lensRadialK1 : 0.0f;
+            // Keep cameraDistCm and seat.camDistCm consistent with applyProfileHeadTrackToConfig:
+            // when the target profile has no lens calibration of its own, honor the active webcam's calibrated lens.
+            float lensT  = outHt.lensAcousticCalibrated ? outHt.lensTanHalfHfov2 : xtc::ht::kDefaultTanHalfHfov2;
+            float lensK1 = outHt.lensAcousticCalibrated ? outHt.lensRadialK1 : 0.0f;
+            if (! outHt.lensAcousticCalibrated)
+            {
+                const auto activeCfg = xtc::ht::loadPersistedConfig (sigFolder);
+                if (activeCfg.lensAcousticCalibrated)
+                {
+                    lensT  = activeCfg.lensTanHalfHfov2;
+                    lensK1 = activeCfg.lensRadialK1;
+                }
+            }
             const float liveAsp = (liveTurn.roomW > 0 && liveTurn.roomH > 0)
                                 ? std::clamp ((float) liveTurn.roomH / (float) liveTurn.roomW, 0.35f, 1.5f)
                                 : (9.0f / 16.0f);

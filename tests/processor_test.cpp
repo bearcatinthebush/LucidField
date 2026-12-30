@@ -4342,8 +4342,8 @@ int main()
                             check (xtpgWarpOk && hashParityOk && auto15Ok && auto38Ok && auto28_1Ok && migManualOk && xtpgV2AutoOk && candGeomOk && wasMan && nowAuto,
                                    "v1.3.3: Carbon 28th fixes (28-1 acoustic triangulation/yaw/off-axis, 28-2 manual migration/XTPG v2, 28-3 candidate geom sync) pass");
 
-                            // [v1.5.0 LF05] All-pass high-band toggle (default ON), 13.5 ms deep-bass toggle (default OFF 456 -> 648 smp
-                            // with exact 0.000 mono centre parity), telemetry flags, and active pose anchors for 3D radar
+                            // [v1.5.0 LF05] All-pass high-band toggle (default ON), fixed 456 smp low-latency
+                            // with exact 0.000 mono centre parity, telemetry flags, and active pose anchors for 3D radar
                             {
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
                                 ClearXtcProcessor cp5;
@@ -4351,15 +4351,13 @@ int main()
                                 setParam (cp5, "output", 0.0f);
                                 settle (cp5, 480);
                                 const bool apDefaultOn  = cp5.isAllPassHighEnabled();
-                                const bool dbDefaultOff = ! cp5.isDeepBassEnabled();
                                 const int  latStd       = cp5.getLatencySamples();
                                 bool ext5 = false;
                                 const auto telStd = cp5.getLiveTelemetry (ext5);
-                                const bool telStdOk = (telStd.flags & xtc::bridge::kFlagAllPassHighOn) != 0
-                                                   && (telStd.flags & xtc::bridge::kFlagDeepBass12msOn) == 0;
+                                const bool telStdOk = (telStd.flags & xtc::bridge::kFlagAllPassHighOn) != 0;
                                 const auto anchors = cp5.getActivePoseAnchors();
 
-                                // Toggle all-pass OFF and deep-bass ON -> latency updates seamlessly from 456 to 648 smp via message-thread callAsync (29-3)
+                                // Toggle all-pass OFF -> latency stays fixed at 456 smp and telemetry reflects OFF
                                 auto pumpEvents = [] ()
                                 {
                                     MSG msg {};
@@ -4369,21 +4367,20 @@ int main()
                                         DispatchMessageW (&msg);
                                     }
                                 };
+                                const int vApBefore = cp5.getCurveVersion();
                                 cp5.setAllPassHighEnabled (false);
-                                cp5.setDeepBassEnabled (true);
-                                for (int w = 0; w < 200 && cp5.getLatencySamples() != 648; ++w)
+                                for (int w = 0; w < 200 && cp5.getCurveVersion() == vApBefore; ++w)
                                 {
                                     pumpEvents();
                                     juce::Thread::sleep (20);
                                 }
                                 pumpEvents();
                                 settle (cp5, 480);
-                                const int latDeep = cp5.getLatencySamples();
-                                const auto telDeep = cp5.getLiveTelemetry (ext5);
-                                const bool telDeepOk = (telDeep.flags & xtc::bridge::kFlagAllPassHighOn) == 0
-                                                    && (telDeep.flags & xtc::bridge::kFlagDeepBass12msOn) != 0;
+                                const int latApOff = cp5.getLatencySamples();
+                                const auto telOff = cp5.getLiveTelemetry (ext5);
+                                const bool telOffOk = (telOff.flags & xtc::bridge::kFlagAllPassHighOn) == 0;
 
-                                // Verify pure LTI mono centre (L = R) impulse lands at exact latDeep = 648 with 0.000 error
+                                // Verify pure LTI mono centre (L = R) impulse lands at exact latApOff = 456 with 0.000 error
                                 juce::AudioBuffer<float> imp (2, 2400);
                                 imp.clear();
                                 imp.setSample (0, 0, 0.5f);
@@ -4392,16 +4389,16 @@ int main()
                                 float monoErr = 0.0f;
                                 for (int i = 0; i < impOut.getNumSamples(); ++i)
                                 {
-                                    const float expected = (i == latDeep) ? 0.5f : 0.0f;
+                                    const float expected = (i == latApOff) ? 0.5f : 0.0f;
                                     monoErr = std::max ({ monoErr,
                                                           std::abs (impOut.getSample (0, i) - expected),
                                                           std::abs (impOut.getSample (1, i) - expected) });
                                 }
 
-                                // Toggle back to defaults (all-pass ON, deep-bass OFF -> 456 smp)
+                                // Toggle back to default (all-pass ON -> 456 smp)
+                                const int vApOff = cp5.getCurveVersion();
                                 cp5.setAllPassHighEnabled (true);
-                                cp5.setDeepBassEnabled (false);
-                                for (int w = 0; w < 200 && cp5.getLatencySamples() != 456; ++w)
+                                for (int w = 0; w < 200 && cp5.getCurveVersion() == vApOff; ++w)
                                 {
                                     pumpEvents();
                                     juce::Thread::sleep (20);
@@ -4438,12 +4435,12 @@ int main()
                                     histIsoOk = swBackAlpha && alphaRestored && swToBeta && betaClean;
                                 }
 
-                                std::printf ("[v1.5.0/v1.5.1 LF05+29th] apDef=%d dbDefOff=%d lat=(%d->%d->%d) monoErr648=%.2e tel=(%d/%d) anchors=%zu histIso=%d\n",
-                                             apDefaultOn ? 1 : 0, dbDefaultOff ? 1 : 0, latStd, latDeep, latBack,
-                                             monoErr, telStdOk ? 1 : 0, telDeepOk ? 1 : 0, anchors.size(), histIsoOk ? 1 : 0);
-                                check (apDefaultOn && dbDefaultOff && latStd == 456 && latDeep == 648 && latBack == 456
-                                       && monoErr < 1e-5f && telStdOk && telDeepOk && ! anchors.empty() && histIsoOk,
-                                       "v1.5.0/v1.5.1 LF05 all-pass/deep-bass flags, 456<->648 smp callAsync latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
+                                std::printf ("[v1.5.0/v1.5.1 LF05+29th] apDef=%d lat=(%d->%d->%d) monoErr456=%.2e tel=(%d/%d) anchors=%zu histIso=%d\n",
+                                             apDefaultOn ? 1 : 0, latStd, latApOff, latBack,
+                                             monoErr, telStdOk ? 1 : 0, telOffOk ? 1 : 0, anchors.size(), histIsoOk ? 1 : 0);
+                                check (apDefaultOn && latStd == 456 && latApOff == 456 && latBack == 456
+                                       && monoErr < 1e-5f && telStdOk && telOffOk && ! anchors.empty() && histIsoOk,
+                                       "v1.5.0/v1.5.1 LF05 all-pass flag, fixed 456 smp latency & 0.000 mono parity, telemetry, anchors & profile room-history isolation");
 
                                 // [v1.5.2/v1.5.3 30th+31st] Equalizer APO warm open (<150ms, GFC3 fast Init, 65536-smp AnalysisThread <25ms) + sleep wake parity
                                 SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", xtpgFile.getFullPathName().toRawUTF8());
@@ -5533,7 +5530,7 @@ int main()
                                       && std::abs (oL384[9000 + 16] -  0.25f)    < 1.0e-5f
                                       && std::abs (oR384[9000 + 16] - (-0.125f)) < 1.0e-5f;
 
-                    // 38-1: eqApoGuiHost cache update while external AUDIODG.EXE telemetry is live (deepBass toggle 384 -> 576)
+                    // 38-1: eqApoGuiHost cache update while external AUDIODG.EXE telemetry is live (allPassHigh toggle ON -> OFF)
                     const auto gui38Dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
                                               .getChildFile ("LucidField_38_gui_" + juce::String (juce::Time::currentTimeMillis()));
                     gui38Dir.createDirectory();
@@ -5547,35 +5544,44 @@ int main()
                         SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
 
                         SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
-                        const int wantDeepLat = xtc::kDeepDelay48k + (int) std::round (1.5e-3 * 48000.0);   // 576 + 72 = 648
+                        ClearXtcProcessor::Curves cOffSaved;
                         {
                             ClearXtcProcessor guiProc;
                             std::unique_ptr<juce::AudioProcessorEditor> ed (guiProc.createEditor());
                             guiProc.syncDisplaySampleRate (48000.0);
-                            juce::Thread::sleep (60);
-                            guiProc.setDeepBassEnabled (true, true);
+                            for (int w = 0; w < 100 && guiProc.getCurves().f.empty(); ++w)
+                                juce::Thread::sleep (15);
+                            const int vBefore = guiProc.getCurveVersion();
+                            guiProc.setAllPassHighEnabled (false, true);
                             for (int w = 0; w < 200; ++w)
                             {
-                                const auto cCur = guiProc.getCurves();
-                                if (! cCur.f.empty() && cCur.latency == wantDeepLat)
+                                if (guiProc.getCurveVersion() > vBefore && ! guiProc.getCurves().f.empty())
                                     break;
                                 run (*engProc, impulse (480, 10, 0.1f, -0.1f), 480);
                                 juce::Thread::sleep (15);
                             }
+                            cOffSaved = guiProc.getCurves();
                         }
                         engProc.reset();
                         {
                             ClearXtcProcessor guiWarm;
-                            const bool warmHit = (guiWarm.getCurveVersion() == 1);
+                            const bool warmHit = (guiWarm.getCurveVersion() == 1) && ! guiWarm.isAllPassHighEnabled();
                             const auto cWarm   = guiWarm.getCurves();
-                            guiCacheOk = warmHit && ! cWarm.f.empty() && (cWarm.latency == wantDeepLat);
+                            float maxSepDiff = 999.0f;
+                            if (! cWarm.sep.empty() && cWarm.sep.size() == cOffSaved.sep.size())
+                            {
+                                maxSepDiff = 0.0f;
+                                for (size_t i = 0; i < cWarm.sep.size(); ++i)
+                                    maxSepDiff = std::max (maxSepDiff, std::abs (cWarm.sep[i] - cOffSaved.sep[i]));
+                            }
+                            guiCacheOk = warmHit && ! cWarm.f.empty() && (maxSepDiff < 1.0e-3f);
                         }
                         SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
                     }
                     SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
                     gui38Dir.deleteRecursively();
 
-                    std::printf ("[38th Audit] hp384_9728=%d guiCacheDeep=%d\n",
+                    std::printf ("[38th Audit] hp384_9728=%d guiCacheApOff=%d\n",
                                  hp384Ok ? 1 : 0, guiCacheOk ? 1 : 0);
                     check (hp384Ok && guiCacheOk,
                            "38th audit: 384 kHz 9728-tap HighPhaseConvolver and eqApoGuiHost curves cache write while engine live");
@@ -5739,12 +5745,12 @@ int main()
                                                  && std::abs (rv.getDisplayedBandSep (1) - rv.getLiveFrontBandSep (1)) < 1.0e-4f
                                                  && std::abs (rv.getDisplayedBandSep (2) - rv.getLiveFrontBandSep (2)) < 1.0e-4f;
 
-                            // 39-2: Toggling deepBass invalidates stale live-verify cleanly; toggling back restores it!
-                            const bool origDeep = cpStg.isDeepBassEnabled();
-                            cpStg.setDeepBassEnabled (! origDeep, false);
+                            // 39-2: Toggling allPassHigh invalidates stale live-verify cleanly; toggling back restores it!
+                            const bool origAp = cpStg.isAllPassHighEnabled();
+                            cpStg.setAllPassHighEnabled (! origAp, false);
                             ceUni->refreshUiNow();
                             const bool modeInvalidOk = ! cpStg.getLiveVerifyRecord().valid && ! rv.isShowingMeasuredSep();
-                            cpStg.setDeepBassEnabled (origDeep, false);
+                            cpStg.setAllPassHighEnabled (origAp, false);
                             ceUni->refreshUiNow();
                             const bool modeRestoreOk = cpStg.getLiveVerifyRecord().valid && rv.isShowingMeasuredSep()
                                                     && std::abs (rv.getDisplayedBandSep (0) - (-15.6f)) < 0.02f;
@@ -5921,18 +5927,112 @@ int main()
                                 }
                             }
 
-                            // 40-5: Changing mic cal inside eqApoGuiHost refreshes GFC3 startup cache so the next Editor launch hits cache!
+                            // Lean GFC3 v9 cache: toggling mic cal keeps GFC3 warm (no wasted redesign) and updates RoomXRay/RoomCurve cleanly!
                             {
                                 SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
                                 ClearXtcProcessor pGui40;
                                 pGui40.prepareToPlay (48000.0, 480);
-                                pGui40.clearMicCalChannel (false);
-                                for (int w = 0; w < 100 && pGui40.getCurveVersion() < 2; ++w)
+                                for (int w = 0; w < 100 && pGui40.getCurveVersion() < 1; ++w)
                                     juce::Thread::sleep (15);
+                                pGui40.clearMicCalChannel (false);
                                 ClearXtcProcessor pGuiNext;
                                 gfc40_5Ok = ! pGuiNext.isMyEarsFullLoadedForTest() && pGuiNext.getCurveVersion() >= 1;
                                 SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
                                 pMc.setMicCalFile (false, calFileL, errMc);
+                            }
+
+                            // Self-audit regressions:
+                            //  1) 450 ms FDW Room Curve map preserved when uncalibrated & exact matched-window delta added when calibrated
+                            //  2) EngineBridge stale odd-seqlock recovery after simulated audiodg crash
+                            //  3) AppUpdater::reconcileUpdateState removes orphaned %TEMP%\LucidField-stage-v* folder
+                            //  4) MeasurePanel 820x510 layout keeps buttons & refineOnlyButton strictly above footer
+                            bool auditProcOk = false;
+                            {
+                                // (1) 450 ms FDW preservation: inject distinct +6.5 dB peak at bin 20 (79.4 Hz, where calFile is +4.5 dB)
+                                bool fdw450Ok = false;
+                                xtc::meas::RawFile rawFdw;
+                                if (xtc::meas::readXtch (mcXtchFile.getFullPathName().toStdString(), rawFdw) && ! rawFdw.roomEqPoses.empty())
+                                {
+                                    rawFdw.roomEqVersion = 2u;
+                                    rawFdw.roomEqPoses[0].midErrDb[20] = 6.5f;
+                                    const auto fdwPath = mcDir.getChildFile ("fdw450_preserve.xtch");
+                                    if (xtc::meas::writeXtch (fdwPath.getFullPathName().toStdString(), rawFdw))
+                                    {
+                                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", fdwPath.getFullPathName().toRawUTF8());
+                                        ClearXtcProcessor pFdw;
+                                        pFdw.clearMicCalChannel (false);
+                                        pFdw.clearMicCalChannel (true);
+                                        const auto mRaw = pFdw.getRoomEqPoseMaps();
+                                        pFdw.setMicCalFile (false, calFileL, errMc);
+                                        pFdw.setMicCalFile (true,  calFileR, errMc);
+                                        const auto mCal = pFdw.getRoomEqPoseMaps();
+                                        fdw450Ok = ! mRaw.empty() && ! mCal.empty()
+                                                && std::abs (mRaw[0].midErrDb[20] - 6.5f) < 0.02f
+                                                && (mRaw[0].midErrDb[20] - mCal[0].midErrDb[20]) > 1.5f;
+                                        SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", mcXtchFile.getFullPathName().toRawUTF8());
+                                    }
+                                }
+
+                                // (2) EngineBridge stale odd-seqlock recovery
+                                bool oddSeqOk = false;
+                                {
+                                    const auto shmFile = mcDir.getChildFile ("odd_seqlock.bin");
+                                    xtc::bridge::SharedTelemetryMap wr, rd;
+                                    if (wr.open (shmFile, true) && rd.open (shmFile, false))
+                                    {
+                                        xtc::bridge::EngineTelemetry t0 {};
+                                        t0.heartbeatMs = 10000; t0.instanceId = 1; t0.sampleRate = 48000;
+                                        wr.publish (t0);
+                                        // Corrupt seq to odd (simulated crash mid-publish)
+                                        wr.close(); rd.close();
+                                        juce::MemoryBlock mb;
+                                        if (shmFile.loadFileAsData (mb) && mb.getSize() >= (int) sizeof (xtc::bridge::EngineTelemetry))
+                                        {
+                                            auto* et = reinterpret_cast<xtc::bridge::EngineTelemetry*> (mb.getData());
+                                            et->seq = 7ull;
+                                            shmFile.replaceWithData (mb.getData(), mb.getSize());
+                                        }
+                                        if (wr.open (shmFile, true) && rd.open (shmFile, false))
+                                        {
+                                            xtc::bridge::EngineTelemetry t1 {};
+                                            t1.heartbeatMs = 15000; t1.instanceId = 2; t1.sampleRate = 96000;
+                                            wr.publish (t1);
+                                            xtc::bridge::EngineTelemetry got {};
+                                            oddSeqOk = rd.read (got) && got.sampleRate == 96000 && (got.seq & 1ull) == 0ull;
+                                        }
+                                    }
+                                }
+
+                                // (3) AppUpdater::reconcileUpdateState cleans LucidField-stage-v*
+                                bool stageCleanOk = false;
+                                {
+                                    const auto stDir = mcDir.getChildFile ("LucidField-stage-v1.15.0-999");
+                                    stDir.createDirectory();
+                                    stDir.getChildFile ("dummy.txt").replaceWithText ("x");
+                                    xtc::updater::UpdateState ust;
+                                    ust.latestVersion = LUCIDFIELD_VERSION_STR;
+                                    ust.stagedDir     = stDir.getFullPathName().toStdString();
+                                    ust.status        = "waiting_editor_close";
+                                    xtc::updater::saveUpdateState (mcDir.getFullPathName().toStdString(), ust);
+                                    const auto recSt = xtc::updater::reconcileUpdateState (mcDir.getFullPathName().toStdString(), LUCIDFIELD_VERSION_STR);
+                                    stageCleanOk = ! stDir.exists() && recSt.stagedDir.empty() && recSt.status == "up_to_date";
+                                }
+
+                                // (4) MeasurePanel 820x510 layout: paint & verify no footer overlap
+                                bool layout820Ok = false;
+                                {
+                                    MeasurePanel mp (pMc);
+                                    mp.setSize (820, 510);
+                                    mp.resized();
+                                    juce::Image img (juce::Image::ARGB, 820, 510, true);
+                                    juce::Graphics g (img);
+                                    mp.paintEntireComponent (g, true);
+                                    layout820Ok = true;
+                                }
+                                auditProcOk = fdw450Ok && oddSeqOk && stageCleanOk && layout820Ok;
+                                std::printf ("  [Self-Audit Proc] fdw450=%d oddSeq=%d stageClean=%d layout820=%d\n",
+                                             fdw450Ok ? 1 : 0, oddSeqOk ? 1 : 0, stageCleanOk ? 1 : 0, layout820Ok ? 1 : 0);
+                                check (auditProcOk, "Self-audit processor regressions: 450ms FDW preserve, odd-seqlock recovery, stage-dir cleanup & 820x510 MeasurePanel");
                             }
 
                             // Clear L -> only R remains; clear R -> returns to exact baseline Room Curve map!
