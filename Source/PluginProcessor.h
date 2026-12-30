@@ -72,6 +72,14 @@ public:
     void setAllPassHighEnabled (bool enable, bool persist = true);
     static juce::File getAllPassHighFile();
 
+    // v1.17.0: Automatic 2-Person Listener Detection & Opt-In Safe Stage Softening (default OFF)
+    bool isDualZoneEnabled() const { return dualZoneEnabled.load (std::memory_order_relaxed); }
+    void setDualZoneEnabled (bool enable, bool persist = true);
+    static juce::File getDualZoneFile();
+    bool isSecondListenerDetected() const noexcept { return liveSecondListener.load (std::memory_order_relaxed); }
+    void setSimulatedSecondListener (bool enable) noexcept { simSecondListener.store (enable, std::memory_order_release); }
+    bool getHeadTrackRoomVision (xtc::ht::RoomVisionBlock& outRv) const;
+
     // Read-only Room Curve data (25-534 Hz 3D position map for Room Diagnosis → "룸 커브")
     int  getRoomEqPoseCount() const noexcept { return roomEqPoseCount.load (std::memory_order_relaxed); }
     std::vector<xtc::RoomEqPoseMap> getRoomEqPoseMaps();
@@ -218,6 +226,7 @@ private:
     void checkCompareFlag();
     void checkPhaseGuardFlag();
     void checkAllPassHighFlag();
+    void checkDualZoneFlag();
     void checkMicCalFiles (bool forceReload = false);
     std::vector<xtc::RoomEqPoseMap> buildEffectiveRoomEqMapsLocked (const xtc::MeasuredSet& activeSet,
                                                                     std::array<float, xtc::kRoomEqBins>* outTargetDb = nullptr) const;
@@ -253,8 +262,16 @@ private:
     std::vector<float> sideMonoIn;
     std::vector<float> guardLo, guardMd;
     xtc::dyn::ContentPhaseGuard phaseGuard;
+    float dualXtcScale = 1.0f;
     std::atomic<bool> phaseGuardEnabled { false };
     std::atomic<bool> allPassHighEnabled { true };
+    std::atomic<bool> dualZoneEnabled { false };
+    std::atomic<bool> liveSecondListener { false };
+    std::atomic<bool> simSecondListener { false };
+    std::atomic<bool> liveVisFpValid { false };
+    std::array<uint8_t, 32> liveVisFp {};
+    juce::SpinLock visFpLock;
+    std::atomic<float> cachedCurVisSim { -1.0f };
     std::atomic<int>  roomEqPoseCount { 0 };
     juce::CriticalSection dspFlagLock;
     std::atomic<int>  roomHistoryCount { 0 };

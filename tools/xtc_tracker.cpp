@@ -91,12 +91,13 @@ struct OneEuroFilter
     float leadPrev  = 0.0f;
     float outPrev   = 0.0f;
     float lastVel   = 0.0f;   // gated 2-frame-consistent velocity exported to audio thread
+    float aPrev     = 0.0f;   // v1.17.0: biomechanical acceleration state for onset boost & zero-overshoot stop braking
     bool  heldPrev  = false;
 
     void reset() noexcept
     {
         init = false; heldPrev = false;
-        xPrev = dxPrev = rawPrev = rawPrev2 = rawPrev3 = vInstPrev = leadPrev = outPrev = lastVel = 0.0f;
+        xPrev = dxPrev = rawPrev = rawPrev2 = rawPrev3 = vInstPrev = leadPrev = outPrev = lastVel = aPrev = 0.0f;
         dtPrev = dtPrev2 = 1.0f / 60.0f;
     }
 
@@ -122,6 +123,7 @@ struct OneEuroFilter
             leadPrev  = 0.0f;
             outPrev   = x;
             lastVel   = 0.0f;
+            aPrev     = 0.0f;
             heldPrev  = false;
             return x;
         }
@@ -169,6 +171,11 @@ struct OneEuroFilter
         }
         const float aD       = alphaOf (effDCut, dt);
         const float dxHat    = aD * dx + (1.0f - aD) * dxPrev;
+        // v1.17.0: Spike-guarded biomechanical acceleration estimate (filtered at 3.5 Hz, zeroed during spikes)
+        const float aRaw     = notSpikeNow ? std::clamp ((dxHat - dxPrev) / std::max (dt, 0.008f), -400.0f, 400.0f) : 0.0f;
+        const float aAcc     = alphaOf (3.5f * r, dt);
+        const float aHat     = aAcc * aRaw + (1.0f - aAcc) * aPrev;
+        aPrev = aHat;
         const float vForBeta = (effKnee <= 0.0f || confirmedMove || confirmedMicro) ? std::abs (dxHat)
                                                                                     : std::min (std::abs (dxHat), 0.5f * std::max (1.0f, vDead));
         const float cut      = minCutoff * r + beta * (r * r) * vForBeta;
@@ -220,7 +227,15 @@ struct OneEuroFilter
             const float gate = u * u * (3.0f - 2.0f * u);
             const float leadScale = r >= 0.999f ? 1.0f : std::clamp ((r - 0.65f) / 0.30f, 0.0f, 1.0f);
             const float tgtVel = gate * vEff * leadScale;
-            tgt = std::clamp (leadSec * tgtVel, -maxLead, maxLead);
+            // v1.17.0: Minimum-jerk biomechanical acceleration-braking lead (+0.5*a*T^2):
+            // trims fast-turn onset lag AND automatically brakes on deceleration (zero rest jitter / zero spike amplification).
+            float accTerm = 0.0f;
+            if (notSpikeNow && r >= 0.72f && gate > 0.05f)
+            {
+                const float accLim = 0.35f * maxLead;
+                accTerm = gate * leadScale * std::clamp (0.5f * aHat * leadSec * leadSec, -accLim, accLim);
+            }
+            tgt = std::clamp (leadSec * tgtVel + accTerm, -maxLead, maxLead);
             const float tauX = 1.0f / (2.0f * (float) kPi * std::max (0.5f, cut));
             const bool reversedNow = (v1 * leadPrev < 0.0f) && (std::abs (v1) > vDead);
             if (std::abs (tgt) < std::abs (leadPrev))
@@ -2828,6 +2843,7 @@ private:
         AsyncFaceWorker::OthersResult res;
         if (! asyncAnchor.pollOthers (res) || ! vision.trackingLocked)
             return;
+        updateSecondListener (res.faces, res.w, res.h);
         FaceBox b;
         const FaceBox now { cx() - 0.5f * faceW(), cy() - 0.5f * faceH(), faceW(), faceH() };
         if (! likeliest (res.faces, res.w, res.h, b) || unlikeSeat (b) > unlikeSeat (now) - 2.0f)
@@ -2847,6 +2863,63 @@ private:
             othersSeen = 0;
         else if (++othersSeen >= 2)
             takeFar (pic, b, nowUs);
+    }
+
+public:
+    // v1.17.0: Sustained 2nd-listener presence tracker piggybacking on async 3-second full-frame face scans (0% extra CPU).
+    // Rejects tiny background photos/TV faces (w < 0.03 or < 0.50x primary face) and 1-frame passersby (requires 2 consecutive scans).
+    struct SecondListenerState
+    {
+        int  seenStreak   = 0;
+        int  absentStreak = 0;
+        bool active       = false;
+        uint32_t count    = 1;
+
+        void reset() noexcept { seenStreak = absentStreak = 0; active = false; count = 0; }
+
+        bool step (const std::vector<FaceBox>& faces, int fullW, int fullH,
+                   float primaryCx, float primaryCy, float primaryW) noexcept
+        {
+            if (fullW <= 0 || fullH <= 0 || primaryW < 0.02f) return active;
+            uint32_t validExtra = 0;
+            for (const auto& f : faces)
+            {
+                const float fw  = f.w / (float) fullW;
+                const float fh  = f.h / (float) fullH;
+                const float fcx = (f.x + 0.5f * f.w) / (float) fullW;
+                const float fcy = (f.y + 0.5f * f.h) / (float) fullH;
+                if (fw < 0.03f || fh < 0.03f) continue;
+                if (fw < 0.50f * primaryW || fw > 1.90f * primaryW) continue;
+                const float dx = std::abs (fcx - primaryCx);
+                const float d2 = std::hypot (fcx - primaryCx, fcy - primaryCy);
+                if (dx >= 1.50f * primaryW || d2 >= 1.80f * primaryW)
+                    ++validExtra;
+            }
+            if (validExtra > 0)
+            {
+                absentStreak = 0;
+                if (++seenStreak >= 2) active = true;
+                count = active ? (1u + validExtra) : 1u;
+            }
+            else
+            {
+                seenStreak = 0;
+                if (++absentStreak >= 2) active = false;
+                count = active ? std::max (2u, count) : 1u;
+            }
+            return active;
+        }
+    };
+
+    bool     isSecondListenerActive() const noexcept { return secondListener.active; }
+    uint32_t sustainedListenerCount() const noexcept { return vision.trackingLocked ? std::max (1u, secondListener.count) : 0u; }
+    void     resetSecondListener() noexcept          { secondListener.reset(); }
+
+private:
+    SecondListenerState secondListener;
+    void updateSecondListener (const std::vector<FaceBox>& faces, int w, int h) noexcept
+    {
+        secondListener.step (faces, w, h, cx(), cy(), faceW());
     }
 };
 
@@ -5433,6 +5506,60 @@ int runSelfTest()
                 check ("v1.13.2 headTracking: PictureFit carries occlusion diagnostics, OneEuro midRelMove & smooth velocity braking",
                        fitDiagCarriedOk && midRelMoveOk && smoothBrakeOk);
             }
+
+            // v1.17.0 regression checks:
+            //   1) Biomechanical acceleration-braking lead in OneEuroFilter: zero rest jitter, zero spike amp, clean turn tracking
+            //   2) RoomKeeper::computeVisualFingerprint: illumination-invariant (>0.96 under 1.8x exposure) & room-change sensitive (<0.80)
+            //   3) SecondListenerState hysteresis: rejects tiny poster & 1-frame passerby, locks on 2 scans, clears on 2 absent scans
+            {
+                OneEuroFilter fAcc { 2.0f, 0.45f, 2.0f, 10.0f, 26.0f, 0.024f, 2.4f, 0.65f };
+                float maxRestDev = 0.0f;
+                for (int k = 0; k < 40; ++k)
+                    maxRestDev = std::max (maxRestDev, std::abs (fAcc.filter (0.0f, 1.0f / 60.0f, 1.0f)));
+                const float spikeOut = std::abs (fAcc.filter (12.0f, 1.0f / 60.0f, 1.0f));
+                const bool accSafeOk = (maxRestDev < 1.0e-5f) && (spikeOut < 2.2f);
+
+                // Visual room fingerprint illumination invariance vs structural change
+                const int rw = 160, rh = 90;
+                std::vector<float> imgBase ((size_t) (rw * rh), 40.0f), imgBright ((size_t) (rw * rh), 0.0f), imgChanged ((size_t) (rw * rh), 40.0f);
+                for (int y = 0; y < rh; ++y)
+                    for (int x = 0; x < rw; ++x)
+                    {
+                        float v = 40.0f;
+                        if (x < 45 && (x % 8) < 4) v += 60.0f;          // left window blinds stripes (vertical edges)
+                        if (x > 115 && y > 10 && y < 80) v += 45.0f;    // right door frame
+                        imgBase[(size_t) (y * rw + x)]    = v;
+                        imgBright[(size_t) (y * rw + x)]  = std::min (250.0f, v * 1.8f + 12.0f);
+                        float vc = 40.0f;
+                        if (y < 30 && (y % 6) < 3) vc += 85.0f;         // curtains drawn / different horizontal structure
+                        imgChanged[(size_t) (y * rw + x)] = vc;
+                    }
+                const std::vector<xtc::room::Hide> hideCenter { { 0.40f, 0.30f, 0.60f, 1.0f } };
+                std::array<uint8_t, 32> fpBase {}, fpBright {}, fpChanged {};
+                const bool fpOk1 = xtc::room::RoomKeeper::computeVisualFingerprint (imgBase.data(), rw, rh, hideCenter, fpBase);
+                const bool fpOk2 = xtc::room::RoomKeeper::computeVisualFingerprint (imgBright.data(), rw, rh, hideCenter, fpBright);
+                const bool fpOk3 = xtc::room::RoomKeeper::computeVisualFingerprint (imgChanged.data(), rw, rh, hideCenter, fpChanged);
+                const float simSame   = xtc::ht::visualFingerprintSimilarity (fpBase.data(), fpBright.data());
+                const float simChange = xtc::ht::visualFingerprintSimilarity (fpBase.data(), fpChanged.data());
+                const bool visFpOk    = fpOk1 && fpOk2 && fpOk3 && (simSame > 0.96f) && (simChange < 0.78f);
+
+                // Second-listener hysteresis
+                FaceFollower::SecondListenerState sl {};
+                const FaceBox fPrimary { 150.0f, 80.0f, 20.0f, 24.0f };
+                const FaceBox fPoster  { 30.0f,  40.0f,  4.0f,  5.0f }; // too tiny (w=0.0125 < 0.03)
+                const FaceBox fGuest   { 225.0f, 82.0f, 19.0f, 23.0f }; // real 2nd listener at valid distance & separation
+                const bool s0 = ! sl.step ({ fPrimary, fPoster }, 320, 180, 0.50f, 0.51f, 0.0625f);
+                const bool s1 = ! sl.step ({ fPrimary, fGuest  }, 320, 180, 0.50f, 0.51f, 0.0625f); // 1st scan: passerby guard
+                const bool s2 =   sl.step ({ fPrimary, fGuest  }, 320, 180, 0.50f, 0.51f, 0.0625f); // 2nd scan: locked!
+                const bool s3 =   sl.step ({ fPrimary          }, 320, 180, 0.50f, 0.51f, 0.0625f); // 1st absent: hold
+                const bool s4 = ! sl.step ({ fPrimary          }, 320, 180, 0.50f, 0.51f, 0.0625f); // 2nd absent: cleared!
+                const bool slOk = s0 && s1 && s2 && s3 && s4;
+
+                std::printf ("     v1.17.0 HT: accSafe=(rest=%.1e,gl=%.2f,ok=%d) visFp=(same=%.3f,chg=%.3f,ok=%d) secondListener=%d\n",
+                             maxRestDev, spikeOut, accSafeOk ? 1 : 0, simSame, simChange, visFpOk ? 1 : 0, slOk ? 1 : 0);
+                check ("v1.17.0 breakthroughs: OneEuro accel-braking safety, illumination-invariant room visFp & 2nd-listener hysteresis",
+                       accSafeOk && visFpOk && slOk);
+            }
         }
     }
 
@@ -7198,6 +7325,22 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);
+        {
+            if (! following)
+                follower.resetSecondListener();
+            xtc::ht::RoomVisionBlock rv {};
+            rv.updatedMs = frameCaptureMs;
+            std::array<uint8_t, 32> fp {};
+            if (room.getVisualFingerprint (fp))
+            {
+                std::memcpy (rv.visFp, fp.data(), 32);
+                rv.flags |= 1u;
+            }
+            if (following && follower.isSecondListenerActive())
+                rv.flags |= 2u;
+            rv.faceCount = following ? follower.sustainedListenerCount() : 0u;
+            shm.writeRoomVision (rv);
+        }
         float coachX = outPose.xCm, coachZ = outPose.zCm;
         if (following && outPose.cameraDistCm > 1.0f)
         {

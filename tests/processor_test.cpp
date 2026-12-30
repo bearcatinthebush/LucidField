@@ -6095,6 +6095,70 @@ int main()
                                && zeroDoubleCalOk && clearRestoreOk && v2VerifyOk && uiPaintOk && gfc40_5Ok,
                                "Processor Dual L/R MicCal + 40-2/40-5 (empty default, indep L/R, 3D off-center delta, hashes, zero double-cal, GFC3 refresh & Room Curve UI)");
                     }
+
+                    // [v1.17.0 Breakthroughs Proc] Dual-Zone 2-Person Safe Softening end-to-end
+                    {
+                        auto p17 = make (48000.0, 480, [] (juce::AudioProcessor& a)
+                        {
+                            setParam (a, "output", 0.0f);
+                            auto& cp = dynamic_cast<ClearXtcProcessor&> (a);
+                            cp.setPhaseGuardEnabled (false, false);
+                            cp.setDualZoneEnabled   (false, false);
+                        });
+                        auto& cp17 = dynamic_cast<ClearXtcProcessor&> (*p17);
+                        settle (*p17, 480);
+
+                        const bool defOffOk = ! cp17.isDualZoneEnabled();
+                        const int lat17 = cp17.getLatencySamples();
+                        cp17.setDualZoneEnabled (true, false);
+                        cp17.setSimulatedSecondListener (true);
+                        juce::AudioBuffer<float> mImp (2, 2400);
+                        mImp.clear();
+                        mImp.setSample (0, 0, 0.5f);
+                        mImp.setSample (1, 0, 0.5f);
+                        const auto mOut = run (*p17, mImp, 480);
+                        float monoErr17 = 0.0f;
+                        for (int i = 0; i < mOut.getNumSamples(); ++i)
+                        {
+                            const float exp = (i == lat17) ? 0.5f : 0.0f;
+                            monoErr17 = std::max ({ monoErr17,
+                                                    std::abs (mOut.getSample (0, i) - exp),
+                                                    std::abs (mOut.getSample (1, i) - exp) });
+                        }
+                        juce::AudioBuffer<float> toneL (2, 48000);
+                        for (int i = 0; i < 48000; ++i)
+                        {
+                            toneL.setSample (0, i, 0.35f * (float) std::sin (2.0 * xtc::kPi * 300.0 * (double) i / 48000.0));
+                            toneL.setSample (1, i, 0.0f);
+                        }
+                        cp17.setSimulatedSecondListener (false);
+                        const auto soloOut = run (*p17, toneL, 480);
+                        bool ext17 = false;
+                        const auto telSolo = cp17.getLiveTelemetry (ext17);
+                        cp17.setSimulatedSecondListener (true);
+                        const auto dualOut = run (*p17, toneL, 480);
+                        const auto telDual = cp17.getLiveTelemetry (ext17);
+                        double soloSideE = 0.0, dualSideE = 0.0;
+                        for (int i = 36000; i < 48000; ++i)
+                        {
+                            const double sS = 0.5 * (soloOut.getSample (0, i) - soloOut.getSample (1, i));
+                            const double dS = 0.5 * (dualOut.getSample (0, i) - dualOut.getSample (1, i));
+                            soloSideE += sS * sS;
+                            dualSideE += dS * dS;
+                        }
+                        const double dualDeltaDb = 10.0 * std::log10 (std::max (1e-18, dualSideE) / std::max (1e-18, soloSideE));
+                        const bool tel17Ok = ((telDual.flags & xtc::bridge::kFlagDualZoneOn) != 0)
+                                          && ((telDual.flags & xtc::bridge::kFlagSecondListener) != 0)
+                                          && ((telSolo.flags & xtc::bridge::kFlagSecondListener) == 0);
+                        const bool dualSoftOk = (dualDeltaDb < -1.0);
+                        cp17.setSimulatedSecondListener (false);
+                        cp17.setDualZoneEnabled (false, false);
+
+                        std::printf ("[v1.17.0 DualZone Proc] defOff=%d lat=%d monoErr=%.2e dualSoft=%.2fdB(ok=%d) tel=%d\n",
+                                     defOffOk ? 1 : 0, lat17, monoErr17, dualDeltaDb, dualSoftOk ? 1 : 0, tel17Ok ? 1 : 0);
+                        check (defOffOk && lat17 == 456 && monoErr17 < 1.0e-5f && dualSoftOk && tel17Ok,
+                               "v1.17.0 DualZone proc: 0dB mono invariance, 2-person safe softening & telemetry flags");
+                    }
                 }
             }
     }

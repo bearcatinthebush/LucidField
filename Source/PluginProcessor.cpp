@@ -17,6 +17,7 @@ constexpr const char* kMeasuringFileName     = "LucidField-measuring.flag";
 constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
 constexpr const char* kAllPassHighFileName   = "LucidField-allpass.flag";
+constexpr const char* kDualZoneFileName      = "LucidField-dualzone.flag";
 constexpr const char* kRoomHistoryFileName   = "room-history.bin";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
@@ -163,6 +164,7 @@ ClearXtcProcessor::ClearXtcProcessor()
     checkCompareFlag();
     checkPhaseGuardFlag();
     checkAllPassHighFlag();
+    checkDualZoneFlag();
     checkMicCalFiles (true);
     checkCandidateAbFile();
     if (eqApoGuiHost)
@@ -761,6 +763,7 @@ juce::File ClearXtcProcessor::getMeasuringFlagFile() { return getSignalFolder().
 juce::File ClearXtcProcessor::getCompareFlagFile()   { return getSignalFolder().getChildFile (kCompareFileName); }
 juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().getChildFile (kPhaseGuardFileName); }
 juce::File ClearXtcProcessor::getAllPassHighFile()   { return getSignalFolder().getChildFile (kAllPassHighFileName); }
+juce::File ClearXtcProcessor::getDualZoneFile()      { return getSignalFolder().getChildFile (kDualZoneFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 
 xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
@@ -2273,6 +2276,14 @@ bool ClearXtcProcessor::readHeadTrackPreview (xtc::ht::PreviewBlock& picture, ui
     return headTrackCtrlShm.readPreview (picture, lastSeq);
 }
 
+bool ClearXtcProcessor::getHeadTrackRoomVision (xtc::ht::RoomVisionBlock& outRv) const
+{
+    const juce::ScopedLock sl (htCtrlLock);
+    if (! headTrackCtrlShm.isOpen())
+        return false;
+    return headTrackCtrlShm.readRoomVision (outRv);
+}
+
 void ClearXtcProcessor::setSimulatedHeadPose (bool enable, float xCm, float zCm, float yawDeg, float yCm) noexcept
 {
     simXCm.store (xCm, std::memory_order_relaxed);
@@ -2339,6 +2350,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        liveSecondListener.store (false, std::memory_order_relaxed);
         return;
     }
 
@@ -2359,6 +2371,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
         liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        liveSecondListener.store (simSecondListener.load (std::memory_order_acquire), std::memory_order_relaxed);
         return;
     }
 
@@ -2406,6 +2419,7 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
         liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+        liveSecondListener.store (simSecondListener.load (std::memory_order_acquire), std::memory_order_relaxed);
         return;
     }
 
@@ -2572,6 +2586,27 @@ void ClearXtcProcessor::updateAudioHeadPose (int64_t nowMs, int blockSamples) no
     liveTrackZCm.store (heldZCm, std::memory_order_relaxed);
     liveTrackYawDeg.store (heldYawDeg, std::memory_order_relaxed);
     liveTrackDelayUs.store (wavefrontTracker.getAppliedDelayDiffUs(), std::memory_order_relaxed);
+
+    // v1.17.0: Poll RoomVisionBlock lock-free for sustained 2nd-listener presence & visual room fingerprint
+    bool secDet = simSecondListener.load (std::memory_order_acquire);
+    if (! secDet && ! cmpBypass && headTrackAudioShm.isOpen())
+    {
+        xtc::ht::RoomVisionBlock rv {};
+        if (headTrackAudioShm.readRoomVision (rv) && rv.updatedMs > 0 && (epochNow - rv.updatedMs) < 12000)
+        {
+            secDet = ((rv.flags & 2u) != 0u);
+            if ((rv.flags & 1u) != 0u)
+            {
+                const juce::SpinLock::ScopedTryLockType tl (visFpLock);
+                if (tl.isLocked())
+                {
+                    std::memcpy (liveVisFp.data(), rv.visFp, 32);
+                    liveVisFpValid.store (true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    liveSecondListener.store (secDet, std::memory_order_relaxed);
 }
 
 // Read-only SHM telemetry poll for designer thread when audio is idle: never touches audio-thread held* or convolvers!
@@ -2581,6 +2616,7 @@ void ClearXtcProcessor::pollIdleHeadTrackTelemetry() noexcept
     {
         liveHtOn.store (false, std::memory_order_relaxed);
         liveHtLocked.store (false, std::memory_order_relaxed);
+        liveSecondListener.store (false, std::memory_order_relaxed);
         return;
     }
     if (simPoseEnabled.load (std::memory_order_acquire))
@@ -2592,6 +2628,7 @@ void ClearXtcProcessor::pollIdleHeadTrackTelemetry() noexcept
         liveTrackZCm.store (simZCm.load (std::memory_order_relaxed), std::memory_order_relaxed);
         liveTrackYawDeg.store (simYawDeg.load (std::memory_order_relaxed), std::memory_order_relaxed);
         liveTrackFps.store (120.0f, std::memory_order_relaxed);
+        liveSecondListener.store (simSecondListener.load (std::memory_order_acquire), std::memory_order_relaxed);
         return;
     }
     bool htOn = htConfigEnabled.load (std::memory_order_relaxed);
@@ -2613,6 +2650,7 @@ void ClearXtcProcessor::pollIdleHeadTrackTelemetry() noexcept
         liveTrackYCm.store (0.0f, std::memory_order_relaxed);
         liveTrackZCm.store (0.0f, std::memory_order_relaxed);
         liveTrackYawDeg.store (0.0f, std::memory_order_relaxed);
+        liveSecondListener.store (simSecondListener.load (std::memory_order_acquire), std::memory_order_relaxed);
         return;
     }
     const int64_t epochNow = xtc::ht::nowEpochMs();
@@ -2628,6 +2666,25 @@ void ClearXtcProcessor::pollIdleHeadTrackTelemetry() noexcept
         liveTrackZCm.store (std::clamp (pose.zCm, -90.0f, 90.0f), std::memory_order_relaxed);
         liveTrackYawDeg.store (std::clamp (pose.yawDeg, -75.0f, 75.0f), std::memory_order_relaxed);
     }
+    bool secDet = simSecondListener.load (std::memory_order_acquire);
+    if (! secDet && headTrackAudioShm.isOpen())
+    {
+        xtc::ht::RoomVisionBlock rv {};
+        if (headTrackAudioShm.readRoomVision (rv) && rv.updatedMs > 0 && (epochNow - rv.updatedMs) < 12000)
+        {
+            secDet = ((rv.flags & 2u) != 0u);
+            if ((rv.flags & 1u) != 0u)
+            {
+                const juce::SpinLock::ScopedTryLockType tl (visFpLock);
+                if (tl.isLocked())
+                {
+                    std::memcpy (liveVisFp.data(), rv.visFp, 32);
+                    liveVisFpValid.store (true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    liveSecondListener.store (secDet, std::memory_order_relaxed);
 }
 
 //==============================================================================
@@ -2658,6 +2715,8 @@ void ClearXtcProcessor::publishTelemetry (bool fromAudioThread, int64_t nowMs) n
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
+    if (dualZoneEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDualZoneOn;
+    if (liveSecondListener.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagSecondListener;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     t.midRmsDb       = energyToDb (meterMidLin2.load (std::memory_order_relaxed));
@@ -2737,7 +2796,9 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
                                     | (measureBypass.load() ? xtc::bridge::kFlagMeasuring : 0u)
                                     | (myEarsReadError.load() ? xtc::bridge::kFlagFileReadError : 0u)
                                     | (phaseGuardEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagPhaseGuardOn : 0u)
-                                    | (allPassHighEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagAllPassHighOn : 0u);
+                                    | (allPassHighEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagAllPassHighOn : 0u)
+                                    | (dualZoneEnabled.load (std::memory_order_relaxed) ? xtc::bridge::kFlagDualZoneOn : 0u)
+                                    | (liveSecondListener.load (std::memory_order_relaxed) ? xtc::bridge::kFlagSecondListener : 0u);
             inactive.outputGainDb   = apvts.getRawParameterValue ("output")->load();
             return inactive;
         }
@@ -2764,6 +2825,8 @@ xtc::bridge::EngineTelemetry ClearXtcProcessor::getLiveTelemetry (bool& fromExte
     if (candidateAbActive.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagCandidateAbOn;
     if (phaseGuardEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagPhaseGuardOn;
     if (allPassHighEnabled.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagAllPassHighOn;
+    if (dualZoneEnabled.load (std::memory_order_relaxed))   fl |= xtc::bridge::kFlagDualZoneOn;
+    if (liveSecondListener.load (std::memory_order_relaxed)) fl |= xtc::bridge::kFlagSecondListener;
     t.flags          = fl;
     t.outputGainDb   = apvts.getRawParameterValue ("output")->load();
     const bool activeAudio = localAudio > 0 && (now - localAudio) <= 450;
@@ -2958,6 +3021,36 @@ void ClearXtcProcessor::setAllPassHighEnabled (bool enable, bool persist)
     }
 }
 
+void ClearXtcProcessor::checkDualZoneFlag()
+{
+    const juce::ScopedLock sl (dspFlagLock);
+    const auto f = getDualZoneFile();
+    if (f == juce::File()) return;
+    bool want = false;
+    if (f.existsAsFile())
+    {
+        std::string raw;
+        if (! xtc::ht::readTextFileResilient (f.getFullPathName().toStdString(), raw))
+            return;
+        const auto t = juce::String::fromUTF8 (raw.c_str()).trim();
+        if (t == "1" || t.equalsIgnoreCase ("on") || t.equalsIgnoreCase ("true"))
+            want = true;
+        else if (t == "0" || t.equalsIgnoreCase ("off") || t.equalsIgnoreCase ("false"))
+            want = false;
+        else
+            return;
+    }
+    dualZoneEnabled.store (want, std::memory_order_relaxed);
+}
+
+void ClearXtcProcessor::setDualZoneEnabled (bool enable, bool persist)
+{
+    const juce::ScopedLock sl (dspFlagLock);
+    if (persist)
+        writeSignalFile (getDualZoneFile(), enable ? "1" : "0");
+    dualZoneEnabled.store (enable, std::memory_order_relaxed);
+}
+
 void ClearXtcProcessor::checkMeasuringFlag()
 {
     const auto f = getMeasuringFlagFile();
@@ -3150,13 +3243,32 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
     }
     refreshLiveVerifyRecord();
     int64_t histEpochMs = 0;
+    std::array<uint8_t, 32> snapVisFp {};
+    bool haveVisFp = false;
+    if (liveVisFpValid.load (std::memory_order_acquire))
+    {
+        const juce::SpinLock::ScopedLockType slVp (visFpLock);
+        snapVisFp = liveVisFp;
+        haveVisFp = true;
+    }
+    float curVisSim = -1.0f, bestHistVisSim = -1.0f;
     const int histCount = histFile.existsAsFile()
-                        ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs)
+                        ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs,
+                                                                     haveVisFp ? snapVisFp.data() : nullptr, &curVisSim, &bestHistVisSim)
                         : 0;
+    cachedCurVisSim.store (curVisSim, std::memory_order_relaxed);
     const int64_t measMs = histEpochMs > 0 ? histEpochMs : t.toMilliseconds();
     myEarsMeasuredEpochMs.store (measMs, std::memory_order_relaxed);
     const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measMs) / 3600000.0);
-    const float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
+    float invMix = histCount > 0 ? (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0) : 0.0f;
+    // v1.17.0: Visual-acoustic room-state modulation:
+    //   - Live room visually unchanged (sim >= 0.90) -> cap age dilution at 0.35 so sharp same-room XTC stays crisp
+    //   - Live room visually changed (0 <= sim < 0.78) -> engage matched multi-day invariant pool immediately (>= 0.75)
+    if (histCount > 0 && curVisSim >= 0.0f)
+    {
+        if (curVisSim >= 0.90f)      invMix = std::min (invMix, 0.35f);
+        else if (curVisSim < 0.78f)  invMix = std::max (invMix, 0.75f);
+    }
     roomHistoryCount.store (histCount, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
     ClosedLoopInfo freshCl {};
@@ -3343,6 +3455,7 @@ void ClearXtcProcessor::run()
             checkMeasuringFlag();
             checkPhaseGuardFlag();
             checkAllPassHighFlag();
+            checkDualZoneFlag();
             checkMicCalFiles();
             checkCandidateAbFile();
             checkMyEarsFile();
@@ -3388,14 +3501,17 @@ void ClearXtcProcessor::run()
         if (tick % 66 == 0)
             stepListeningHabits (nowMs);
 
-        // Refresh age-aware multi-day room-invariant mix every ~60 s so long-running AUDIODG.EXE ramps smoothly as a sitting ages
+        // Refresh age-aware & visual-room-state-aware multi-day room-invariant mix every ~60 s
         if (tick % 4000 == 0 && roomHistoryCount.load (std::memory_order_relaxed) > 0)
         {
             const int64_t measMs = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
             if (measMs > 0)
             {
                 const double ageHours = std::max (0.0, (double) (nowMs - measMs) / 3600000.0);
-                const float wantMix   = (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0);
+                float wantMix         = (float) std::clamp ((ageHours - 6.0) / 12.0, 0.0, 1.0);
+                const float curSim    = cachedCurVisSim.load (std::memory_order_relaxed);
+                if (curSim >= 0.90f)                  wantMix = std::min (wantMix, 0.35f);
+                else if (curSim >= 0.0f && curSim < 0.78f) wantMix = std::max (wantMix, 0.75f);
                 if (std::abs (wantMix - roomInvariantMixVal.load (std::memory_order_relaxed)) >= 0.05f)
                 {
                     roomInvariantMixVal.store (wantMix, std::memory_order_relaxed);
@@ -3459,6 +3575,7 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
     guardLo.assign ((size_t) maxBlock, 1.0f);
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
+    dualXtcScale = 1.0f;
     liveStageMeter.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
     audioChainPrepared = true;
@@ -3550,6 +3667,7 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
     guardLo.assign ((size_t) maxBlock, 1.0f);
     guardMd.assign ((size_t) maxBlock, 1.0f);
     phaseGuard.prepare (sampleRate);
+    dualXtcScale = 1.0f;
     liveStageMeter.prepare (sampleRate);
     meterGuardShare.store (1.0f, std::memory_order_relaxed);
 
@@ -4018,6 +4136,13 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             delaySwapLat = curBankLat;
         }
 
+        // v1.17.0: Optional 2-Person Safe Stage softening (smoothly scales XTC delta to 0.30 when 2nd listener is present)
+        const bool dualSoft = dualZoneEnabled.load (std::memory_order_relaxed)
+                           && liveSecondListener.load (std::memory_order_relaxed)
+                           && ! measureBypass.load (std::memory_order_relaxed);
+        const float dualTarget = dualSoft ? 0.30f : 1.0f;
+        const float dualAlpha  = 1.0f - std::exp (-1.0f / (0.60f * (float) std::max (8000.0, currentSampleRate.load (std::memory_order_relaxed))));
+
         float maxAbsSide = 0.0f;
         for (int i = 0; i < m; ++i)
         {
@@ -4031,6 +4156,13 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             const float rawL = L[pos + i];
             const float rawR = R[pos + i];
             phaseGuard.step (rawL, rawR, guardOn, guardLo[(size_t) i], guardMd[(size_t) i]);
+            if (dualSoft || dualXtcScale < 0.9999f)
+            {
+                dualXtcScale += dualAlpha * (dualTarget - dualXtcScale);
+                if (! dualSoft && dualXtcScale > 0.9995f) dualXtcScale = 1.0f;
+                guardLo[(size_t) i] *= dualXtcScale;
+                guardMd[(size_t) i] *= dualXtcScale;
+            }
             const float s = 0.5f * (rawL + rawR);
             const float d = 0.5f * (rawL - rawR);
             centreDelay.pushSample (0, s);

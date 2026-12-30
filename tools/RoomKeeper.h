@@ -70,6 +70,7 @@ public:
             const HANDLE me = GetCurrentThread();
             const int before = GetThreadPriority (me);
             SetThreadPriority (me, THREAD_PRIORITY_BELOW_NORMAL);
+            d.hasVisFp = computeVisualFingerprint (sum.data(), sumW, sumH, hide, d.visFp);
             finder.find (sum.data(), sumW, sumH, note && known == nullptr ? 300 : 420, hide, d.marks);
             if (note && known != nullptr)   d.lasting = RoomComparer::lasting (*known, d.marks, 220);
             else if (known != nullptr)      d.found = comparer.compare (*known, d.marks, turn, focal);
@@ -109,6 +110,11 @@ public:
         if (! job.valid() || (! here && job.wait_for (std::chrono::seconds (0)) != std::future_status::ready))
             return false;
         const Done d = job.get();
+        if (d.hasVisFp)
+        {
+            lastVisFp    = d.visFp;
+            hasLastVisFp = true;
+        }
         if ((! zeroReady && ! holdZero) || d.note == valid) // the zero changed while the picture was looked at
             return false;
         if (d.note) { noted (d, zero, nowUs); return false; }
@@ -193,6 +199,62 @@ public:
     Spot toRoom (const Spot& s) const noexcept { return through (turn.back(), s); }
     const xtc::ht::PersistedConfig& zeroInRoom (float yawDeg) noexcept { inRoom.zeroYawDeg = yawDeg; return inRoom; }
 
+    // Illumination-invariant 4x4 spatial gradient room-state fingerprint (zero raw pixels, listener masked out).
+    // Invariant to uniform lighting/exposure scale while sensitive to curtain/door/chair acoustic state changes.
+    static bool computeVisualFingerprint (const float* g, int w, int h,
+                                          const std::vector<Hide>& hide,
+                                          std::array<uint8_t, 32>& outFp) noexcept
+    {
+        outFp.fill (0);
+        if (g == nullptr || w < 40 || h < 30) return false;
+        double acc[32] {};
+        int    cnt[16] {};
+        const float invW = 1.0f / (float) w, invH = 1.0f / (float) h;
+        for (int y = 2; y < h - 2; ++y)
+        {
+            const float ny = (float) y * invH;
+            const int   cy = std::clamp ((y * 4) / h, 0, 3);
+            const float* rU = g + (size_t) (y - 1) * (size_t) w;
+            const float* rM = g + (size_t) y * (size_t) w;
+            const float* rD = g + (size_t) (y + 1) * (size_t) w;
+            for (int x = 2; x < w - 2; ++x)
+            {
+                const float nx = (float) x * invW;
+                bool masked = false;
+                for (const auto& hb : hide)
+                    if (nx >= hb.x0 && nx <= hb.x1 && ny >= hb.y0 && ny <= hb.y1) { masked = true; break; }
+                if (masked) continue;
+                const int cx   = std::clamp ((x * 4) / w, 0, 3);
+                const int cell = cy * 4 + cx;
+                acc[cell * 2 + 0] += std::abs ((double) rM[x + 1] - (double) rM[x - 1]);
+                acc[cell * 2 + 1] += std::abs ((double) rD[x]     - (double) rU[x]);
+                ++cnt[cell];
+            }
+        }
+        double norm2 = 0.0;
+        for (int c = 0; c < 16; ++c)
+        {
+            if (cnt[c] > 0)
+            {
+                acc[c * 2 + 0] /= (double) cnt[c];
+                acc[c * 2 + 1] /= (double) cnt[c];
+            }
+            norm2 += acc[c * 2 + 0] * acc[c * 2 + 0] + acc[c * 2 + 1] * acc[c * 2 + 1];
+        }
+        if (norm2 < 1.0) return false;   // dark / covered lens
+        const double invN = 255.0 / std::sqrt (norm2);
+        for (int i = 0; i < 32; ++i)
+            outFp[(size_t) i] = (uint8_t) std::clamp ((int) std::lround (acc[i] * invN), 0, 255);
+        return true;
+    }
+
+    bool getVisualFingerprint (std::array<uint8_t, 32>& out) const noexcept
+    {
+        if (! hasLastVisFp) return false;
+        out = lastVisFp;
+        return true;
+    }
+
     Compared last;                                          // for the self test and the log
     int looks = 0, missed = 0, followed = 0, learnt = 0;
 
@@ -201,10 +263,12 @@ private:
     static constexpr size_t kKept    = 1000;                // corners of all lights together, evening and day; about 300 show at a time
     static constexpr float kMoves = 0.0007f;                // a turn below this (picture widths; 2 mm at two metres) is left alone
 
-    struct Done { bool note = false, learn = false; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
+    struct Done { bool note = false, learn = false, hasVisFp = false; std::array<uint8_t, 32> visFp {}; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
 
     std::string folder, camera, roomCamera;
     bool  valid = false, still = true, zeroReady = false, holdZero = false, doubt = false, hasSeat = false, opened = false, focalCalibrated = false;
+    bool  hasLastVisFp = false;
+    std::array<uint8_t, 32> lastVisFp {};
     int   roomW = 0, roomH = 0, sumW = 0, sumH = 0, count = 0, tries = 0, elsewhere = 0;
     std::shared_ptr<const std::vector<Mark>> marks, first;  // the noted room; what the first of two looks at a new one found
     std::shared_ptr<const std::vector<Mark>> minuteAgo;     // what a good look showed about a minute ago

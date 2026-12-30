@@ -75,7 +75,8 @@ juce::File newestRecorderWav()
     return best;
 }
 
-bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Adopted& how)
+bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Adopted& how,
+                  const uint8_t* visFp32 = nullptr)
 {
     target.getParentDirectory().createDirectory();
     const auto histFile = target.getSiblingFile ("room-history.bin");
@@ -107,7 +108,7 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
     tmp.deleteFile();
     if (ok)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
-                                              juce::Time::currentTimeMillis(), physSetupChanged);
+                                              juce::Time::currentTimeMillis(), physSetupChanged, visFp32);
     return ok;
 }
 
@@ -1600,8 +1601,11 @@ void MeasurePanel::useMeasurement()
     }
     if (target != juce::File() && target.existsAsFile())
         target.copyFileTo (resultFile.getSiblingFile (K ("이전 측정값.xtch")));
+    xtc::ht::RoomVisionBlock rvNow {};
+    const bool hasVisFpNow = proc.getHeadTrackRoomVision (rvNow) && (rvNow.flags & 1u) != 0u;
     xtc::meas::Adopted how;
-    if (target == juce::File() || ! resultFile.existsAsFile() || ! installFile (resultFile, target, how))
+    if (target == juce::File() || ! resultFile.existsAsFile()
+        || ! installFile (resultFile, target, how, hasVisFpNow ? rvNow.visFp : nullptr))
     {
         result.error = K ("귀 측정 파일을 저장하지 못했어요. 폴더의 권한을 확인해 주세요.");
         addLog (K ("저장하지 못한 파일: ") + target.getFullPathName());
@@ -1718,8 +1722,10 @@ void MeasurePanel::saveAsNewProfile()
     }
     // Seed a clean single-sitting room-history.bin for this brand-new listener profile so the previous listener's history never leaks in
     const auto histFile = target.getSiblingFile ("room-history.bin");
+    xtc::ht::RoomVisionBlock rvNew {};
+    const bool hasVisFpNew = proc.getHeadTrackRoomVision (rvNew) && (rvNew.flags & 1u) != 0u;
     xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
-                                          juce::Time::currentTimeMillis(), true);
+                                          juce::Time::currentTimeMillis(), true, hasVisFpNew ? rvNew.visFp : nullptr);
     applied = true;
     proc.notifyEarsFileReplaced();
 

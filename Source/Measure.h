@@ -4214,6 +4214,8 @@ struct RoomHistorySitting
     uint32_t micCalMask       = 0;   // XTRH v3 (40-2): isolates calibrated vs uncalibrated sittings cleanly!
     uint64_t micCalHashL      = 0;
     uint64_t micCalHashR      = 0;
+    bool     hasVisFp         = false;   // XTRH v4 (v1.17.0): 32-byte illumination-invariant visual room-state fingerprint
+    std::array<uint8_t, 32> visFp {};
     std::vector<FrontResponses>     front;
     std::vector<FrontResponses>     longFront;
     std::vector<CachedPoseSpectrum> poses;   // XTRH v2+: same-setup off-center XTPM pose spectra
@@ -4247,7 +4249,7 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
     auto rd = [&] (void* d, size_t n) { if (p + n > b.size()) return false; std::memcpy (d, &b[p], n); p += n; return true; };
     uint32_t ver = 0, fs = 0, sTaps = 0, lTaps = 0, nSit = 0;
     if (! rd (&ver, 4) || ! rd (&fs, 4) || ! rd (&sTaps, 4) || ! rd (&lTaps, 4) || ! rd (&nSit, 4)) return false;
-    if ((ver != 1 && ver != 2 && ver != 3) || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
+    if ((ver != 1 && ver != 2 && ver != 3 && ver != 4) || (wantFs > 0.0 && std::abs ((double) fs - wantFs) > 1.0)
         || sTaps == 0 || sTaps > 8192 || lTaps == 0 || lTaps > 65536 || nSit > 16)
         return false;
     for (uint32_t s = 0; s < nSit; ++s)
@@ -4310,6 +4312,13 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                 return ! out.empty();
             sit.micCalMask &= 3u;
         }
+        if (ver >= 4)
+        {
+            uint32_t visFlags = 0;
+            if (! rd (&visFlags, 4) || ! rd (sit.visFp.data(), 32))
+                return ! out.empty();
+            sit.hasVisFp = (visFlags & 1u) != 0u;
+        }
         out.push_back (std::move (sit));
     }
     return ! out.empty();
@@ -4328,7 +4337,7 @@ inline bool saveRoomHistory (const std::string& path, double fs,
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     o.write ("XTRH", 4);
-    u32 (3u);
+    u32 (4u);
     u32 ((uint32_t) std::lround (fs));
     u32 (sTaps);
     u32 (lTaps);
@@ -4374,12 +4383,15 @@ inline bool saveRoomHistory (const std::string& path, double fs,
         u32 (sit.micCalMask & 3u);
         o.write ((const char*) &sit.micCalHashL, 8);
         o.write ((const char*) &sit.micCalHashR, 8);
+        u32 (sit.hasVisFp ? 1u : 0u);
+        o.write ((const char*) sit.visFp.data(), 32);
     }
     return (bool) o;
 }
 
 inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std::string& xtchPath,
-                                       int64_t epochMs, bool clearFirst = false)
+                                       int64_t epochMs, bool clearFirst = false,
+                                       const uint8_t* visFp32 = nullptr)
 {
     if (clearFirst)
     {
@@ -4430,6 +4442,11 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
     entry.micCalMask       = rf.micCalMask & 3u;
     entry.micCalHashL      = rf.micCalHashL;
     entry.micCalHashR      = rf.micCalHashR;
+    if (visFp32 != nullptr)
+    {
+        entry.hasVisFp = true;
+        std::memcpy (entry.visFp.data(), visFp32, 32);
+    }
     entry.front            = std::move (f6);
     entry.longFront        = std::move (rf.longFront);
     entry.poses            = std::move (rf.cachedPoses);
@@ -4457,12 +4474,28 @@ inline bool appendRoomHistoryFromXtch (const std::string& historyPath, const std
     return true;
 }
 
-inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms, int64_t* outCurrentEpochMs = nullptr)
+inline float visFpCosine (const uint8_t a[32], const uint8_t b[32]) noexcept
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < 32; ++i)
+    {
+        const double va = (double) a[i], vb = (double) b[i];
+        dot += va * vb; na += va * va; nb += vb * vb;
+    }
+    if (na < 1.0 || nb < 1.0) return 0.0f;
+    return (float) std::clamp (dot / std::sqrt (na * nb), 0.0, 1.0);
+}
+
+inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, MeasuredSet& ms, int64_t* outCurrentEpochMs = nullptr,
+                                           const uint8_t* liveVisFp32 = nullptr,
+                                           float* outCurVisSim = nullptr, float* outBestHistVisSim = nullptr)
 {
     ms.historyFront.clear();
     ms.historyLongFront.clear();
     ms.historyPoses.clear();
     if (outCurrentEpochMs != nullptr) *outCurrentEpochMs = 0;
+    if (outCurVisSim != nullptr)      *outCurVisSim      = -1.0f;
+    if (outBestHistVisSim != nullptr) *outBestHistVisSim = -1.0f;
     if (ms.front.empty() || ms.longFront.empty()) return 0;
     std::vector<RoomHistorySitting> list;
     if (! loadRoomHistory (historyPath, ms.gridFs, list)) return 0;
@@ -4471,8 +4504,30 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
     const size_t wantLTaps = ms.longFront[0].h[0].size();
 
     for (const auto& sit : list)
-        if (sit.fingerprint == curFp && sit.epochMs > 0 && outCurrentEpochMs != nullptr)
-            *outCurrentEpochMs = sit.epochMs;
+        if (sit.fingerprint == curFp)
+        {
+            if (sit.epochMs > 0 && outCurrentEpochMs != nullptr)
+                *outCurrentEpochMs = sit.epochMs;
+            if (liveVisFp32 != nullptr && sit.hasVisFp && outCurVisSim != nullptr)
+                *outCurVisSim = visFpCosine (liveVisFp32, sit.visFp.data());
+        }
+
+    // Visual-acoustic room-state matching (v1.17.0): when live webcam room fingerprint is available and at least one
+    // compatible archived sitting strongly matches the live room state (sim >= 0.85), filter out clearly mismatched
+    // room states (e.g., curtains closed vs open) instead of diluting the pool equally.
+    float bestHistSim = -1.0f;
+    if (liveVisFp32 != nullptr)
+    {
+        for (const auto& sit : list)
+        {
+            if (sit.fingerprint == curFp || ! sit.hasVisFp) continue;
+            if (sit.micCalMask != ms.micCalMask || sit.micCalHashL != ms.micCalHashL || sit.micCalHashR != ms.micCalHashR)
+                continue;
+            if (sit.longFront.empty() || sit.longFront[0].h[0].size() != wantLTaps) continue;
+            bestHistSim = std::max (bestHistSim, visFpCosine (liveVisFp32, sit.visFp.data()));
+        }
+        if (outBestHistVisSim != nullptr) *outBestHistVisSim = bestHistSim;
+    }
 
     int addedSittings = 0;
     for (const auto& sit : list)
@@ -4481,6 +4536,12 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
         // 40-2: Strictly isolate sittings with different mic calibration provenance (prevents 6-hour mixed-cal degradation!)
         if (sit.micCalMask != ms.micCalMask || sit.micCalHashL != ms.micCalHashL || sit.micCalHashR != ms.micCalHashR)
             continue;
+        if (liveVisFp32 != nullptr && sit.hasVisFp && bestHistSim >= 0.85f)
+        {
+            const float sim = visFpCosine (liveVisFp32, sit.visFp.data());
+            if (sim < bestHistSim - 0.14f && sim < 0.78f)
+                continue;   // visually mismatched room state (e.g. door/curtain toggled)
+        }
         if (sit.front.empty() || sit.longFront.empty()) continue;
         const size_t sitSTaps = sit.front[0].h[0].size();
         if (sit.longFront[0].h[0].size() != wantLTaps) continue;

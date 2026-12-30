@@ -171,6 +171,36 @@ struct PosePrecisionBlock
 };
 static_assert (sizeof (PosePrecisionBlock) == 64, "PosePrecisionBlock stays 64-byte aligned");
 
+constexpr uint32_t kRoomVisionMagic = 0x4C465256u;   // "LFRV"
+
+// Trailing room-vision & multi-listener telemetry block (v1.17.0):
+// Placed AFTER PosePrecisionBlock so all prior offsets remain 100% ABI-compatible across hot-swaps.
+// Carries an illumination-invariant 4x4 spatial gradient room fingerprint (zero raw pixels!) and
+// sustained 2nd-listener presence detection.
+struct RoomVisionBlock
+{
+    uint64_t seq         = 0;        // seqlock (even = valid, odd = writing)
+    uint32_t magic       = 0;        // kRoomVisionMagic when populated
+    uint32_t flags       = 0;        // bit 0: visFp valid; bit 1: sustained 2nd listener detected
+    int64_t  updatedMs   = 0;
+    uint32_t faceCount   = 0;        // sustained visible listener count (0, 1, 2+)
+    uint32_t reserved    = 0;
+    uint8_t  visFp[32]   = {};       // 16-cell (4x4) L2-normalized (|gx|, |gy|) room background descriptor
+};
+static_assert (sizeof (RoomVisionBlock) == 64, "RoomVisionBlock stays 64-byte aligned");
+
+inline float visualFingerprintSimilarity (const uint8_t a[32], const uint8_t b[32]) noexcept
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < 32; ++i)
+    {
+        const double va = (double) a[i], vb = (double) b[i];
+        dot += va * vb; na += va * va; nb += vb * vb;
+    }
+    if (na < 1.0 || nb < 1.0) return 0.0f;
+    return (float) std::clamp (dot / std::sqrt (na * nb), 0.0, 1.0);
+}
+
 // The preview comes last before optional extensions: it may grow without moving what the audio engine reads
 struct SharedLayout
 {
@@ -180,11 +210,13 @@ struct SharedLayout
     PoseBlock          pose;
     PreviewBlock       preview;
     PosePrecisionBlock precision;
+    RoomVisionBlock    roomVision;
 };
 
 constexpr size_t kSharedMapBytes = 262144;
 constexpr size_t kPreviewAt      = offsetof (SharedLayout, preview);
 constexpr size_t kPrecisionAt    = offsetof (SharedLayout, precision);
+constexpr size_t kRoomVisionAt   = offsetof (SharedLayout, roomVision);
 static_assert (sizeof (SharedLayout) <= kSharedMapBytes, "HeadTrack SharedLayout fits in 256 KB");
 static_assert (sizeof (ControlBlock) == 200 && sizeof (PoseBlock) == 1008, "a tracker and a plugin of two versions share this memory for a moment");
 
@@ -1669,10 +1701,11 @@ public:
             ptrLayout->control.acousticScaleFactor = 1.0f;
             MemoryBarrier();
         }
-        mapHandle    = hm;
-        hasPreview   = bytes >= kPrecisionAt;
-        hasPrecision = bytes >= sizeof (SharedLayout);
-        isWritable   = writable;
+        mapHandle     = hm;
+        hasPreview    = bytes >= kPrecisionAt;
+        hasPrecision  = bytes >= kRoomVisionAt;
+        hasRoomVision = bytes >= sizeof (SharedLayout);
+        isWritable    = writable;
         path         = utf8File;
         layout.store (ptrLayout, std::memory_order_release);
         return true;
@@ -1696,9 +1729,10 @@ public:
             mapHandle = nullptr;
         }
        #endif
-        isWritable   = false;
-        hasPreview   = false;
-        hasPrecision = false;
+        isWritable    = false;
+        hasPreview    = false;
+        hasPrecision  = false;
+        hasRoomVision = false;
         path.clear();
     }
 
@@ -1972,12 +2006,64 @@ public:
         return false;
     }
 
+    bool writeRoomVision (const RoomVisionBlock& src) noexcept
+    {
+        SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! isWritable || ! hasRoomVision) return false;
+       #ifdef _WIN32
+        volatile uint64_t* seqPtr = &lp->roomVision.seq;
+        const uint64_t wseq = (*seqPtr & ~1ull) + 1ull;
+        *seqPtr = wseq;
+        MemoryBarrier();
+        RoomVisionBlock copy = src;
+        copy.seq   = wseq;
+        copy.magic = kRoomVisionMagic;
+        std::memcpy (&lp->roomVision, &copy, sizeof (RoomVisionBlock));
+        MemoryBarrier();
+        *seqPtr = wseq + 1ull;
+        return true;
+       #else
+        (void) src;
+        return false;
+       #endif
+    }
+
+    bool readRoomVision (RoomVisionBlock& dst) const noexcept
+    {
+        const SharedLayout* lp = layout.load (std::memory_order_acquire);
+        if (lp == nullptr || ! hasRoomVision || lp->magic != kMagic || lp->version != kVersion)
+            return false;
+       #ifdef _WIN32
+        volatile const uint64_t* seqPtr = &lp->roomVision.seq;
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            const uint64_t s1 = *seqPtr;
+            if (s1 == 0ull) return false;
+            if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
+            MemoryBarrier();
+            RoomVisionBlock tmp;
+            std::memcpy (&tmp, &lp->roomVision, sizeof (RoomVisionBlock));
+            MemoryBarrier();
+            if (*seqPtr == s1 && tmp.magic == kRoomVisionMagic)
+            {
+                dst = tmp;
+                return true;
+            }
+            YieldProcessor();
+        }
+       #else
+        (void) dst;
+       #endif
+        return false;
+    }
+
 private:
-    void*                      mapHandle    = nullptr;
+    void*                      mapHandle     = nullptr;
     std::atomic<SharedLayout*> layout { nullptr };
-    bool                       isWritable   = false;
-    bool                       hasPreview   = false;
-    bool                       hasPrecision = false;   // the file is long enough for it
+    bool                       isWritable    = false;
+    bool                       hasPreview    = false;
+    bool                       hasPrecision  = false;   // the file is long enough for it
+    bool                       hasRoomVision = false;
     std::string                path;
 };
 

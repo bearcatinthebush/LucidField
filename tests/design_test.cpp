@@ -5789,6 +5789,58 @@ int main (int argc, char** argv)
                "Self-audit regressions: MicCal strict/phase/ultrasonic, 384kHz 65537-bin, 60/95deg first-run FOV & 4-bank/HighPhase safety");
     }
 
+    // ---- [v1.17.0] XTRH v4 Visual Room-State Fingerprint Round-Trip & Mismatch Filtering ----
+    {
+        bool xtrhV4Ok = false;
+        {
+            const std::string histPath = "xtrh_v4_test.bin";
+            std::vector<meas::RoomHistorySitting> sittings (3);
+            FrontResponses baseFr {};
+            for (int q = 0; q < 4; ++q)
+            {
+                baseFr.h[q].assign (1024, 0.0f);
+                baseFr.h[q][(size_t) (64 + (q == 1 || q == 2 ? 12 : 0))] = (q == 0 || q == 3) ? 1.0f : 0.45f;
+            }
+            FrontResponses longFr {};
+            for (int q = 0; q < 4; ++q)
+            {
+                longFr.h[q].assign (4096, 0.0f);
+                longFr.h[q][(size_t) (64 + (q == 1 || q == 2 ? 12 : 0))] = (q == 0 || q == 3) ? 1.0f : 0.45f;
+            }
+            std::array<uint8_t, 32> fpOpen {}, fpClosed {}, fpLive {};
+            for (int i = 0; i < 16; ++i) { fpOpen[(size_t) i] = 200; fpClosed[(size_t) (16 + i)] = 200; fpLive[(size_t) i] = 198; }
+            for (int s = 0; s < 3; ++s)
+            {
+                sittings[(size_t) s].epochMs = 1700000000000ll + (int64_t) s * 86400000ll;
+                sittings[(size_t) s].front.push_back (baseFr);
+                auto lf = longFr;
+                lf.h[1][(size_t) (400 + s * 40)] = 0.05f * (float) (s + 1);
+                sittings[(size_t) s].longFront.push_back (lf);
+                sittings[(size_t) s].fingerprint = meas::fingerprintFront (sittings[(size_t) s].longFront);
+                sittings[(size_t) s].hasVisFp = true;
+                sittings[(size_t) s].visFp = (s == 0) ? fpOpen : fpClosed;
+            }
+            if (meas::saveRoomHistory (histPath, 48000.0, sittings))
+            {
+                std::vector<meas::RoomHistorySitting> reloaded;
+                const bool loadOk = meas::loadRoomHistory (histPath, 48000.0, reloaded)
+                                 && reloaded.size() == 3 && reloaded[0].hasVisFp && reloaded[0].visFp == fpOpen;
+                MeasuredSet msV4;
+                msV4.gridFs = 48000.0;
+                msV4.front = sittings[2].front;
+                msV4.longFront = sittings[2].longFront;
+                float curSim = -1.0f, bestSim = -1.0f;
+                const int nMatched = meas::attachRoomHistoryToMeasuredSet (histPath, msV4, nullptr, fpLive.data(), &curSim, &bestSim);
+                xtrhV4Ok = loadOk && (nMatched == 1) && (bestSim > 0.98f) && (curSim < 0.05f);
+            }
+            std::error_code ecDel;
+            std::filesystem::remove (histPath, ecDel);
+        }
+
+        std::printf ("  [v1.17.0] xtrhV4=%d\n", xtrhV4Ok ? 1 : 0);
+        check (xtrhV4Ok, "v1.17.0: XTRH v4 visual room-state fingerprint round-trip & mismatched room-state filtering");
+    }
+
     // ---- 5. transparency at amount 0 ------------------------------------------------
     {
         Params p0; p0.amount = 0.0; p0.measured = &ms;

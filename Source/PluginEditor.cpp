@@ -2674,6 +2674,9 @@ void ClearXtcEditor::openProfileMenu()
         }
         menu.addSeparator();
         menu.addItem (2020, K ("고역 위상 확장 (1.25–5.2 kHz)"), true, proc.isAllPassHighEnabled());
+        const bool secNow = proc.isSecondListenerDetected();
+        menu.addItem (2027, secNow ? K ("2인 청취 자동 완화 · 2인 감지 중") : K ("2인 청취 자동 완화 (웹캠 감지)"),
+                      true, proc.isDualZoneEnabled());
         menu.addItem (2025, K ("역위상 보호 (인공 역위상 완화)"), true, proc.isPhaseGuardEnabled());
         menu.addSeparator();
         menu.addItem (1001, K ("새 이름으로 복제 저장..."));
@@ -2775,6 +2778,13 @@ void ClearXtcEditor::openProfileMenu()
                                 safe->proc.setAllPassHighEnabled (next);
                                 safe->tell (next ? K ("고역 위상 확장(1.25–5.2 kHz)을 켰어요. 착색 없이 상쇄 폭을 넓혀요.")
                                                  : K ("고역 위상 확장을 껐어요. 1.25 kHz 이상을 자연 통과로 되돌렸어요."));
+                            }
+                            else if (choice == 2027)
+                            {
+                                const bool next = ! safe->proc.isDualZoneEnabled();
+                                safe->proc.setDualZoneEnabled (next, true);
+                                safe->tell (next ? K ("2인 청취 자동 완화를 켰어요. 웹캠에 2명이 함께 잡히면 옆자리 위상 왜곡을 자동으로 줄여요.")
+                                                 : K ("2인 청취 자동 완화를 껐어요."));
                             }
                             else if (choice == 2025)
                             {
