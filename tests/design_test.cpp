@@ -3675,6 +3675,31 @@ int main (int argc, char** argv)
                                      r0.edtMs, r1.edtMs, r2.edtMs, eqDrrDiff, pk1 - pk0, contraPkOk ? 1 : 0,
                                      lagErrUs, r1.scoreBass, r3.scoreBass, r3.simCoreGainDb[2], r3.simCoreGainDb[7], v191Ok ? 1 : 0);
                         check (v191Ok, "v1.9.1 RoomXRay v2: mic-EQ-invariant DRR, contra peak guard, GCC-PHAT precision, bass modes & 5-pillar score calibration");
+
+                        // (e) The real side filters are 1 above 1562.5 Hz (kSideNaturalHz). So in a room without echoes and with
+                        // nothing below that, the forecast of the high band must be what the loudspeakers give with XTC off:
+                        // 0.38 at the other ear = 8.40 dB. It used to count the high-band extension that was taken out.
+                        auto synHi = syn0;
+                        for (auto& fr : synHi.longFront)
+                            for (auto& h : fr.h)
+                                for (const double q : { 0.5176, 0.7071, 1.9319, 0.5176, 0.7071, 1.9319 })   // high-pass, 3.2 kHz
+                                {
+                                    const double w = 2.0 * kPi * 3200.0 / fs, al = std::sin (w) / (2.0 * q), cw = std::cos (w), a0 = 1.0 + al;
+                                    const double b0 = 0.5 * (1.0 + cw) / a0, a1 = -2.0 * cw / a0, a2 = (1.0 - al) / a0;
+                                    double z1 = 0.0, z2 = 0.0;
+                                    for (float& v : h)
+                                    {
+                                        const double x = v, y = b0 * x + z1;
+                                        z1 = -2.0 * b0 * x - a1 * y + z2;
+                                        z2 = b0 * x - a2 * y;
+                                        v = (float) y;
+                                    }
+                                }
+                        float hiCore = 0.0f, hiTop = 0.0f;
+                        xray::detail::evalCrossSweepXtc (synHi.longFront, fs, hiCore, hiTop);
+                        const double hiOff = -20.0 * std::log10 (0.38);
+                        std::printf ("  [XRay high band] forecast above 1.56 kHz %.3f dB, loudspeakers alone %.3f dB\n", hiTop, hiOff);
+                        check (std::abs (hiTop - hiOff) < 0.05, "RoomXRay: no cancellation counted above 1.56 kHz (the side filters are 1 there)");
                     }
 
                     // 14) v1.9.2 regression (Carbon 33rd+34th integrated fixes 34-1..34-7)

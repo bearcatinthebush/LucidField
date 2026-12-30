@@ -90,7 +90,7 @@ struct Report
 
     // 8-state what-if counterfactual simulator (bit 0 = side absorb, bit 1 = ceiling/desk, bit 2 = seat center)
     float  baseSepCoreDb       = 0.0f;   // 250-1000 Hz cross-sweep XTC separation (positive dB)
-    float  baseSepHiDb         = 0.0f;   // 1.0-4.5 kHz cross-sweep XTC separation (positive dB)
+    float  baseSepHiDb         = 0.0f;   // 1.0-4.5 kHz separation (positive dB); XTC works on it up to 1.56 kHz only
     std::array<float, 8> simCoreGainDb {};
     std::array<float, 8> simHiGainDb   {};
     bool   hasSideReflector    = false;
@@ -989,14 +989,18 @@ inline void evalCrossSweepXtc (const std::vector<FrontResponses>& lf, double fs,
                 hL = (a22 * r1 - a12 * r2) / det;
                 hR = (a11 * r2 - std::conj (a12) * r1) / det;
             }
-            const double am = 1.0 - octaveRamp (fk, 1000.0, 1562.5);
-            const double hi = std::pow (ceilLin, am);
-            const double lo = std::pow (floorLin, am);
-            auto capH = [lo, hi] (cd h)
+            // Same hand-over as the real side filters (crossToNatural in XtcDesign.h): above it they are 1, the side sound
+            // passes as with XTC off, so the forecast must not count any cancellation up there either.
+            const double am = belowNaturalTop (fk, kSideNaturalHz);
+            auto capH = [am, ceilLin, floorLin] (cd h)
             {
                 const double m = std::abs (h);
-                if (m < 1e-12) return cd (1.0);
-                return h * (std::clamp (m, lo, hi) / m);
+                if (am <= 0.0 || m < 1e-12) return cd (1.0);
+                const double c = std::clamp (m, floorLin, ceilLin);
+                if (am >= 1.0) return h * (c / m);
+                const cd z = am * (h / m) + (1.0 - am);
+                const double zm = std::abs (z), t = std::max (0.0, 1.0 - 4.0 * zm);
+                return std::pow (c, am) * (z / std::hypot (zm, 0.12 * t * t));
             };
             hLA[(size_t) k] = capH (hL);
             hRA[(size_t) k] = capH (hR);
