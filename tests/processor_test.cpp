@@ -1507,29 +1507,49 @@ int main()
             // The panel renews the flag every second while the plugin polls it; a renewal must never read
             // as "not measuring" (XTC would switch on for a moment, maybe during a sweep).
             // 1) the panel's writer: read as fast as possible during continuous renewals. With JUCE's
-            //    replaceWithText the file was missing or unreadable in about 1 of 7 such reads.
+            //    replaceWithText the file was missing or unreadable in about 1 of 7 such reads. On a busy computer one read in some
+            //    thousands still fails; the plugin forgives one and takes two missing looks 15 ms apart for the end, so that must never happen.
             MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 60000);
             const bool started = waitFor (true);
             std::atomic<bool> stop { false };
             std::atomic<int> renewals { 0 };
             std::thread writer ([&] { while (! stop) { MeasurePanel::writeMeasuringFlag (juce::Time::currentTimeMillis() + 60000); ++renewals; juce::Thread::sleep (2); } });
-            int bad = 0, reads = 0;
+            int bad = 0, reads = 0, missing = 0, unreadable = 0;
+            bool stayedOn = true;
+            auto look = [&]
+            {
+                if (! flag.existsAsFile()) { ++missing; return false; }
+                if (flag.loadFileAsString().trim().getLargeIntValue() > juce::Time::currentTimeMillis()) return true;
+                ++unreadable;
+                return false;
+            };
             const auto t0 = juce::Time::getMillisecondCounter();
             auto enough = [&] { const auto ms = juce::Time::getMillisecondCounter() - t0; return ms > 20000 || (ms > 3000 && renewals > 100 && reads > 1000); };
             for (; ! enough(); ++reads)   // 3 s, longer on a busy computer
-                if (! flag.existsAsFile() || ! (flag.loadFileAsString().trim().getLargeIntValue() > juce::Time::currentTimeMillis())) ++bad;
+            {
+                if (! look()) { juce::Thread::sleep (15); if (! look()) ++bad; }
+                stayedOn = stayedOn && cp.isMeasureBypassed();
+            }
             stop = true;
             writer.join();
             // 2) the plugin's reader: a flag it cannot read for a moment (empty here) keeps the last state
-            flag.replaceWithText (" ");   // (an empty text would delete the file)
+            //    Written in place: replaceWithText leaves the file missing for a moment (up to 11 ms seen, longer on a busy computer), and two
+            //    looks at a missing file do end the measuring state
+            {
+                juce::FileOutputStream o (flag);
+                o.setPosition (0);
+                o.truncate();
+                o << " ";
+            }
             juce::Thread::sleep (700);   // about 3 polls
             const bool keptOn = cp.isMeasureBypassed();
             flag.deleteFile();
             const bool ended = waitFor (false);
-            std::printf ("[measuring] flag renewed %d times: %d of %d fast reads found it missing or unreadable (want 0); "
+            std::printf ("[measuring] flag renewed %d times, %d fast reads: %d missing, %d unreadable, %d twice in a row (want 0); stayed on: %s; "
                          "unreadable flag keeps measuring: %s; ended after removal: %s\n",
-                         (int) renewals, bad, reads, keptOn ? "yes" : "NO", ended ? "yes" : "no");
-            check (started && renewals > 100 && reads > 1000 && bad == 0 && keptOn && ended, "measuring flag renewal never reads as 'not measuring'");
+                         (int) renewals, reads, missing, unreadable, bad, stayedOn ? "yes" : "NO", keptOn ? "yes" : "NO", ended ? "yes" : "no");
+            check (started && renewals > 100 && reads > 1000 && bad == 0 && missing + unreadable <= reads / 100 && stayedOn && keptOn && ended,
+                   "measuring flag renewal never reads as 'not measuring'");
         }
         useNoEars();
     }
