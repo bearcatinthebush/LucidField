@@ -173,6 +173,73 @@ juce::TextButton* findButton (juce::Component& root, const juce::String& text, b
     return nullptr;
 }
 
+// Draws like JUCE's own renderer and notes where every word lands (in pixels of the picture): finds words that lie on each
+// other, run out of their place, were cut with dots or have a letter that the font does not know
+class WordBoxes : public juce::LowLevelGraphicsSoftwareRenderer
+{
+public:
+    struct Word { juce::Rectangle<float> box; bool clipped, dots, unknown; };
+    using LowLevelGraphicsSoftwareRenderer::LowLevelGraphicsSoftwareRenderer;
+    std::vector<Word> words;
+
+    void beginTransparencyLayer (float opacity) override
+    {
+        layers.push_back (stack->clip != nullptr ? stack->clip->getClipBounds().getPosition() : juce::Point<int>());
+        LowLevelGraphicsSoftwareRenderer::beginTransparencyLayer (opacity);
+    }
+    void endTransparencyLayer() override { LowLevelGraphicsSoftwareRenderer::endTransparencyLayer(); layers.pop_back(); }
+    void drawGlyphs (juce::Span<const uint16_t> glyphs, juce::Span<const juce::Point<float>> at, const juce::AffineTransform& t) override
+    {
+        const auto& font = stack->font;
+        const auto face = font.getTypefacePtr();
+        const auto dots = face->getNominalGlyphForCodepoint (0x2026);
+        Word w { {}, false, false, false };
+        for (size_t i = 0; i < glyphs.size(); ++i)
+        {
+            w.dots    = w.dots || (dots.has_value() && *dots == glyphs[i]);
+            w.unknown = w.unknown || glyphs[i] == 0;
+            juce::Path p;
+            face->getOutlineForGlyph (font.getMetricsKind(), glyphs[i], p);
+            if (p.isEmpty()) continue;
+            const auto b = p.getBoundsTransformed (juce::AffineTransform::scale (font.getHeight() * font.getHorizontalScale(), font.getHeight())
+                                                       .translated (at[i]).followedBy (t).followedBy (stack->transform.getTransform()));
+            w.box = w.box.isEmpty() ? b : w.box.getUnion (b);
+        }
+        juce::Point<int> origin;
+        for (const auto& l : layers) origin += l;
+        if (! w.box.isEmpty() && ! stack->fillType.isInvisible())
+        {
+            const auto clip = stack->clip != nullptr ? stack->clip->getClipBounds().toFloat().expanded (0.75f) : juce::Rectangle<float>();
+            w.clipped = ! clip.contains (w.box);
+            w.box += origin.toFloat();
+            words.push_back (w);
+        }
+        LowLevelGraphicsSoftwareRenderer::drawGlyphs (glyphs, at, t);
+    }
+
+    // What is wrong with the words inside `place`; empty when nothing is
+    juce::StringArray faults (juce::Rectangle<float> place) const
+    {
+        juce::StringArray f;
+        std::vector<Word> in;
+        for (const auto& w : words) if (place.contains (w.box.getCentre())) in.push_back (w);
+        for (size_t i = 0; i < in.size(); ++i)
+        {
+            const auto& a = in[i];
+            if (a.clipped || ! place.contains (a.box)) f.add ("runs out at " + a.box.toString());
+            if (a.dots)    f.add ("cut with dots at " + a.box.toString());
+            if (a.unknown) f.add ("unknown letter at " + a.box.toString());
+            for (size_t j = i + 1; j < in.size(); ++j)
+                if (const auto both = a.box.expanded (1.0f, 0.0f).getIntersection (in[j].box.expanded (1.0f, 0.0f)); both.getWidth() > 0.0f && both.getHeight() > 0.5f)
+                    f.add ("two words meet at " + both.toString());
+        }
+        return f;
+    }
+
+private:
+    std::vector<juce::Point<int>> layers;
+};
+
 void pressOwn (juce::Component& root, const char* text)    // a button of `root` itself: panels have some of the same name
 {
     for (auto* c : root.getChildren())
@@ -931,11 +998,410 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     check (! otherEars.known && otherZero.known && ! otherZero.off, "seat zero: belongs to one ear file");
 }
 
+// 방 진단: comparing with a saved room or the measurement before, the curves of each loudspeaker, the export, and every
+// combination of the two views in the smallest and the usual window without a word on another or out of its place
+static void roomDiagnosisTest()      // its processors stand on the heap: those of main() fill half of the stack already
+{
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LucidField_room_" + juce::String (juce::Time::currentTimeMillis()));
+    const auto sig = dir.getChildFile ("sig"), ears = dir.getChildFile ("ears.xtch"), history = dir.getChildFile ("room-history.bin");
+    sig.createDirectory();
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sig.getFullPathName().toRawUTF8());
+
+    // A room: the direct sound, two reflections, a tail, and `bassDb` more (or less) below 100 Hz
+    auto room = [] (int seed, float sideWall, float ceiling, double bassDb)
+    {
+        std::vector<xtc::FrontResponses> set;
+        for (int s = 0; s < 2; ++s)
+        {
+            xtc::FrontResponses fr;
+            juce::Random rng (seed * 100 + s);
+            for (int q = 0; q < 4; ++q)
+            {
+                const bool across = q == 1 || q == 2;
+                auto& h = fr.h[(size_t) q];
+                h.assign (8192, 0.0f);
+                const int at = 120 + (across ? 13 : 0);
+                h[(size_t) at] = across ? 0.45f : 1.0f;
+                h[(size_t) (at + 86)]  += (q < 2 ? sideWall : 0.4f * sideWall) * (across ? 0.6f : 1.0f);
+                h[(size_t) (at + 148)] += ceiling * (across ? 0.8f : 1.0f);
+                for (int i = at + 40; i < 8192; ++i)
+                    h[(size_t) i] += (rng.nextFloat() - 0.5f) * 0.05f * std::exp (-(float) (i - at) / 1500.0f);
+                if (std::abs (bassDb) > 0.01)      // a low shelf (RBJ), 100 Hz
+                {
+                    const double A = std::pow (10.0, bassDb / 40.0), w = 2.0 * xtc::kPi * 100.0 / 48000.0, cw = std::cos (w), al = std::sin (w) / std::sqrt (2.0), r = 2.0 * std::sqrt (A) * al;
+                    const double a0 = (A + 1) + (A - 1) * cw + r, b0 = A * ((A + 1) - (A - 1) * cw + r) / a0, b1 = 2 * A * ((A - 1) - (A + 1) * cw) / a0,
+                                 b2 = A * ((A + 1) - (A - 1) * cw - r) / a0, a1 = -2 * ((A - 1) + (A + 1) * cw) / a0, a2 = ((A + 1) + (A - 1) * cw - r) / a0;
+                    double z1 = 0, z2 = 0;
+                    for (float& v : h) { const double x = v, y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; v = (float) y; }
+                }
+            }
+            set.push_back (std::move (fr));
+        }
+        return set;
+    };
+    auto writeEars = [&] (const std::vector<xtc::FrontResponses>& set, uint32_t calMask)
+    {
+        xtc::meas::RawFile f;
+        f.version = 2; f.fs = 48000; f.taps = 512; f.longTaps = 8192; f.micCalMask = calMask;
+        if ((calMask & 1u) != 0) f.micCalHashL = 11;
+        if ((calMask & 2u) != 0) f.micCalHashR = 22;
+        for (int i = 0; i < 2; ++i)
+        {
+            xtc::meas::RawSubject q;
+            q.name = "MyEars-" + std::to_string (i == 0 ? 1 : 5);
+            q.az = { 28.0f, -28.0f };
+            const auto& h = set[(size_t) i].h;
+            auto first = [] (const std::vector<float>& v) { return std::vector<float> (v.begin(), v.begin() + 512); };
+            q.l = { first (h[0]), first (h[2]) };
+            q.r = { first (h[1]), first (h[3]) };
+            f.longFront.push_back (set[(size_t) i]);
+            f.subjects.push_back (std::move (q));
+        }
+        ears.deleteFile();
+        return xtc::meas::writeXtch (ears.getFullPathName().toStdString(), f);
+    };
+    auto sitting = [] (const std::vector<xtc::FrontResponses>& set, int64_t when)
+    {
+        xtc::meas::RoomHistorySitting s;
+        s.epochMs = when; s.fingerprint = xtc::meas::fingerprintFront (set);
+        s.longFront = set;
+        for (auto f : set)
+        {
+            for (auto& h : f.h) h.resize (512);
+            s.front.push_back (std::move (f));
+        }
+        return s;
+    };
+    const auto oldest = room (1, 0.50f, 0.40f, 0.0), before = room (2, 0.45f, 0.45f, 0.0), now = room (2, 0.45f, 0.45f, 6.0);     // nothing but 6 dB more bass
+    const int64_t t0 = juce::Time::currentTimeMillis();
+    const bool files = writeEars (now, 0u)
+        && xtc::meas::saveRoomHistory (history.getFullPathName().toStdString(), 48000.0, { sitting (before, t0 - 86400000), sitting (now, t0), sitting (oldest, t0 - 3 * 86400000) });
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", ears.getFullPathName().toRawUTF8());
+    auto widest = [] (const auto& a, const auto& b) { double m = 0.0; for (size_t i = 0; i < a.size(); ++i) m = std::max (m, (double) std::abs (a[i] - b[i])); return m; };
+    auto at = [] (const std::array<float, xtc::roomeq::kFullCurveBins>& c, double hz) { return c[(size_t) std::lround (24.0 * std::log2 (hz / 20.0))]; };
+
+    // 1) Nothing saved: the newest measurement but this one, although 6 dB more bass keeps it out of everything else
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        p.prepareToPlay (48000.0, 480);
+        const auto rep = p.getRoomXRayReport();
+        const auto b = p.getRoomBaselineSnapshot(), n = p.getCurrentRoomSnapshot();
+        const auto full = p.getFullRangeRoomCurve();
+        xtc::roomeq::FullRangeRoomCurve direct, directBefore;
+        xtc::roomeq::extractFullRangeRoomCurve (now, 48000.0, direct);
+        xtc::roomeq::extractFullRangeRoomCurve (before, 48000.0, directBefore);
+        const double bass54 = n.raw54Db[8] - b.raw54Db[8], bass240 = at (n.fullAvgDb, 40.0) - at (b.fullAvgDb, 40.0);
+        std::printf ("[room diagnosis] nothing saved: history %d, measured %d d ago; 40 Hz %+.2f / %+.2f dB, score %d -> %d, early %+.1f dB\n",
+                     b.fromHistory ? 1 : 0, (int) ((t0 - b.savedEpochMs) / 86400000), bass54, bass240, b.roomScore, n.roomScore, n.earlyRatioDb - b.earlyRatioDb);
+        check (files && rep.valid && rep.historySittings == 0 && p.hasRoomBaseline() && ! p.hasSavedRoomBaseline(), "room diagnosis: a room with 6 dB more bass is another room for the scores, yet one to compare with");
+        check (b.valid && b.fromHistory && ! b.sameAsNow && b.savedEpochMs == t0 - 86400000 && b.frontFingerprint == xtc::meas::fingerprintFront (before)
+               && juce::String::fromUTF8 (b.label) == juce::String::fromUTF8 ("이전 측정"), "room diagnosis: without a saved room the measurement before is the one compared with");
+        check (n.valid && std::abs (bass54 - 5.8) < 0.5 && std::abs (bass240 - 5.8) < 0.5 && n.roomScore == rep.roomScore && n.etcLeftDb == rep.etcLeftDb
+               && n.t15HighMs == rep.t15HighMs && widest (full.leftDb, direct.leftDb) == 0.0 && widest (b.fullRightDb, directBefore.rightDb) == 0.0,
+               "room diagnosis: both are the measurements themselves, and the change shows in full");
+    }
+
+    // 2) The calibration of the microphones is in every number once: a file that has it already gets it no second time
+    const auto calL = dir.getChildFile ("left.cal"), calR = dir.getChildFile ("right.cal");
+    calL.replaceWithText ("*L\n20.0\t-2.0\n60.0\t0.0\n80.0\t+4.5\n110.0\t0.0\n1000.0\t-0.4\n4000.0\t+2.0\n10000.0\t+1.5\n20000.0\t-3.0\n");
+    calR.replaceWithText ("*R\n20.0\t-1.5\n60.0\t0.0\n80.0\t+3.0\n110.0\t0.0\n1000.0\t+0.4\n4000.0\t-1.0\n10000.0\t-1.5\n20000.0\t-2.5\n");
+    {
+        juce::String err;
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        p.setMicCalFile (false, calL, err);
+        p.setMicCalFile (true, calR, err);
+        const auto cal = p.getDualMicCal();
+        double once = 0.0, twice = 0.0;
+        bool masks = cal.mask() == 3u;
+        for (const uint32_t baked : { 0u, 1u, 2u, 3u })
+        {
+            // what the file must look like when `baked` was put in while measuring
+            auto inFile = now;
+            xtc::miccal::DualMicCal part;
+            if ((baked & 1u) != 0) part.left = cal.left;
+            if ((baked & 2u) != 0) part.right = cal.right;
+            part.applyToFrontResponses (inFile, 48000.0);
+            auto want = now;
+            cal.applyToFrontResponses (want, 48000.0);
+            auto tooMuch = want;
+            cal.applyToFrontResponses (tooMuch, 48000.0);
+            xtc::roomeq::FullRangeRoomCurve right, wrong;
+            xtc::roomeq::extractFullRangeRoomCurve (want, 48000.0, right);
+            xtc::roomeq::extractFullRangeRoomCurve (tooMuch, 48000.0, wrong);
+            writeEars (inFile, baked);
+            const auto another = std::make_unique<ClearXtcProcessor>();
+            auto& q = *another;
+            const auto full = q.getFullRangeRoomCurve();
+            const auto snap = q.getCurrentRoomSnapshot();
+            masks = masks && full.valid && full.micCalMask == 3u && snap.valid && snap.micCalMask == 3u;
+            once  = std::max ({ once, widest (full.leftDb, right.leftDb), widest (full.rightDb, right.rightDb), widest (snap.fullAvgDb, right.avgDb) });
+            twice = std::max (twice, widest (right.leftDb, wrong.leftDb));
+        }
+        std::printf ("[room diagnosis] microphone calibration in the file or not: curves differ by %.3f dB (twice would be %.1f dB)\n", once, twice);
+        check (masks && once < 0.05 && twice > 1.0, "room diagnosis: the calibration of each microphone is applied exactly once");
+        // One file for each microphone: a new one must reach curves that were asked for before
+        writeEars (now, 0u);
+        const auto another = std::make_unique<ClearXtcProcessor>();
+        auto& q = *another;
+        const auto with = q.getFullRangeRoomCurve();
+        q.clearMicCalChannel (true);
+        const auto left = q.getFullRangeRoomCurve();
+        q.clearMicCalChannel (false);
+        const auto none = q.getFullRangeRoomCurve();
+        check (with.micCalMask == 3u && left.micCalMask == 1u && none.micCalMask == 0u && widest (with.leftDb, none.leftDb) > 0.5 && widest (with.leftDb, left.leftDb) > 0.2,
+               "room diagnosis: another calibration file shows at once");
+    }
+
+    // 3) Saved: kept over a restart and over new measurements until it is cleared; a damaged file is none
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        const auto file = ClearXtcProcessor::getRoomBaselineFile();
+        const auto n = p.getCurrentRoomSnapshot();
+        const bool saved = p.saveCurrentRoomBaseline();
+        const auto same = p.getRoomBaselineSnapshot();
+        const auto label = juce::String::fromUTF8 (same.label);
+        check (saved && file.getParentDirectory() == sig && file.getSize() > 1000 && file.getSize() < 8192 && p.hasSavedRoomBaseline() && same.valid && ! same.fromHistory && same.sameAsNow
+               && label.matchesWildcard (juce::String::fromUTF8 ("??-?? ??:?? 기준"), false) && std::abs ((double) (same.savedEpochMs - juce::Time::currentTimeMillis())) < 60000.0
+               && same.roomScore == n.roomScore && same.raw54Db == n.raw54Db && same.fullLeftDb == n.fullLeftDb, "room diagnosis: the room now is kept as the baseline");
+        writeEars (oldest, 0u);
+        const auto another = std::make_unique<ClearXtcProcessor>();
+        auto& q = *another;
+        const auto kept = q.getRoomBaselineSnapshot(), next = q.getCurrentRoomSnapshot();
+        check (kept.valid && ! kept.fromHistory && ! kept.sameAsNow && kept.raw54Db == n.raw54Db && next.valid && next.frontFingerprint == xtc::meas::fingerprintFront (oldest),
+               "room diagnosis: after a new measurement the saved room is still there to compare with");
+        file.replaceWithText ("nothing of ours");
+        const auto fallback = q.getRoomBaselineSnapshot();
+        q.saveCurrentRoomBaseline();
+        const bool again = q.hasSavedRoomBaseline();
+        q.clearRoomBaseline();
+        check (fallback.fromHistory && again && ! file.exists() && q.getRoomBaselineSnapshot().fromHistory && q.hasRoomBaseline(), "room diagnosis: cleared or damaged, the measurement before takes its place");
+        history.deleteFile();
+        check (! q.hasRoomBaseline() && ! q.getRoomBaselineSnapshot().valid, "room diagnosis: nothing to compare with is said as such");
+        writeEars (now, 0u);
+        xtc::meas::saveRoomHistory (history.getFullPathName().toStdString(), 48000.0, { sitting (before, t0 - 86400000) });
+    }
+
+    // 4) Three files for REW and others, never over an earlier export
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        const auto full = p.getFullRangeRoomCurve();
+        const auto chosen = dir.getChildFile ("LucidField_RoomCurve_20261231.txt");
+        juce::String first, second, third;
+        const bool a = ClearXtcEditor::writeRoomCurves (full, chosen, first), b = ClearXtcEditor::writeRoomCurves (full, chosen, second),
+                   other = ClearXtcEditor::writeRoomCurves (full, dir.getChildFile ("room.frd"), third);
+        bool readBack = true;
+        for (const auto& [ending, curve] : { std::make_pair ("_L", &full.leftDb), std::make_pair ("_R", &full.rightDb), std::make_pair ("_Avg", &full.avgDb) })
+            for (const auto& name : { first, second })
+            {
+                xtc::miccal::MicCalCurve back;
+                const auto f = dir.getChildFile (name + ending + ".txt");
+                readBack = readBack && back.parseFromText (f.loadFileAsString().toStdString(), "x") && back.magDb.size() == curve->size();
+                for (size_t i = 0; readBack && i < back.magDb.size(); ++i) readBack = std::abs (back.magDb[i] - (double) (*curve)[i]) < 0.01;
+            }
+        juce::String none;
+        check (a && b && other && first == "LucidField_RoomCurve_20261231" && second == first + "_2" && readBack && dir.getChildFile ("room_Avg.frd").existsAsFile()
+               && ! ClearXtcEditor::writeRoomCurves ({}, chosen, none) && ! ClearXtcEditor::writeRoomCurves (full, dir.getChildFile ("no such folder/x.txt"), none),
+               "room diagnosis: left, right and average are written as text, a second time beside the first");
+    }
+
+    // 5) The view
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        p.prepareToPlay (48000.0, 480);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+        auto& e = dynamic_cast<ClearXtcEditor&> (*ed);
+        auto& v = e.getResponseView();
+        const bool sameWindow = e.getWidth() == 980 && e.getHeight() == 610 && e.getConstrainer() != nullptr && e.getConstrainer()->getMinimumWidth() == 820 && e.getConstrainer()->getMinimumHeight() == 510;
+        e.refreshUiNow();
+        v.setTab (2);
+        auto button = [&v] (const char* text) { return findButton (v, juce::String::fromUTF8 (text)); };
+        juce::String misplaced = sameWindow ? "" : "the window " + e.getBounds().toString();
+        auto expect = [&] (const char* text, bool wanted)
+        {
+            const auto* b = button (text);      // the area to press is higher than the words
+            const bool there = b != nullptr && b->isVisible() && v.getLocalBounds().contains (b->getBounds().reduced (0, 7));
+            if (there != wanted) misplaced << " " << e.getWidth() << " " << juce::String::fromUTF8 (text) << (wanted ? " missing" : " shown");
+        };
+        for (const auto size : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+        {
+            e.setSize (size.x, size.y);
+            for (const int sub : { 0, 1 })
+            {
+                v.setRoomSubView (sub);
+                for (const char* t : { "비교", "저장", "반사 ETC", "룸 커브" }) expect (t, true);
+                for (const char* t : { "합산", "L·R", "L−R", "16k" })           expect (t, sub == 1);
+            }
+        }
+        v.setTab (1);
+        for (const char* t : { "비교", "저장", "합산", "L·R", "L−R", "16k" }) expect (t, false);
+        v.setTab (2);
+        if (misplaced.isNotEmpty()) std::printf ("[room diagnosis] %s\n", misplaced.toRawUTF8());
+        check (misplaced.isEmpty(), "room diagnosis: the new words stand in the window of the old size, each only where it belongs");
+
+        auto press = [&] (const char* text) { auto* b = button (text); if (b != nullptr && b->isEnabled() && b->onClick) b->onClick(); };
+        press ("비교");
+        const bool on = v.isComparingRooms();
+        press ("L·R"); press ("16k");
+        const bool chosen = v.getRoomCurveMode() == 1 && v.isRoomCurveWide();
+        press ("L−R"); press ("16k");
+        const bool chosenToo = v.getRoomCurveMode() == 2 && ! v.isRoomCurveWide();
+        press ("합산"); press ("비교");
+        check (on && chosen && chosenToo && v.getRoomCurveMode() == 0 && ! v.isComparingRooms(), "room diagnosis: comparing, loudspeakers and range are chosen by a press each");
+
+        // A new measurement arrives while two rooms are compared: the one shown so far is "before" now
+        {
+            v.setRoomCompare (true);
+            const auto shownNow = p.getCurrentRoomSnapshot();
+            const auto next = room (4, 0.30f, 0.45f, 0.0);
+            xtc::meas::saveRoomHistory (history.getFullPathName().toStdString(), 48000.0, { sitting (before, t0 - 86400000), sitting (now, t0), sitting (next, t0 + 60000) });
+            writeEars (next, 0u);
+            bool arrived = false;
+            for (int i = 0; i < 400 && ! arrived; ++i)
+            {
+                juce::Thread::sleep (50);
+                e.refreshUiNow();
+                arrived = p.getCurrentRoomSnapshot().frontFingerprint == xtc::meas::fingerprintFront (next) && v.isComparingRooms() && v.getRoomReport().roomScore == p.getRoomXRayReport().roomScore;
+            }
+            const auto summary = v.roomSummaryText (juce::Time (2026, 11, 31, 7, 15));
+            const auto b = p.getRoomBaselineSnapshot();
+            check (arrived && b.frontFingerprint == shownNow.frontFingerprint && b.savedEpochMs == t0 && b.roomScore == shownNow.roomScore && summary.contains (juce::String::fromUTF8 ("이전 측정 대비: 방 점수 ")),
+                   "room diagnosis: a new measurement is compared with the one before at once");
+            v.setRoomCompare (false);
+        }
+
+        // Tooltips and the summary
+        v.setRoomSubView (0);
+        auto tipAt = [&v] (float x, float y)
+        {
+            const juce::Point<float> where (x, y);
+            v.mouseMove (juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), where, {}, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &v, &v, juce::Time(), where, juce::Time(), 0, false));
+            return v.tooltipAt (where.toInt());
+        };
+        juce::String list;
+        for (float y = 200.0f; y < (float) v.getHeight(); y += 6.0f)
+            if (const auto t = tipAt (40.0f, y); t.contains (juce::String::fromUTF8 ("일관성"))) list << t << "\n";
+        const auto decay = tipAt (150.0f, 40.0f);
+        v.setRoomCompare (true);
+        const auto score = tipAt (20.0f, 40.0f), summary = v.roomSummaryText (juce::Time (2026, 11, 31, 7, 15));
+        v.setRoomCompare (false);
+        const auto plain = v.roomSummaryText (juce::Time (2026, 11, 31, 7, 15));
+        const auto lines = juce::StringArray::fromLines (summary.trimEnd());
+        const auto& rep = v.getRoomReport();
+        check (list.contains (juce::String::fromUTF8 (" 추정: ")) && list.contains (juce::String::fromUTF8 ("거울 반사 기하 추정치")) && decay.contains (juce::String::fromUTF8 ("저역 125–350 Hz "))
+               && score.startsWith (juce::String::fromUTF8 ("이전 ")) && score.contains (juce::String::fromUTF8 ("→ 현재 ") + juce::String (rep.roomScore)),
+               "room diagnosis: resting on a line tells where the surface would be, on a number what it was before");
+        check (lines[0] == juce::String::fromUTF8 ("[LucidField 방 진단 요약 · 2026-12-31 · 마이크 보정 없음]") && lines.size() == 6 + (int) juce::jmin<size_t> (3, rep.reflections.size()) + 1
+               && lines[lines.size() - 1].startsWith (juce::String::fromUTF8 ("이전 측정 대비: 방 점수 ")) && plain == summary.upToLastOccurrenceOf (juce::String::fromUTF8 ("이전 측정 대비"), false, false)
+               && lines[3].startsWith (juce::String::fromUTF8 ("3대역 잔향 T15: 저역(125-350 Hz) ")) && ! summary.contains (juce::String::fromUTF8 ("−")) && ! summary.contains ("nan"),
+               "room diagnosis: the summary for the clipboard has every line and plain characters");
+
+        // The check for words finds what it is there for
+        {
+            juce::Image img (juce::Image::ARGB, 200, 60, true, juce::SoftwareImageType());
+            WordBoxes pen (img);
+            juce::Graphics g (pen);
+            const juce::Rectangle<float> all (200.0f, 60.0f);
+            const auto f = ui::font (12.0f);
+            const auto words = juce::String::fromUTF8 ("방 점수");
+            ui::say (g, f, ui::ink(), words, 10.0f, 20.0f);
+            ui::say (g, f, ui::ink(), words, 90.0f, 20.0f);
+            const int none = pen.faults (all).size();
+            ui::say (g, f, ui::ink(), words, 100.0f, 24.0f);
+            const int touching = pen.faults (all).size();
+            ui::say (g, f, ui::ink(), words, 180.0f, 50.0f);
+            const int outside = pen.faults (all).size();
+            ui::sayIn (g, f, ui::ink(), words + words + words, 10.0f, 50.0f, 60.0f);
+            const int cut = pen.faults (all).size();
+            check (none == 0 && touching > none && outside > touching && cut > outside, "room diagnosis: words that touch, run out or are cut are found");
+        }
+
+        // Every combination, with the numbers of this room and with the widest a room can give, the pointer in the plot and out of it
+        int pictures = 0;
+        juce::StringArray faults;
+        auto look = [&] (const juce::String& what)
+        {
+            juce::Image img (juce::Image::ARGB, e.getWidth(), e.getHeight(), true, juce::SoftwareImageType());
+            WordBoxes pen (img);
+            juce::Graphics g (pen);
+            e.paintEntireComponent (g, true);
+            ++pictures;
+            for (const auto& f : pen.faults (e.getLocalArea (&v, v.getLocalBounds()).toFloat())) faults.add (what + ": " + f);
+        };
+        auto everything = [&] (const juce::String& kind)
+        {
+            for (const auto size : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+            {
+                e.setSize (size.x, size.y);
+                for (const bool cmp : { false, true })
+                {
+                    v.setRoomCompare (cmp);
+                    if (cmp != v.isComparingRooms()) faults.add ("comparing did not start");
+                    const auto name = kind + " " + juce::String (size.x) + (cmp ? " compared " : " ");
+                    v.setRoomSubView (0);
+                    look (name + "ETC");
+                    tipAt (0.6f * (float) v.getWidth(), 150.0f);
+                    look (name + "ETC pointed at");
+                    v.setRoomSimMask (7);
+                    look (name + "ETC simulated");
+                    v.setRoomSimMask (0);
+                    v.setRoomSubView (1);
+                    for (int m = 0; m < 3; ++m)
+                        for (const bool wide : { false, true })
+                        {
+                            v.setRoomCurve (m, wide);
+                            const auto curve = name + "curve " + juce::String (m) + (wide ? " 16k" : " 600");
+                            look (curve);
+                            for (const float x : { 0.12f, 0.5f, 0.97f }) { tipAt (x * (float) v.getWidth(), 150.0f); look (curve + " pointed at"); }
+                        }
+                    v.setRoomCurve (0, false);
+                }
+                v.setRoomCompare (false);
+            }
+        };
+        everything ("this room");
+        const int plainFaults = faults.size();
+        v.onHasRoomBaseline = [] { return true; };
+        v.onNeedRoomBefore = [&p]
+        {
+            auto b = p.getRoomBaselineSnapshot();
+            b.fromHistory = false; b.setLabel ("12-31 07:15 기준");
+            b.roomScore = 100; b.drrLeftDb = b.drrRightDb = 12.5f; b.lrSeatOffsetCm = 14.8f; b.earlyRatioDb = -18.4f;
+            b.rawPeakDb = 14.6f; b.rawStdLoDb = 12.3f; b.rawStdHiDb = 11.1f;
+            for (size_t i = 0; i < b.fullLeftDb.size(); ++i) b.fullLeftDb[i] -= 12.5f + 3.0f * std::sin ((float) i * 0.3f);
+            return b;
+        };
+        v.onNeedRoomXRay = [&p]
+        {
+            auto r = p.getRoomXRayReport();
+            r.roomScore = 38; r.scoreDrr = 26; r.scoreEarly = 24; r.scoreSym = 18; r.scoreBass = 16; r.scoreXtc = 16;
+            r.drrLeftDb = -11.2f; r.drrRightDb = -12.4f; r.drrAsymDb = -11.8f; r.lrSeatOffsetCm = -10.4f; r.historySittings = 3; r.historySimPct = 100.0f;
+            r.t15LowMs = 1234.0f; r.t15MidMs = 1105.0f; r.t15HighMs = 1023.0f; r.contraEarlyDb = -12.5f;
+            r.reflections.resize (3);
+            for (auto& f : r.reflections) { f.category = 3; f.side = 0; f.delayMs = 14.8f; f.pathCm = 508.0f; f.relDb = -10.8f; }
+            r.modes.resize (2);
+            r.modes[0].freqHz = 104.0f; r.modes[0].excessDb = 12.8f; r.modes[1].freqHz = 128.0f; r.modes[1].excessDb = 11.4f;
+            return r;
+        };
+        v.invalidateRoomViews();
+        everything ("widest numbers");
+        std::printf ("[room diagnosis] %d pictures of every combination: %d words touch, run out or are cut (%d with this room's numbers)\n", pictures, faults.size(), plainFaults);
+        for (int i = 0; i < juce::jmin (12, faults.size()); ++i) std::printf ("    %s\n", faults[i].toRawUTF8());
+        check (faults.isEmpty() && pictures == 2 * 2 * 2 * (3 + 3 * 2 * 4), "room diagnosis: no word touches another, runs out of its place or is cut");
+    }
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+    dir.deleteRecursively();
+}
+
 // The blocks of main() do not depend on each other. CLEARXTC_TEST_PART=1/3, 2/3 and 3/3 split them over three processes that
 // may run at the same time (each with its own TEMP folder); without it one process runs them all.
 static bool mine (bool theEnd = false)
 {
-    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34 };   // about, block by block: only to share the work out evenly
+    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20 };   // about, block by block: only to share the work out evenly
     constexpr int blocks = (int) std::size (seconds);
     static int part = 1, owner[blocks] = {}, block = 0;
     static double lastStart = 0.0;
@@ -6104,6 +6570,8 @@ int main()
                 }
             }
     }
+
+    if (mine()) roomDiagnosisTest();
 
     mine (true);
     useNoEars();

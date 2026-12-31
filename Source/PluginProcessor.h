@@ -15,6 +15,8 @@
 #include "EarProfiles.h"
 #include "RoomXRay.h"
 
+namespace xtc::meas { struct RoomHistorySitting; }
+
 class ClearXtcProcessor : public juce::AudioProcessor,
                           private juce::AudioProcessorValueTreeState::Listener,
                           private juce::Thread
@@ -126,6 +128,18 @@ public:
     std::vector<PoseAnchorPoint> getActivePoseAnchors() const;
     // Room Acoustic X-Ray & Counterfactual Simulator (lazily computed and cached from myEars.longFront + room-history.bin)
     xtc::xray::Report getRoomXRayReport();
+    // 20 Hz - 20 kHz of the same measurement, the left and the right loudspeaker apart ("룸 커브" → L·R, L−R, 16k)
+    xtc::roomeq::FullRangeRoomCurve getFullRangeRoomCurve();
+
+    // "비교": the room before and after a change. What is saved stands in a small file of its own; as long as nobody saved
+    // anything, the newest earlier measurement of the room history takes its place, whatever has changed since then.
+    static juce::File getRoomBaselineFile();
+    bool hasSavedRoomBaseline() const;
+    bool hasRoomBaseline();                                         // something to compare with, saved or from the history
+    bool saveCurrentRoomBaseline();
+    void clearRoomBaseline();
+    xtc::xray::RoomBaselineSnapshot getRoomBaselineSnapshot();      // before
+    xtc::xray::RoomBaselineSnapshot getCurrentRoomSnapshot();       // now, made the same way: this one measurement, at its seat
     int getMyEarsPositions() const { return myEarsCount.load(); }
     int getMyEarsSittings() const { return mySittings.load(); }
     int getActiveTaps() const { return activeFilterTaps.load(); }
@@ -488,6 +502,16 @@ private:
     mutable juce::CriticalSection xrayLock;
     uint64_t cachedXRayKey = 0;
     xtc::xray::Report cachedXRayReport;
+    struct RoomCache      // not inside the processor itself: 13 kB
+    {
+        uint64_t fullKey = 0, nowKey = 0, earlierKey = 0;
+        xtc::roomeq::FullRangeRoomCurve full;
+        xtc::xray::RoomBaselineSnapshot now, earlier;
+    };
+    const std::unique_ptr<RoomCache> roomCache { std::make_unique<RoomCache>() };
+    uint64_t roomDiagnosisKey (float speakerHalfAngleDeg, float speakerDistCm, const xtc::miccal::DualMicCal& cal);
+    bool findEarlierSitting (xtc::meas::RoomHistorySitting& out);
+    xtc::xray::RoomBaselineSnapshot getEarlierRoomSnapshot();
     std::atomic<int64_t> lastAudioBlockMs { 0 };
     std::atomic<uint32_t> maxBlockProcUs { 0 }, blockOverruns { 0 };
     std::atomic<bool> hostBypassActive { false };

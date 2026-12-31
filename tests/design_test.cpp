@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <clocale>
 #include <thread>
 
 using namespace xtc;
@@ -5832,6 +5834,236 @@ int main (int argc, char** argv)
         check (keptOk && movedOk, "steps that tell nothing leave half-angle and scale in use; moved loudspeakers go by the arrival times");
         check (storedOk && itdOk, "a half-angle that a measurement can come to is used as it is stored");
         check (mixOk, "fresh ears are not mixed with earlier days, whatever the room looks like");
+    }
+
+    // ---- 방 진단: decay in three bands, where the reflecting surfaces are, the full curves, the baseline file ----
+    {
+        // (a) Rooms with a known decay: noise that falls 60 dB in the given time behind a direct sound 5 dB above it, and a quiet
+        //     floor. Twelve ears of six sweeps each; every band within 15 %
+        double worstT15 = 0.0;
+        for (const double rt60 : { 0.150, 0.300, 0.450 })
+        {
+            uint32_t rng = 20261231u;
+            auto uniform = [&rng] { rng = rng * 1664525u + 1013904223u; return ((double) (rng >> 8) + 0.5) / 16777216.0; };
+            auto normal  = [&] { return std::sqrt (-2.0 * std::log (uniform())) * std::cos (2.0 * kPi * uniform()); };
+            const int len = 7200, pk = 960;
+            const double tau = rt60 / (3.0 * std::log (10.0));
+            MeasuredSet room;
+            room.ownEars = true; room.gridFs = 48000.0; room.sittings = 1;
+            for (int s = 0; s < 6; ++s)
+            {
+                FrontResponses fr;
+                for (int q = 0; q < 4; ++q)
+                {
+                    const bool across = q == 1 || q == 2;
+                    const int at = pk + (across ? 13 : 0);
+                    std::vector<double> h ((size_t) len, 0.0);
+                    double e = 0.0;
+                    for (int i = at + 1; i < len; ++i)
+                    {
+                        h[(size_t) i] = normal() * std::exp (-(double) (i - at) / 48000.0 / tau);
+                        e += h[(size_t) i] * h[(size_t) i];
+                    }
+                    h[(size_t) at] = std::sqrt (e * std::pow (10.0, 0.5)) * (across ? 0.6 : 1.0);
+                    const double top = std::sqrt (e * std::pow (10.0, 0.5));
+                    auto& dst = fr.h[(size_t) q];
+                    dst.resize ((size_t) len);
+                    for (int i = 0; i < len; ++i)
+                        dst[(size_t) i] = (float) (h[(size_t) i] / top + normal() * std::pow (10.0, -50.0 / 20.0) * 0.05);
+                }
+                room.longFront.push_back (std::move (fr));
+            }
+            const auto rep = xray::analyze (room, 28.0f, 186.0f);
+            const double want = 1000.0 * rt60;
+            for (const float t : { rep.t15LowMs, rep.t15MidMs, rep.t15HighMs })
+                worstT15 = std::max (worstT15, rep.valid ? std::abs (t / want - 1.0) : 9.0);
+            std::printf ("  [room T15] RT60 %.0f ms: %.0f / %.0f / %.0f ms\n", want, rep.t15LowMs, rep.t15MidMs, rep.t15HighMs);
+        }
+        check (worstT15 <= 0.15, "decay time of 125-350, 350-1000 and 1000-4000 Hz within 15 % of a known room");
+
+        // (b) Surfaces: a mirror image gives the extra way, the extra way gives the surface back
+        auto place = [] (int category, int side, double pathCm, double D, double angleDeg)
+        {
+            xray::Reflection r;
+            r.category = category; r.side = side; r.pathCm = (float) pathCm;
+            xray::detail::computeEllipseGeometry (r, (float) D, (float) angleDeg);
+            return r;
+        };
+        double worstCm = 0.0;
+        bool kindOk = true;
+        for (const double D : { 120.0, 186.0, 200.0, 320.0 })
+            for (const double deg : { 15.0, 26.6, 28.8, 40.0 })
+            {
+                const double xs = D * std::sin (deg * kPi / 180.0), zs = D * std::cos (deg * kPi / 180.0);
+                for (const double gap : { 5.0, 48.0, 150.0 })          // a side wall beside the loudspeaker
+                    for (const int side : { -1, 0, 1 })
+                    {
+                        const double W = xs + gap, wide = 2.0 * W - xs;                 // the mirror image stands at 2 W - xs
+                        const auto r = place (side == 0 ? 3 : 1, side, std::hypot (wide, zs) - D, D, deg);
+                        kindOk  = kindOk && r.hasGeom && r.geomKind == (side == 0 ? 2 : 1) && r.rearDistCm == 0.0f && r.planeOffsetCm == 0.0f;
+                        worstCm = std::max ({ worstCm, std::abs (r.wallDistCm - W), std::abs (r.spkWallGapCm - gap),
+                                              std::abs (r.hitForwardCm - zs * W / wide) });
+                    }
+                for (const double up : { 30.0, 74.0, 115.0 })          // desk or ceiling, seen from the line between ear and tweeter
+                {
+                    const auto r = place (up < 50.0 ? 0 : 2, 0, std::sqrt (D * D + 4.0 * up * up) - D, D, deg);
+                    kindOk  = kindOk && r.hasGeom && r.geomKind == 3 && r.wallDistCm == 0.0f;
+                    worstCm = std::max ({ worstCm, std::abs (r.planeOffsetCm - up), std::abs (r.hitForwardCm - 0.5 * zs) });
+                }
+                for (const double behind : { 40.0, 165.0 })
+                {
+                    const auto r = place (4, 0, std::hypot (xs, zs + 2.0 * behind) - D, D, deg);
+                    kindOk  = kindOk && r.hasGeom && r.geomKind == 4 && r.hitForwardCm == 0.0f;
+                    worstCm = std::max (worstCm, std::abs (r.rearDistCm - behind));
+                }
+            }
+        const auto known = place (2, 0, 3.09 * 34.3, 200.0, 26.6);     // a ceiling 115 cm above that line arrives 3.09 ms later
+        std::printf ("  [room geometry] mirror images back within %.3f cm; 3.09 ms at 200 cm = %.1f cm\n", worstCm, known.planeOffsetCm);
+        check (kindOk && worstCm < 0.05 && known.hasGeom && std::abs (known.planeOffsetCm - 115.0f) < 2.0f,
+               "a reflecting surface is found again from the delay of its mirror image");
+
+        bool limitsOk = true;
+        const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+        for (int category = 0; category <= 5; ++category)
+            for (const int side : { -1, 0, 1 })
+                for (const double path : { -1.0e6, -200.0, -30.0, 0.0, 0.2, 1.0, 5.0, 60.0, 900.0, 1.0e6, nan, inf })
+                    for (const double D : { -50.0, 0.0, 1.0, 60.0, 200.0, 1.0e5, nan, inf })
+                        for (const double deg : { -20.0, 0.0, 0.5, 28.0, 89.9, 90.0, 180.0, nan })
+                        {
+                            const auto r = place (category, side, path, D, deg);
+                            for (const float v : { r.wallDistCm, r.spkWallGapCm, r.hitForwardCm, r.planeOffsetCm, r.rearDistCm })
+                                limitsOk = limitsOk && std::isfinite (v) && v >= 0.0f && (r.hasGeom || v == 0.0f);
+                            limitsOk = limitsOk && r.hasGeom == (r.geomKind != 0);
+                        }
+        limitsOk = limitsOk && ! place (2, 0, 0.0, 200.0, 26.6).hasGeom && ! place (0, 0, -3.0, 200.0, 26.6).hasGeom      // not longer than the straight way
+                            && ! place (1, 1, -25.0, 200.0, 26.6).hasGeom                                                 // shorter than the way to the front
+                            && ! place (1, 1, 1.2, 200.0, 26.6).hasGeom && ! place (3, 0, 0.0, 200.0, 26.6).hasGeom       // a wall in the loudspeaker
+                            && ! place (4, 0, 4.0, 200.0, 26.6).hasGeom && ! place (5, 0, 90.0, 200.0, 26.6).hasGeom;
+        check (limitsOk, "delays that fit no surface give no position, no negative number and no NaN");
+
+        // (c) Full curves: left and right keep their difference, the level of the recording does not matter
+        auto roomWithRight = [] (float right, float level)
+        {
+            std::vector<FrontResponses> set;
+            for (int s = 0; s < 2; ++s)
+            {
+                FrontResponses fr;
+                uint32_t rng = 4711u + (uint32_t) s;
+                std::vector<float> tail (7200, 0.0f);
+                for (int i = 0; i < 7200; ++i)
+                {
+                    rng = rng * 1664525u + 1013904223u;
+                    tail[(size_t) i] = ((float) (rng >> 8) / 16777216.0f - 0.5f) * 0.12f * std::exp (-(float) i / 1400.0f)
+                                     + 0.01f * std::exp (-(float) i / 3000.0f) * std::sin (2.0f * (float) kPi * 55.0f * (float) i / 48000.0f);
+                }
+                for (int q = 0; q < 4; ++q)
+                {
+                    const bool across = q == 1 || q == 2;
+                    const float gain = level * (q >= 2 ? right : 1.0f) * (across ? 0.6f : 1.0f);
+                    auto& h = fr.h[(size_t) q];
+                    h.assign (7200, 0.0f);
+                    const int at = 200 + (across ? 13 : 0);
+                    h[(size_t) at] = gain;
+                    for (int i = at + 1; i < 7200; ++i) h[(size_t) i] += gain * tail[(size_t) (i - at)];
+                }
+                set.push_back (std::move (fr));
+            }
+            return set;
+        };
+        roomeq::FullRangeRoomCurve same, louder, quiet;
+        const float three = std::pow (10.0f, 3.0f / 20.0f);
+        const bool curvesOk = roomeq::extractFullRangeRoomCurve (roomWithRight (1.0f, 1.0f), 48000.0, same)
+                           && roomeq::extractFullRangeRoomCurve (roomWithRight (three, 1.0f), 48000.0, louder)
+                           && roomeq::extractFullRangeRoomCurve (roomWithRight (three, 0.05f), 48000.0, quiet);
+        double worstSame = 0.0, worstThree = 0.0, worstLevel = 0.0;
+        for (size_t b = 0; b < (size_t) roomeq::kFullCurveBins; ++b)
+        {
+            worstSame  = std::max (worstSame,  (double) std::abs (same.rightDb[b] - same.leftDb[b]));
+            worstThree = std::max (worstThree, std::abs (louder.rightDb[b] - louder.leftDb[b] - 3.0));
+            worstLevel = std::max (worstLevel, (double) std::max (std::abs (louder.leftDb[b] - quiet.leftDb[b]), std::abs (louder.rightDb[b] - quiet.rightDb[b])));
+        }
+        std::printf ("  [room curves] right +3 dB is kept within %.4f dB, equal sides %.4f dB, 26 dB quieter %.4f dB; rms %.2f/%.2f dB\n",
+                     worstThree, worstSame, worstLevel, louder.lrDiffRmsLoDb, louder.lrDiffRmsHiDb);
+        check (curvesOk && worstThree < 0.1 && worstSame < 0.01 && worstLevel < 0.01
+                   && std::abs (louder.lrDiffRmsLoDb - 3.0f) < 0.1f && std::abs (louder.lrDiffRmsHiDb - 3.0f) < 0.1f
+                   && std::abs (louder.lrMaxDiffDb + 3.0f) < 0.1f,
+               "left and right loudspeaker share one 0 dB: +3 dB on the right stays +3 dB");
+        roomeq::FullRangeRoomCurve none;
+        auto cut = roomWithRight (1.0f, 1.0f);
+        cut[0].h[2].resize (100);
+        check (! roomeq::extractFullRangeRoomCurve ({}, 48000.0, none) && ! none.valid && ! roomeq::extractFullRangeRoomCurve (cut, 48000.0, none)
+                   && ! none.valid && roomeq::formatRewTxt (none, roomeq::CurveChannel::left).empty(), "no full curve without complete responses");
+
+        // (d) The text for REW is read back as the same curve
+        louder.micCalMask = 3u;
+        bool rewOk = true;
+        double worstRew = 0.0;
+        for (const auto ch : { roomeq::CurveChannel::left, roomeq::CurveChannel::right, roomeq::CurveChannel::average })
+        {
+            const auto& db = ch == roomeq::CurveChannel::left ? louder.leftDb : ch == roomeq::CurveChannel::right ? louder.rightDb : louder.avgDb;
+            const auto text = roomeq::formatRewTxt (louder, ch);
+            miccal::MicCalCurve back;
+            std::string why;
+            rewOk = rewOk && back.parseFromText (text, "room.txt", &why) && back.valid && back.freqHz.size() == (size_t) roomeq::kFullCurveBins
+                 && back.magDb.size() == back.freqHz.size()
+                 && text.find ("L+R applied") != std::string::npos && text.find ("-0.00") == std::string::npos;
+            for (size_t b = 0; rewOk && b < back.freqHz.size(); ++b)
+            {
+                rewOk = (b == 0 || back.freqHz[b] > back.freqHz[b - 1]) && std::abs (back.freqHz[b] - roomeq::fullCurveBinFreqHz ((int) b)) < 0.01;
+                worstRew = std::max (worstRew, std::abs (back.magDb[b] - (double) db[b]));
+            }
+        }
+        // A program that writes 0,5 instead of 0.5 (German Windows) must not get into the file
+        const auto plainText = roomeq::formatRewTxt (louder, roomeq::CurveChannel::left);
+        const char* comma = std::setlocale (LC_NUMERIC, "de-DE");
+        const auto fromGermany = roomeq::formatRewTxt (louder, roomeq::CurveChannel::left);
+        std::setlocale (LC_NUMERIC, "C");
+        rewOk = rewOk && fromGermany == plainText;
+        std::printf ("  [room export] REW text back within %.4f dB, the same with a decimal comma (%s)\n", worstRew, comma != nullptr ? comma : "not here");
+        check (rewOk && worstRew < 0.01, "exported REW text: 240 rising frequencies, the same levels when read again");
+
+        // (e) The baseline file
+        MeasuredSet decay;
+        decay.ownEars = true; decay.gridFs = 48000.0; decay.sittings = 1;
+        decay.longFront = roomWithRight (three, 1.0f);
+        const auto rep = xray::analyze (decay, 28.0f, 186.0f);
+        roomeq::CurveSnapshot seat;
+        seat.valid = true; seat.rawPeakDb = 5.25f; seat.rawPeakHz = 41.5f; seat.rawStdLoDb = 1.75f; seat.rawStdHiDb = 1.375f;
+        for (size_t b = 0; b < seat.rawDb.size(); ++b) seat.rawDb[b] = 0.25f * (float) b - 6.0f;
+        auto keep = xray::makeRoomBaseline (rep, seat, louder);
+        keep.savedEpochMs = 1798672500123ll; keep.frontFingerprint = 0xc9553f9c63f71c8full;
+        keep.setLabel ("12-31 07:15 \xea\xb8\xb0\xec\xa4\x80");
+        const auto file = std::filesystem::temp_directory_path() / "lucidfield_room_baseline_test.bin";
+        std::error_code ec;
+        std::filesystem::remove (file, ec);
+        xray::RoomBaselineSnapshot back;
+        const bool written = xray::saveRoomBaseline (file, keep), read = xray::loadRoomBaseline (file, back);
+        const auto bytes = std::filesystem::file_size (file, ec);
+        const bool everyField = read && back.valid && back.savedEpochMs == keep.savedEpochMs && back.frontFingerprint == keep.frontFingerprint
+            && back.micCalMask == 3u && std::string (back.label) == keep.label && back.roomScore == rep.roomScore && back.scoreDrr == rep.scoreDrr
+            && back.scoreEarly == rep.scoreEarly && back.scoreSym == rep.scoreSym && back.scoreBass == rep.scoreBass && back.scoreXtc == rep.scoreXtc
+            && back.drrLeftDb == rep.drrLeftDb && back.drrRightDb == rep.drrRightDb && back.lrSeatOffsetCm == rep.lrSeatOffsetCm
+            && back.lrLevelDiffDb == rep.lrLevelDiffDb && back.edtMs == rep.edtMs && back.t15LowMs == rep.t15LowMs && back.t15MidMs == rep.t15MidMs
+            && back.t15HighMs == rep.t15HighMs && back.earlyRatioDb == rep.earlyRatioDb && back.contraEarlyDb == rep.contraEarlyDb
+            && back.bassRoughDb == rep.bassRoughDb && back.bassLrAsymDb == rep.bassLrAsymDb && back.etcLeftDb == rep.etcLeftDb
+            && back.etcRightDb == rep.etcRightDb && back.rawPeakDb == seat.rawPeakDb && back.rawPeakHz == seat.rawPeakHz
+            && back.rawStdLoDb == seat.rawStdLoDb && back.rawStdHiDb == seat.rawStdHiDb && back.raw54Db == seat.rawDb
+            && back.fullLeftDb == louder.leftDb && back.fullRightDb == louder.rightDb && back.fullAvgDb == louder.avgDb;
+        std::printf ("  [room baseline] %d bytes, score %d, \"%s\"\n", (int) bytes, back.roomScore, back.label);
+        check (rep.valid && written && everyField && bytes > 1000 && bytes < 8192, "the room kept as a baseline comes back complete from a small file");
+
+        const auto good = xray::packRoomBaseline (keep);
+        auto refused = [] (const std::vector<char>& b) { xray::RoomBaselineSnapshot s; return ! xray::unpackRoomBaseline (b.data(), b.size(), s) && ! s.valid; };
+        auto shorter = good, longer = good, other = good, newer = good, wild = good;
+        shorter.pop_back(); longer.push_back (0); other[0] = 'Y'; newer[4] = 9;
+        const float bad = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy (wild.data() + wild.size() - 4, &bad, 4);
+        std::filesystem::remove (file, ec);
+        xray::RoomBaselineSnapshot longName;
+        longName.setLabel (std::string (62, 'x') + "\xea\xb8\xb0");
+        check (refused (shorter) && refused (longer) && refused (other) && refused (newer) && refused (wild) && refused ({})
+                   && ! xray::loadRoomBaseline (file, back) && ! back.valid && ! xray::saveRoomBaseline (file, {}) && ! std::filesystem::exists (file)
+                   && std::string (longName.label) == std::string (62, 'x'), "a damaged or missing baseline file is no baseline");
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

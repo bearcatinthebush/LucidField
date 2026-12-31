@@ -57,6 +57,14 @@ public:
     void setRoomSimMask (int mask);
     int  getRoomSubView() const noexcept { return roomSubView; }
     void setRoomSubView (int sub);             // 0 = 반사 ETC, 1 = 룸 커브
+    int  getRoomCurveMode() const noexcept { return roomCurveMode; }
+    bool isRoomCurveWide() const noexcept  { return roomCurveWide; }
+    void setRoomCurve (int mode, bool wide);   // 0 = 합산, 1 = L·R, 2 = L−R; 25-600 Hz or 20 Hz-16 kHz
+    bool isComparingRooms() const noexcept { return roomCompare && roomBefore.valid && roomNow.valid; }
+    void setRoomCompare (bool on);             // the room before a change behind the room now
+    void roomBaselineChanged();                // saved or cleared: read it anew
+    juce::String roomSummaryText (juce::Time day);      // the diagnosis in words, for the clipboard
+    const xtc::roomeq::FullRangeRoomCurve& getFullRoomCurve();
     void setMicCalSummary (uint32_t activeMask, uint64_t activeHashL, uint64_t activeHashR,
                            uint32_t bakedMask,  uint64_t bakedHashL,  uint64_t bakedHashR);
     void invalidateRoomViews();
@@ -68,12 +76,17 @@ public:
     std::function<xtc::xray::Report()> onNeedRoomXRay;                  // lazily computes Room Acoustic X-Ray on tab 2
     std::function<std::vector<xtc::RoomEqPoseMap>()> onNeedRoomEqMaps;  // lazily loads XTCE 3D room maps for live curve preview
     std::function<bool(std::array<float, xtc::kRoomEqBins>&)> onNeedRoomEqTarget; // lazily loads preserved smooth reference curve
+    std::function<xtc::roomeq::FullRangeRoomCurve()> onNeedFullRoomCurve;         // 20 Hz-20 kHz, left and right apart
+    std::function<bool()> onHasRoomBaseline;                                      // is there anything to compare with
+    std::function<xtc::xray::RoomBaselineSnapshot()> onNeedRoomBefore, onNeedRoomNow;
+    std::function<void (juce::Component&)> onRoomMenu;                            // [저장]: opens the list below that button
 
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     juce::String getTooltip() override;
+    juce::String tooltipAt (juce::Point<int> at);      // what resting there tells
 
 private:
     struct Line { juce::String name; const std::vector<float>* v; juce::Colour colour; float width; bool dashed; };
@@ -81,8 +94,42 @@ private:
     juce::Rectangle<float> plotArea() const;
     juce::Rectangle<float> etcArea() const;
     juce::Rectangle<float> roomEqPlotArea() const;
+    juce::Rectangle<float> reflectionRow (int i) const;      // one of the lines under "주요 반사"
+    juce::String reflectionTooltip (const xtc::xray::Reflection& rf) const;
     void refreshRoomXRay (bool force = false);
     void refreshRoomEqSnapshot();
+    void dropRoomData();                                     // to be asked for again
+    void loadRoomExtras();                                   // what the chosen view needs besides the report
+    void updateRoomButtons();
+
+    // The three numbers above 방 진단, and how they differ from the room they are compared with
+    struct RoomKpi
+    {
+        juce::StringArray names;                // from the longest to the shortest
+        juce::String value, unit, change, was;  // change: "(+0.6)", was: "+4.0"; empty without a comparison
+        int  better = 0;                        // the change: 1 for the better, -1 for the worse
+        bool warn   = false;
+    };
+    std::array<RoomKpi, 3> roomKpis() const;
+    void paintRoomKpis (juce::Graphics&, const std::array<RoomKpi, 3>&) const;
+    juce::String beforeWord() const { return juce::String::fromUTF8 (roomBefore.fromHistory ? "이전" : "기준"); }
+
+    // The curves of 룸 커브, from the back to the front, all over the same frequencies
+    enum class Stroke { solid, dotted, dashed };
+    struct RoomLine
+    {
+        juce::String name, shortName;           // empty: not named above the plot
+        juce::Colour colour, second;            // second: the other colour of a pair that has one name
+        float  px = 2.0f;
+        Stroke stroke = Stroke::solid;
+        std::vector<float> db;
+    };
+    std::vector<float> roomFrequencies() const;
+    std::vector<RoomLine> roomLines() const;
+    bool showsFullCurve() const noexcept { return fullCurve.valid && (roomCurveMode != 0 || roomCurveWide); }
+    juce::String roomCurveReadout (int i) const;
+    juce::StringArray roomCurveNotes() const;                // the line under the plot, in parts
+    void paintRoomLegend (juce::Graphics&, const std::vector<RoomLine>&, float x, float right) const;
     void rebuildDisplayedBands();
     void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
     void paintStageHud (juce::Graphics&);
@@ -125,6 +172,25 @@ private:
     juce::TextButton separationTab, filterTab, roomTab, measureButton;
     juce::TextButton etcSubTab, eqSubTab;
     juce::TextButton simButtons[3];
+
+    // Bare words with a mark: a ring in front that is filled while it is on, or an arrow behind that opens a list
+    class MarkedWord : public juce::TextButton
+    {
+    public:
+        enum class Mark { ring, arrow };
+        MarkedWord (const juce::String& text, Mark m) : juce::TextButton (text), mark (m) {}
+        int  place (int right, int middleY);    // right end of words and mark; returns their left end
+        void paintButton (juce::Graphics&, bool over, bool down) override;
+    private:
+        Mark mark;
+    };
+    MarkedWord compareButton { juce::String::fromUTF8 ("비교"), MarkedWord::Mark::ring },
+               saveButton    { juce::String::fromUTF8 ("저장"), MarkedWord::Mark::arrow };
+    juce::TextButton curveButtons[4];          // 합산, L·R, L−R, 16k
+    int  roomCurveMode = 0;
+    bool roomCurveWide = false, roomCompare = false, hasRoomBaseline = false;
+    xtc::roomeq::FullRangeRoomCurve fullCurve;
+    xtc::xray::RoomBaselineSnapshot roomBefore, roomNow;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResponseView)
 };
@@ -270,6 +336,9 @@ public:
     bool isDarkTheme() const noexcept { return ui::isDark(); }
     void setDarkTheme (bool dark, bool persist = true);
     ResponseView& getResponseView() noexcept { return view; }
+    // Writes <name>_L, <name>_R and <name>_Avg beside the file chosen; with a number if one of them is there already
+    static bool writeRoomCurves (const xtc::roomeq::FullRangeRoomCurve& curve, const juce::File& chosen, juce::String& writtenAs);
+    void chosenFromRoomMenu (int choice);      // of [저장]: 1 keep as the baseline, 2 forget it, 3 copy the summary, 4 export
     SidePanel& getSidePanel() noexcept { return side; }
     juce::Rectangle<int> getProfileButtonBounds() const noexcept { return profileButton.getBounds(); }
     juce::String getDisplayedProfileName() const { return profileButton.getButtonText(); }
@@ -296,6 +365,8 @@ private:
     void updateProfileTooltip (const xtc::bridge::EngineTelemetry& tel);
     void openProfileMenu();
     void chooseMicCalFile (bool isRight);
+    void openRoomMenu (juce::Component& below);
+    void exportRoomCurves();
     void beginProfilePrompt (int mode, const juce::String& initial = {});
     void commitProfilePrompt();
     void cancelProfilePrompt();
@@ -365,7 +436,7 @@ private:
 
     int lastVersion = -1, lastVerifyVersion = -1, lastMyEars = -1, lastMicCalVersion = -1;
     bool hasFileNow = true;
-    std::unique_ptr<juce::FileChooser> micCalChooser;
+    std::unique_ptr<juce::FileChooser> micCalChooser, roomCurveChooser;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ClearXtcEditor)
 };

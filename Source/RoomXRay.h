@@ -11,15 +11,24 @@
 //   - Multi-day room drift vs rolling room-history.bin (250 - 800 Hz complex correlation & EQ-invariant early drift)
 //   - 8-state physical what-if improvement simulator with constrained contralateral direct-peak protection
 //   - Calibrated 5-pillar Room Score (0..100): Direct (26) + Early (24) + Symmetry (18) + Bass (16) + XTC (16).
+//   - For the screen only (no part of the score): decay time in three bands, where a reflection may come from in cm, and the
+//     state of the room kept in a small file to compare with later (LucidField-room-baseline.bin).
 #pragma once
 
 #include "XtcDesign.h"
+#include "HeadTrackBridge.h"
+#include "RoomEqEngine.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 namespace xtc::xray
@@ -35,6 +44,15 @@ struct Reflection
     float coherence = 1.0f;    // inter-sweep phase coherence across sweeps (0..1)
     int   side      = 0;       // -1 = Left stronger (>3 dB), 0 = Symmetric, +1 = Right stronger (>3 dB)
     int   category  = 0;       // 0=desk/monitor, 1=near-side, 2=floor/ceiling, 3=side-wall, 4=rear-wall
+
+    // Where one flat surface would have to be to give this delay (first-order mirror image of the loudspeaker). An estimate
+    bool  hasGeom       = false;
+    int   geomKind      = 0;      // 1 = side wall, 2 = both side walls, 3 = level surface (desk, ceiling, floor), 4 = wall behind the head
+    float wallDistCm    = 0.0f;   // from the middle to the wall
+    float spkWallGapCm  = 0.0f;   // from the loudspeaker to the wall
+    float hitForwardCm  = 0.0f;   // the point of reflection, in front of the ears
+    float planeOffsetCm = 0.0f;   // above or below the line from ear to tweeter
+    float rearDistCm    = 0.0f;   // from the head to the wall behind it
 };
 
 struct RoomMode
@@ -61,6 +79,9 @@ struct Report
     float  drrMidHiDb          = 0.0f;   // 1000-4000 Hz equalized DRR (vocal / XTC-core clarity, dB)
     float  drrAsymDb           = 0.0f;   // drrRightDb - drrLeftDb (+ = right more open, left more reflective)
     float  edtMs               = 0.0f;   // ISO 3382 Lundeby tail-compensated LS Schroeder T15 decay time (ms)
+    float  t15LowMs            = 0.0f;   // decay time T15 of 125-350 Hz (ms); the three are for the screen, the score uses edtMs
+    float  t15MidMs            = 0.0f;   // 350-1000 Hz, where XTC does most
+    float  t15HighMs           = 0.0f;   // 1000-4000 Hz
     float  earlyRatioDb        = -20.0f; // 1.5-20 ms ipsilateral early-to-direct energy ratio (dB)
     float  contraEarlyDb       = -20.0f; // 1.2-20 ms contralateral early-to-ipsi-direct ratio (dB)
     float  bassRoughDb         = 0.0f;   // 35-230 Hz octave-weighted continuous modal roughness (dB)
@@ -317,12 +338,149 @@ struct BandAcoustics
     double earlyRatioDb = -20.0;
     double edtMs        = 120.0;
     double dirLevelDb   = 0.0;
+    double t15Ms[3]     = { 20.0, 20.0, 20.0 };     // 125-350, 350-1000, 1000-4000 Hz (only when asked for)
 };
+
+// Decay time (T15, ms) of one band. The 2nd-order band-pass runs backwards in time (ISO 3382-1), so that its own ringing falls
+// before the direct sound instead of lengthening the tail; what the 125 ms window cuts off is added from the slope of the late
+// part (Lundeby). Xnoi, N, noiseNorm: spectrum of the quiet stretch before the direct sound, as in analyzeChannelBandAcoustics.
+inline double computeBandT15Reversed (const std::vector<float>& h, int pk, double fs, double fLo, double fHi,
+                                      const std::vector<cd>& Xnoi, size_t N, double noiseNorm)
+{
+    constexpr double kShortest = 20.0;
+    const int size = (int) h.size();
+    if (pk < 0 || pk >= size || ! (fs > 0.0)) return kShortest;
+    int len = std::min (size - pk, (int) std::lround (125.0e-3 * fs));
+    if (len < 64) return kShortest;
+
+    Biquad hp, lp;
+    hp.setHP (fLo, fs);
+    lp.setLP (fHi, fs);
+    std::vector<double> p ((size_t) len, 0.0);
+    double noise = 0.0;
+    if (noiseNorm > 0.0 && N > 2)
+    {
+        const double binHz = fs / (double) N;
+        const int k0 = std::max (1, (int) std::floor (fLo / binHz));
+        const int k1 = std::min ((int) (N / 2) - 1, (int) std::ceil (fHi / binHz));
+        double sum = 0.0;
+        for (int k = k0; k <= k1; ++k) sum += std::norm (Xnoi[(size_t) k]);
+        noise = 2.0 * sum / (double) N * noiseNorm;
+    }
+    double total = 0.0, peak = 0.0;
+    for (int i = size - 1; i >= pk; --i)
+    {
+        const double v = lp.tick (hp.tick ((double) h[(size_t) i]));
+        if (i - pk >= len) continue;
+        const double e = std::max (0.0, v * v - noise);
+        p[(size_t) (i - pk)] = e;
+        total += e;
+        peak = std::max (peak, e);
+    }
+
+    // Slope of the late part from 22 ms on, in steps of 6 ms, down to the noise
+    double tail = 0.0;
+    {
+        const int bin = std::max (16, (int) std::lround (0.012 * fs)), step = std::max (8, bin / 2);
+        const double floorPow = std::max ({ 1.0e-18, 3.0 * noise, 1.0e-7 * peak });
+        std::vector<double> x, y;
+        for (int s0 = std::min (len, (int) std::lround (0.022 * fs)); s0 + bin <= len; s0 += step)
+        {
+            double m = 0.0;
+            for (int i = 0; i < bin; ++i) m += p[(size_t) (s0 + i)];
+            m /= (double) bin;
+            if (m <= floorPow) break;
+            x.push_back (((double) s0 + 0.5 * (double) bin) / fs);
+            y.push_back (10.0 * std::log10 (m));
+        }
+        if (x.size() >= 4)
+        {
+            double mx = 0.0, my = 0.0, sxx = 0.0, sxy = 0.0;
+            for (size_t i = 0; i < x.size(); ++i) { mx += x[i]; my += y[i]; }
+            mx /= (double) x.size();
+            my /= (double) x.size();
+            for (size_t i = 0; i < x.size(); ++i) { sxx += (x[i] - mx) * (x[i] - mx); sxy += (x[i] - mx) * (y[i] - my); }
+            const double slope = sxx > 1.0e-12 ? sxy / sxx : 0.0;      // dB per second
+            if (slope < -6.0 && slope > -600.0)
+            {
+                const double atEnd = std::pow (10.0, (my + slope * ((double) len / fs - mx)) / 10.0);
+                const double rest  = atEnd / (-slope * std::log (10.0) / 10.0) * fs;
+                if (std::isfinite (rest) && rest > 0.0) tail = std::min (rest, 4.0 * total);
+            }
+        }
+    }
+
+    // Backward sum, then a straight line through -5 .. -20 dB of it (less where the response ends earlier)
+    std::vector<double> d ((size_t) len, 0.0);
+    double run = tail;
+    for (int i = len - 1; i >= 0; --i) { run += p[(size_t) i]; d[(size_t) i] = run; }
+    const double e0 = std::max (d[0], 1.0e-30);
+    for (auto& v : d) v = 10.0 * std::log10 (std::max (v, 1.0e-30) / e0);
+    const double dEnd = d[(size_t) (len - 1)];
+    double hi = dEnd > -7.5 ? -3.0 : -5.0, lo = std::max (-20.0, dEnd + 2.0);
+    if (hi - lo < 6.0 && dEnd < -6.0) { hi = -2.0; lo = std::max (-15.0, dEnd + 1.5); }
+    double mt = 0.0, md = 0.0, stt = 0.0, stdb = 0.0;
+    int cnt = 0;
+    for (int i = 0; i < len; ++i)
+        if (d[(size_t) i] <= hi && d[(size_t) i] >= lo) { mt += (double) i / fs; md += d[(size_t) i]; ++cnt; }
+    if (cnt < 16) return kShortest;
+    mt /= (double) cnt;
+    md /= (double) cnt;
+    for (int i = 0; i < len; ++i)
+        if (d[(size_t) i] <= hi && d[(size_t) i] >= lo)
+        {
+            const double dt = (double) i / fs - mt;
+            stt  += dt * dt;
+            stdb += dt * (d[(size_t) i] - md);
+        }
+    const double slope = stt > 1.0e-12 ? stdb / stt : 0.0;
+    if (! (slope < -10.0)) return kShortest;
+    return std::clamp (-60.0 / slope * 1000.0, kShortest, 2000.0);
+}
+
+// Fills in where the surface would be. D = loudspeaker to head, half the angle between the loudspeakers; the reflected way is
+// longer than D by pathCm. Leaves hasGeom false where the delay fits no such surface.
+inline void computeEllipseGeometry (Reflection& rf, float speakerDistCm, float speakerHalfAngleDeg) noexcept
+{
+    rf.hasGeom = false;
+    rf.geomKind = 0;
+    rf.wallDistCm = rf.spkWallGapCm = rf.hitForwardCm = rf.planeOffsetCm = rf.rearDistCm = 0.0f;
+    const double D = speakerDistCm, a = (double) speakerHalfAngleDeg * kPi / 180.0;
+    const double xs = D * std::sin (a), zs = D * std::cos (a), L = D + (double) rf.pathCm;
+    if (! std::isfinite (xs) || ! std::isfinite (zs) || ! std::isfinite (L) || D <= 0.0 || xs <= 0.0 || zs <= 0.0) return;
+
+    if (rf.category == 1 || rf.category == 3)
+    {
+        if (L <= zs + 1.0) return;
+        const double W = 0.5 * (xs + std::sqrt (L * L - zs * zs)), gap = W - xs;
+        if (gap < 3.0 || 2.0 * W - xs <= 1.0) return;
+        rf.geomKind     = rf.side != 0 ? 1 : 2;
+        rf.wallDistCm   = (float) W;
+        rf.spkWallGapCm = (float) gap;
+        rf.hitForwardCm = (float) (zs * W / (2.0 * W - xs));
+    }
+    else if (rf.category == 0 || rf.category == 2)
+    {
+        if (L <= D + 0.5) return;
+        rf.geomKind      = 3;
+        rf.planeOffsetCm = (float) (0.5 * std::sqrt (L * L - D * D));
+        rf.hitForwardCm  = (float) (0.5 * zs);
+    }
+    else if (rf.category == 4)
+    {
+        if (L <= xs + 1.0) return;
+        const double B = 0.5 * (std::sqrt (L * L - xs * xs) - zs);
+        if (B < 5.0) return;
+        rf.geomKind   = 4;
+        rf.rearDistCm = (float) B;
+    }
+    rf.hasGeom = rf.geomKind != 0;
+}
 
 // Time-domain partition FIRST -> FFT -> 11-band 1/3-octave (400 - 4000 Hz) ratio with raw pre-direct noise
 // subtraction: cancels speaker/subwoofer/earbud-insertion EQ identically in every band with zero filter pre-ringing,
 // while causal 4th-order Butterworth Schroeder backward integration yields accurate T15 decay time (ms).
-inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, int pk, double fs)
+inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, int pk, double fs, bool wantBandDecay = false)
 {
     BandAcoustics out;
     if (h.empty()) return out;
@@ -570,6 +728,12 @@ inline BandAcoustics analyzeChannelBandAcoustics (const std::vector<float>& h, i
         }
         else
             out.edtMs = 20.0;
+    }
+    if (wantBandDecay)
+    {
+        static constexpr double kEdges[4] = { 125.0, 350.0, 1000.0, 4000.0 };
+        for (int b = 0; b < 3; ++b)
+            out.t15Ms[b] = computeBandT15Reversed (h, pk, fs, kEdges[b], kEdges[b + 1], Xnoi, N, noiseNorm);
     }
     return out;
 }
@@ -1068,7 +1232,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     // 1) GCC-PHAT direct arrival lag, 11-band EQ-invariant DRR/Early/T15, contra early ratio & 4-ch coherent ETC
     double lagUsSum = 0.0, lvlDiffSum = 0.0;
     double drrLSum = 0.0, drrRSum = 0.0, drrLoSum = 0.0, drrHiSum = 0.0, earLSum = 0.0, earRSum = 0.0;
-    double ctrLSum = 0.0, ctrRSum = 0.0, edtSum = 0.0;
+    double ctrLSum = 0.0, ctrRSum = 0.0, edtSum = 0.0, t15Sum[3] = {};
 
     std::vector<double> envLAcc (nTaps, 0.0), envRAcc (nTaps, 0.0);
     std::vector<double> envCLAcc (nTaps, 0.0), envCRAcc (nTaps, 0.0);
@@ -1082,8 +1246,8 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         const int pk1 = detail::findContraDirectPeak (fr.h[1], pk0, fs);
         const int pk2 = detail::findContraDirectPeak (fr.h[2], pk3, fs);
 
-        const auto bL = detail::analyzeChannelBandAcoustics (fr.h[0], pk0, fs);
-        const auto bR = detail::analyzeChannelBandAcoustics (fr.h[3], pk3, fs);
+        const auto bL = detail::analyzeChannelBandAcoustics (fr.h[0], pk0, fs, true);
+        const auto bR = detail::analyzeChannelBandAcoustics (fr.h[3], pk3, fs, true);
         drrLSum    += bL.drrEqDb;
         drrRSum    += bR.drrEqDb;
         drrLoSum   += 0.5 * (bL.drrLowMidDb + bR.drrLowMidDb);
@@ -1091,6 +1255,8 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         earLSum    += bL.earlyRatioDb;
         earRSum    += bR.earlyRatioDb;
         edtSum     += 0.5 * (bL.edtMs + bR.edtMs);
+        for (int b = 0; b < 3; ++b)
+            t15Sum[b] += 0.5 * (bL.t15Ms[b] + bR.t15Ms[b]);
         lvlDiffSum += (bR.dirLevelDb - bL.dirLevelDb);
         lagUsSum   += detail::gccPhatLagUs (fr.h[0], pk0, fr.h[3], pk3, fs);
         ctrLSum    += detail::contraEarlyRelIpsiDb (fr.h[0], pk0, fr.h[1], pk1, fs);
@@ -1153,6 +1319,9 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     rep.drrMidHiDb     = (float) (drrHiSum * invS);
     rep.drrAsymDb      = rep.drrRightDb - rep.drrLeftDb;
     rep.edtMs          = (float) (edtSum * invS);
+    rep.t15LowMs       = (float) (t15Sum[0] * invS);
+    rep.t15MidMs       = (float) (t15Sum[1] * invS);
+    rep.t15HighMs      = (float) (t15Sum[2] * invS);
     rep.earlyRatioDb   = (float) (0.5 * (earLSum + earRSum) * invS);
     rep.contraEarlyDb  = (float) (0.5 * (ctrLSum + ctrRSum) * invS);
     rep.hasSeatOffset  = std::abs (rep.lrSeatOffsetCm) >= 1.5f;
@@ -1272,6 +1441,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         else if (rf.delayMs < symCut && rf.side == 0)  rf.category = 2;   // floor / ceiling 1st reflection
         else if (rf.delayMs < sideCut)                 rf.category = 3;   // side wall / furniture
         else                                           rf.category = 4;   // rear wall / back reflection
+        detail::computeEllipseGeometry (rf, rep.speakerDistCm, rep.speakerHalfAngleDeg);
         rep.reflections.push_back (rf);
     }
 
@@ -1530,5 +1700,161 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
     rep.scoreXtc   = std::clamp ((int) std::lround (pXtc),   0, 16);
     rep.roomScore  = std::clamp (rep.scoreDrr + rep.scoreEarly + rep.scoreSym + rep.scoreBass + rep.scoreXtc, 10, 100);
     return rep;
+}
+
+//------------------------------------------------------------------------------
+// The state of the room at one time, to compare a later measurement with ("전/후"). It has its own small file: room-history.bin
+// belongs to the filters and drops earlier measurements exactly when something in the room or in the bass has changed.
+struct RoomBaselineSnapshot
+{
+    bool     valid            = false;
+    bool     fromHistory      = false;   // nobody saved one: made from the newest earlier measurement (not stored)
+    bool     sameAsNow        = false;   // made from the measurement that is in use now (not stored)
+    int64_t  savedEpochMs     = 0;
+    uint64_t frontFingerprint = 0;       // meas::fingerprintFront of the measurement
+    uint32_t micCalMask       = 0;
+    char     label[64]        {};        // UTF-8, "12-31 07:15 기준"
+
+    int      roomScore        = 0;
+    int      scoreDrr         = 0, scoreEarly = 0, scoreSym = 0, scoreBass = 0, scoreXtc = 0;
+    float    drrLeftDb        = 0.0f, drrRightDb = 0.0f;
+    float    lrSeatOffsetCm   = 0.0f, lrLevelDiffDb = 0.0f;
+    float    edtMs            = 0.0f;
+    float    t15LowMs         = 0.0f, t15MidMs = 0.0f, t15HighMs = 0.0f;
+    float    earlyRatioDb     = -20.0f, contraEarlyDb = -20.0f;
+    float    bassRoughDb      = 0.0f, bassLrAsymDb = 0.0f;
+
+    std::array<float, Report::kEtcBins> etcLeftDb  {};
+    std::array<float, Report::kEtcBins> etcRightDb {};
+
+    float    rawPeakDb        = 0.0f, rawPeakHz = 0.0f;
+    float    rawStdLoDb       = 0.0f, rawStdHiDb = 0.0f;
+    std::array<float, kRoomEqBins>            raw54Db     {};
+    std::array<float, roomeq::kFullCurveBins> fullLeftDb  {};
+    std::array<float, roomeq::kFullCurveBins> fullRightDb {};
+    std::array<float, roomeq::kFullCurveBins> fullAvgDb   {};
+
+    void setLabel (const std::string& utf8) noexcept
+    {
+        size_t n = std::min (utf8.size(), sizeof (label) - 1);
+        while (n > 0 && n < utf8.size() && ((unsigned char) utf8[n] & 0xc0u) == 0x80u) --n;      // never half a character
+        std::memset (label, 0, sizeof (label));
+        std::memcpy (label, utf8.data(), n);
+    }
+};
+
+inline RoomBaselineSnapshot makeRoomBaseline (const Report& rep, const roomeq::CurveSnapshot& front, const roomeq::FullRangeRoomCurve& full)
+{
+    RoomBaselineSnapshot b;
+    if (! rep.valid || ! front.valid || ! full.valid) return b;
+    b.valid          = true;
+    b.micCalMask     = full.micCalMask;
+    b.roomScore      = rep.roomScore;
+    b.scoreDrr       = rep.scoreDrr;
+    b.scoreEarly     = rep.scoreEarly;
+    b.scoreSym       = rep.scoreSym;
+    b.scoreBass      = rep.scoreBass;
+    b.scoreXtc       = rep.scoreXtc;
+    b.drrLeftDb      = rep.drrLeftDb;
+    b.drrRightDb     = rep.drrRightDb;
+    b.lrSeatOffsetCm = rep.lrSeatOffsetCm;
+    b.lrLevelDiffDb  = rep.lrLevelDiffDb;
+    b.edtMs          = rep.edtMs;
+    b.t15LowMs       = rep.t15LowMs;
+    b.t15MidMs       = rep.t15MidMs;
+    b.t15HighMs      = rep.t15HighMs;
+    b.earlyRatioDb   = rep.earlyRatioDb;
+    b.contraEarlyDb  = rep.contraEarlyDb;
+    b.bassRoughDb    = rep.bassRoughDb;
+    b.bassLrAsymDb   = rep.bassLrAsymDb;
+    b.etcLeftDb      = rep.etcLeftDb;
+    b.etcRightDb     = rep.etcRightDb;
+    b.rawPeakDb      = front.rawPeakDb;
+    b.rawPeakHz      = front.rawPeakHz;
+    b.rawStdLoDb     = front.rawStdLoDb;
+    b.rawStdHiDb     = front.rawStdHiDb;
+    b.raw54Db        = front.rawDb;
+    b.fullLeftDb     = full.leftDb;
+    b.fullRightDb    = full.rightDb;
+    b.fullAvgDb      = full.avgDb;
+    return b;
+}
+
+constexpr uint32_t kRoomBaselineVersion = 1;
+
+// "XTRB", version, then every stored field in this order, little-endian
+template <typename Baseline, typename Fn>
+void visitRoomBaseline (Baseline& b, Fn&& io)
+{
+    io (b.savedEpochMs); io (b.frontFingerprint); io (b.micCalMask); io (b.label);
+    io (b.roomScore); io (b.scoreDrr); io (b.scoreEarly); io (b.scoreSym); io (b.scoreBass); io (b.scoreXtc);
+    io (b.drrLeftDb); io (b.drrRightDb); io (b.lrSeatOffsetCm); io (b.lrLevelDiffDb);
+    io (b.edtMs); io (b.t15LowMs); io (b.t15MidMs); io (b.t15HighMs);
+    io (b.earlyRatioDb); io (b.contraEarlyDb); io (b.bassRoughDb); io (b.bassLrAsymDb);
+    io (b.etcLeftDb); io (b.etcRightDb);
+    io (b.rawPeakDb); io (b.rawPeakHz); io (b.rawStdLoDb); io (b.rawStdHiDb);
+    io (b.raw54Db); io (b.fullLeftDb); io (b.fullRightDb); io (b.fullAvgDb);
+}
+
+inline std::vector<char> packRoomBaseline (const RoomBaselineSnapshot& b)
+{
+    std::vector<char> out { 'X', 'T', 'R', 'B' };
+    auto put = [&out] (const auto& v)
+    {
+        const auto* p = reinterpret_cast<const char*> (&v);
+        out.insert (out.end(), p, p + sizeof (v));
+    };
+    put (kRoomBaselineVersion);
+    visitRoomBaseline (b, put);
+    return out;
+}
+
+inline bool unpackRoomBaseline (const char* data, size_t size, RoomBaselineSnapshot& out)
+{
+    out = {};
+    uint32_t version = 0;
+    if (size < 8 || std::memcmp (data, "XTRB", 4) != 0) return false;
+    std::memcpy (&version, data + 4, 4);
+    if (version != kRoomBaselineVersion) return false;
+    RoomBaselineSnapshot b;
+    size_t at = 8;
+    bool ok = true;
+    visitRoomBaseline (b, [&] (auto& v)
+    {
+        if (at + sizeof (v) > size) { ok = false; return; }
+        std::memcpy (&v, data + at, sizeof (v));
+        at += sizeof (v);
+    });
+    if (! ok || at != size) return false;
+    // A number that is none, or far outside what a room can have, means that this is not our file
+    visitRoomBaseline (b, [&ok] (const auto& v)
+    {
+        using T = std::remove_cv_t<std::remove_reference_t<decltype (v)>>;
+        if constexpr (std::is_same_v<T, float>)
+            ok = ok && std::isfinite (v) && std::abs (v) < 1.0e5f;
+        else if constexpr (! std::is_arithmetic_v<T> && ! std::is_array_v<T>)
+            for (const float x : v) ok = ok && std::isfinite (x) && std::abs (x) < 1.0e5f;
+    });
+    if (! ok || b.roomScore < 0 || b.roomScore > 100) return false;
+    b.label[sizeof (b.label) - 1] = 0;
+    b.valid = true;
+    out = b;
+    return true;
+}
+
+inline bool saveRoomBaseline (const std::filesystem::path& file, const RoomBaselineSnapshot& b)
+{
+    if (! b.valid) return false;
+    const auto bytes = packRoomBaseline (b);
+    return xtc::ht::writeBytesResilient (file, bytes.data(), bytes.size());
+}
+
+inline bool loadRoomBaseline (const std::filesystem::path& file, RoomBaselineSnapshot& out)
+{
+    out = {};
+    std::ifstream in (file, std::ios::binary);
+    if (! in) return false;
+    const std::vector<char> b ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>());
+    return unpackRoomBaseline (b.data(), b.size(), out);
 }
 } // namespace xtc::xray

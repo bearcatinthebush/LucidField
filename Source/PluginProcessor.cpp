@@ -18,6 +18,7 @@ constexpr const char* kCompareFileName       = "LucidField-compare-off.flag";
 constexpr const char* kPhaseGuardFileName    = "LucidField-guard.txt";
 constexpr const char* kDualZoneFileName      = "LucidField-dualzone.flag";
 constexpr const char* kRoomHistoryFileName   = "room-history.bin";
+constexpr const char* kRoomBaselineFileName  = "LucidField-room-baseline.bin";
 constexpr const char* kCandidateAbFileName   = "LucidField-candidate-ab.txt";
 constexpr const char* kCandidateEarsPrefix   = "LucidField-candidate-";   // + <hex>.xtch, a copy the audio engine can read
 constexpr const char* kEngineStatusFileName  = "LucidField-engine.txt";
@@ -27,6 +28,30 @@ constexpr const char* kHabitsFileName        = "LucidField-habits.txt";
 constexpr const char* kFitCacheFileName      = "LucidField-fitcache-v1.bin";
 constexpr const char* kGuiCurvesCacheFileName= "LucidField-curves-v1.bin";
 constexpr const char* kLiveVerifyResultFileName = "LucidField-live-verify-results.txt";
+
+// Calibrates measured responses for each ear whose microphone file was not yet in use when they were recorded (bakedMask), never twice.
+// Returns the ears that are calibrated now
+uint32_t applyPendingMicCal (const xtc::miccal::DualMicCal& cal, uint32_t bakedMask, double fs, std::vector<xtc::FrontResponses>& front)
+{
+    xtc::miccal::DualMicCal pending;
+    if (cal.left.valid  && (bakedMask & 1u) == 0u) pending.left  = cal.left;
+    if (cal.right.valid && (bakedMask & 2u) == 0u) pending.right = cal.right;
+    if (pending.anyValid() && ! front.empty())
+        pending.applyToFrontResponses (front, fs);
+    return (bakedMask | pending.mask()) & 3u;
+}
+
+// The room curve (25-534 Hz) of these responses alone, at the seat where they were taken
+xtc::roomeq::CurveSnapshot measuredRoomCurve (const std::vector<xtc::FrontResponses>& front, double fs)
+{
+    xtc::RoomEqPoseMap map {};
+    std::array<float, xtc::kRoomEqBins> target {};
+    if (! xtc::extractRoomEqPoseMap (front, fs, 0u, 0.0f, 0.0f, 0.0f, 28.0f, map, nullptr, nullptr, nullptr, nullptr, &target))
+        return {};
+    xtc::roomeq::PreviewModel model;
+    model.load ({ map }, &target);
+    return model.evaluate (0.0f, 0.0f, 0.0f, false);
+}
 
 juce::String exeName()
 {
@@ -746,13 +771,8 @@ juce::File ClearXtcProcessor::getPhaseGuardFile()    { return getSignalFolder().
 juce::File ClearXtcProcessor::getDualZoneFile()      { return getSignalFolder().getChildFile (kDualZoneFileName); }
 juce::File ClearXtcProcessor::getCandidateAbFile()   { return getSignalFolder().getChildFile (kCandidateAbFileName); }
 
-xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
+uint64_t ClearXtcProcessor::roomDiagnosisKey (float spkAng, float spkDist, const xtc::miccal::DualMicCal& mcSnap)
 {
-    if (! myEarsFullLoaded.load (std::memory_order_acquire))
-        checkMyEarsFile (true);
-
-    const float spkAng  = getSpeakerHalfAngleDeg();
-    const float spkDist = getSpeakerDistCm();
     uint64_t key = 1469598103934665603ull;
     auto mix = [&] (uint64_t v) noexcept { key = (key ^ v) * 1099511628211ull; };
     {
@@ -764,14 +784,23 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
     }
     mix ((uint64_t) std::llround ((double) spkAng * 20.0));
     mix ((uint64_t) std::llround ((double) spkDist * 2.0));
-    const auto mcSnap = getDualMicCal();
     mix ((uint64_t) myEarsCount.load (std::memory_order_relaxed));
     mix ((uint64_t) roomHistoryCount.load (std::memory_order_relaxed));
     mix ((uint64_t) mcSnap.mask());
     mix (mcSnap.hashL());
     mix (mcSnap.hashR());
-    if (key == 0) key = 1;
+    return key == 0 ? 1 : key;
+}
 
+xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+
+    const float spkAng  = getSpeakerHalfAngleDeg();
+    const float spkDist = getSpeakerDistCm();
+    const auto  mcSnap  = getDualMicCal();
+    const uint64_t key  = roomDiagnosisKey (spkAng, spkDist, mcSnap);
     {
         const juce::ScopedLock slX (xrayLock);
         if (cachedXRayKey == key && cachedXRayReport.valid)
@@ -785,19 +814,9 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
     }
     // 40-2: Refresh 3D roomEqPoses (with off-center LTI mic-cal delta propagation) BEFORE mutating longFront!
     earsCopy.roomEqPoses = buildEffectiveRoomEqMapsLocked (earsCopy, nullptr);
-    if (mcSnap.anyValid() && ! earsCopy.longFront.empty())
-    {
-        xtc::miccal::DualMicCal pending;
-        if (mcSnap.left.valid  && (earsCopy.micCalMask & 1u) == 0u) pending.left  = mcSnap.left;
-        if (mcSnap.right.valid && (earsCopy.micCalMask & 2u) == 0u) pending.right = mcSnap.right;
-        if (pending.anyValid())
-        {
-            pending.applyToFrontResponses (earsCopy.longFront, earsCopy.gridFs);
-            // Also calibrate matched-mask history sittings so post-hoc MicCal never injects fake multi-day drift!
-            if (! earsCopy.historyLongFront.empty())
-                pending.applyToFrontResponses (earsCopy.historyLongFront, earsCopy.gridFs);
-        }
-    }
+    applyPendingMicCal (mcSnap, earsCopy.micCalMask, earsCopy.gridFs, earsCopy.longFront);
+    // Also calibrate matched-mask history sittings so post-hoc MicCal never injects fake multi-day drift!
+    applyPendingMicCal (mcSnap, earsCopy.micCalMask, earsCopy.gridFs, earsCopy.historyLongFront);
     auto rep = xtc::xray::analyze (earsCopy, spkAng, spkDist);
     {
         const juce::ScopedLock slX (xrayLock);
@@ -805,6 +824,175 @@ xtc::xray::Report ClearXtcProcessor::getRoomXRayReport()
         cachedXRayReport = rep;
     }
     return rep;
+}
+
+xtc::roomeq::FullRangeRoomCurve ClearXtcProcessor::getFullRangeRoomCurve()
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+    const auto cal = getDualMicCal();
+    const uint64_t key = roomDiagnosisKey (getSpeakerHalfAngleDeg(), getSpeakerDistCm(), cal);
+    {
+        const juce::ScopedLock slX (xrayLock);
+        if (roomCache->fullKey == key && roomCache->full.valid)
+            return roomCache->full;
+    }
+    std::vector<xtc::FrontResponses> front;
+    double   fs   = 48000.0;
+    uint32_t mask = 0;
+    {
+        const juce::ScopedLock slDes (designLock);
+        front = myEars.longFront;
+        fs    = myEars.gridFs;
+        mask  = myEars.micCalMask;
+    }
+    mask = applyPendingMicCal (cal, mask, fs, front);
+    xtc::roomeq::FullRangeRoomCurve curve;
+    if (! xtc::roomeq::extractFullRangeRoomCurve (front, fs, curve))
+        return {};
+    curve.micCalMask = mask;
+    const juce::ScopedLock slX (xrayLock);
+    roomCache->fullKey = key;
+    roomCache->full    = curve;
+    return curve;
+}
+
+//------------------------------------------------------------------------------
+// "비교". Before and now are made the same way from one measurement each, at the seat where it was taken: the curve shown otherwise
+// follows the head (up to 2 dB at 12 cm) and is averaged with earlier measurements, which would halve what has changed.
+juce::File ClearXtcProcessor::getRoomBaselineFile() { return getSignalFolder().getChildFile (kRoomBaselineFileName); }
+
+bool ClearXtcProcessor::hasSavedRoomBaseline() const
+{
+    xtc::xray::RoomBaselineSnapshot b;
+    return xtc::xray::loadRoomBaseline (std::filesystem::u8path (getRoomBaselineFile().getFullPathName().toStdString()), b);
+}
+
+bool ClearXtcProcessor::hasRoomBaseline()
+{
+    xtc::meas::RoomHistorySitting unused;
+    return hasSavedRoomBaseline() || findEarlierSitting (unused);
+}
+
+bool ClearXtcProcessor::saveCurrentRoomBaseline()
+{
+    auto b = getCurrentRoomSnapshot();
+    if (! b.valid) return false;
+    const auto now = juce::Time::getCurrentTime();
+    b.savedEpochMs = now.toMilliseconds();
+    b.setLabel ((now.formatted ("%m-%d %H:%M") + juce::String::fromUTF8 (" 기준")).toStdString());
+    const auto file = getRoomBaselineFile();
+    return file.getParentDirectory().createDirectory().wasOk()
+        && xtc::xray::saveRoomBaseline (std::filesystem::u8path (file.getFullPathName().toStdString()), b);
+}
+
+void ClearXtcProcessor::clearRoomBaseline() { getRoomBaselineFile().deleteFile(); }
+
+xtc::xray::RoomBaselineSnapshot ClearXtcProcessor::getRoomBaselineSnapshot()
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+    xtc::xray::RoomBaselineSnapshot b;
+    if (! xtc::xray::loadRoomBaseline (std::filesystem::u8path (getRoomBaselineFile().getFullPathName().toStdString()), b))
+        return getEarlierRoomSnapshot();
+    const juce::ScopedLock slDes (designLock);
+    b.sameAsNow = ! myEars.longFront.empty() && xtc::meas::fingerprintFront (myEars.longFront) == b.frontFingerprint;
+    return b;
+}
+
+xtc::xray::RoomBaselineSnapshot ClearXtcProcessor::getCurrentRoomSnapshot()
+{
+    const auto rep  = getRoomXRayReport();
+    const auto full = getFullRangeRoomCurve();
+    const auto cal  = getDualMicCal();
+    const uint64_t key = roomDiagnosisKey (getSpeakerHalfAngleDeg(), getSpeakerDistCm(), cal);
+    {
+        const juce::ScopedLock slX (xrayLock);
+        if (roomCache->nowKey == key && roomCache->now.valid)
+            return roomCache->now;
+    }
+    std::vector<xtc::FrontResponses> front;
+    double   fs   = 48000.0;
+    uint32_t mask = 0;
+    {
+        const juce::ScopedLock slDes (designLock);
+        front = myEars.longFront;
+        fs    = myEars.gridFs;
+        mask  = myEars.micCalMask;
+    }
+    if (front.empty()) return {};
+    const uint64_t fingerprint = xtc::meas::fingerprintFront (front);
+    applyPendingMicCal (cal, mask, fs, front);
+    auto b = xtc::xray::makeRoomBaseline (rep, measuredRoomCurve (front, fs), full);
+    b.frontFingerprint = fingerprint;
+    b.savedEpochMs     = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
+    const juce::ScopedLock slX (xrayLock);
+    roomCache->nowKey = key;
+    roomCache->now    = b;
+    return b;
+}
+
+// The newest measurement of the room history that is not the one in use. attachRoomHistoryToMeasuredSet would leave it out exactly
+// when it is worth comparing: another bass state, moved loudspeakers, another microphone calibration
+bool ClearXtcProcessor::findEarlierSitting (xtc::meas::RoomHistorySitting& out)
+{
+    if (! myEarsFullLoaded.load (std::memory_order_acquire))
+        checkMyEarsFile (true);
+    const auto file = getMyEarsFile().getSiblingFile (kRoomHistoryFileName);
+    double   fs  = 0.0;
+    uint64_t now = 0;
+    {
+        const juce::ScopedLock slDes (designLock);
+        if (myEars.longFront.empty()) return false;
+        fs  = myEars.gridFs;
+        now = xtc::meas::fingerprintFront (myEars.longFront);
+    }
+    std::vector<xtc::meas::RoomHistorySitting> list;
+    if (! file.existsAsFile() || ! xtc::meas::loadRoomHistory (file.getFullPathName().toStdString(), fs, list))
+        return false;
+    bool found = false;
+    for (auto& s : list)
+        if (s.fingerprint != now && ! s.longFront.empty() && (! found || s.epochMs > out.epochMs))
+        {
+            out   = std::move (s);
+            found = true;
+        }
+    return found;
+}
+
+xtc::xray::RoomBaselineSnapshot ClearXtcProcessor::getEarlierRoomSnapshot()
+{
+    const float spkAng  = getSpeakerHalfAngleDeg();
+    const float spkDist = getSpeakerDistCm();
+    const auto  cal     = getDualMicCal();
+    const auto  history = getMyEarsFile().getSiblingFile (kRoomHistoryFileName);      // as it is now, not as it was at the last look
+    const uint64_t key  = roomDiagnosisKey (spkAng, spkDist, cal) ^ ((uint64_t) history.getLastModificationTime().toMilliseconds() * 1099511628211ull);
+    {
+        const juce::ScopedLock slX (xrayLock);
+        if (roomCache->earlierKey == key && roomCache->earlier.valid)
+            return roomCache->earlier;
+    }
+    xtc::meas::RoomHistorySitting sitting;
+    if (! findEarlierSitting (sitting)) return {};
+    xtc::MeasuredSet ears;
+    {
+        const juce::ScopedLock slDes (designLock);
+        ears.gridFs = myEars.gridFs;
+    }
+    ears.longFront  = std::move (sitting.longFront);
+    ears.micCalMask = applyPendingMicCal (cal, sitting.micCalMask, ears.gridFs, ears.longFront);
+    xtc::roomeq::FullRangeRoomCurve full;
+    if (! xtc::roomeq::extractFullRangeRoomCurve (ears.longFront, ears.gridFs, full)) return {};
+    full.micCalMask = ears.micCalMask;
+    auto b = xtc::xray::makeRoomBaseline (xtc::xray::analyze (ears, spkAng, spkDist), measuredRoomCurve (ears.longFront, ears.gridFs), full);
+    b.fromHistory      = true;
+    b.frontFingerprint = sitting.fingerprint;
+    b.savedEpochMs     = sitting.epochMs;
+    b.setLabel ("이전 측정");
+    const juce::ScopedLock slX (xrayLock);
+    roomCache->earlierKey = key;
+    roomCache->earlier    = b;
+    return b;
 }
 
 xtc::miccal::DualMicCal ClearXtcProcessor::getDualMicCal() const
@@ -853,7 +1041,7 @@ void ClearXtcProcessor::checkMicCalFiles (bool forceReload)
         micCalVersion.fetch_add (1, std::memory_order_release);
         {
             const juce::ScopedLock slX (xrayLock);
-            cachedXRayKey = 0;
+            cachedXRayKey = roomCache->fullKey = roomCache->nowKey = roomCache->earlierKey = 0;
         }
         notify();
     }
