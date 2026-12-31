@@ -3,6 +3,7 @@
 #pragma once
 #include "ClosedLoop.h"
 #include "DynamicConvolver.h"
+#include "EarProfiles.h"
 #include "HeadTrackBridge.h"
 #include "ListeningHabits.h"
 #include "Measure.h"
@@ -12,6 +13,7 @@
 #include <clocale>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <random>
 #include <thread>
 
@@ -541,8 +543,104 @@ inline void habitsAndNumbers (Check check)
     check (parsed && most < 1.0e-6, "microphone: whole turns in the phase of its file change nothing");
 }
 
+// The list of the profiles: held by another program, damaged, gone, from a later version. Nobody's measurement gets lost by it
+inline void profileList (Check check)
+{
+    namespace pro = xtc::profiles;
+    const Folder dir ("profiles");
+    const std::string sig = dir.dir.u8string(), ears = dir ("my-ears.xtch"), index = dir ("profiles/index.txt"), usual = pro::defaultProfileNameUtf8();
+    const auto of = [&] (const std::string& id) { return bytesOf (dir ("profiles/" + id + "/ears.xtch")); };
+    const auto files = [&]
+    {
+        std::map<std::string, std::string> all;
+        for (const auto& e : fs::recursive_directory_iterator (dir.dir))
+            if (e.is_regular_file()) all[e.path().u8string()] = bytesOf (e.path().u8string());
+        return all;
+    };
+    const auto shut = [] (const std::string& path) { return CreateFileW (fs::u8path (path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); };
+    const auto whole = [&] { auto how = pro::IndexFile::none; pro::loadIndex (sig, &how); return how == pro::IndexFile::whole; };
+    const auto nameOf = [] (const pro::ProfileStoreState& s, const std::string& id) { const auto* p = s.find (id); return p != nullptr ? p->name : std::string ("(gone)"); };
+    pro::ProfileHeadTrack h;
+    bool picture = false;
+    std::string second, none;
+
+    // One listener, then a second one, whose measurement is in use
+    write (ears, "FIRST");
+    const auto one = pro::ensureInitialized (sig, ears);
+    const bool first = one.list.size() == 1 && one.activeId == "default" && nameOf (one, "default") == usual && of ("default") == "FIRST" && whole();
+    const bool made = pro::createProfileFromActive (sig, ears, "Second", second);
+    write (ears, "SECOND");
+    check (first && made && pro::syncActiveProfile (sig, ears) && of ("default") == "FIRST" && of (second) == "SECOND" && whole(), "profiles: the first measurement gets a profile by itself, the second one its own");
+
+    auto was = files();
+    HANDLE held = shut (index);
+    const bool refused = pro::ensureInitialized (sig, ears).list.empty() && ! pro::createProfileFromActive (sig, ears, "Third", none, false)
+                      && ! pro::syncActiveProfile (sig, ears) && ! pro::activateProfile (sig, ears, "default", h, picture);
+    CloseHandle (held);
+    const bool untouched = files() == was;
+    if (! (refused && untouched)) std::printf ("[profiles] list held by another program: refused %d, untouched %d\n", refused ? 1 : 0, untouched ? 1 : 0);
+    check (held != INVALID_HANDLE_VALUE && refused && untouched && pro::ensureInitialized (sig, ears).list.size() == 2, "profiles: a list that another program holds is left alone, and so is every profile");
+
+    // Damaged in many ways: made anew from the folders, with the names that are left
+    const std::string good = bytesOf (index), cut = good.substr (0, good.rfind ("profile=") + 14);
+    struct Damage { const char* what; std::string bytes; bool gone, nameLeft, activeLeft; };
+    int right = 0;
+    const std::vector<Damage> all { { "zeros", std::string (good.size(), '\0'), false, false, false }, { "empty", "", false, false, false }, { "gone", "", true, false, false },
+                                    { "cut off", cut, false, false, true }, { "saved by an editor", "\xEF\xBB\xBF" + good, false, true, true } };
+    for (const auto& d : all)
+    {
+        write (index, d.bytes);
+        if (d.gone) { std::error_code ec; fs::remove (fs::u8path (index), ec); }
+        write (ears, d.activeLeft ? "SECOND, NEWER" : "SECOND");        // measured anew and not in the profile yet: the list still says whose it is
+        const auto s = pro::ensureInitialized (sig, ears);
+        const bool ok = s.list.size() == 2 && s.activeId == second && nameOf (s, "default") == usual && nameOf (s, second) == (d.nameLeft ? "Second" : usual + " 2")
+                     && of ("default") == "FIRST" && of (second) == "SECOND" && whole();
+        if (! ok) std::printf ("[profiles] list %s: %d profiles, in use %s, first \"%s\", second \"%s\"\n", d.what, (int) s.list.size(), s.activeId.c_str(), of ("default").c_str(), of (second).c_str());
+        right += ok ? 1 : 0;
+    }
+    check (right == (int) all.size(), "profiles: a damaged list is made anew from the folders, and everybody keeps their measurement");
+
+    // It is not certain whose measurement is in use: one profile more, and nobody's is written over
+    const std::string zeros (good.size(), '\0');
+    write (index, zeros);
+    write (ears, "THIRD");
+    const auto three = pro::ensureInitialized (sig, ears);
+    const bool stranger = three.list.size() == 3 && of (three.activeId) == "THIRD" && of ("default") == "FIRST" && of (second) == "SECOND" && whole();
+    const bool backToTwo = pro::activateProfile (sig, ears, second, h, picture) && bytesOf (ears) == "SECOND" && pro::deleteInactiveProfile (sig, three.activeId);
+    write (dir ("profiles/default/ears.xtch"), "SECOND");
+    write (index, zeros);
+    const auto alike = pro::ensureInitialized (sig, ears);
+    const bool copies = alike.list.size() == 3 && alike.activeId != "default" && alike.activeId != second && of (alike.activeId) == "SECOND" && whole();
+    check (stranger && backToTwo && copies, "profiles: a measurement that nobody can be told for gets a profile of its own");
+
+    // That profile cannot be made: nothing is left of it, and the others stay
+    write (xtc::ht::seatZeroFilePathUtf8 (sig), "x");
+    write (index, zeros);
+    write (ears, "FOURTH");
+    was = files();
+    held = shut (xtc::ht::seatZeroFilePathUtf8 (sig));
+    const bool notMade = pro::ensureInitialized (sig, ears).list.empty();
+    CloseHandle (held);
+    check (held != INVALID_HANDLE_VALUE && notMade && files() == was, "profiles: a profile that cannot be made leaves nothing behind");
+
+    // Nobody's measurement is in use: all are there to choose from, and nothing is stored before one is chosen
+    std::error_code ec;
+    fs::remove (fs::u8path (ears), ec);
+    was = files();
+    const auto choice = pro::ensureInitialized (sig, ears);
+    const bool shown = choice.list.size() == 3 && choice.active() == nullptr && files() == was;
+    check (shown && pro::activateProfile (sig, ears, second, h, picture) && bytesOf (ears) == "SECOND" && whole() && pro::loadIndex (sig).activeId == second, "profiles: without a list and without a measurement in use one can be chosen");
+
+    // A later version's list is not for this one to change
+    write (index, "version=2\n" + good.substr (good.find ('\n') + 1));
+    was = files();
+    const bool later = pro::ensureInitialized (sig, ears).list.empty() && ! pro::createProfileFromActive (sig, ears, "Fifth", none) && ! pro::syncActiveProfile (sig, ears);
+    check (later && files() == was, "profiles: the list of a later version stays as it is");
+}
+
 inline void run (Check check)
 {
+    profileList (check);
     sharedMap (check);
     earFiles (check);
     fitCache (check);

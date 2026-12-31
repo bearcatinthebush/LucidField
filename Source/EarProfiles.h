@@ -441,15 +441,29 @@ inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st
         if (! isSafeId (p.id) || p.name.empty()) continue;
         o << "profile=" << p.id << "\t" << p.createdMs << "\t" << p.updatedMs << "\t" << p.name << "\n";
     }
-    return atomicWriteText (indexFilePath (sigFolder), o.str());
+    const std::string text = o.str();
+    return xtc::ht::writeBytesResilient (indexFilePath (sigFolder), text.data(), text.size(), true);
 }
 
-inline ProfileStoreState loadIndex (const std::string& sigFolder)
+// How the list of profiles was found. unreadable: it is there, but another program holds it or a later version has written it.
+// damaged: empty, nothing but zeros after a power cut, cut off
+enum class IndexFile { none, whole, unreadable, damaged };
+
+// The list, whole or nothing. left: what can still be read of a damaged one
+inline ProfileStoreState loadIndex (const std::string& sigFolder, IndexFile* howOut = nullptr, ProfileStoreState* left = nullptr)
 {
+    IndexFile unused {};
+    IndexFile& how = howOut != nullptr ? *howOut : unused;
     ProfileStoreState st;
     std::string content;
-    if (! xtc::ht::readTextFileResilient (indexFilePath (sigFolder), content))
+    const auto path = indexFilePath (sigFolder);
+    if (! xtc::ht::readTextFileResilient (path, content))
+    {
+        std::error_code ec;
+        const bool there = std::filesystem::exists (path, ec) || ec;
+        how = ! there ? IndexFile::none : std::filesystem::file_size (path, ec) == 0 && ! ec ? IndexFile::damaged : IndexFile::unreadable;
         return st;
+    }
     std::istringstream in (content);
 
     std::string line;
@@ -482,11 +496,10 @@ inline ProfileStoreState loadIndex (const std::string& sigFolder)
                 st.list.push_back (std::move (info));
         }
     }
-    if (version != 1)
-        return {};
-    if (st.active() == nullptr && ! st.list.empty())
-        st.activeId = st.list.front().id;
-    return st;
+    // Every list this app writes names one of its own profiles as the one in use
+    how = version > 1 ? IndexFile::unreadable : version == 1 && st.active() != nullptr ? IndexFile::whole : IndexFile::damaged;
+    if (how == IndexFile::damaged && left != nullptr) *left = st;
+    return how == IndexFile::whole ? st : ProfileStoreState {};
 }
 
 inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const ProfileHeadTrack& ht)
@@ -707,33 +720,79 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     return saveProfileHeadTrack (pDir, ht) && allKept;
 }
 
-// Auto-migrates an existing active measurement into an initial "기본" profile on first use (zero loss, read-only snapshot).
+// The list is gone or damaged, but each listener's files still lie in a folder of their own: the list made anew from these, with
+// the names that are left of it. Nobody's files are touched. activeId stays empty when it is not certain whose measurement is in use.
+// false: not everything could be read just now
+inline bool listFromFolders (const std::string& sigFolder, const std::string& myEarsPathUtf8, const ProfileStoreState& left, ProfileStoreState& st)
+{
+    st = {};
+    const auto root = profilesRoot (sigFolder);
+    std::error_code ec;
+    if (! std::filesystem::exists (root, ec)) return ! ec;
+    std::vector<std::string> ids;
+    for (std::filesystem::directory_iterator it (root, ec), end; ! ec && it != end; it.increment (ec))
+        if (const auto id = it->path().filename().u8string(); isSafeId (id) && fileExistsNonEmpty (it->path() / "ears.xtch"))
+            ids.push_back (id);
+    if (ec) return false;
+
+    for (const auto& p : left.list)
+        if (std::find (ids.begin(), ids.end(), p.id) != ids.end()) st.list.push_back (p);
+    const int64_t now = xtc::ht::nowEpochMs();
+    for (const auto& id : ids)
+        if (st.find (id) == nullptr)
+            st.list.push_back ({ id, makeUniqueName (st, defaultProfileNameUtf8()), now, now });
+    if (st.find (left.activeId) != nullptr)
+    {
+        st.activeId = left.activeId;
+        return true;
+    }
+
+    // Whose measurement is in use? A profile and its copy may hold the same one: then nobody can tell
+    std::vector<char> inUse, own;
+    const auto live = std::filesystem::u8path (myEarsPathUtf8);
+    if (! fileExistsNonEmpty (live)) return true;
+    if (! readBinaryResilient (live, inUse)) return false;
+    int same = 0;
+    for (const auto& p : st.list)
+    {
+        if (! readBinaryResilient (profileDirPath (sigFolder, p.id) / "ears.xtch", own)) return false;
+        if (own == inUse && ++same == 1) st.activeId = p.id;
+    }
+    if (same != 1) st.activeId.clear();
+    return true;
+}
+
+// The list of profiles. The very first time the measurement in use becomes the profile "기본". A list that is there but cannot be
+// read just now stays as it is, and so does every profile: nothing is made in its place. Empty: no profile yet, or not to be told now.
 inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const std::string& myEarsPathUtf8)
 {
     ProfileProcessLock procLock (sigFolder);
-    auto st = loadIndex (sigFolder);
-    if (! st.list.empty() || ! procLock.ok())
+    auto how = IndexFile::none;
+    ProfileStoreState left, st = loadIndex (sigFolder, &how, &left);
+    if (how == IndexFile::whole || how == IndexFile::unreadable || ! procLock.ok())
         return st;
-    if (! fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
-        return st;
-
-    ProfileInfo def;
-    def.id        = "default";
-    def.name      = defaultProfileNameUtf8();
-    def.createdMs = xtc::ht::nowEpochMs();
-    def.updatedMs = def.createdMs;
-    if (snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, def.id))
+    if (! listFromFolders (sigFolder, myEarsPathUtf8, left, st))
+        return {};
+    if (! st.activeId.empty())
     {
-        st.activeId = def.id;
-        st.list.push_back (def);
-        if (! saveIndex (sigFolder, st))
-        {
-            std::error_code ec;
-            std::filesystem::remove_all (profileDirPath (sigFolder, def.id), ec);
-            return ProfileStoreState {};
-        }
+        saveIndex (sigFolder, st);
+        return st;
     }
-    return st;
+    if (! fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
+        return st;                                  // nobody's measurement is in use: to choose from, not stored yet
+
+    // The first profile, or one more for a measurement in use that belongs to none of those found
+    const int64_t now = xtc::ht::nowEpochMs();
+    const std::string id = st.list.empty() ? std::string ("default") : generateProfileId();
+    const auto dir = profileDirPath (sigFolder, id);
+    std::error_code ec;
+    const bool madeHere = ! std::filesystem::exists (dir, ec) && ! ec;
+    st.list.push_back ({ id, makeUniqueName (st, defaultProfileNameUtf8()), now, now });
+    st.activeId = id;
+    if (snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, id) && saveIndex (sigFolder, st))
+        return st;
+    if (madeHere) std::filesystem::remove_all (dir, ec);        // the copies made just now; no list refers to them
+    return {};
 }
 
 // Saves any updated active ear file or head-tracking zero adjustments back into the currently active profile.
@@ -759,6 +818,7 @@ inline bool createProfileFromActive (const std::string& sigFolder, const std::st
     ProfileProcessLock procLock (sigFolder);
     if (! procLock.ok()) return false;
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
+    if (st.list.empty()) return false;              // the list cannot be read just now: a new one would leave the other profiles out
     if (syncPreviousFirst && ! st.activeId.empty()
         && ! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId))
         return false;

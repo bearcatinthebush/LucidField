@@ -2468,7 +2468,7 @@ bool ClearXtcProcessor::deleteEarProfile (const std::string& profileId, juce::St
         const auto st = xtc::profiles::ensureInitialized (sigFolder, earsFile != juce::File() ? earsFile.getFullPathName().toStdString() : std::string());
         if (st.list.size() <= 1)
         {
-            errOut = juce::String::fromUTF8 ("마지막 프로필은 삭제할 수 없어요.");
+            errOut = juce::String::fromUTF8 (st.list.empty() ? "프로필을 삭제하지 못했어요." : "마지막 프로필은 삭제할 수 없어요.");
             return false;
         }
         if (st.activeId == profileId)

@@ -724,7 +724,7 @@ inline bool countByTheBox (float& faceW, RefFaceSize& size) noexcept
     return true;
 }
 
-inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size);     // below
+inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size, bool toDisk = false);     // below
 inline bool readTextFileResilient (const std::filesystem::path& path, std::string& outText);
 
 // Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
@@ -1214,7 +1214,8 @@ inline bool isCrossSessionSignalPath (const std::filesystem::path& target) noexc
 // Replaces `target` with `data[0..size)` atomically via MoveFileExW (retrying across transient Windows
 // Defender / indexer locks), falling back to a shared in-place write + FlushFileBuffers when an external
 // scanner holds `target` without FILE_SHARE_DELETE.
-inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size)
+// toDisk: the new contents are on the disk before they take the place of the old ones. A power cut then leaves one or the other whole.
+inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size, bool toDisk)
 {
     std::error_code ec;
     if (target.has_parent_path())
@@ -1259,6 +1260,7 @@ inline bool writeBytesResilient (const std::filesystem::path& target, const void
             }
             done += (size_t) written;
         }
+        if (toDisk && wrOk) FlushFileBuffers (hTmp);
         CloseHandle (hTmp);
         if (! wrOk)
         {

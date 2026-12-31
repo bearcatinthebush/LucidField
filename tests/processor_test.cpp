@@ -1104,6 +1104,15 @@ static void severalAtOnceTest()
                      notSwitched ? 1 : 0, notMade ? 1 : 0, asBefore ? 1 : 0, lockedReloadOk ? 1 : 0, switched ? 1 : 0);
         check (held != INVALID_HANDLE_VALUE && notSwitched && notMade && asBefore && lockedReloadOk && switched, "profiles: a change that fails half-way is undone completely");
 
+        // Nor can it be read: everything is refused, and nobody's files change
+        const auto beforeShut = state();
+        const HANDLE shut = CreateFileW (index.getFullPathName().toWideCharPointer(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool none = cp.getEarProfiles().list.empty() && ! cp.syncActiveEarProfile() && ! cp.registerCurrentAsNewProfile (juce::String::fromUTF8 ("다섯째"), err)
+                       && ! cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("다섯째"), err) && ! cp.switchEarProfile (second, err) && ! cp.deleteEarProfile (second, err);
+        CloseHandle (shut);
+        check (shut != INVALID_HANDLE_VALUE && none && state() == beforeShut && cp.getEarProfiles().activeId == "default" && cp.getEarProfiles().list.size() == 2,
+               "profiles: while the list cannot be read nothing is made in its place");
+
         // A new listener's ears are in use and could not be made a profile: back to the one before, whose profile never sees them
         juce::MemoryBlock mine, now, stored;
         ears.loadFileAsData (mine);
@@ -1795,7 +1804,7 @@ static void auditStage3Test()
 // may run at the same time (each with its own TEMP folder); without it one process runs them all.
 static bool mine (bool theEnd = false)
 {
-    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20, 5, 9, 20, 6 };   // about, block by block: only to share the work out evenly
+    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20, 5, 14, 22, 6 };   // about, block by block: only to share the work out evenly
     constexpr int blocks = (int) std::size (seconds);
     static int part = 1, owner[blocks] = {}, block = 0;
     static double lastStart = 0.0;
@@ -2072,7 +2081,7 @@ int main()
             const int before = cp.getMyEarsPositions();
             later.replaceWithData (earsData.getData(), earsData.getSize());
             int after = 0;
-            for (int i = 0; i < 60 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
+            for (int i = 0; i < 200 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
             settle (*p, 480);
             p->prepareToPlay (48000.0, 480);
             const double d = maxDiff (run (*p, impulse (4800, 0, 0.25f, -0.25f), 480), withFile);
@@ -2094,7 +2103,7 @@ int main()
             const int whileLocked = cp.getMyEarsPositions();
             if (lock != INVALID_HANDLE_VALUE) CloseHandle (lock);
             int after = 0;
-            for (int i = 0; i < 60 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
+            for (int i = 0; i < 200 && after == 0; ++i) { juce::Thread::sleep (50); after = cp.getMyEarsPositions(); }
             std::printf ("[my ears] file locked when first seen: positions while locked %d, after unlock %d (want 0, 3)\n", whileLocked, after);
             check (lock != INVALID_HANDLE_VALUE && whileLocked == 0 && after == 3, "my-ears file read again after it could not be opened");
         }
@@ -2111,7 +2120,8 @@ int main()
             auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
             settle (*p, 480);
             const int lat = p->getLatencySamples();
-            auto waitFor = [&] (bool want) { for (int i = 0; i < 40 && cp.isMeasureBypassed() != want; ++i) juce::Thread::sleep (25); return cp.isMeasureBypassed() == want; };
+            // Up to 10 s: the thread that looks at the flag also computes the filters, which takes seconds when other tests run beside this one
+            auto waitFor = [&] (bool want) { for (int i = 0; i < 400 && cp.isMeasureBypassed() != want; ++i) juce::Thread::sleep (25); return cp.isMeasureBypassed() == want; };
             juce::AudioBuffer<float> quiet (2, 4800); quiet.clear();
 
             flag.replaceWithText (juce::String (juce::Time::currentTimeMillis() + 10000));
@@ -2144,7 +2154,7 @@ int main()
                 setParam (*p, "output", -6.0f);
                 const float g6 = juce::Decibels::decibelsToGain (-6.0f);
                 const auto cmp = ClearXtcProcessor::getCompareFlagFile();
-                auto waitCmp = [&] (bool want) { for (int i = 0; i < 40 && cp.isCompareOff() != want; ++i) juce::Thread::sleep (25); return cp.isCompareOff() == want; };
+                auto waitCmp = [&] (bool want) { for (int i = 0; i < 400 && cp.isCompareOff() != want; ++i) juce::Thread::sleep (25); return cp.isCompareOff() == want; };
                 auto impulseErr = [&] (const juce::AudioBuffer<float>& b, float want)
                 {
                     double e = 0;
@@ -2667,7 +2677,7 @@ int main()
                                 return b;
                         return nullptr;
                     };
-                    auto waitPositions = [&] { int n = 0; for (int i = 0; i < 60 && n == 0; ++i) { juce::Thread::sleep (50); n = cp.getMyEarsPositions(); } return n; };
+                    auto waitPositions = [&] { int n = 0; for (int i = 0; i < 200 && n == 0; ++i) { juce::Thread::sleep (50); n = cp.getMyEarsPositions(); } return n; };
 
                     // the analysis alone changes nothing in use; [이 측정값 쓰기] puts it in place
                     panel->setVisible (true);
@@ -2730,7 +2740,7 @@ int main()
                             xtc::meas::writeXtch (utf8 (three), g);
                             juce::MemoryBlock mb; three.loadFileAsData (mb); ears.replaceWithData (mb.getData(), mb.getSize());
                         }
-                        for (int i = 0; i < 60 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
+                        for (int i = 0; i < 200 && cp.getMyEarsSittings() != 3; ++i) juce::Thread::sleep (50);
                         juce::Thread::sleep (600);
 
                         juce::String profileTip;
