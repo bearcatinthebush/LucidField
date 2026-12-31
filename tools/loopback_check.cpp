@@ -4,7 +4,7 @@
 //  1. XTC active?   With L-only input, plain stereo gives a silent R output. ClearXTC's
 //                   crosstalk canceller puts a (filtered, inverted) signal on R -> level R/L.
 //  2. Symmetry:     the L and R paths must have the same delay and level.
-// Usage: loopback_check [level dBFS, default -26]
+// Usage: loopback_check --help
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -16,6 +16,7 @@
 #include <string>
 
 #include "XtcDesign.h"
+#include "LoopbackTask.h"
 
 #include <cmath>
 #include <cstdio>
@@ -97,8 +98,19 @@ void relativeDelay (const std::vector<double>& a, const std::vector<double>& b, 
 
 int main (int argc, char** argv)
 {
-    const bool monitorMode = argc > 1 && std::string (argv[1]) == "--monitor";
-    const double levelDb = argc > 1 && ! monitorMode && std::string (argv[1]) != "--cold" ? std::atof (argv[1]) : -26.0;
+    const auto task = LoopbackTask::from (std::vector<std::string> (argv + std::min (1, argc), argv + argc));
+    if (task.what == LoopbackTask::What::usage || task.what == LoopbackTask::What::unknown)
+    {
+        const bool asked = task.what == LoopbackTask::What::usage;
+        if (! asked) std::printf ("Not understood: %s  (nothing was played)\n\n", task.word.c_str());
+        std::printf ("loopback_check [level] [--cold]     plays quiet noise left, then right, and looks at what leaves the PC\n"
+                     "                                    level: %.0f to %.0f dBFS, default -26\n"
+                     "loopback_check --monitor [seconds]  plays nothing: listens to what is playing (default 30)\n"
+                     "loopback_check --glitch [seconds]   plays a 997 Hz tone and looks for gaps (default 10)\n",
+                     LoopbackTask::kQuietest, LoopbackTask::kLoudest);
+        return asked ? 0 : 1;
+    }
+    const double levelDb = task.levelDb;
     if (FAILED (CoInitializeEx (nullptr, COINIT_MULTITHREADED))) return 1;
 
     IMMDeviceEnumerator* en = nullptr;
@@ -150,17 +162,25 @@ int main (int argc, char** argv)
     const REFERENCE_TIME bufDur = 2000000;   // 200 ms
     if (FAILED (hr = rc->Initialize (AUDCLNT_SHAREMODE_SHARED, 0, bufDur, 0, wf, nullptr))) return fail ("render init", hr);
     if (FAILED (hr = cc->Initialize (AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDur, 0, wf, nullptr))) return fail ("loopback init", hr);
-    rc->GetService (IID_PPV_ARGS (&rr));
-    cc->GetService (IID_PPV_ARGS (&cap));
+    if (FAILED (hr = rc->GetService (IID_PPV_ARGS (&rr)))) return fail ("render service", hr);
+    if (FAILED (hr = cc->GetService (IID_PPV_ARGS (&cap)))) return fail ("capture service", hr);
     UINT32 bufFrames = 0;
-    rc->GetBufferSize (&bufFrames);
+    if (FAILED (hr = rc->GetBufferSize (&bufFrames)) || bufFrames == 0) return fail ("render buffer", hr);
+    auto start = [&] (bool both) { return SUCCEEDED (hr = cc->Start()) && (! both || SUCCEEDED (hr = rc->Start())); };
+    auto room  = [&] (UINT32& frames)          // that can be written now; false: the device is gone
+    {
+        UINT32 pad = 0;
+        if (FAILED (hr = rc->GetCurrentPadding (&pad)) || pad > bufFrames) return false;
+        frames = bufFrames - pad;
+        return true;
+    };
 
     // ---- monitor mode: record what is playing (no test sound) and look for output-limiter action ----
     // ClearXTC's limiter holds the output at -0.3 dBFS, so while it works the 10 ms window peaks pile
     // up right at the ceiling. Usage: loopback_check --monitor <seconds>
-    if (argc > 1 && std::string (argv[1]) == "--monitor")
+    if (task.what == LoopbackTask::What::monitor)
     {
-        const double secs = argc > 2 ? std::atof (argv[2]) : 30.0;
+        const double secs = task.seconds;
         if (IAudioEndpointVolume* vol = nullptr; SUCCEEDED (dev->Activate (__uuidof (IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**) &vol)))
         {
             float db = 0, scalar = 0;
@@ -175,10 +195,10 @@ int main (int argc, char** argv)
             vol->Release();
         }
         std::vector<float> peaks;   // per 10 ms window, max |L|,|R|
-        const int win = (int) (0.01 * fs);
+        const int win = std::max (1, (int) (0.01 * fs));
         float cur = 0.0f;
         int inWin = 0;
-        cc->Start();
+        if (! start (false)) return fail ("capture start", hr);
         const ULONGLONG t0 = GetTickCount64();
         while (GetTickCount64() - t0 < (ULONGLONG) (secs * 1000.0))
         {
@@ -225,24 +245,22 @@ int main (int argc, char** argv)
     // 10 ms window is fitted with a sine of that frequency and checked for dropouts, distortion and
     // time jumps. Used to see what an Equalizer APO config reload does to the running sound.
     // Usage: loopback_check --glitch <seconds>
-    if (argc > 1 && std::string (argv[1]) == "--glitch")
+    if (task.what == LoopbackTask::What::glitch)
     {
-        const double secs = argc > 2 ? std::atof (argv[2]) : 10.0;
+        const double secs = task.seconds;
         const double f0 = 997.0, w0 = 2.0 * xtc::kPi * f0 / fs;
         const double amp = std::pow (10.0, -26.0 / 20.0) * std::sqrt (2.0);
         const size_t total = (size_t) (secs * fs);
         std::vector<float> rec;
         size_t written = 0;
-        cc->Start();
-        rc->Start();
+        if (! start (true)) return fail ("start", hr);
         const ULONGLONG t0 = GetTickCount64();
         int disc = 0;
         std::vector<double> discAt;
         while (rec.size() < total && GetTickCount64() - t0 < (ULONGLONG) (secs * 1000.0) + 4000)
         {
-            UINT32 pad = 0;
-            rc->GetCurrentPadding (&pad);
-            const UINT32 n = bufFrames - pad;
+            UINT32 n = 0;
+            if (! room (n)) return fail ("output device", hr);
             BYTE* p = nullptr;
             if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &p)))
             {
@@ -271,7 +289,7 @@ int main (int argc, char** argv)
         rc->Stop();
         cc->Stop();
 
-        const int win = (int) std::lround (0.01 * fs);
+        const int win = std::max (1, (int) std::lround (0.01 * fs));
         struct W { double t, a, ph, res; };
         std::vector<W> ws;
         for (size_t s0 = (size_t) (0.5 * fs); s0 + (size_t) win <= rec.size(); s0 += (size_t) win)
@@ -312,7 +330,7 @@ int main (int argc, char** argv)
             {
                 if (++events <= 40)
                     std::printf ("  %6.2f s: level %+5.1f dB, distortion %5.1f %%, phase step %+.2f rad (%+.0f us)%s%s\n", w.t,
-                                 20 * std::log10 (w.a / med + 1e-12), 100 * w.res, jump, jump / w0 / fs * 1e6 * fs / fs,
+                                 20 * std::log10 (w.a / std::max (med, 1e-12) + 1e-12), 100 * w.res, jump, jump / w0 / fs * 1e6 * fs / fs,
                                  drop ? "  DROPOUT" : "", dist ? "  GLITCH" : "");
             }
         }
@@ -323,11 +341,11 @@ int main (int argc, char** argv)
     // test signal: pre-roll | 2 s noise L | 1 s gap | 2 s noise R | tail
     // The pre-roll carries an inaudible -70 dBFS noise so the audio engine is already running and
     // the plugin is settled when the bursts start (use --cold to measure from a cold start instead).
-    const bool cold = (argc > 2 && std::string (argv[2]) == "--cold") || (argc > 1 && std::string (argv[1]) == "--cold");
+    const bool cold = task.cold;
     const int pre = (int) ((cold ? 0.5 : 3.0) * fs), burst = (int) (2.0 * fs), gap = (int) (1.0 * fs);
     const int total = pre + burst + gap + burst;
     std::vector<float> sigL ((size_t) total, 0.0f), sigR ((size_t) total, 0.0f);
-    const double amp = std::pow (10.0, levelDb / 20.0) * std::sqrt (3.0);   // uniform noise with that RMS
+    const double amp = std::min (1.0, std::pow (10.0, levelDb / 20.0) * std::sqrt (3.0));   // uniform noise with that RMS, never clipped
     unsigned rng = 0x1234567u;
     auto noise = [&] { rng = rng * 1664525u + 1013904223u; return ((rng >> 8) / 16777216.0) * 2.0 - 1.0; };
     const int fade = (int) (0.01 * fs);
@@ -349,15 +367,14 @@ int main (int argc, char** argv)
     std::vector<float> recL, recR;
     int discontinuities = 0, silentPackets = 0;
     const size_t wantFrames = (size_t) total + (size_t) fs;   // + 1 s for latency
-    cc->Start();
-    rc->Start();
+    if (! start (true)) return fail ("start", hr);
     size_t written = 0;
     const ULONGLONG t0 = GetTickCount64();
     while (recL.size() < wantFrames && GetTickCount64() - t0 < (ULONGLONG) (1000.0 * wantFrames / fs) + 4000)
     {
-        UINT32 pad = 0;
-        rc->GetCurrentPadding (&pad);
-        UINT32 n = std::min<UINT32> (bufFrames - pad, (UINT32) (written < (size_t) total ? total - written : 0));
+        UINT32 n = 0;
+        if (! room (n)) return fail ("output device", hr);
+        n = std::min<UINT32> (n, (UINT32) (written < (size_t) total ? total - written : 0));
         if (n > 0)
         {
             BYTE* p = nullptr;

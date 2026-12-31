@@ -139,9 +139,18 @@ struct Stream
         if (! isFloat || wf->wBitsPerSample != 32) { error = "지원하지 않는 형식의 소리 장치예요(32비트 실수가 아님)."; return false; }
         if (FAILED (client->Initialize (AUDCLNT_SHAREMODE_SHARED, streamFlags, 2000000, 0, wf, nullptr)))
         { error = "소리 장치를 시작하지 못했어요. 다른 프로그램이 혼자 쓰고 있을 수 있어요."; return false; }
-        client->GetBufferSize (&frames);
+        if (FAILED (client->GetBufferSize (&frames)) || frames == 0)
+        { error = "소리 장치를 시작하지 못했어요. 연결을 확인하고 다시 해 주세요."; return false; }
         return true;
     }
+    // For what is played left and right. With one channel both sides would come out of it, or the right one would be missing
+    bool openStereo (IMMDevice* dev, std::string& error)
+    {
+        if (! open (dev, error)) return false;
+        if (wf->nChannels < 2) { error = "스테레오 출력 장치가 아니에요."; return false; }
+        return true;
+    }
+    UINT32 room (UINT32 pad) const { return frames > pad ? frames - pad : 0; }      // that can be written while pad still waits
     ~Stream() { if (client) client->Release(); if (wf) CoTaskMemFree (wf); }
 };
 
@@ -262,81 +271,15 @@ bool playAndRecord (const std::string& outPart, const std::string& inPart, const
                     std::vector<std::vector<float>>* rec, double* recFs, std::string& error,
                     const std::function<void (double)>& progress, const std::atomic<bool>* cancel)
 {
-    Com com;
-    Ptr<IMMDevice> outDev;
-    outDev.p = findDevice (eRender, outPart);
-    if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
-    Stream out;
-    if (! out.open (outDev.p, error)) return false;
-    const double fsOut = out.wf->nSamplesPerSec;
-    const int chOut = out.wf->nChannels;
-    std::vector<float> L, R;
-    makeSequence (s, fsOut, L, R, prompts);
-    applyKeepAliveOutsideSweeps (s, fsOut, L, R);
-    Ptr<IAudioRenderClient> rr;
-    if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
-
-    Stream in;
-    Ptr<IMMDevice> inDev;
-    Ptr<IAudioCaptureClient> cap;
-    Recording recording;
-    int chIn = 0;
-    if (rec != nullptr)
-    {
-        inDev.p = findDevice (eCapture, inPart);
-        if (! inDev) { error = "녹음 장치를 찾지 못했어요: " + inPart; return false; }
-        if (! in.open (inDev.p, error)) return false;
-        if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
-        chIn = in.wf->nChannels;
-        *recFs = in.wf->nSamplesPerSec;
-        rec->assign ((size_t) std::max (chIn, 2), {});
-        in.client->Start();
-    }
-    const SoundFirst first;
-    size_t written = 0;
-    out.client->Start();
-    const ULONGLONG t0 = GetTickCount64();
-    ULONGLONG lastProgress = 0;
-    bool ok = true;
-    while (GetTickCount64() - t0 < (ULONGLONG) (s.length() * 1000.0) + 1500)
-    {
-        if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
-        UINT32 pad = 0;
-        if (FAILED (out.client->GetCurrentPadding (&pad)))
+    return playCustomAndRecord (outPart, inPart,
+        [&] (double fsOut, int, std::vector<std::vector<float>>& out, std::string&)
         {
-            error = "재는 도중 출력 장치가 끊겼어요. TV나 스피커가 꺼졌는지 확인하고 다시 재 주세요.";
-            ok = false;
-            break;
-        }
-        const UINT32 n = std::min<UINT32> (out.frames - pad, (UINT32) (written < L.size() ? L.size() - written : 0));
-        BYTE* p = nullptr;
-        if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &p)))
-        {
-            float* f = (float*) p;
-            for (UINT32 i = 0; i < n; ++i)
-                for (int c = 0; c < chOut; ++c) f[(size_t) i * chOut + c] = c == 0 ? L[written + i] : c == 1 ? R[written + i] : 0.0f;
-            rr->ReleaseBuffer (n, 0);
-            written += n;
-        }
-        if (cap && ! recording.read (cap.p, chIn, *recFs, *rec))
-        {
-            error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
-            ok = false;
-            break;
-        }
-        const ULONGLONG now = GetTickCount64() - t0;
-        if (progress && now - lastProgress >= 50) { lastProgress = now; progress ((double) now / 1000.0); }
-        Sleep (5);
-    }
-    out.client->Stop();
-    if (cap) in.client->Stop();
-    if (ok && written < L.size())
-    {
-        error = "측정음을 끝까지 재생하지 못했어요. 다시 재 주세요.";
-        ok = false;
-    }
-    if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
-    return ok;
+            out.assign (2, {});
+            makeSequence (s, fsOut, out[0], out[1], prompts);
+            applyKeepAliveOutsideSweeps (s, fsOut, out[0], out[1]);
+            return true;
+        },
+        rec, recFs, error, progress, cancel);
 }
 
 bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
@@ -349,7 +292,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     outDev.p = findDevice (eRender, outPart);
     if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
-    if (! out.open (outDev.p, error)) return false;
+    if (! out.openStereo (outDev.p, error)) return false;
     const double fsOut = out.wf->nSamplesPerSec;
     const int chOut = out.wf->nChannels;
 
@@ -402,11 +345,11 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)))
         {
-            error = "출력 장치가 끊겼어요. 다시 해 주세요.";
+            error = "재는 도중 출력 장치가 끊겼어요. TV나 스피커가 꺼졌는지 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
-        const UINT32 n = std::min<UINT32> (out.frames - pad, (UINT32) (written < totalFrames ? totalFrames - written : 0));
+        const UINT32 n = std::min<UINT32> (out.room (pad), (UINT32) (written < totalFrames ? totalFrames - written : 0));
         BYTE* p = nullptr;
         if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &p)))
         {
@@ -424,15 +367,15 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
             lastAdvance = GetTickCount64();
         }
         lastPad = pad;
-        if (GetTickCount64() - lastAdvance > 3000)
+        if ((written < totalFrames || pad > 0) && GetTickCount64() - lastAdvance > 3000)
         {
-            error = "출력 장치가 응답하지 않아요. 오디오 연결을 확인해 주세요.";
+            error = "출력 장치가 멈췄어요. 스피커·오디오 연결을 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
         if (cap && ! recording.read (cap.p, chIn, *recFs, *rec))
         {
-            error = "녹음기가 끊겼어요. USB 연결을 확인해 주세요.";
+            error = "재는 도중 녹음기가 끊겼어요. USB 연결을 확인하고 다시 재 주세요.";
             ok = false;
             break;
         }
@@ -444,7 +387,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     if (cap) in.client->Stop();
     if (ok && written < totalFrames)
     {
-        error = "측정음을 끝까지 재생하지 못했어요.";
+        error = "측정음을 끝까지 재생하지 못했어요. 다시 재 주세요.";
         ok = false;
     }
     if (rec != nullptr && chIn == 1) (*rec)[1] = (*rec)[0];
@@ -468,7 +411,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
     outDev.p = findDevice (eRender, outPart);
     if (! outDev) { error = "출력 장치를 찾지 못했어요: " + outPart; return false; }
     Stream out;
-    if (! out.open (outDev.p, error)) return false;
+    if (! out.openStereo (outDev.p, error)) return false;
     Ptr<IAudioRenderClient> rr;
     if (FAILED (out.client->GetService (IID_PPV_ARGS (&rr)))) { error = "출력 장치를 열지 못했어요."; return false; }
 
@@ -665,7 +608,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
     return count;
 }
 
-void ensureParentAclInheritance (const std::string& utf8Path)
+void ensureParentAclInheritance (const std::string& utf8Path, bool fromElsewhere)
 {
     auto w = wide (utf8Path);
     if (w.empty()) return;
@@ -676,8 +619,8 @@ void ensureParentAclInheritance (const std::string& utf8Path)
     {
         SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
         DWORD rev = 0;
-        if (sd != nullptr && GetSecurityDescriptorControl (sd, &ctrl, &rev)
-            && (ctrl & SE_DACL_PROTECTED) != 0)
+        if (sd != nullptr && dacl != nullptr && GetSecurityDescriptorControl (sd, &ctrl, &rev)
+            && (fromElsewhere || (ctrl & SE_DACL_PROTECTED) != 0))
         {
             SetNamedSecurityInfoW (w.data(), SE_FILE_OBJECT,
                                    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
@@ -710,7 +653,7 @@ bool moveFileOver (const std::string& from, const std::string& to)
             }
             if (needAclCheck)
             {
-                ensureParentAclInheritance (to);
+                ensureParentAclInheritance (to, ! sameParent);
                 if (sameParent)
                 {
                     // Once the parent directory itself is confirmed to pass inherited DACL to newly created siblings,
@@ -730,15 +673,15 @@ bool moveFileOver (const std::string& from, const std::string& to)
 bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* cancel,
                          const std::function<void (int)>& phaseCallback, std::string& error)
 {
+    error.clear();
     Com com;
     Ptr<IMMDevice> outDev;
     outDev.p = findDevice (eRender, outPart);
     if (! outDev) { error = "출력 장치를 찾지 못했어요."; return false; }
     Stream out;
-    if (! out.open (outDev.p, error)) return false;
+    if (! out.openStereo (outDev.p, error)) return false;
     const double fs = out.wf->nSamplesPerSec;
     const int chOut = out.wf->nChannels;
-    if (chOut < 2) { error = "스테레오 출력 장치가 아니에요."; return false; }
 
     // Build one smooth cycle:
     //   Phase 0: Left (1.45 s) -> gap (0.16 s)
@@ -903,7 +846,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
             lastPhase = phase;
             if (phaseCallback) phaseCallback (phase);
         }
-        const UINT32 n = std::min<UINT32> (out.frames - pad, (UINT32) (totalSamples - written));
+        const UINT32 n = std::min<UINT32> (out.room (pad), (UINT32) (totalSamples - written));
         BYTE* ptr = nullptr;
         if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &ptr)))
         {
@@ -926,9 +869,9 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
         if (GetTickCount64() - lastAdv > 3000) { error = "출력 장치가 응답하지 않아요."; break; }
         Sleep (8);
     }
-    // Wait out remaining buffer unless cancelled (with 3 s stall watchdog)
+    // Wait out remaining buffer unless cancelled or the device is gone (with 3 s stall watchdog)
     const ULONGLONG tDrainStart = GetTickCount64();
-    while ((cancel == nullptr || ! cancel->load()) && GetTickCount64() - tDrainStart < 3000)
+    while (error.empty() && (cancel == nullptr || ! cancel->load()) && GetTickCount64() - tDrainStart < 3000)
     {
         UINT32 pad = 0;
         if (FAILED (out.client->GetCurrentPadding (&pad)) || pad == 0) break;
@@ -938,7 +881,7 @@ bool playStereoAudition (const std::string& outPart, const std::atomic<bool>* ca
         Sleep (10);
     }
     out.client->Stop();
-    return true;
+    return error.empty();
 }
 
 bool playStereoStream (const std::string& outPart, const std::atomic<bool>* cancel,
@@ -1017,14 +960,13 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
 
     Stream render, loop;
     std::string err;
-    if (! render.open (dev.p, err, 0) || ! loop.open (dev.p, err, AUDCLNT_STREAMFLAGS_LOOPBACK))
+    if (! render.openStereo (dev.p, err) || ! loop.open (dev.p, err, AUDCLNT_STREAMFLAGS_LOOPBACK))
     {
         report.summary = err.empty() ? "출력되는 소리를 읽지 못했어요." : err;
         return false;
     }
     const double fs = render.wf->nSamplesPerSec;
     const int ch = render.wf->nChannels;
-    if (ch < 2) { report.summary = "스테레오 출력 장치가 아니에요."; return false; }
 
     Ptr<IAudioRenderClient> rr;
     Ptr<IAudioCaptureClient> cap;
@@ -1083,24 +1025,27 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
         return (float) ((((ditherRng >> 8) / 16777216.0) * 2.0 - 1.0) * 3.0e-4);
     };
 
-    loop.client->Start();
-    render.client->Start();
+    auto gone = [&] (const char* why)
+    {
+        render.client->Stop(); loop.client->Stop();
+        report.summary = why;
+        return false;
+    };
+    if (FAILED (loop.client->Start()) || FAILED (render.client->Start()))
+        return gone ("출력 장치를 시작하지 못했어요.");
     const ULONGLONG t0 = GetTickCount64();
     while (GetTickCount64() - t0 < 6000)
     {
         if (cancel != nullptr && cancel->load())
-        {
-            render.client->Stop(); loop.client->Stop();
-            report.summary = "점검을 그만뒀어요.";
-            return false;
-        }
+            return gone ("점검을 그만뒀어요.");
 
         // Capture all pending loopback packets first
         UINT32 ps = 0;
-        while (SUCCEEDED (cap->GetNextPacketSize (&ps)) && ps > 0)
+        HRESULT hr = S_OK;
+        while (SUCCEEDED (hr = cap->GetNextPacketSize (&ps)) && ps > 0)
         {
             BYTE* d = nullptr; UINT32 fr = 0; DWORD flags = 0;
-            if (FAILED (cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
+            if (FAILED (hr = cap->GetBuffer (&d, &fr, &flags, nullptr, nullptr))) break;
             const float* f = (const float*) d;
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             for (UINT32 i = 0; i < fr; ++i)
@@ -1110,6 +1055,8 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
             }
             cap->ReleaseBuffer (fr);
         }
+        if (FAILED (hr))
+            return gone ("출력 장치가 끊겼어요.");
 
         if (! bgChecked && fullRecL.size() >= checkFrames)
         {
@@ -1120,11 +1067,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
                 bgSum2 += 0.5 * ((double) fullRecL[i] * fullRecL[i] + (double) fullRecR[i] * fullRecR[i]);
             const double bgRms = bgCount > 0 ? std::sqrt (bgSum2 / (double) bgCount) : 0.0;
             if (bgRms > 0.006)   // > -44.4 dBFS background audio playing
-            {
-                render.client->Stop(); loop.client->Stop();
-                report.summary = "다른 소리가 나고 있어서 점검하지 못했어요. 재생을 멈추고 다시 눌러 주세요.";
-                return false;
-            }
+                return gone ("다른 소리가 나고 있어서 점검하지 못했어요. 재생을 멈추고 다시 눌러 주세요.");
             bgChecked = true;
             burstBase = sentPre;
         }
@@ -1135,8 +1078,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
         // Keep render buffer continuously fed so WASAPI never underruns
         UINT32 pad = 0;
         if (FAILED (render.client->GetCurrentPadding (&pad))) break;
-        const UINT32 space = render.frames > pad ? render.frames - pad : 0;
-        const UINT32 n = std::min<UINT32> (space, (UINT32) std::max<size_t> (256, (size_t) (0.04 * fs)));
+        const UINT32 n = std::min<UINT32> (render.room (pad), (UINT32) std::max<size_t> (256, (size_t) (0.04 * fs)));
         BYTE* p = nullptr;
         if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &p)))
         {
@@ -1216,17 +1158,19 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     const auto hLR = deconv (recLb, sigRg), hRR = deconv (recRb, sigRg);
 
     const int searchLim = std::min (N / 2, (int) (0.60 * fs));
+    // What is captured can begin a little earlier than counted: then the peak lies before 0, which is the end of the circle
+    auto at = [N] (const std::vector<double>& h, int i) { return h[(size_t) ((i + N) % N)]; };
     int pkL = 0, pkR = 0;
-    for (int i = 0; i < searchLim; ++i)
+    for (int i = -(int) preGate; i < searchLim; ++i)
     {
-        if (std::abs (hLL[(size_t) i]) > std::abs (hLL[(size_t) pkL])) pkL = i;
-        if (std::abs (hRR[(size_t) i]) > std::abs (hRR[(size_t) pkR])) pkR = i;
+        if (std::abs (at (hLL, i)) > std::abs (at (hLL, pkL))) pkL = i;
+        if (std::abs (at (hRR, i)) > std::abs (at (hRR, pkR))) pkR = i;
     }
     const int wPre = (int) (0.008 * fs), wPost = (int) (0.092 * fs);
     auto eng = [&] (const std::vector<double>& h, int pk)
     {
         double e = 0.0;
-        for (int i = std::max (0, pk - wPre); i < std::min (N, pk + wPost); ++i) e += h[(size_t) i] * h[(size_t) i];
+        for (int i = pk - wPre; i < pk + wPost; ++i) e += at (h, i) * at (h, i);
         return e;
     };
     const double eMain  = eng (hLL, pkL) + eng (hRR, pkR);
@@ -1245,8 +1189,8 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
         for (size_t i = a; i < std::min (b, v.size()); ++i, ++cnt) e += (double) v[i] * v[i];
         return cnt > 0 ? 10.0 * std::log10 (e / (double) cnt + 1e-24) : -120.0;
     };
-    const size_t latOff = (size_t) std::max (0, pkL);
-    const size_t a1 = latOff + lead + blen / 4, b1 = latOff + lead + 3 * blen / 4;
+    const size_t burstAt = (size_t) ((ptrdiff_t) lead + pkL);          // pkL is never further ahead than half the lead
+    const size_t a1 = burstAt + blen / 4, b1 = burstAt + 3 * blen / 4;
     const size_t a2 = a1 + blen + gap,          b2 = b1 + blen + gap;
     const double burstOppDb = std::min (rmsRange (recR, a1, b1) - rmsRange (recL, a1, b1),
                                         rmsRange (recL, a2, b2) - rmsRange (recR, a2, b2));
@@ -1255,12 +1199,12 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     auto centreResidualDb = [&] (const std::vector<double>& hA, const std::vector<double>& hB, int pkHint)
     {
         int pk = pkHint;
-        for (int i = std::max (0, pkHint - 8); i <= std::min (N - 1, pkHint + 8); ++i)
-            if (std::abs (hA[(size_t) i] + hB[(size_t) i]) > std::abs (hA[(size_t) pk] + hB[(size_t) pk])) pk = i;
+        for (int i = pkHint - 8; i <= pkHint + 8; ++i)
+            if (std::abs (at (hA, i) + at (hB, i)) > std::abs (at (hA, pk) + at (hB, pk))) pk = i;
         double ePeak = 0.0, eRest = 0.0;
-        for (int i = std::max (0, pk - wPre); i < std::min (N, pk + wPost); ++i)
+        for (int i = pk - wPre; i < pk + wPost; ++i)
         {
-            const double v = hA[(size_t) i] + hB[(size_t) i];
+            const double v = at (hA, i) + at (hB, i);
             if (std::abs (i - pk) <= 2) ePeak += v * v;
             else                        eRest += v * v;
         }

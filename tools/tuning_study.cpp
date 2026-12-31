@@ -221,7 +221,10 @@ int main (int argc, char** argv)
             rows[2].per.push_back (bandDb (gFloor, s, 48000, 0));
             rows[3].per.push_back (bandDb (gOwn, s, 48000, 0));
             rows[4].per.push_back (bandDb (gOwnWide, s, 48000, 0));
-            rows[5].per.push_back (std::max (bandDb (gOwn, s, 48000, 2.0), bandDb (gOwn, s, 48000, -2.0)));
+            auto worse = bandDb (gOwn, s, 48000, 2.0);              // of the two sides, band by band
+            const auto other = bandDb (gOwn, s, 48000, -2.0);
+            for (size_t b = 0; b < worse.size(); ++b) worse[b] = std::max (worse[b], other[b]);
+            rows[5].per.push_back (worse);
         }
         std::printf ("median crosstalk at the ear (dB, lower = better), 18 people scaled to %.0f cm, half-angle %.1f deg\n", circ, angle);
         std::printf ("%-36s", "Hz");

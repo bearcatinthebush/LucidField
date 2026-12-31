@@ -92,11 +92,11 @@ public:
     SharedTelemetryMap() = default;
     ~SharedTelemetryMap() { close(); }
 
-    bool isOpen() const noexcept { return mappedPtr != nullptr; }
+    bool isOpen() const noexcept { return mappedPtr.load (std::memory_order_acquire) != nullptr; }
 
     bool open (const juce::File& file, bool writable)
     {
-        if (mappedPtr != nullptr && isWritable == writable && mappedPath == file.getFullPathName())
+        if (isOpen() && isWritable == writable && mappedPath == file.getFullPathName())
             return true;
         close();
        #if JUCE_WINDOWS
@@ -147,10 +147,14 @@ public:
             CloseHandle (hm);
             return false;
         }
-        mapHandle  = hm;
-        mappedPtr  = static_cast<EngineTelemetry*> (ptr);
-        isWritable = writable;
         mappedPath = file.getFullPathName();
+        {
+            // publish() runs on the audio thread: it must not see the memory before it is said whether it may write there
+            const juce::SpinLock::ScopedLockType lock (publishLock);
+            mapHandle  = hm;
+            isWritable = writable;
+            mappedPtr.store (static_cast<EngineTelemetry*> (ptr), std::memory_order_release);
+        }
         return true;
        #else
         juce::ignoreUnused (file, writable);
@@ -161,11 +165,14 @@ public:
     void close()
     {
        #if JUCE_WINDOWS
-        if (mappedPtr != nullptr)
+        EngineTelemetry* was = nullptr;
         {
-            UnmapViewOfFile (mappedPtr);
-            mappedPtr = nullptr;
+            const juce::SpinLock::ScopedLockType lock (publishLock);    // nobody is writing there any more
+            was = mappedPtr.exchange (nullptr, std::memory_order_acq_rel);
+            isWritable = false;
         }
+        if (was != nullptr)
+            UnmapViewOfFile (was);
         if (mapHandle != nullptr)
         {
             CloseHandle ((HANDLE) mapHandle);
@@ -178,28 +185,29 @@ public:
     void publish (const EngineTelemetry& src) noexcept
     {
         const juce::SpinLock::ScopedTryLockType lock (publishLock);
-        if (! lock.isLocked() || mappedPtr == nullptr || ! isWritable)
+        EngineTelemetry* const to = mappedPtr.load (std::memory_order_acquire);
+        if (! lock.isLocked() || to == nullptr || ! isWritable)
             return;
        #if JUCE_WINDOWS
         // Never let an unused/less-recent secondary endpoint instance overwrite an alive primary audio instance
-        if (mappedPtr->magic == kMagic && mappedPtr->version == kVersion
-            && mappedPtr->instanceId != 0 && mappedPtr->instanceId != src.instanceId)
+        if (to->magic == kMagic && to->version == kVersion
+            && to->instanceId != 0 && to->instanceId != src.instanceId)
         {
-            const bool curAlive  = mappedPtr->heartbeatMs > 0 && (src.heartbeatMs - mappedPtr->heartbeatMs) < 1500;
-            const bool curActive = mappedPtr->lastAudioMs > 0 && (src.heartbeatMs - mappedPtr->lastAudioMs) < 450;
+            const bool curAlive  = to->heartbeatMs > 0 && (src.heartbeatMs - to->heartbeatMs) < 1500;
+            const bool curActive = to->lastAudioMs > 0 && (src.heartbeatMs - to->lastAudioMs) < 450;
             const bool srcActive = src.lastAudioMs > 0 && (src.heartbeatMs - src.lastAudioMs) < 450;
-            if ((! srcActive && curActive) || (curAlive && mappedPtr->lastAudioMs > src.lastAudioMs))
+            if ((! srcActive && curActive) || (curAlive && to->lastAudioMs > src.lastAudioMs))
                 return;
         }
-        volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&mappedPtr->seq);
+        volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&to->seq);
         const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
         uint64_t writeSeq = curSeq + 1ull;
         if ((curSeq & 1ull) != 0ull)
         {
             // Reclaim an orphaned odd seqlock left behind if an earlier audiodg.exe crashed mid-publish
-            const bool staleOdd = (mappedPtr->magic != kMagic || mappedPtr->version != kVersion
-                                   || mappedPtr->heartbeatMs <= 0
-                                   || (src.heartbeatMs > 0 && (src.heartbeatMs - mappedPtr->heartbeatMs) > 2500));
+            const bool staleOdd = (to->magic != kMagic || to->version != kVersion
+                                   || to->heartbeatMs <= 0
+                                   || (src.heartbeatMs > 0 && (src.heartbeatMs - to->heartbeatMs) > 2500));
             if (! staleOdd)
                 return;   // another live instance is mid-write; skip non-blockingly on RT thread
             writeSeq = curSeq + 2ull;   // keep odd while reclaiming via atomic CAS
@@ -207,10 +215,10 @@ public:
         if ((uint64_t) InterlockedCompareExchange64 (seqPtr, (LONG64) writeSeq, (LONG64) curSeq) != curSeq)
             return;
         MemoryBarrier();
-        mappedPtr->magic   = kMagic;
-        mappedPtr->version = kVersion;
+        to->magic   = kMagic;
+        to->version = kVersion;
         constexpr size_t kPayOff = offsetof (EngineTelemetry, heartbeatMs);
-        std::memcpy (reinterpret_cast<char*> (mappedPtr) + kPayOff,
+        std::memcpy (reinterpret_cast<char*> (to) + kPayOff,
                      reinterpret_cast<const char*> (&src) + kPayOff,
                      sizeof (EngineTelemetry) - kPayOff);
         MemoryBarrier();
@@ -223,12 +231,13 @@ public:
     void unpublish (uint32_t instanceId) noexcept
     {
         const juce::SpinLock::ScopedLockType lock (publishLock);
-        if (mappedPtr == nullptr || ! isWritable || instanceId == 0)
+        EngineTelemetry* const to = mappedPtr.load (std::memory_order_acquire);
+        if (to == nullptr || ! isWritable || instanceId == 0)
             return;
        #if JUCE_WINDOWS
-        if (mappedPtr->magic == kMagic && mappedPtr->version == kVersion && mappedPtr->instanceId == instanceId)
+        if (to->magic == kMagic && to->version == kVersion && to->instanceId == instanceId)
         {
-            volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&mappedPtr->seq);
+            volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&to->seq);
             for (int attempt = 0; attempt < 8; ++attempt)
             {
                 const uint64_t curSeq = (uint64_t) InterlockedCompareExchange64 (seqPtr, 0, 0);
@@ -237,11 +246,11 @@ public:
                 if ((uint64_t) InterlockedCompareExchange64 (seqPtr, (LONG64) writeSeq, (LONG64) curSeq) != curSeq)
                     continue;
                 MemoryBarrier();
-                if (mappedPtr->instanceId == instanceId)
+                if (to->instanceId == instanceId)
                 {
-                    mappedPtr->heartbeatMs = 0;
-                    mappedPtr->lastAudioMs = 0;
-                    mappedPtr->instanceId  = 0;
+                    to->heartbeatMs = 0;
+                    to->lastAudioMs = 0;
+                    to->instanceId  = 0;
                 }
                 MemoryBarrier();
                 InterlockedExchange64 (seqPtr, (LONG64) (writeSeq + 1ull));
@@ -253,21 +262,26 @@ public:
 
     bool read (EngineTelemetry& dst) const noexcept
     {
-        if (mappedPtr == nullptr)
+        const EngineTelemetry* const from = mappedPtr.load (std::memory_order_acquire);
+        if (from == nullptr)
             return false;
        #if JUCE_WINDOWS
-        volatile const uint64_t* seqPtr = &mappedPtr->seq;
+        volatile const uint64_t* seqPtr = &from->seq;
         for (int attempt = 0; attempt < 4; ++attempt)
         {
             const uint64_t s1 = *seqPtr;
             if ((s1 & 1ull) != 0ull)
                 continue;
             MemoryBarrier();
-            std::memcpy (&dst, mappedPtr, sizeof (EngineTelemetry));
+            EngineTelemetry tmp;
+            std::memcpy (&tmp, from, sizeof (EngineTelemetry));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
-            if (s1 == s2 && dst.magic == kMagic && dst.version == kVersion && s1 > 0)
+            if (s1 == s2 && tmp.magic == kMagic && tmp.version == kVersion && s1 > 0)
+            {
+                dst = tmp;
                 return true;
+            }
         }
        #else
         juce::ignoreUnused (dst);
@@ -278,7 +292,7 @@ public:
 private:
     juce::SpinLock publishLock;
     void* mapHandle = nullptr;
-    EngineTelemetry* mappedPtr = nullptr;
+    std::atomic<EngineTelemetry*> mappedPtr { nullptr };
     bool isWritable = false;
     juce::String mappedPath;
 };

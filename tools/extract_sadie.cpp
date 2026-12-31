@@ -5,14 +5,29 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <cstdio>
 #include <map>
-
-static void writeU32 (juce::OutputStream& o, uint32_t v) { o.write (&v, 4); }
-static void writeF32 (juce::OutputStream& o, float v)    { o.write (&v, 4); }
+#if JUCE_WINDOWS
+ #include <windows.h>
+ #include <shellapi.h>
+#endif
 
 int main (int argc, char** argv)
 {
-    if (argc < 3) { std::printf ("usage: sadie_extract <zipdir> <out.xtch>\n"); return 1; }
-    const juce::File dir (juce::String::fromUTF8 (argv[1])), outFile (juce::String::fromUTF8 (argv[2]));
+    juce::StringArray args;
+   #if JUCE_WINDOWS
+    // argv has lost whatever is not in the code page of the system
+    int n = 0;
+    if (LPWSTR* w = CommandLineToArgvW (GetCommandLineW(), &n))
+    {
+        for (int i = 0; i < n; ++i) args.add (juce::String (w[i]));
+        LocalFree (w);
+    }
+    juce::ignoreUnused (argc, argv);
+   #else
+    for (int i = 0; i < argc; ++i) args.add (juce::String::fromUTF8 (argv[i]));
+   #endif
+    if (args.size() < 3) { std::printf ("usage: sadie_extract <zipdir> <out.xtch>\n"); return 1; }
+    const auto here = juce::File::getCurrentWorkingDirectory();
+    const auto dir = here.getChildFile (args[1]), outFile = here.getChildFile (args[2]);      // a full path stays one
     constexpr int taps = 256;
 
     juce::AudioFormatManager fm;
@@ -78,25 +93,36 @@ int main (int argc, char** argv)
     }
     if (subjects.empty()) { std::printf ("no subjects\n"); return 2; }
 
-    outFile.deleteFile();
-    juce::FileOutputStream o (outFile);
-    if (! o.openedOk()) { std::printf ("cannot write output\n"); return 3; }
-    o.write ("XTCH", 4);
-    writeU32 (o, 1); writeU32 (o, 48000); writeU32 (o, taps); writeU32 (o, (uint32_t) subjects.size());
-    for (auto& s : subjects)
+    // Written beside the file and put in its place when it is whole
+    juce::TemporaryFile temp (outFile);
+    bool ok = false;
+    juce::int64 bytes = 0;
     {
-        const auto nm = s.name.toStdString();
-        writeU32 (o, (uint32_t) nm.size()); o.write (nm.data(), nm.size());
-        writeF32 (o, s.priority);
-        writeU32 (o, (uint32_t) s.az.size());
-        for (auto& [a, lr] : s.az)
+        juce::FileOutputStream o (temp.getFile());
+        ok = o.openedOk();
+        auto put = [&] (const void* p, size_t size) { ok = ok && o.write (p, size); };
+        auto u32 = [&] (uint32_t v) { put (&v, 4); };
+        auto f32 = [&] (float v)    { put (&v, 4); };
+        put ("XTCH", 4);
+        u32 (1); u32 (48000); u32 (taps); u32 ((uint32_t) subjects.size());
+        for (auto& s : subjects)
         {
-            writeF32 (o, (float) a);
-            o.write (lr.first.data(), taps * 4);
-            o.write (lr.second.data(), taps * 4);
+            const auto nm = s.name.toStdString();
+            u32 ((uint32_t) nm.size()); put (nm.data(), nm.size());
+            f32 (s.priority);
+            u32 ((uint32_t) s.az.size());
+            for (auto& [a, lr] : s.az)
+            {
+                f32 ((float) a);
+                put (lr.first.data(), taps * 4);
+                put (lr.second.data(), taps * 4);
+            }
         }
+        o.flush();
+        ok = ok && o.getStatus().wasOk();
+        bytes = o.getPosition();
     }
-    o.flush();
-    std::printf ("wrote %s (%lld bytes, %d subjects)\n", outFile.getFullPathName().toRawUTF8(), (long long) o.getPosition(), (int) subjects.size());
+    if (! ok || ! temp.overwriteTargetFileWithTemporary()) { std::printf ("cannot write %s\n", outFile.getFullPathName().toRawUTF8()); return 3; }
+    std::printf ("wrote %s (%lld bytes, %d subjects)\n", outFile.getFullPathName().toRawUTF8(), (long long) bytes, (int) subjects.size());
     return 0;
 }

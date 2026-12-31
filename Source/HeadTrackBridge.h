@@ -16,8 +16,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -228,9 +231,25 @@ inline float clampSpeakerHalfAngle (float deg) noexcept
     return std::isfinite (deg) ? std::clamp (deg, 8.0f, 55.0f) : kDefaultSpeakerHalfAngleDeg;
 }
 
+// A distance that was measured before 2027-01-01 came without its weight: as much as one short way of 12 cm tells
+inline float usualDistWeight (float distCm) noexcept { return std::abs (distCm - kDefaultSpeakerDistCm) > 0.05f ? 150.0f : 0.0f; }
+inline float storedNumber (const std::string& text, float most) noexcept        // of a settings file: 0 when it is none
+{
+    const float v = (float) std::atof (text.c_str());
+    return std::isfinite (v) ? std::clamp (v, 0.0f, most) : 0.0f;
+}
+
 inline float clampSpeakerDistCm (float cm) noexcept
 {
     return std::isfinite (cm) ? std::clamp (cm, 45.0f, 500.0f) : kDefaultSpeakerDistCm;
+}
+inline float clampSpeakerDistWeight (float w) noexcept
+{
+    return std::isfinite (w) ? std::clamp (w, 0.0f, 1.0e4f) : 0.0f;
+}
+inline float clampSpeakerDistLagUs (float us) noexcept
+{
+    return std::isfinite (us) ? std::clamp (us, 0.0f, 950.0f) : 0.0f;
 }
 
 struct PersistedConfig
@@ -249,6 +268,8 @@ struct PersistedConfig
     uint32_t    zeroFollowed        = 0;       // how often the tracker has moved the zero in the picture after a turned webcam
     float       speakerHalfAngleDeg = kDefaultSpeakerHalfAngleDeg;
     float       speakerDistCm       = kDefaultSpeakerDistCm;
+    float       speakerDistWeight   = 0.0f;    // how much the measurements behind that distance have told (meas::PlacementInUse); 0 = none
+    float       speakerDistLagUs    = 0.0f;    // the front's lag between the ears at that distance; 0 = not known
     bool        speakerGeometryManual = false;
     float       faceDepthScale      = 1.0f;    // personal 3D face-depth / ear-pivot scale [0.72..1.32], 1.0 = generic
     float       lensTanHalfHfov2    = 1.498f;  // v1.13.0: acoustically calibrated 2*tan(HFOV/2) [0.90..2.60]
@@ -703,62 +724,54 @@ inline bool countByTheBox (float& faceW, RefFaceSize& size) noexcept
     return true;
 }
 
+inline bool writeBytesResilient (const std::filesystem::path& target, const void* data, size_t size);     // below
+inline bool readTextFileResilient (const std::filesystem::path& path, std::string& outText);
+
 // Persistent frontal reference template (48x36 normalized luma floats) so zeroYawDeg stays exact across reboots & reconnects
 inline bool saveRefTemplateFile (const float* tpl, size_t count, const std::string& filePathUtf8, const RefFaceSize& size)
 {
-    if (tpl == nullptr || count == 0) return false;
-    std::error_code ec;
-    const auto target = std::filesystem::u8path (filePathUtf8);
-    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
-    const auto tmp = std::filesystem::u8path (filePathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        const uint32_t magic = 0x5254504Cu;   // "RTPL"
-        const uint32_t n     = (uint32_t) count;
-        o.write ((const char*) &magic, 4);
-        o.write ((const char*) &n, 4);
-        o.write ((const char*) tpl, (std::streamsize) (count * sizeof (float)));
-        for (const float v : { size.shape, size.edges, size.picture, size.box, size.front,
-                               std::clamp (size.depthScale, 0.72f, 1.32f) })
-            o.write ((const char*) &v, 4);
-    }
-   #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
+    if (tpl == nullptr || count == 0 || filePathUtf8.empty()) return false;
+    const uint32_t head[2] = { 0x5254504Cu, (uint32_t) count };        // "RTPL"
+    const float    tail[6] = { size.shape, size.edges, size.picture, size.box, size.front, std::clamp (size.depthScale, 0.72f, 1.32f) };
+    std::string bytes;
+    bytes.reserve (sizeof (head) + count * sizeof (float) + sizeof (tail));
+    bytes.append ((const char*) head, sizeof (head));
+    bytes.append ((const char*) tpl, count * sizeof (float));
+    bytes.append ((const char*) tail, sizeof (tail));
+    return writeBytesResilient (std::filesystem::u8path (filePathUtf8), bytes.data(), bytes.size());
 }
 
 inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std::string& filePathUtf8,
                                  RefFaceSize* outSize = nullptr, bool* outHealed = nullptr)
 {
     if (outHealed != nullptr) *outHealed = false;
-    if (outTpl == nullptr || expectedCount == 0) return false;
-    std::ifstream in (std::filesystem::u8path (filePathUtf8), std::ios::binary);
-    if (! in) return false;
-    uint32_t magic = 0, n = 0;
-    if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &n, 4) || magic != 0x5254504Cu || n != (uint32_t) expectedCount)
+    if (outTpl == nullptr || expectedCount == 0 || filePathUtf8.empty()) return false;
+    std::string bytes;
+    if (! readTextFileResilient (std::filesystem::u8path (filePathUtf8), bytes))
         return false;
-    if (! in.read ((char*) outTpl, (std::streamsize) (expectedCount * sizeof (float))))
+    size_t at = 0;
+    auto take = [&] (void* to, size_t n) { if (bytes.size() - at < n) return false; std::memcpy (to, bytes.data() + at, n); at += n; return true; };
+    uint32_t magic = 0, n = 0;
+    if (! take (&magic, 4) || ! take (&n, 4) || magic != 0x5254504Cu || n != (uint32_t) expectedCount)
+        return false;
+    std::vector<float> picture (expectedCount);
+    if (! take (picture.data(), expectedCount * sizeof (float))
+        || ! std::all_of (picture.begin(), picture.end(), [] (float v) { return std::isfinite (v); }))
         return false;
     RefFaceSize size;
-    if (! in.read ((char*) &size.shape, 4) || ! (size.shape > 0.3f && size.shape < 3.0f))
+    if (! take (&size.shape, 4) || ! (size.shape > 0.3f && size.shape < 3.0f))
         size = {};
     else
     {
-        if (! in.read ((char*) &size.edges, 4) || ! (size.edges > 0.4f && size.edges < 2.0f))
+        if (! take (&size.edges, 4) || ! (size.edges > 0.4f && size.edges < 2.0f))
             size.edges = 0.0f;
         for (float* v : { &size.picture, &size.box })
-            if (! in.read ((char*) v, 4) || ! (*v > 0.7f && *v < 1.4f))
+            if (! take (v, 4) || ! (*v > 0.7f && *v < 1.4f))
                 *v = 1.0f;
-        if (! in.read ((char*) &size.front, 4) || ! size.frontRead())
+        if (! take (&size.front, 4) || ! size.frontRead())
             size.front = RefFaceSize::kFrontNotRead;                    // not in the files of versions before 2026-12-25 03:00
         float rawDepthScale = 1.0f;
-        if (! in.read ((char*) &rawDepthScale, 4) || ! (rawDepthScale >= 0.70f && rawDepthScale <= 1.35f))
+        if (! take (&rawDepthScale, 4) || ! (rawDepthScale >= 0.70f && rawDepthScale <= 1.35f))
             size.depthScale = 1.0f;                                     // not in files before v1.13.0
         else if (rawDepthScale <= 0.725f)
         {
@@ -769,6 +782,7 @@ inline bool loadRefTemplateFile (float* outTpl, size_t expectedCount, const std:
         else
             size.depthScale = rawDepthScale;
     }
+    std::copy (picture.begin(), picture.end(), outTpl);                 // only now: a broken file leaves the caller's picture alone
     if (outSize != nullptr)
         *outSize = size;
     return true;
@@ -1388,7 +1402,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     if (outLoaded != nullptr) *outLoaded = true;
     std::istringstream in (content);
     std::string line;
-    bool sawGeomManual = false;
+    bool sawGeomManual = false, sawDistWeight = false;
     float rawLensT = kDefaultTanHalfHfov2, rawLensK1 = 0.0f;
     while (std::getline (in, line))
     {
@@ -1411,6 +1425,8 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
         else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_weight")    { cfg.speakerDistWeight = storedNumber (v, 1.0e4f); sawDistWeight = true; }
+        else if (k == "speaker_dist_lag_us")    cfg.speakerDistLagUs      = storedNumber (v, 950.0f);
         else if (k == "speaker_geom_manual")    { cfg.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
         else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
         else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
@@ -1420,6 +1436,8 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
     if (! sawGeomManual && (std::abs (cfg.speakerHalfAngleDeg - kDefaultSpeakerHalfAngleDeg) > 0.15f
                             || std::abs (cfg.speakerDistCm - kDefaultSpeakerDistCm) > 1.0f))
         cfg.speakerGeometryManual = true;
+    if (! sawDistWeight)
+        cfg.speakerDistWeight = usualDistWeight (cfg.speakerDistCm);
     // 37-1: Auto-heal any unverified RoomKeeper-drifted lens_tan_hfov2 (absent or lens_acoustic=0) back to default 1.498
     if (cfg.lensAcousticCalibrated)
     {
@@ -1483,6 +1501,8 @@ inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& 
       << "zero_followed=" << cfg.zeroFollowed << "\n"
       << "speaker_half_angle_deg=" << clampSpeakerHalfAngle (cfg.speakerHalfAngleDeg) << "\n"
       << "speaker_dist_cm=" << clampSpeakerDistCm (cfg.speakerDistCm) << "\n"
+      << "speaker_dist_weight=" << clampSpeakerDistWeight (cfg.speakerDistWeight) << "\n"
+      << "speaker_dist_lag_us=" << clampSpeakerDistLagUs (cfg.speakerDistLagUs) << "\n"
       << "speaker_geom_manual=" << (cfg.speakerGeometryManual ? 1 : 0) << "\n"
       << "face_depth_scale=" << std::clamp (cfg.faceDepthScale, 0.72f, 1.32f) << "\n"
       << "lens_tan_hfov2=" << clampTanHalfHfov2 (cfg.lensTanHalfHfov2) << "\n"
@@ -1622,6 +1642,50 @@ inline void zeroOffsetFromSeat (const SeatZero& seat, const PersistedConfig& zer
                        acousticScale, outXCm, outZCm, yaw, zero.zeroCy, frameAspect);
 }
 
+#ifdef _WIN32
+// Security for something that several users' processes share: nobody is kept out
+struct OpenToAll
+{
+    SECURITY_DESCRIPTOR sd {};
+    SECURITY_ATTRIBUTES sa {};
+    bool ok = false;
+    OpenToAll() noexcept
+    {
+        ok = InitializeSecurityDescriptor (&sd, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl (&sd, TRUE, nullptr, FALSE);
+        sa.nLength = sizeof (sa);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+    }
+    OpenToAll (const OpenToAll&) = delete;
+    OpenToAll& operator= (const OpenToAll&) = delete;
+    SECURITY_ATTRIBUTES* get() noexcept { return ok ? &sa : nullptr; }
+};
+
+// A lock across the processes of a session. held stays false when it could not be had: then nothing may be written.
+struct SessionLock
+{
+    HANDLE h    = nullptr;
+    bool   held = false;
+    SessionLock() = default;
+    SessionLock (const wchar_t* name, DWORD waitMs) noexcept { take (name, waitMs); }
+    ~SessionLock()
+    {
+        if (held) ReleaseMutex (h);
+        if (h != nullptr) CloseHandle (h);
+    }
+    SessionLock (const SessionLock&) = delete;
+    SessionLock& operator= (const SessionLock&) = delete;
+    bool take (const wchar_t* name, DWORD waitMs) noexcept
+    {
+        OpenToAll all;                                          // an older build or a process with more rights may ask for it as well
+        h = CreateMutexW (all.get(), FALSE, name);
+        if (h == nullptr) return false;
+        const DWORD r = WaitForSingleObject (h, waitMs);
+        return held = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+    }
+};
+#endif
+
 class HeadTrackSharedMap
 {
 public:
@@ -1630,6 +1694,28 @@ public:
 
     bool isOpen() const noexcept { return layout.load (std::memory_order_acquire) != nullptr; }
     bool isOpenWritable() const noexcept { return isOpen() && isWritable; }
+
+   #ifdef _WIN32
+    // The lock of one shared file: the known name for the real one, its own for each of the files that tests make
+    static uint32_t lockIdOf (const std::string& utf8File)
+    {
+        if (isCrossSessionSignalPath (std::filesystem::u8path (utf8File)))
+            return 0u;
+        uint32_t id = 2166136261u;
+        for (char c : utf8File)
+            id = (id ^ (uint8_t) (c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? (char) (c - 'A' + 'a') : c)) * 16777619u;
+        return id != 0u ? id : 1u;
+    }
+    struct LockName
+    {
+        wchar_t text[64] = {};
+        explicit LockName (uint32_t id) noexcept
+        {
+            if (id == 0u) std::swprintf (text, 64, L"Local\\LucidField_HeadTrack_Ctrl_v1");
+            else          std::swprintf (text, 64, L"Local\\LucidField_HeadTrack_Ctrl_v1_%08x", id);
+        }
+    };
+   #endif
 
     bool open (const std::string& utf8File, bool writable)
     {
@@ -1645,17 +1731,14 @@ public:
             std::filesystem::create_directories (std::filesystem::u8path (utf8File).parent_path(), ec);
         }
 
-        SECURITY_DESCRIPTOR sd {};
-        SECURITY_ATTRIBUTES sa {};
-        SECURITY_ATTRIBUTES* psa = nullptr;
-        if (writable && InitializeSecurityDescriptor (&sd, SECURITY_DESCRIPTOR_REVISION)
-            && SetSecurityDescriptorDacl (&sd, TRUE, nullptr, FALSE))
-        {
-            sa.nLength = sizeof (sa);
-            sa.lpSecurityDescriptor = &sd;
-            sa.bInheritHandle = FALSE;
-            psa = &sa;
-        }
+        // Who may write makes the file, lengthens it and sets it up under the lock: two that come at the same time must not wipe
+        // out what the other has written already
+        const uint32_t id = lockIdOf (utf8File);
+        SessionLock one;
+        if (writable && ! one.take (LockName (id).text, 1000))
+            return false;
+        OpenToAll all;
+        SECURITY_ATTRIBUTES* psa = writable ? all.get() : nullptr;
 
         const DWORD access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
         const DWORD share  = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -1669,13 +1752,15 @@ public:
         // Who may only read takes it as it is, as long as control and pose are there.
         LARGE_INTEGER sz {};
         const size_t had = GetFileSizeEx (hf, &sz) ? (size_t) sz.QuadPart : 0;
-        const bool newlySized = writable && had < kPreviewAt;
         if (writable && had < kSharedMapBytes)
         {
-            const std::string zeros (kSharedMapBytes - (newlySized ? 0 : had), '\0');
-            DWORD written = 0;
-            SetFilePointer (hf, newlySized ? 0 : (LONG) had, nullptr, FILE_BEGIN);
-            WriteFile (hf, zeros.data(), (DWORD) zeros.size(), &written, nullptr);
+            LARGE_INTEGER to {};
+            to.QuadPart = (LONGLONG) kSharedMapBytes;           // what is added reads as zeros
+            if (! SetFilePointerEx (hf, to, nullptr, FILE_BEGIN) || ! SetEndOfFile (hf))
+            {
+                CloseHandle (hf);
+                return false;
+            }
         }
         const size_t bytes = writable ? kSharedMapBytes : std::min (had, kSharedMapBytes);
         if (bytes < kPreviewAt)
@@ -1696,13 +1781,14 @@ public:
             return false;
         }
         auto* ptrLayout = static_cast<SharedLayout*> (ptr);
-        if (writable && (newlySized || ptrLayout->magic != kMagic || ptrLayout->version != kVersion))
+        if (writable && (ptrLayout->magic != kMagic || ptrLayout->version != kVersion))
         {
             std::memset (ptrLayout, 0, sizeof (SharedLayout));
-            ptrLayout->magic   = kMagic;
-            ptrLayout->version = kVersion;
             ptrLayout->control.cameraDistCm        = 90.0f;
             ptrLayout->control.acousticScaleFactor = 1.0f;
+            ptrLayout->version = kVersion;
+            MemoryBarrier();
+            ptrLayout->magic   = kMagic;                        // last: from here on others read it
             MemoryBarrier();
         }
         mapHandle     = hm;
@@ -1710,6 +1796,7 @@ public:
         hasPrecision  = bytes >= kRoomVisionAt;
         hasRoomVision = bytes >= sizeof (SharedLayout);
         isWritable    = writable;
+        lockId.store (id, std::memory_order_relaxed);
         path         = utf8File;
         layout.store (ptrLayout, std::memory_order_release);
         return true;
@@ -1761,18 +1848,9 @@ public:
        #ifdef _WIN32
         // Cross-process named mutex serializes multi-writer ControlBlock RMW (Editor / Tray / Daemon)
         // while keeping audiodg.exe's readControl() seqlock 100% lock-free!
-        HANDLE hMtx = CreateMutexW (nullptr, FALSE, L"Local\\LucidField_HeadTrack_Ctrl_v1");
-        bool locked = false;
-        if (hMtx != nullptr)
-        {
-            const DWORD wr = WaitForSingleObject (hMtx, 250);
-            locked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
-            if (! locked)
-            {
-                CloseHandle (hMtx);
-                return false;   // never mutate ControlBlock without holding cross-process writer mutex
-            }
-        }
+        const SessionLock one (LockName (lockId.load (std::memory_order_relaxed)).text, 250);
+        if (! one.held)
+            return false;   // never mutate ControlBlock without holding cross-process writer mutex
         lp->magic   = kMagic;
         lp->version = kVersion;
         volatile LONG64* seqPtr = reinterpret_cast<volatile LONG64*> (&lp->control.seq);
@@ -1792,8 +1870,6 @@ public:
                      sizeof (ControlBlock) - kPayOff);
         MemoryBarrier();
         InterlockedExchange64 (seqPtr, (LONG64) (wseq + 1ull));
-        if (locked) ReleaseMutex (hMtx);
-        if (hMtx != nullptr) CloseHandle (hMtx);
         return true;
        #else
         (void) src;
@@ -1825,10 +1901,11 @@ public:
             if (s1 == 0ull) return false;
             if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
-            std::memcpy (&dst, &lp->control, sizeof (ControlBlock));
+            ControlBlock tmp;                       // a half-written one never reaches the caller, who may go on using dst
+            std::memcpy (&tmp, &lp->control, sizeof (ControlBlock));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
-            if (s1 == s2) return true;
+            if (s1 == s2) { dst = tmp; return true; }
             YieldProcessor();
         }
        #else
@@ -1872,10 +1949,11 @@ public:
             if (s1 == 0ull) return false;
             if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
             MemoryBarrier();
-            std::memcpy (&dst, &lp->pose, sizeof (PoseBlock));
+            PoseBlock tmp;
+            std::memcpy (&tmp, &lp->pose, sizeof (PoseBlock));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
-            if (s1 == s2) return true;
+            if (s1 == s2) { dst = tmp; return true; }
             YieldProcessor();
         }
        #else
@@ -1931,25 +2009,38 @@ public:
             return false;
        #ifdef _WIN32
         volatile const uint64_t* seqPtr = &lp->preview.seq;
+        std::unique_ptr<PreviewBlock> tmp;          // 230 kB, not for the stack; made only when there is something new
         for (int attempt = 0; attempt < 64; ++attempt)
         {
             const uint64_t s1 = *seqPtr;
             if (s1 == 0ull || s1 == lastSeq)
                 return false;
             if ((s1 & 1ull) != 0ull) { YieldProcessor(); continue; }
+            if (tmp == nullptr)
+                tmp.reset (new (std::nothrow) PreviewBlock);
+            if (tmp == nullptr)
+                return false;
             MemoryBarrier();
-            dst.frameMs = lp->preview.frameMs;
-            dst.width   = lp->preview.width;
-            dst.height  = lp->preview.height;
-            std::memcpy (dst.region, lp->preview.region, sizeof (dst.region));
-            const size_t n = (size_t) dst.width * dst.height;
-            std::memcpy (dst.luma, lp->preview.luma, std::min (n, (size_t) kPreviewBytes));
+            tmp->frameMs = lp->preview.frameMs;
+            tmp->width   = lp->preview.width;
+            tmp->height  = lp->preview.height;
+            std::memcpy (tmp->region, lp->preview.region, sizeof (tmp->region));
+            const size_t n = (size_t) tmp->width * tmp->height;
+            std::memcpy (tmp->luma, lp->preview.luma, std::min (n, (size_t) kPreviewBytes));
             MemoryBarrier();
             const uint64_t s2 = *seqPtr;
             if (s1 == s2)
             {
                 lastSeq = s1;
-                return n > 0 && n <= (size_t) kPreviewBytes;
+                if (n == 0 || n > (size_t) kPreviewBytes)
+                    return false;                   // taken away: the caller keeps the last one that was whole
+                dst.seq     = s1;
+                dst.frameMs = tmp->frameMs;
+                dst.width   = tmp->width;
+                dst.height  = tmp->height;
+                std::memcpy (dst.region, tmp->region, sizeof (dst.region));
+                std::memcpy (dst.luma, tmp->luma, n);
+                return true;
             }
             YieldProcessor();
         }
@@ -2068,6 +2159,7 @@ private:
     bool                       hasPreview    = false;
     bool                       hasPrecision  = false;   // the file is long enough for it
     bool                       hasRoomVision = false;
+    std::atomic<uint32_t>      lockId { 0u };           // which lock belongs to the file (LockName); it lies in what was padding
     std::string                path;
 };
 

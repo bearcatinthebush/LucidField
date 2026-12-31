@@ -1,12 +1,10 @@
 // Semantic version metadata and comparison helpers for LucidField.
 #pragma once
 
-#include <cctype>
-#include <cstdlib>
 #include <string>
 
 #ifndef LUCIDFIELD_VERSION_STR
-#define LUCIDFIELD_VERSION_STR "1.15.0"
+#define LUCIDFIELD_VERSION_STR "1.18.0"
 #endif
 
 namespace xtc::ver
@@ -20,21 +18,24 @@ struct SemVer
     bool valid      = false;
 };
 
+// "v1.18.0", "1.18.0-rc.1", "1.18.0+build.5": what stands behind - and + is letters, digits, dots and hyphens and nothing else.
+// The tag comes from the network and goes into file names and command lines
 inline SemVer parse (const std::string& raw) noexcept
 {
+    const auto digit = [] (char c) { return c >= '0' && c <= '9'; };
+    const auto space = [] (char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    const auto inTag = [&] (char c) { return digit (c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-'; };
     SemVer out {};
     size_t i = 0;
-    while (i < raw.size() && std::isspace ((unsigned char) raw[i])) ++i;
+    while (i < raw.size() && space (raw[i])) ++i;
     if (i < raw.size() && (raw[i] == 'v' || raw[i] == 'V')) ++i;
-    if (i >= raw.size() || ! std::isdigit ((unsigned char) raw[i]))
-        return out;
 
     auto readInt = [&] (int& dst) -> bool
     {
-        if (i >= raw.size() || ! std::isdigit ((unsigned char) raw[i]))
+        if (i >= raw.size() || ! digit (raw[i]))
             return false;
         long v = 0;
-        while (i < raw.size() && std::isdigit ((unsigned char) raw[i]))
+        while (i < raw.size() && digit (raw[i]))
         {
             v = v * 10 + (raw[i] - '0');
             if (v > 999999) return false;
@@ -43,32 +44,35 @@ inline SemVer parse (const std::string& raw) noexcept
         dst = (int) v;
         return true;
     };
+    auto readTag = [&] () -> bool
+    {
+        const size_t from = ++i;
+        while (i < raw.size() && inTag (raw[i])) ++i;
+        return i > from;
+    };
 
     if (! readInt (out.major))
-        return out;
+        return SemVer {};
     if (i < raw.size() && raw[i] == '.')
     {
         ++i;
         if (! readInt (out.minor))
-            return out;
+            return SemVer {};
     }
     if (i < raw.size() && raw[i] == '.')
     {
         ++i;
         if (! readInt (out.patch))
-            return out;
+            return SemVer {};
     }
     if (i < raw.size() && raw[i] == '-')
     {
         out.prerelease = true;
-        // Advance past prerelease/build metadata tokens
-        while (i < raw.size() && ! std::isspace ((unsigned char) raw[i])) ++i;
+        if (! readTag()) return SemVer {};
     }
-    else if (i < raw.size() && raw[i] == '+')
-    {
-        while (i < raw.size() && ! std::isspace ((unsigned char) raw[i])) ++i;
-    }
-    while (i < raw.size() && std::isspace ((unsigned char) raw[i])) ++i;
+    if (i < raw.size() && raw[i] == '+' && ! readTag())
+        return SemVer {};
+    while (i < raw.size() && space (raw[i])) ++i;
     if (i != raw.size())
         return SemVer {};
 

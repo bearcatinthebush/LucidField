@@ -66,6 +66,8 @@ struct ProfileHeadTrack
     float            acousticScaleFactor = 1.0f;
     float            speakerHalfAngleDeg   = xtc::ht::kDefaultSpeakerHalfAngleDeg;
     float            speakerDistCm         = xtc::ht::kDefaultSpeakerDistCm;
+    float            speakerDistWeight     = 0.0f;
+    float            speakerDistLagUs      = 0.0f;
     bool             speakerGeometryManual = false;
     float            faceDepthScale        = 1.0f;
     float            lensTanHalfHfov2      = xtc::ht::kDefaultTanHalfHfov2;
@@ -74,29 +76,30 @@ struct ProfileHeadTrack
     RoomTurnSnapshot roomTurn;
 };
 
+// The plugin's windows and the tray program change the same profiles: one at a time. Whoever could not have the lock
+// (ok() is false) changes nothing.
+#ifdef _WIN32
+inline std::wstring profileLockName (const std::string& sigFolder)
+{
+    const uint32_t id = xtc::ht::HeadTrackSharedMap::lockIdOf (sigFolder + "\\profiles");       // 0: the real folder
+    wchar_t text[64] = {};
+    if (id == 0u) std::swprintf (text, 64, L"Local\\LucidField_Profiles_v1");
+    else          std::swprintf (text, 64, L"Local\\LucidField_Profiles_v1_%08x", id);
+    return text;
+}
 struct ProfileProcessLock
 {
-   #ifdef _WIN32
-    HANDLE hMtx = nullptr;
-    bool   locked = false;
-    ProfileProcessLock() noexcept
-    {
-        hMtx = CreateMutexW (nullptr, FALSE, L"Local\\LucidField_Profiles_v1");
-        if (hMtx != nullptr)
-        {
-            const DWORD wr = WaitForSingleObject (hMtx, 2000);
-            locked = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
-        }
-    }
-    ~ProfileProcessLock() noexcept
-    {
-        if (locked) ReleaseMutex (hMtx);
-        if (hMtx != nullptr) CloseHandle (hMtx);
-    }
-    ProfileProcessLock (const ProfileProcessLock&) = delete;
-    ProfileProcessLock& operator= (const ProfileProcessLock&) = delete;
-   #endif
+    xtc::ht::SessionLock lock;
+    explicit ProfileProcessLock (const std::string& sigFolder) { lock.take (profileLockName (sigFolder).c_str(), 2000); }
+    bool ok() const noexcept { return lock.held; }
 };
+#else
+struct ProfileProcessLock
+{
+    explicit ProfileProcessLock (const std::string&) {}
+    bool ok() const noexcept { return true; }
+};
+#endif
 
 // Canonical ProfileHeadTrack -> PersistedConfig projection shared identically by PluginProcessor & TrayActions
 inline void applyProfileHeadTrackToConfig (const ProfileHeadTrack& ht, xtc::ht::PersistedConfig& pcfg,
@@ -106,6 +109,8 @@ inline void applyProfileHeadTrackToConfig (const ProfileHeadTrack& ht, xtc::ht::
     pcfg.acousticScaleFactor    = std::clamp (ht.acousticScaleFactor, 0.35f, 2.8f);
     pcfg.speakerHalfAngleDeg    = xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg);
     pcfg.speakerDistCm          = xtc::ht::clampSpeakerDistCm (ht.speakerDistCm);
+    pcfg.speakerDistWeight      = xtc::ht::clampSpeakerDistWeight (ht.speakerDistWeight);
+    pcfg.speakerDistLagUs       = xtc::ht::clampSpeakerDistLagUs (ht.speakerDistLagUs);
     pcfg.speakerGeometryManual  = ht.speakerGeometryManual;
     pcfg.faceDepthScale         = std::clamp (ht.faceDepthScale, 0.72f, 1.32f);
     // Preserve physical webcam's acoustic lens calibration when switching to a profile that hasn't calibrated its own yet
@@ -378,6 +383,32 @@ inline bool readBinaryResilient (const std::filesystem::path& path, std::vector<
    #endif
 }
 
+// Ensure parent directory DACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access
+inline void takeFolderRights (const std::filesystem::path& file)
+{
+   #ifdef _WIN32
+    const auto dw = file.wstring();
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW (dw.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                               nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS)
+    {
+        SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+        DWORD rev = 0;
+        if (sd != nullptr && dacl != nullptr && GetSecurityDescriptorControl (sd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED) != 0)
+        {
+            std::wstring mutPath = dw;
+            SetNamedSecurityInfoW (mutPath.data(), SE_FILE_OBJECT,
+                                   DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                   nullptr, nullptr, dacl, nullptr);
+        }
+        if (sd != nullptr) LocalFree (sd);
+    }
+   #else
+    (void) file;
+   #endif
+}
+
 inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesystem::path& dst, bool enforceAcl = false)
 {
     std::vector<char> bytes;
@@ -396,28 +427,7 @@ inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesys
         return false;
 
     if (enforceAcl)
-    {
-       #ifdef _WIN32
-        const auto dw = dst.wstring();
-        // Ensure parent directory DACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access
-        PACL dacl = nullptr;
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (GetNamedSecurityInfoW (dw.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                   nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS)
-        {
-            SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
-            DWORD rev = 0;
-            if (sd != nullptr && GetSecurityDescriptorControl (sd, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED) != 0)
-            {
-                std::wstring mutPath = dw;
-                SetNamedSecurityInfoW (mutPath.data(), SE_FILE_OBJECT,
-                                       DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                                       nullptr, nullptr, dacl, nullptr);
-            }
-            if (sd != nullptr) LocalFree (sd);
-        }
-       #endif
-    }
+        takeFolderRights (dst);
     return true;
 }
 
@@ -492,6 +502,8 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
       << "acoustic_scale=" << ht.acousticScaleFactor << "\n"
       << "speaker_half_angle_deg=" << xtc::ht::clampSpeakerHalfAngle (ht.speakerHalfAngleDeg) << "\n"
       << "speaker_dist_cm=" << xtc::ht::clampSpeakerDistCm (ht.speakerDistCm) << "\n"
+      << "speaker_dist_weight=" << xtc::ht::clampSpeakerDistWeight (ht.speakerDistWeight) << "\n"
+      << "speaker_dist_lag_us=" << xtc::ht::clampSpeakerDistLagUs (ht.speakerDistLagUs) << "\n"
       << "speaker_geom_manual=" << (ht.speakerGeometryManual ? 1 : 0) << "\n"
       << "face_depth_scale=" << std::clamp (ht.faceDepthScale, 0.72f, 1.32f) << "\n"
       << "lens_tan_hfov2=" << xtc::ht::clampTanHalfHfov2 (ht.lensTanHalfHfov2) << "\n"
@@ -520,7 +532,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     std::istringstream in (content);
     std::string line;
     int mCount = 0;
-    bool sawGeomManual = false;
+    bool sawGeomManual = false, sawDistWeight = false;
     float rawLensT = xtc::ht::kDefaultTanHalfHfov2, rawLensK1 = 0.0f;
     while (std::getline (in, line))
     {
@@ -538,6 +550,8 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
         else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
         else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_dist_weight")    { out.speakerDistWeight = xtc::ht::storedNumber (v, 1.0e4f); sawDistWeight = true; }
+        else if (k == "speaker_dist_lag_us")    out.speakerDistLagUs      = xtc::ht::storedNumber (v, 950.0f);
         else if (k == "speaker_geom_manual")    { out.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
         else if (k == "face_depth_scale")        out.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
         else if (k == "lens_tan_hfov2")          rawLensT                  = xtc::ht::clampTanHalfHfov2 ((float) std::atof (v.c_str()));
@@ -557,6 +571,8 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
     if (! sawGeomManual && (std::abs (out.speakerHalfAngleDeg - xtc::ht::kDefaultSpeakerHalfAngleDeg) > 0.15f
                             || std::abs (out.speakerDistCm - xtc::ht::kDefaultSpeakerDistCm) > 1.0f))
         out.speakerGeometryManual = true;
+    if (! sawDistWeight)
+        out.speakerDistWeight = xtc::ht::usualDistWeight (out.speakerDistCm);
     if (out.lensAcousticCalibrated)
     {
         out.lensTanHalfHfov2 = rawLensT;
@@ -603,7 +619,8 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
 // One-pass self-heal for all stored profile headtrack-profile.cfg files on disk (prevents 39-1/40-1 re-infection on switch).
 inline void healStoredProfiles (const std::string& sigFolder)
 {
-    ProfileProcessLock procLock;
+    ProfileProcessLock procLock (sigFolder);
+    if (! procLock.ok()) return;
     const auto st = loadIndex (sigFolder);
     for (const auto& info : st.list)
     {
@@ -651,13 +668,17 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     if (! copyFileAtomic (earsSrc, pDir / "ears.xtch", false))
         return false;
 
+    bool allKept = true;
     auto syncOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst)
     {
         std::error_code e2;
         if (fileExistsNonEmpty (src))
-            copyFileAtomic (src, dst, false);
+            allKept = copyFileAtomic (src, dst, false) && allKept;
         else
+        {
             std::filesystem::remove (dst, e2);
+            allKept = allKept && ! e2;
+        }
     };
     syncOptional (std::filesystem::u8path (xtc::ht::refTemplateFilePathUtf8 (sigFolder)),  pDir / "reftpl.bin");
     syncOptional (std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)), pDir / "seat-reftpl.bin");
@@ -675,21 +696,23 @@ inline bool snapshotActiveIntoProfile (const std::string& sigFolder, const std::
     ht.acousticScaleFactor = pcfg.acousticScaleFactor;
     ht.speakerHalfAngleDeg   = pcfg.speakerHalfAngleDeg;
     ht.speakerDistCm         = pcfg.speakerDistCm;
+    ht.speakerDistWeight     = pcfg.speakerDistWeight;
+    ht.speakerDistLagUs      = pcfg.speakerDistLagUs;
     ht.speakerGeometryManual  = pcfg.speakerGeometryManual;
     ht.faceDepthScale         = pcfg.faceDepthScale;
     ht.lensTanHalfHfov2       = pcfg.lensTanHalfHfov2;
     ht.lensRadialK1           = pcfg.lensRadialK1;
     ht.lensAcousticCalibrated = pcfg.lensAcousticCalibrated;
     readRoomTurnSnapshot (sigFolder, ht.roomTurn);
-    return saveProfileHeadTrack (pDir, ht);
+    return saveProfileHeadTrack (pDir, ht) && allKept;
 }
 
 // Auto-migrates an existing active measurement into an initial "기본" profile on first use (zero loss, read-only snapshot).
 inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const std::string& myEarsPathUtf8)
 {
-    ProfileProcessLock procLock;
+    ProfileProcessLock procLock (sigFolder);
     auto st = loadIndex (sigFolder);
-    if (! st.list.empty())
+    if (! st.list.empty() || ! procLock.ok())
         return st;
     if (! fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
         return st;
@@ -703,7 +726,12 @@ inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const 
     {
         st.activeId = def.id;
         st.list.push_back (def);
-        saveIndex (sigFolder, st);
+        if (! saveIndex (sigFolder, st))
+        {
+            std::error_code ec;
+            std::filesystem::remove_all (profileDirPath (sigFolder, def.id), ec);
+            return ProfileStoreState {};
+        }
     }
     return st;
 }
@@ -711,7 +739,8 @@ inline ProfileStoreState ensureInitialized (const std::string& sigFolder, const 
 // Saves any updated active ear file or head-tracking zero adjustments back into the currently active profile.
 inline bool syncActiveProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8)
 {
-    ProfileProcessLock procLock;
+    ProfileProcessLock procLock (sigFolder);
+    if (! procLock.ok()) return false;
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
     if (st.activeId.empty() || st.active() == nullptr) return false;
     if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId)) return false;
@@ -727,38 +756,88 @@ inline bool createProfileFromActive (const std::string& sigFolder, const std::st
                                      const std::string& desiredName, std::string& outNewId,
                                      bool syncPreviousFirst = true)
 {
-    ProfileProcessLock procLock;
+    ProfileProcessLock procLock (sigFolder);
+    if (! procLock.ok()) return false;
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
-    if (syncPreviousFirst && ! st.activeId.empty())
-        snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
+    if (syncPreviousFirst && ! st.activeId.empty()
+        && ! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId))
+        return false;
 
     ProfileInfo info;
     info.id        = generateProfileId();
     info.name      = makeUniqueName (st, desiredName);
     info.createdMs = xtc::ht::nowEpochMs();
     info.updatedMs = info.createdMs;
-    if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, info.id))
-        return false;
-
     st.list.push_back (info);
     st.activeId = info.id;
-    if (! saveIndex (sigFolder, st))
+    if (! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, info.id) || ! saveIndex (sigFolder, st))
+    {
+        std::error_code ec;
+        std::filesystem::remove_all (profileDirPath (sigFolder, info.id), ec);      // the copies made just now; no profile refers to them
         return false;
+    }
     outNewId = info.id;
     return true;
 }
+
+// The listener's own files as the app reads them, kept until a switch has come to its end: if it does not, they are put
+// back as they were, so that the list of profiles and what is in use never tell two different things.
+struct LiveFiles
+{
+    struct One { std::filesystem::path path; bool folderRights = false, was = false; std::vector<char> bytes; };
+    std::vector<One> files;
+
+    // false: one is there and could not be read
+    bool read (const std::string& sigFolder, const std::string& myEarsPathUtf8)
+    {
+        const auto ears = std::filesystem::u8path (myEarsPathUtf8);
+        files.clear();
+        files.push_back ({ ears, true });
+        files.push_back ({ ears.parent_path() / "room-history.bin", true });
+        for (const auto& s : { xtc::ht::pendingRefTemplateFilePathUtf8 (sigFolder), xtc::ht::refTemplateFilePathUtf8 (sigFolder),
+                               xtc::ht::seatTemplateFilePathUtf8 (sigFolder), xtc::ht::seatZeroFilePathUtf8 (sigFolder) })
+            files.push_back ({ std::filesystem::u8path (s), false });
+        for (auto& f : files)
+        {
+            f.was = fileExistsNonEmpty (f.path);
+            if (f.was && (! readBinaryResilient (f.path, f.bytes) || f.bytes.empty()))
+                return false;
+        }
+        return true;
+    }
+
+    void putBack() const
+    {
+        for (const auto& f : files)
+        {
+            std::vector<char> now;
+            const bool there = readBinaryResilient (f.path, now) && ! now.empty();
+            if (f.was ? there && now == f.bytes : ! there)
+                continue;                                   // untouched: not written, so that nobody has to read it anew
+            if (! f.was)
+            {
+                std::error_code ec;
+                std::filesystem::remove (f.path, ec);       // came with the switch
+            }
+            else if (xtc::ht::writeBytesResilient (f.path, f.bytes.data(), f.bytes.size()) && f.folderRights)
+                takeFolderRights (f.path);
+        }
+    }
+};
 
 // Switches the live active ear measurement & per-listener zero files to `targetId`.
 // Snapshots the previously active profile first, verifies target ears exist, and replaces the active .xtch
 // atomically with parent ACL inheritance so audiodg.exe (LOCAL SERVICE) never loses read access.
 // Does NOT touch LucidField-room.bin or global camera/mirror/enabled preferences.
+// keepCurrent = false: what is in use now is not that of the active profile (saving a new listener failed half-way) and is not
+// stored in it; the active profile can then be brought back itself.
 inline bool activateProfile (const std::string& sigFolder, const std::string& myEarsPathUtf8,
-                             const std::string& targetId, ProfileHeadTrack& outHt, bool& outHasRefTpl)
+                             const std::string& targetId, ProfileHeadTrack& outHt, bool& outHasRefTpl, bool keepCurrent = true)
 {
-    ProfileProcessLock procLock;
+    ProfileProcessLock procLock (sigFolder);
     outHt = ProfileHeadTrack {};
     outHasRefTpl = false;
-    if (! isSafeId (targetId)) return false;
+    if (! procLock.ok() || ! isSafeId (targetId)) return false;
 
     auto st = ensureInitialized (sigFolder, myEarsPathUtf8);
     if (st.find (targetId) == nullptr) return false;
@@ -768,10 +847,13 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     if (! fileExistsNonEmpty (targetEars))
         return false;
 
-    if (st.activeId == targetId)
+    // The current listener's latest zero and measurement are kept first. If that does not work, nothing is changed.
+    if (keepCurrent && ! st.activeId.empty() && fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8))
+        && ! snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId))
+        return false;
+
+    if (keepCurrent && st.activeId == targetId)
     {
-        if (fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
-            snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
         bool htHealed = false;
         loadProfileHeadTrack (targetDir, outHt, &htHealed);
         if (htHealed) saveProfileHeadTrack (targetDir, outHt);
@@ -779,21 +861,35 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
         return true;
     }
 
-    // 1. Preserve current active listener's latest zero & measurement before switching away
-    if (! st.activeId.empty() && fileExistsNonEmpty (std::filesystem::u8path (myEarsPathUtf8)))
-        snapshotActiveIntoProfile (sigFolder, myEarsPathUtf8, st.activeId);
+    // 1. What is in use now, to be put back when one of the steps below does not work
+    LiveFiles before;
+    if (! before.read (sigFolder, myEarsPathUtf8))
+        return false;
+    auto undone = [&]
+    {
+        before.putBack();
+        outHt = ProfileHeadTrack {};
+        outHasRefTpl = false;
+        return false;
+    };
 
     // 2. Atomically replace live ClearXTC-my-ears.xtch (preserving parent ACL inheritance!)
     if (! copyFileAtomic (targetEars, std::filesystem::u8path (myEarsPathUtf8), true))
-        return false;
+        return undone();
 
     // 3. Swap per-listener seat zero, face templates & room-history archive (remove stale files from previous listener if target lacks them)
+    bool allThere = true;
     auto restoreOptional = [&] (const std::filesystem::path& src, const std::filesystem::path& dst, bool inheritAcl = false) -> bool
     {
         std::error_code ec;
         if (fileExistsNonEmpty (src))
-            return copyFileAtomic (src, dst, inheritAcl);
+        {
+            const bool copied = copyFileAtomic (src, dst, inheritAcl);
+            allThere = allThere && copied;
+            return copied;
+        }
         std::filesystem::remove (dst, ec);
+        allThere = allThere && ! ec;
         return false;
     };
     std::error_code ec;
@@ -802,6 +898,8 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     restoreOptional (targetDir / "seat-reftpl.bin", std::filesystem::u8path (xtc::ht::seatTemplateFilePathUtf8 (sigFolder)));
     restoreOptional (targetDir / "seat-zero.txt",   std::filesystem::u8path (xtc::ht::seatZeroFilePathUtf8 (sigFolder)));
     restoreOptional (targetDir / "room-history.bin", std::filesystem::u8path (myEarsPathUtf8).parent_path() / "room-history.bin", true);
+    if (! allThere)
+        return undone();
 
     bool htHealed = false;
     loadProfileHeadTrack (targetDir, outHt, &htHealed);
@@ -852,14 +950,16 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
         }
     }
 
+    if (st.activeId == targetId)
+        return true;
     st.activeId = targetId;
-    return saveIndex (sigFolder, st);
+    return saveIndex (sigFolder, st) || undone();
 }
 
 inline bool renameProfile (const std::string& sigFolder, const std::string& id, const std::string& desiredName)
 {
-    ProfileProcessLock procLock;
-    if (! isSafeId (id)) return false;
+    ProfileProcessLock procLock (sigFolder);
+    if (! procLock.ok() || ! isSafeId (id)) return false;
     auto st = loadIndex (sigFolder);
     const std::string clean = sanitizeName (desiredName);
     if (clean.empty()) return false;
@@ -882,8 +982,8 @@ inline bool renameProfile (const std::string& sigFolder, const std::string& id, 
 // Always refuses to delete the last remaining profile.
 inline bool deleteInactiveProfile (const std::string& sigFolder, const std::string& id)
 {
-    ProfileProcessLock procLock;
-    if (! isSafeId (id)) return false;
+    ProfileProcessLock procLock (sigFolder);
+    if (! procLock.ok() || ! isSafeId (id)) return false;
     auto st = loadIndex (sigFolder);
     if (st.list.size() <= 1 || st.activeId == id) return false;
     const auto it = std::find_if (st.list.begin(), st.list.end(), [&] (const ProfileInfo& p) { return p.id == id; });

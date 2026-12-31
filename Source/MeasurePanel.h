@@ -67,6 +67,7 @@ public:
         std::vector<Note> notes;                           // under it
         int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
         float poseDone = 0.0f;                             // 0..1 of that one
+        bool  reclined = false;                            // the ninth is the one leaning back of an old recording, not the closing step
         int   numbers = 0;                                 // so many large ones: 효과 확인 has three, a new measurement two
         juce::String numberName[3];
         float number[3] = {};
@@ -109,6 +110,11 @@ private:
         bool autoGeomValid = false;                        // true when speaker geometry was auto-estimated from this measurement
         float autoSpkAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
         float autoSpkDistCm = xtc::ht::kDefaultSpeakerDistCm;
+        float autoSpkDistWeight = -1.0f, autoSpkDistLagUs = 0.0f;   // see xtc::meas::PlacementInUse
+        bool seenDistOk = false;                           // standalone distance of this take alone (new profile / new room)
+        float seenDistCm = xtc::ht::kDefaultSpeakerDistCm, seenDistWeight = 0.0f, seenDistLagUs = 0.0f;
+        bool frontDistValid = false;                       // Quick Front seat-shift distance update from front lag
+        float frontDistCm = xtc::ht::kDefaultSpeakerDistCm, frontDistWeight = 0.0f, frontDistLagUs = 0.0f;
         bool frontItdAngleValid = false;                   // front-pose Woodworth ITD angle fallback for relocated quickFront2
         float frontItdAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
     };

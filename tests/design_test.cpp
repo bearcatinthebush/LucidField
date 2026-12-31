@@ -31,6 +31,62 @@ static double impulseError (const std::vector<float>& h, int at)
     return e;
 }
 
+// The lags of a head that has come wayCm nearer to loudspeakers which stand distCm away (the law that meas::seeDistance reads back)
+static meas::DirectLags lagsNearer (double frontUs, double distCm, double halfAngleDeg, double wayCm)
+{
+    const double us = frontUs * std::pow (1.0 - wayCm / distCm, -meas::lagGrowth (meas::kGrowthOfMean, halfAngleDeg, distCm, distCm - wayCm));
+    return { us, us, us };
+}
+
+// Sound pressure on a rigid sphere from a point source, relative to the free field at its middle (Duda and Martens 1998)
+static cd rigidSphere (double radius, double distance, double cosAngle, double hz)
+{
+    const double mu = 2.0 * kPi * std::max (hz, 40.0) * radius / 343.0, rho = distance / radius;
+    const cd j (0.0, 1.0), zr = 1.0 / (j * mu * rho), za = 1.0 / (j * mu);
+    cd Qr2 = zr, Qr1 = zr * (1.0 - zr), Qa2 = za, Qa1 = za * (1.0 - za);
+    double P2 = 1.0, P1 = cosAngle;
+    cd sum = zr / (za * (za - 1.0)) + 3.0 * cosAngle * zr * (zr - 1.0) / (za * (2.0 * za * (za - 1.0) + 1.0));
+    for (int m = 2; m < 400; ++m)
+    {
+        const cd Qr = -(2.0 * m - 1.0) * zr * Qr1 + Qr2, Qa = -(2.0 * m - 1.0) * za * Qa1 + Qa2;
+        const double P = ((2.0 * m - 1.0) * cosAngle * P1 - (m - 1.0) * P2) / m;
+        const cd t = (2.0 * m + 1.0) * P * Qr / ((m + 1.0) * za * Qa - Qa1);
+        if (! std::isfinite (std::abs (t))) break;
+        sum += t;
+        if (m > 1.4 * mu + 5.0 && std::abs (t) < 1.0e-9 * std::abs (sum)) break;
+        Qr2 = Qr1; Qr1 = Qr; Qa2 = Qa1; Qa1 = Qa; P2 = P1; P1 = P;
+    }
+    return std::conj (rho * std::exp (-j * mu) * sum / (j * mu));
+}
+
+// The four responses (as in PositionResult) of such a head, forwardM nearer to the line between two loudspeakers that stood
+// distance m away at halfAngleDeg. earBack = how far the ears sit behind the middle of its sides, in degrees
+static std::array<std::vector<float>, 4> sphereResponses (double radius, double distance, double halfAngleDeg, double earBack, double forwardM)
+{
+    const int n = 1024;
+    const double fs = 48000.0, a = halfAngleDeg * kPi / 180.0, X = distance * std::sin (a), Z = distance * std::cos (a) - forwardM;
+    const double r = std::hypot (X, Z), at = std::atan2 (X, Z);
+    std::array<std::vector<float>, 4> h;
+    for (const bool across : { false, true })
+    {
+        std::vector<cd> H ((size_t) n, 0.0);
+        for (int k = 0; k <= n / 2; ++k)
+        {
+            const double hz = (double) k * fs / n, ear = kPi / 2.0 + earBack * kPi / 180.0;
+            const cd v = rigidSphere (radius, r, std::cos (across ? at + ear : at - ear), hz) / r
+                       * std::polar (1.0, -2.0 * kPi * hz * ((r - distance) / 343.0 + 0.0025));
+            H[(size_t) k] = (k == 0 || k == n / 2) ? cd (std::abs (v)) : v;
+            if (k > 0 && k < n / 2) H[(size_t) (n - k)] = std::conj (v);
+        }
+        fft (H, true);
+        auto& mine = h[across ? 1u : 0u];
+        mine.resize ((size_t) n);
+        for (size_t i = 0; i < mine.size(); ++i) mine[i] = (float) H[i].real();
+        h[across ? 2u : 3u] = mine;                   // the other loudspeaker is the mirror image
+    }
+    return h;
+}
+
 struct Score { double sep = -999, match = 0; };
 
 // worst crosstalk and worst |side/centre| over [fLo, fHi] (1/6-octave grid) for one plant.
@@ -2697,6 +2753,7 @@ int main (int argc, char** argv)
                 const auto slurp = [&] () { std::ifstream in (std::filesystem::u8path (fcPath), std::ios::binary); return std::vector<char> ((std::istreambuf_iterator<char> (in)), std::istreambuf_iterator<char>()); };
                 const auto now = slurp();
                 std::vector<char> old (now.begin(), now.begin() + 12);
+                const uint32_t v2 = 2u; std::memcpy (old.data() + 4, &v2, 4);
                 uint32_t nSl = 0; std::memcpy (&nSl, now.data() + 8, 4);
                 size_t at = 12;
                 for (uint32_t s = 0; s < nSl && at + 32 <= now.size(); ++s)
@@ -2715,7 +2772,7 @@ int main (int argc, char** argv)
                         old.insert (old.end(), (const char*) junk, (const char*) junk + 16);
                     }
                 }
-                if (nSl >= 2 && at == now.size() && ! old.empty())
+                if (nSl >= 2 && at + 8 == now.size() && ! old.empty())
                 {
                     { std::ofstream out (std::filesystem::u8path (fcPath), std::ios::binary | std::ios::trunc); out.write (old.data(), (std::streamsize) old.size()); }
                     const auto rOld = design (dpFc);
@@ -3084,11 +3141,11 @@ int main (int argc, char** argv)
                 }
                 std::filesystem::remove (fc32, ec32);
                 const bool fix32Ok = (leadPk == 113 && contraPeakPreserved < 0.02f
-                                   && fcVer == 2u && fcSlots == 2u && max32Diff < 1.0e-4);
+                                   && fcVer == 3u && fcSlots == 2u && max32Diff < 1.0e-4);
                 std::printf ("  [v1.7.1 32nd] leadPk=%d(113) contraErr=%.4f lfc=(v%u,slots=%u,diff=%.2e) sim=(1:%+.2f,2:%+.2f,7:%+.2fdB) ok=%d\n",
                              leadPk, contraPeakPreserved, fcVer, fcSlots, max32Diff,
                              xr.simCoreGainDb[1], xr.simCoreGainDb[2], xr.simCoreGainDb[7], fix32Ok ? 1 : 0);
-                check (fix32Ok, "v1.7.1 Carbon 32-2/32-3: leading-edge peak, contra peak preservation & LFC1 v2 multi-day cold/warm parity");
+                check (fix32Ok, "v1.7.1 Carbon 32-2/32-3: leading-edge peak, contra peak preservation & LFC1 v3 multi-day cold/warm parity");
 
                 // [v1.8.0 Feature 1] 32-Pose Adaptive Dense 4D Kriging + Sparse Top-8 DynamicSideConvolver
                 {
@@ -4372,7 +4429,7 @@ int main (int argc, char** argv)
                                     // (35-6) Speaker angle & distance auto-estimation:
                                     //   (a) 45s continuous scan triangulates true 200 cm distance purely acoustically even from wrong 135 cm prior
                                     //   (b) 7-frame noisy scan (< 10 frames) rejects wild 15-17 deg optical skew & preserves 170 cm prior when no forward frames
-                                    //   (c) 9-pose estimateSpeakerGeometry applies opticalScale=0.7888, accepts LeanFwd dz=9 cm (no Desk), and preserves curDist when !gotDist
+                                    //   (c) 9-pose estimateSpeakerGeometry applies opticalScale=0.7888, tells the distance by LeanFwd dz=16 cm (no Desk), and preserves curDist when !gotDist
                                     meas::RawFile rawDist35;
                                     const auto repDist35 = meas::analyzeContinuousScan (recS, fs, sSpec, traj, 25.9, 135.0, rawDist35);
                                     const bool scanDistOk35 = repDist35.ok && repDist35.hasAutoDist
@@ -4408,12 +4465,12 @@ int main (int argc, char** argv)
                                     anG35.frontMeanItdUs = woodUsG * (radG + std::sin (radG));
                                     anG35.pos.resize (9);
                                     for (auto& pr : anG35.pos) pr.ok = true;
-                                    anG35.pos[7].ok = false;   // No Desk pose: force LeanFwd (k=3, dz=9.0 cm) to triangulate 170 cm!
+                                    anG35.pos[7].ok = false;   // No Desk pose: LeanFwd (k=3, dz=16 cm) alone has to tell the 170 cm!
                                     anG35.pos[5].acDiffCm = -2.0 * 12.0 * std::sin (radG);
                                     anG35.pos[6].acDiffCm = +2.0 * 12.0 * std::sin (radG);
-                                    anG35.pos[3].acSumCm  =  2.0 * 9.0 * std::cos (radG);
-                                    const double thFwd9 = std::atan2 (170.0 * std::sin (radG), 170.0 * std::cos (radG) - 9.0);
-                                    anG35.pos[3].itdL = anG35.pos[3].itdR = woodUsG * (thFwd9 + std::sin (thFwd9));
+                                    anG35.pos[3].acSumCm  =  2.0 * 16.0 * std::cos (radG);
+                                    anG35.pos[0].lagsUs = anG35.pos[4].lagsUs = { anG35.frontMeanItdUs, anG35.frontMeanItdUs, anG35.frontMeanItdUs };
+                                    anG35.pos[3].lagsUs = lagsNearer (anG35.frontMeanItdUs, 170.0, 29.1, 0.5 * anG35.pos[3].acSumCm);
                                     std::vector<meas::OpticalZoneSample> ozG35 (9);
                                     const double camD35 = 160.0, optScale35 = 0.7888;
                                     const float fwG35 = (float) (16.4 / (1.498 * camD35));
@@ -4432,16 +4489,28 @@ int main (int argc, char** argv)
                                     const bool estKeepOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 170.0, gAngKeep, gDistKeep, optScale35, &gotDistKeep)
                                                         && ! gotDistKeep && std::abs (gDistKeep - 170.0) < 0.1;
                                     // Large-head regression (user 021543): frontMeanItd=348 us (thetaItd=40.0 deg) with real Shift-L/R=29.1 deg
-                                    // must NOT reject Shift-L/R and fall back to 40.0 deg, AND off-center Desk (dx=-9.7 cm) must NOT blow up distance!
+                                    // must NOT reject Shift-L/R and fall back to 40.0 deg, AND an off-center Desk (dx=-9.7 cm) must tell the distance as well:
+                                    // what one loudspeaker's lag gains by it, the other one's loses
                                     anG35.frontMeanItdUs = 348.4;
                                     anG35.pos[7].ok = true;
-                                    anG35.pos[7].acSumCm  = 43.4;
-                                    anG35.pos[7].acDiffCm = -11.4;   // dx = -9.7 cm off-center -> MUST be rejected!
-                                    anG35.pos[7].itdL = 346.4; anG35.pos[7].itdR = 401.0;
-                                    double gAngBig = 25.9, gDistBig = 180.0; bool gotDistBig = true;
-                                    const bool bigHeadOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 180.0, gAngBig, gDistBig, optScale35, &gotDistBig)
+                                    {
+                                        const double sx = 180.0 * std::sin (radG), sz = 180.0 * std::cos (radG) - 25.6, s0 = std::sin (radG);
+                                        const auto side = [&] (double x)
+                                        {
+                                            const double r = std::hypot (sx + x, sz), s = (sx + x) / r, mid = 0.5 * (s0 + s);
+                                            return std::exp ((meas::kGrowthOfMean.c0 + meas::kGrowthOfMean.bySin2 * mid * mid) * std::log (s / s0)
+                                                             + meas::kGrowthOfMean.byHead * 8.75 / (0.5 * (180.0 + r)) * std::log (180.0 / r));
+                                        };
+                                        const double rL = std::hypot (sx - 9.7, sz), rR = std::hypot (sx + 9.7, sz), us = 0.5 * 348.4 * (side (-9.7) + side (9.7));
+                                        anG35.pos[7].acSumCm = 360.0 - rL - rR; anG35.pos[7].acDiffCm = rL - rR;
+                                        anG35.pos[7].itdL = 346.4; anG35.pos[7].itdR = 401.0;                     // what the whole window says: no matter
+                                        anG35.pos[0].lagsUs = anG35.pos[4].lagsUs = { 348.4, 348.4, 348.4 };
+                                        anG35.pos[7].lagsUs = { us, us, us };
+                                    }
+                                    double gAngBig = 25.9, gDistBig = 230.0; bool gotDistBig = false;
+                                    const bool bigHeadOk = meas::estimateSpeakerGeometry (anG35, ozG35, 25.9, 230.0, gAngBig, gDistBig, optScale35, &gotDistBig)
                                                         && gAngBig >= 29.0 && gAngBig <= 33.5
-                                                        && ! gotDistBig && std::abs (gDistBig - 180.0) < 0.1;
+                                                        && gotDistBig && std::abs (gDistBig - 180.0) < 6.0;
                                     const bool fix35_6Ok = scanDistOk35 && scan7GuardOk35 && estLeanOk && estKeepOk && bigHeadOk;
 
                                     std::printf ("  [v1.10.4 35th] offComb=(rawErr=%.2fdB->alnErr=%.3fdB,ok=%d) hist=(on=%d,off=%d,ok=%d) geom=(scanD=%.0fcm,7fAng=%.1f/D=%.0f,lean=%.1fdeg/%.0fcm,keep=%d,ok=%d)\n",
@@ -4928,8 +4997,8 @@ int main (int argc, char** argv)
                 // Exact Desk (0, +30 cm) and exact Shift-R (+18, 0 cm)
                 const double rDesk = std::hypot (sxEx, szEx - 30.0);
                 anEx.pos[7].acSumCm = 2.0 * (d0Ex - rDesk);
-                const double thDesk = std::atan2 (sxEx, szEx - 30.0);
-                anEx.pos[7].itdL = anEx.pos[7].itdR = woodUs * (thDesk + std::sin (thDesk));
+                anEx.pos[0].lagsUs = anEx.pos[4].lagsUs = { anEx.frontMeanItdUs, anEx.frontMeanItdUs, anEx.frontMeanItdUs };
+                anEx.pos[7].lagsUs = lagsNearer (anEx.frontMeanItdUs, d0Ex, angEx, d0Ex - rDesk);
                 const double rLsh = std::hypot (sxEx + 18.0, szEx), rRsh = std::hypot (sxEx - 18.0, szEx);
                 anEx.pos[6].acDiffCm = rLsh - rRsh;
                 anEx.pos[6].acSumCm  = 2.0 * d0Ex - (rLsh + rRsh);
@@ -5255,7 +5324,7 @@ int main (int argc, char** argv)
         double ang40_1 = 0.0, dist40_1 = 0.0, drift40_1 = 99.0;
         {
             // (40-1a) True 32.5 deg / 195 cm room, wide head (aEff=9.8 cm -> thetaItd=38 deg), corrupted prior (scale=0.70, lensT=1.18),
-            //         AND single-ear LeanFwd ITD hop (+35 us L / +4 us R)!
+            //         AND a hop of one ear's broadband ITD in LeanFwd (+35 us L / +4 us R), which the distance no longer listens to!
             const double trueAng = 32.5, trueDist = 195.0, trueZ0 = 185.0, trueLensT = 1.498;
             const double sinT = std::sin (trueAng * kPi / 180.0), cosT = std::cos (trueAng * kPi / 180.0);
             const double aHead = 9.8;   // wider than nominal 8.9 cm -> thetaItd reads ~37.6 deg!
@@ -5270,7 +5339,7 @@ int main (int argc, char** argv)
             // Shift-L (-12 cm), Shift-R (+12 cm)
             a40.pos[5].acDiffCm = -24.0 * sinT; a40.pos[5].acSumCm = 0.0;
             a40.pos[6].acDiffCm = +24.0 * sinT; a40.pos[6].acSumCm = 0.0;
-            // LeanFwd (k=3, dz=+14 cm): single-ear ITD hop (L +35 us, R +4 us -> MUST be rejected for distance!)
+            // LeanFwd (k=3, dz=+14 cm)
             a40.pos[3].acSumCm  = 2.0 * 14.0 * cosT; a40.pos[3].acDiffCm = 0.0;
             a40.pos[3].itdL     = fItd + 35.0;       a40.pos[3].itdR     = fItd + 4.0;
             // Desk (k=7, dz=+34 cm): true symmetric forward lean!
@@ -5279,6 +5348,9 @@ int main (int argc, char** argv)
             const double rDesk  = std::hypot (trueDist * sinT, trueDist * cosT - deskDz);
             a40.pos[7].acSumCm  = 2.0 * (trueDist - rDesk); a40.pos[7].acDiffCm = 0.0;
             a40.pos[7].itdL     = itdForAngle (thDesk);     a40.pos[7].itdR     = itdForAngle (thDesk);
+            a40.pos[0].lagsUs = a40.pos[4].lagsUs = { fItd, fItd, fItd };
+            for (size_t k : { size_t (3), size_t (7) })
+                a40.pos[k].lagsUs = lagsNearer (fItd, trueDist, trueAng, 0.5 * a40.pos[k].acSumCm);
 
             std::vector<meas::OpticalZoneSample> z40 (8);
             const float faceWAt = (float) (16.4 / (trueLensT * trueZ0));
@@ -5342,7 +5414,7 @@ int main (int argc, char** argv)
                       && std::abs (solved.lensTanHalfHfov2 - 1.18433f) < 1e-5f && std::abs (solved.cameraDistCm - 234.243f) < 1e-2f;
             }
             fix40_1Ok = gotA && gotD && std::abs (ang40_1 - 33.2) < 1.2 && drift40_1 < 0.05
-                     && std::abs (dist40_1 - trueDist) < 12.0 && healOk;
+                     && std::abs (dist40_1 - trueDist) < 3.0 && healOk;
 
             // (40-2) XTRH v3 mic-cal isolation + adoptMeasurement guard
             {
@@ -5603,6 +5675,7 @@ int main (int argc, char** argv)
                     const double thR = std::atan2 (trueDistCm * sinA - xCm, trueDistCm * cosA - zCm) * 180.0 / kPi;
                     a.pos[k].itdL = itdDeg (thL);
                     a.pos[k].itdR = itdDeg (thR);
+                    a.pos[k].lagsUs = lagsNearer (baseItd, trueDistCm, trueAngDeg, 0.5 * a.pos[k].acSumCm);
                 };
                 setZone (0, 0.0, 0.0); setZone (1, 0.0, 0.0); setZone (2, 0.0, 0.0);
                 setZone (3, 0.0, 18.0); setZone (4, 0.0, 0.0);
@@ -5611,7 +5684,7 @@ int main (int argc, char** argv)
                 double outAng = 0.0, outDist = 0.0; bool gotDist = false;
                 const bool ok = meas::estimateSpeakerGeometry (a, z, 25.9, 200.0, outAng, outDist,
                                                                1.0, &gotDist, 1.498f, 0.0f, 9.0f / 16.0f, false);
-                return ok && gotDist && std::abs (outAng - trueAngDeg) < 0.8 && std::abs (outDist - trueDistCm) < 8.0;
+                return ok && gotDist && std::abs (outAng - trueAngDeg) < 0.8 && std::abs (outDist - trueDistCm) < 2.0;
             };
             auditCamFovOk = testCamFov (1.155) && testCamFov (2.183);
 
@@ -5834,6 +5907,176 @@ int main (int argc, char** argv)
         check (keptOk && movedOk, "steps that tell nothing leave half-angle and scale in use; moved loudspeakers go by the arrival times");
         check (storedOk && itdOk, "a half-angle that a measurement can come to is used as it is stored");
         check (mixOk, "fresh ears are not mixed with earlier days, whatever the room looks like");
+    }
+
+    // ---- 2027-01-01: how far the loudspeakers stand away, by the lag between the ears of the direct sound ----------------------
+    {
+        // (a) Heads of 7.8 to 10.6 cm (rigid spheres, ears up to 10 degrees behind the middle) before loudspeakers at 60 to 350 cm and
+        //     15 to 35 degrees, leaning forward twice. With the right half-angle, and with one that is 2.5 degrees off
+        double worstBias = 0.0, worstOffAngle = 0.0;
+        for (double earBack : { 0.0, 10.0 })
+            for (double radius : { 0.078, 0.0875, 0.106 })
+                for (const auto& [distance, angle] : { std::make_pair (0.6, 30.0), std::make_pair (0.8, 26.0), std::make_pair (1.2, 30.0), std::make_pair (2.0, 26.0),
+                                                       std::make_pair (2.0, 15.0), std::make_pair (2.0, 35.0), std::make_pair (3.5, 26.0) })
+                {
+                    meas::Analysis a;
+                    a.protocol = meas::Protocol::tracking7; a.commonTime = true; a.frontIdx0 = 0; a.frontIdx1 = 4;
+                    a.pos.resize (9);
+                    for (size_t k : { size_t (0), size_t (3), size_t (4), size_t (7) })
+                    {
+                        const double lean = k == 3 ? std::min (0.16, 0.20 * distance) : k == 7 ? std::min (0.30, 0.35 * distance) : 0.0;
+                        const auto h = sphereResponses (radius, distance, angle, earBack, lean);
+                        const double rad = angle * kPi / 180.0;
+                        a.pos[k].ok      = true;
+                        a.pos[k].lagsUs  = meas::directLagsUs (h[0], h[1], h[2], h[3], 48000.0);
+                        a.pos[k].acSumCm = 200.0 * (distance - std::hypot (distance * std::sin (rad), distance * std::cos (rad) - lean));
+                    }
+                    for (double off : { 0.0, 2.5 })
+                    {
+                        const auto seen = meas::seeDistance (a, angle + off);
+                        auto& worst = off > 0.0 ? worstOffAngle : worstBias;
+                        worst = std::max (worst, seen.ok() ? std::abs (1.0 / seen.perCm / (100.0 * distance) - 1.0) : 9.0);
+                    }
+                }
+
+        // (b) Takes that follow each other. One that is off by up to 15 % pulls the distance only by its share, and the more takes
+        //     the closer to the truth; a seat 10 cm further forward shows in the front's lag; moved loudspeakers start anew
+        const auto take = [] (double cm, double offBy, double lagUs) { return meas::DistanceSeen { (1.0 + offBy) / cm, 900.0, lagUs }; };
+        const auto inUseOf = [] (const meas::Distance& d) { meas::PlacementInUse p; p.distCm = d.cm; p.distWeight = d.weight; p.distLagUs = d.frontLagUs; return p; };
+        meas::Distance d = meas::distanceSince ({}, take (200.0, 0.14, 320.0), 27.0);
+        const bool firstOk = d.measured && std::abs (d.cm - 200.0 / 1.14) < 0.01 && d.weight == 900.0 && d.frontLagUs == 320.0;
+        double worstPooled = 0.0;
+        const double off[] = { -0.13, 0.09, -0.15, 0.12, 0.05, -0.11, 0.15, -0.08, 0.10 };
+        for (int i = 0; i < 9; ++i)
+        {
+            d = meas::distanceSince (inUseOf (d), take (200.0, off[i], 320.0 * (1.0 + 0.004 * (i % 3 - 1))), 27.0);
+            if (i >= 3) worstPooled = std::max (worstPooled, std::abs (d.cm / 200.0 - 1.0));
+        }
+        const bool pooledOk = worstPooled < 0.05 && d.weight == 6500.0;
+
+        const double g27  = meas::lagGrowth (meas::kGrowthOfMiddle, 27.0, d.cm, d.cm);
+        const auto   near10 = meas::distanceSince (inUseOf (d), { 0.0, 0.0, d.frontLagUs * std::pow (d.cm / (d.cm - 10.0), g27) }, 27.0);       // nothing but the front
+        const bool   seatOk = ! near10.measured && std::abs (near10.cm - (d.cm - 10.0)) < 0.05 && near10.weight == d.weight;
+        const auto   closer = meas::distanceSince (inUseOf (d), take (120.0, 0.05, 321.0), 27.0);                                               // same angle, so the lag stays
+        const auto   wider  = meas::distanceSince (inUseOf (d), take (190.0, 0.0, 1.12 * 320.0), 31.0);
+        const auto   widerNoTake = meas::distanceSince (inUseOf (d), { 0.0, 0.0, 1.12 * 320.0 }, 31.0);
+        const bool   movedOk = std::abs (closer.cm - 120.0 / 1.05) < 0.01 && closer.weight == 900.0 && std::abs (wider.cm - 190.0) < 0.01 && wider.weight == 900.0
+                            && widerNoTake.cm == d.cm && widerNoTake.weight == d.weight;
+        // Nothing measured yet, and nothing in this take either: the usual 200 cm stay what they are
+        const auto   never = meas::distanceSince ({}, { 0.0, 0.0, 300.0 }, 27.0);
+        const auto   mute  = meas::distanceSince (inUseOf (d), {}, 27.0);
+        const bool   nothingOk = ! never.measured && never.cm == 200.0 && never.weight == 0.0 && mute.cm == d.cm && mute.weight == d.weight && mute.frontLagUs == d.frontLagUs;
+        // Anew branch caps weight at 6500 even for huge single-take weight
+        const auto   hugeNew = meas::distanceSince ({}, { 1.0 / 160.0, 15000.0, 340.0 }, 27.0);
+        const bool   capNewOk = hugeNew.measured && std::abs (hugeNew.cm - 160.0) < 0.01 && hugeNew.weight == 6500.0;
+
+        // Recline (way < 0) recovers distance; corrupted wrong-sign & rail-clamped poses are skipped without poisoning clean poses;
+        // directLagsUs works at 44.1/96 kHz and guards fs < 12000; frontLagUs reads RawFile; solvePlacement byFront updates seat distance
+        bool reclineOk = false, poisonOk = false, ratesOk = false, rawLagOk = false, solveOk = false;
+        {
+            const double D = 2.0, ang = 26.0, rad = ang * kPi / 180.0;
+            meas::Analysis ar;
+            ar.protocol = meas::Protocol::tracking7; ar.commonTime = true; ar.frontIdx0 = 0; ar.frontIdx1 = 4;
+            ar.pos.resize (9);
+            for (size_t k : { size_t (0), size_t (4), (size_t) meas::Sequence::kReclinePose })
+            {
+                const double lean = k == (size_t) meas::Sequence::kReclinePose ? -0.25 : 0.0;
+                const auto h = sphereResponses (0.0875, D, ang, 0.0, lean);
+                ar.pos[k].ok      = true;
+                ar.pos[k].lagsUs  = meas::directLagsUs (h[0], h[1], h[2], h[3], 48000.0);
+                ar.pos[k].acSumCm = 200.0 * (D - std::hypot (D * std::sin (rad), D * std::cos (rad) - lean));
+            }
+            const auto seenRec = meas::seeDistance (ar, ang);
+            reclineOk = seenRec.ok() && std::abs (1.0 / seenRec.perCm / 200.0 - 1.0) < 0.04;
+
+            // Inject corrupted wrong-sign pose (k=3: forward lean but lag shrank) and rail-clamped pose (k=7: tiny lag change -> >500 cm)
+            ar.pos[3].ok = true; ar.pos[3].acSumCm = 40.0; ar.pos[3].lagsUs = { ar.pos[0].lagsUs[0] * 0.90, ar.pos[0].lagsUs[1] * 0.90, ar.pos[0].lagsUs[2] * 0.90 };
+            ar.pos[7].ok = true; ar.pos[7].acSumCm = 50.0; ar.pos[7].lagsUs = { ar.pos[0].lagsUs[0] * 1.005, ar.pos[0].lagsUs[1] * 1.005, ar.pos[0].lagsUs[2] * 1.005 };
+            const auto seenClean = meas::seeDistance (ar, ang);
+            poisonOk = seenClean.ok() && std::abs (seenClean.perCm - seenRec.perCm) < 1.0e-9 && std::abs (seenClean.weight - seenRec.weight) < 1.0e-9;
+
+            // directLagsUs at 44.1 kHz & 96 kHz, plus fs < 12000 Hz guard
+            const auto h48 = sphereResponses (0.0875, D, ang, 0.0, 0.0);
+            const auto lag48 = meas::directLagsUs (h48[0], h48[1], h48[2], h48[3], 48000.0);
+            auto resampleH = [] (const std::vector<float>& src, double fsSrc, double fsDst)
+            {
+                const size_t n = (size_t) std::lround ((double) src.size() * fsDst / fsSrc);
+                std::vector<float> dst (n, 0.0f);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    const double pos = (double) i * fsSrc / fsDst;
+                    const size_t i0 = std::min (src.size() - 1, (size_t) pos);
+                    const size_t i1 = std::min (src.size() - 1, i0 + 1);
+                    const double fr = pos - (double) i0;
+                    dst[i] = (float) ((1.0 - fr) * src[i0] + fr * src[i1]);
+                }
+                return dst;
+            };
+            const auto lag44 = meas::directLagsUs (resampleH (h48[0], 48000.0, 44100.0), resampleH (h48[1], 48000.0, 44100.0),
+                                                   resampleH (h48[2], 48000.0, 44100.0), resampleH (h48[3], 48000.0, 44100.0), 44100.0);
+            const auto lag96 = meas::directLagsUs (resampleH (h48[0], 48000.0, 96000.0), resampleH (h48[1], 48000.0, 96000.0),
+                                                   resampleH (h48[2], 48000.0, 96000.0), resampleH (h48[3], 48000.0, 96000.0), 96000.0);
+            const auto lagLow = meas::directLagsUs (h48[0], h48[1], h48[2], h48[3], 8000.0);
+            ratesOk = std::abs (lag44[1] / lag48[1] - 1.0) < 0.03 && std::abs (lag96[1] / lag48[1] - 1.0) < 0.03
+                   && lagLow[0] == 0.0 && lagLow[1] == 0.0 && lagLow[2] == 0.0;
+
+            // frontLagUs(RawFile)
+            meas::RawFile rf;
+            rf.version = 2; rf.fs = 48000; rf.taps = (uint32_t) h48[0].size();
+            meas::RawSubject sq; sq.name = "MyEars-1"; sq.az = { 26.0f, -26.0f };
+            sq.l = { h48[0], h48[2] }; sq.r = { h48[1], h48[3] };
+            rf.subjects.push_back (sq);
+            rawLagOk = std::abs (meas::frontLagUs (rf) - lag48[1]) < 0.01 && meas::frontLagUs (meas::RawFile {}) == 0.0;
+
+            // solvePlacement byFront updates seat distance when front lag shifts
+            meas::Analysis af;
+            af.protocol = meas::Protocol::quickFront2; af.commonTime = true; af.frontIdx0 = 0; af.frontIdx1 = 1;
+            af.frontMeanItdUs = 320.0;
+            af.pos.resize (2);
+            const double g26 = meas::lagGrowth (meas::kGrowthOfMiddle, 26.0, 200.0, 200.0);
+            const double shiftedLag = lag48[1] * std::pow (200.0 / 188.0, g26);
+            for (size_t k : { size_t (0), size_t (1) })
+            {
+                af.pos[k].ok = true;
+                af.pos[k].lagsUs = { shiftedLag, shiftedLag, shiftedLag };
+            }
+            meas::PlacementInUse pin;
+            pin.halfAngleDeg = 26.0; pin.distCm = 200.0; pin.distWeight = 2000.0; pin.distLagUs = lag48[1]; pin.frontItdUs = 320.0;
+            const auto pl = meas::solvePlacement (af, {}, {}, pin);
+            solveOk = pl.byFront && std::abs (pl.distCm - 188.0) < 0.5 && pl.distWeight == 2000.0 && std::abs (pl.distLagUs - shiftedLag) < 0.01;
+        }
+
+        // (c) What is stored: the two new values come back; a file from before them counts as one short way, the usual distance as none
+        const auto dirD = std::filesystem::temp_directory_path() / ("lucidfield_dist_test_" + std::to_string (std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories (dirD);
+        xtc::ht::PersistedConfig cfg;
+        cfg.speakerDistCm = 208.75f; cfg.speakerDistWeight = 6500.0f; cfg.speakerDistLagUs = 321.6f;
+        bool storedOk = xtc::ht::savePersistedConfig (cfg, dirD.u8string());
+        const auto back = xtc::ht::loadPersistedConfig (dirD.u8string());
+        storedOk = storedOk && std::abs (back.speakerDistCm - 208.75f) < 0.01f && back.speakerDistWeight == 6500.0f && std::abs (back.speakerDistLagUs - 321.6f) < 0.01f;
+        {
+            std::ofstream (dirD / "LucidField-headtrack.cfg", std::ios::trunc)
+                << "enabled=1\nspeaker_geom_manual=0\nspeaker_dist_cm=186\nspeaker_dist_weight=99999\nspeaker_dist_lag_us=1200\n";
+            const auto clamped = xtc::ht::loadPersistedConfig (dirD.u8string());
+            storedOk = storedOk && clamped.speakerDistWeight == 10000.0f && clamped.speakerDistLagUs == 950.0f;
+        }
+        for (const auto& [text, want] : { std::make_pair ("speaker_dist_cm=186\n", 150.0f), std::make_pair ("speaker_dist_cm=200\n", 0.0f),
+                                          std::make_pair ("speaker_dist_cm=186\nspeaker_dist_weight=nan\n", 0.0f) })
+        {
+            { std::ofstream (dirD / "LucidField-headtrack.cfg", std::ios::trunc) << "enabled=1\nspeaker_geom_manual=0\n" << text; }
+            const auto old = xtc::ht::loadPersistedConfig (dirD.u8string());
+            storedOk = storedOk && old.speakerDistWeight == want && old.speakerDistLagUs == 0.0f;
+        }
+        std::error_code ecD;
+        std::filesystem::remove_all (dirD, ecD);
+
+        std::printf ("  [2027-01-01] distance: spheres off by %.1f %% (angle 2.5 deg wrong: %.1f %%), pooled %.1f %%, first=%d seat=%d moved=%d nothing=%d capNew=%d rec=%d poison=%d rates=%d rawLag=%d solve=%d stored=%d\n",
+                     100.0 * worstBias, 100.0 * worstOffAngle, 100.0 * worstPooled, firstOk ? 1 : 0, seatOk ? 1 : 0, movedOk ? 1 : 0, nothingOk ? 1 : 0,
+                     capNewOk ? 1 : 0, reclineOk ? 1 : 0, poisonOk ? 1 : 0, ratesOk ? 1 : 0, rawLagOk ? 1 : 0, solveOk ? 1 : 0, storedOk ? 1 : 0);
+        check (worstBias < 0.035 && worstOffAngle < 0.045, "the loudspeakers' distance is told within 3.5 % for heads and rooms of every size");
+        check (firstOk && pooledOk && seatOk && movedOk && nothingOk && capNewOk && reclineOk && poisonOk && ratesOk && rawLagOk && solveOk,
+               "takes of one seat are pooled, a changed seat and moved loudspeakers are noticed, and bad poses or rates are handled");
+        check (storedOk, "the distance is stored with what stands behind it");
     }
 
     // ---- 방 진단: decay in three bands, where the reflecting surfaces are, the full curves, the baseline file ----
@@ -6064,6 +6307,51 @@ int main (int argc, char** argv)
         check (refused (shorter) && refused (longer) && refused (other) && refused (newer) && refused (wild) && refused ({})
                    && ! xray::loadRoomBaseline (file, back) && ! back.valid && ! xray::saveRoomBaseline (file, {}) && ! std::filesystem::exists (file)
                    && std::string (longName.label) == std::string (62, 'x'), "a damaged or missing baseline file is no baseline");
+
+        // (f) RoomXRay polarity-inverted historySimPct & 384 kHz (65537-bin) room-history.bin round-trip
+        {
+            // A 300 Hz damped sitting (half-period 1.67 ms > +-0.8 ms lag search) stays 100% alike to itself and <10% when polarity-inverted
+            MeasuredSet toneSet;
+            toneSet.ownEars = true; toneSet.gridFs = 48000.0; toneSet.sittings = 1;
+            FrontResponses frTone;
+            for (size_t q = 0; q < 4; ++q)
+            {
+                frTone.h[q].assign (4096, 0.0f);
+                for (size_t i = 120; i < 4096; ++i)
+                {
+                    const double t = (double) (i - 120) / 48000.0;
+                    frTone.h[q][i] = (float) (std::exp (-t / 0.015) * std::sin (2.0 * kPi * 300.0 * t));
+                }
+            }
+            toneSet.longFront = { frTone };
+            toneSet.historyLongFront = toneSet.longFront;
+            const auto repSame = xray::analyze (toneSet, 28.0f, 186.0f);
+            MeasuredSet invSet = toneSet;
+            for (auto& fr : invSet.historyLongFront)
+                for (auto& ch : fr.h)
+                    for (float& v : ch) v = -v;
+            const auto repInv = xray::analyze (invSet, 28.0f, 186.0f);
+            const bool polOk = repSame.historySimPct > 99.0f && repInv.historySimPct < 10.0f;
+
+            const auto histFile = std::filesystem::temp_directory_path() / "lucidfield_hist384_test.bin";
+            meas::RoomHistorySitting sit;
+            sit.epochMs = 1798672500000ll; sit.fingerprint = 12345ull;
+            sit.front.resize (1); sit.longFront.resize (1);
+            for (size_t q = 0; q < 4; ++q) { sit.front[0].h[q].assign (64, 0.25f); sit.longFront[0].h[q].assign (256, 0.25f); }
+            CachedPoseSpectrum p384;
+            p384.kind = 5u; p384.xCm = 12.0f; p384.truePose = true; p384.binHz = 384000.0 / 131072.0;
+            p384.hL.assign (65537, cd (0.5, -0.1)); p384.hR = p384.hL;
+            sit.poses.push_back (p384);
+            std::vector<meas::RoomHistorySitting> backHist;
+            const bool h384Ok = meas::saveRoomHistory (histFile.u8string(), 384000.0, { sit })
+                             && meas::loadRoomHistory (histFile.u8string(), 384000.0, backHist)
+                             && backHist.size() == 1 && backHist[0].poses.size() == 1
+                             && backHist[0].poses[0].hL.size() == 65537
+                             && std::abs (backHist[0].poses[0].hL[65536].real() - 0.5) < 1.0e-5;
+            std::filesystem::remove (histFile, ec);
+            std::printf ("  [room history] sim same=%.1f%% inv=%.1f%% 384kPose=%d\n", repSame.historySimPct, repInv.historySimPct, h384Ok ? 1 : 0);
+            check (polOk && h384Ok, "room history: polarity-inverted room is not alike, and 384 kHz pose spectra round-trip");
+        }
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

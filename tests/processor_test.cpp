@@ -19,10 +19,16 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "PluginEditor.h"
+#include "updater_test.h"
+#include "robust_test.h"
 #include <algorithm>
+#include <atomic>
 #include <complex>
 #include <cstdio>
+#include <map>
+#include <mutex>
 #include <numeric>
+#include <thread>
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 
@@ -140,9 +146,21 @@ juce::MemoryBlock realEarsData()
     return d;
 }
 
+juce::File testTempDir()
+{
+    static const juce::File dir = []
+    {
+        auto d = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                     .getChildFile ("clearxtc_test_run_" + juce::String ((int64_t) GetCurrentProcessId()));
+        d.createDirectory();
+        return d;
+    }();
+    return dir;
+}
+
 juce::File realEarsFile()
 {
-    return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_test_ears_main.xtch");
+    return testTempDir().getChildFile ("clearxtc_test_ears_main.xtch");
 }
 
 void useRealEars()   // points the plugin (and the signal files) at the synthetic measurement
@@ -154,7 +172,7 @@ void useRealEars()   // points the plugin (and the signal files) at the syntheti
 // writes into C:\ProgramData\LucidField
 void useNoEars()
 {
-    const auto none = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("clearxtc_test_nobody").getChildFile ("none.xtch");
+    const auto none = testTempDir().getChildFile ("clearxtc_test_nobody").getChildFile ("none.xtch");
     none.getParentDirectory().createDirectory();
     SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", none.getFullPathName().toRawUTF8());
 }
@@ -1000,6 +1018,269 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 
 // 방 진단: comparing with a saved room or the measurement before, the curves of each loudspeaker, the export, and every
 // combination of the two views in the smallest and the usual window without a word on another or out of its place
+// What several programs and threads share: the listeners' profiles, the kept curves of the panel, the listening habits and the state
+// of the engine (the audit of 2027-01-01). Every folder is one of its own
+static void severalAtOnceTest()
+{
+    using namespace xtc;
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LucidField_several_" + juce::String (juce::Time::currentTimeMillis()));
+    const auto sig = dir.getChildFile ("sig"), eq = dir.getChildFile ("eqapo"), ears = eq.getChildFile ("ears.xtch");
+    sig.createDirectory(); eq.createDirectory();
+    const std::string sigPath = sig.getFullPathName().toStdString(), earsPath = ears.getFullPathName().toStdString();
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sig.getFullPathName().toRawUTF8());
+    SetEnvironmentVariableA ("CLEARXTC_MYEARS_FILE", ears.getFullPathName().toRawUTF8());
+    const auto writeEars = [&] (int positions, float gain)
+    {
+        meas::RawFile raw;
+        raw.version = 2; raw.fs = 48000; raw.taps = 512;
+        for (int k = 0; k < positions; ++k)
+        {
+            meas::RawSubject s;
+            s.name = "ProfPos-" + std::to_string (k + 1); s.az = { 25.9f, -25.9f };
+            s.l.assign (2, std::vector<float> (512, 0.0f)); s.r = s.l;
+            s.l[0][120] = s.r[1][120] = gain; s.r[0][(size_t) (134 + k)] = s.l[1][(size_t) (134 + k)] = 0.25f * gain;
+            raw.subjects.push_back (s);
+        }
+        return meas::writeXtch (earsPath, raw);
+    };
+    const auto bytesIn = [] (const juce::File& folder, const juce::String& leaveOut)
+    {
+        std::map<juce::String, juce::MemoryBlock> all;
+        for (const auto& f : folder.findChildFiles (juce::File::findFiles, true))
+            if (leaveOut.isEmpty() || ! f.getFileName().contains (leaveOut)) f.loadFileAsData (all[f.getFullPathName()]);
+        return all;
+    };
+
+    // ---- Profiles
+    {
+        writeEars (3, 1.0f);
+        ht::PersistedConfig cfg;
+        cfg.enabled = true; cfg.hasZero = true; cfg.zeroCx = 0.42f; cfg.zeroCy = 0.53f; cfg.zeroFaceW = 0.062f; cfg.cameraDistCm = ht::distanceByFaceCm (cfg.zeroFaceW);
+        ht::savePersistedConfig (cfg, sigPath);
+        std::vector<float> picture (48 * 36, 0.25f);
+        ht::saveRefTemplateFile (picture.data(), picture.size(), ht::refTemplateFilePathUtf8 (sigPath), {});
+
+        Proc pp (createPluginFilter());
+        auto& cp = dynamic_cast<ClearXtcProcessor&> (*pp);
+        juce::String err;
+        const bool first = cp.getEarProfiles().activeId == "default" && cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("둘째"), err);
+        const std::string second = cp.getEarProfiles().activeId;
+        writeEars (5, 1.2f);
+        cp.notifyEarsFileReplaced();
+        std::fill (picture.begin(), picture.end(), 0.75f);
+        ht::saveRefTemplateFile (picture.data(), picture.size(), ht::refTemplateFilePathUtf8 (sigPath), {});
+        const bool kept = first && second != "default" && cp.syncActiveEarProfile() && cp.getMyEarsPositions() == 5;
+        const auto profiles = sig.getChildFile ("profiles"), index = profiles.getChildFile ("index.txt");
+        const auto live = [&] { auto all = bytesIn (eq, {}); for (auto& f : bytesIn (sig, "headtrack")) if (f.first.contains ("tpl") || f.first.contains ("seat")) all.insert (f); return all; };
+        const auto state = [&] { auto all = live(); for (auto& f : bytesIn (profiles, {})) all.insert (f); return all; };
+        const auto folders = [&] { return profiles.getNumberOfChildFiles (juce::File::findDirectories); };
+
+        // The lock of the profiles cannot be had: an event has its name
+        const auto was = state();
+        const HANDLE other = CreateEventW (nullptr, TRUE, FALSE, profiles::profileLockName (sigPath).c_str());
+        const bool refused = ! cp.switchEarProfile ("default", err) && ! cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("셋째"), err) && ! cp.registerCurrentAsNewProfile (juce::String::fromUTF8 ("셋째"), err)
+                          && ! cp.renameEarProfile (second, juce::String::fromUTF8 ("딴 이름"), err) && ! cp.deleteEarProfile ("default", err) && ! cp.syncActiveEarProfile() && ! cp.reloadActiveEarProfile();
+        CloseHandle (other);
+        const bool same = state() == was;
+        check (kept && other != nullptr && refused && same, "profiles: nobody changes them without having their lock");
+
+        // The list of the profiles cannot be written: what is in use stays what it was, down to the last byte
+        const auto before = live();
+        const int foldersBefore = folders();
+        const HANDLE held = CreateFileW (index.getFullPathName().toWideCharPointer(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool notSwitched = ! cp.switchEarProfile ("default", err), notMade = ! cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("넷째"), err);
+        const bool asBefore = live() == before && cp.getEarProfiles().activeId == second && cp.getMyEarsPositions() == 5 && folders() == foldersBefore;
+        // Same-profile reloadActiveEarProfile() must still succeed while index.txt is locked (no unnecessary index write / rollback)
+        juce::MemoryBlock secondSaved, afterLockedReload;
+        ears.loadFileAsData (secondSaved);
+        writeEars (7, 0.5f);
+        cp.notifyEarsFileReplaced();
+        const bool lockedReloadOk = cp.reloadActiveEarProfile() && ears.loadFileAsData (afterLockedReload) && afterLockedReload == secondSaved && cp.getMyEarsPositions() == 5;
+        CloseHandle (held);
+        std::vector<float> back (48 * 36);
+        const bool switched = cp.switchEarProfile ("default", err) && cp.getMyEarsPositions() == 3 && cp.getEarProfiles().activeId == "default"
+                           && ht::loadRefTemplateFile (back.data(), back.size(), ht::refTemplateFilePathUtf8 (sigPath)) && back[0] == 0.25f;
+        std::printf ("[profiles] list held by another program: switch refused %d, new one refused %d, all as before %d, locked reload %d, works afterwards %d\n",
+                     notSwitched ? 1 : 0, notMade ? 1 : 0, asBefore ? 1 : 0, lockedReloadOk ? 1 : 0, switched ? 1 : 0);
+        check (held != INVALID_HANDLE_VALUE && notSwitched && notMade && asBefore && lockedReloadOk && switched, "profiles: a change that fails half-way is undone completely");
+
+        // A new listener's ears are in use and could not be made a profile: back to the one before, whose profile never sees them
+        juce::MemoryBlock mine, now, stored;
+        ears.loadFileAsData (mine);
+        writeEars (7, 0.5f);
+        cp.notifyEarsFileReplaced();
+        const bool reloaded = cp.reloadActiveEarProfile() && ears.loadFileAsData (now) && now == mine && profiles.getChildFile ("default").getChildFile ("ears.xtch").loadFileAsData (stored) && stored == mine && cp.getMyEarsPositions() == 3;
+        check (reloaded, "profiles: back to the present listener when saving a new one has failed");
+
+        // The tray program changes the profile all the time while the panel deletes the one in use
+        std::atomic<bool> stop { false };
+        std::mutex newestLock;
+        std::string newest = second;
+        std::atomic<int> turns { 0 };
+        std::thread tray ([&]
+        {
+            while (! stop.load())
+            {
+                profiles::ProfileHeadTrack h; bool hasPicture = false; std::string id;
+                { const std::lock_guard<std::mutex> l (newestLock); id = newest; }
+                const int n = turns.fetch_add (1);
+                profiles::activateProfile (sigPath, earsPath, n % 3 == 0 ? std::string ("default") : n % 3 == 1 ? second : id, h, hasPicture);
+                std::this_thread::sleep_for (std::chrono::microseconds (200));
+            }
+        });
+        int deleted = 0, whole = 0;
+        constexpr int kTimes = 15;
+        for (int i = 0; i < kTimes; ++i)
+        {
+            std::string id;
+            if (! profiles::createProfileFromActive (sigPath, earsPath, "Tmp", id)) continue;
+            { const std::lock_guard<std::mutex> l (newestLock); newest = id; }
+            std::this_thread::sleep_for (std::chrono::milliseconds (i % 4));
+            deleted += cp.deleteEarProfile (id, err) ? 1 : 0;
+            const profiles::ProfileProcessLock one (sigPath);
+            const auto st = profiles::loadIndex (sigPath);
+            juce::MemoryBlock used, its;
+            whole += one.ok() && st.find (id) == nullptr && st.active() != nullptr && ears.loadFileAsData (used) && used.getSize() > 1000
+                  && profiles.getChildFile (juce::String (st.activeId)).getChildFile ("ears.xtch").loadFileAsData (its) && its == used ? 1 : 0;
+        }
+        stop = true;
+        tray.join();
+        std::printf ("[profiles] deleted while another program switched %d times: %d of %d, the rest whole every time: %d\n", turns.load(), deleted, kTimes, whole);
+        check (deleted == kTimes && whole == kTimes, "profiles: the one in use is deleted in one go, whatever the tray does meanwhile");
+    }
+
+    // ---- The state of the engine: its map is opened and closed while the audio thread writes and the panel reads
+    {
+        const auto file = dir.getChildFile ("engine.bin");
+        std::atomic<bool> stop { false };
+        std::atomic<int> read { 0 }, torn { 0 };
+        const auto engine = std::make_unique<bridge::SharedTelemetryMap>();
+        std::thread audio ([&]
+        {
+            bridge::EngineTelemetry t {};
+            t.instanceId = 7;
+            for (uint32_t i = 1; ! stop.load(); ++i)
+            {
+                t.heartbeatMs = t.lastAudioMs = juce::Time::currentTimeMillis();
+                t.sampleRate = t.activeTaps = t.latencySamples = t.maxBlockUs = t.overrunCount = i;
+                engine->publish (t);
+            }
+        });
+        std::thread panel ([&]
+        {
+            bridge::SharedTelemetryMap own;
+            bridge::EngineTelemetry t {};
+            while (! stop.load())
+            {
+                if (! own.open (file, false)) { std::this_thread::yield(); continue; }
+                bridge::EngineTelemetry got = t;
+                if (! own.read (got)) { if (std::memcmp (&got, &t, sizeof (t)) != 0) ++torn; continue; }      // nothing read: nothing touched
+                t = got;
+                ++read;
+                if (t.sampleRate != t.overrunCount || t.sampleRate != t.activeTaps || t.sampleRate != t.latencySamples || t.sampleRate != t.maxBlockUs) ++torn;
+            }
+        });
+        int opened = 0;
+        for (int i = 0; i < 1500; ++i)
+        {
+            opened += engine->open (file, true) ? 1 : 0;
+            if (i % 8 == 0) std::this_thread::yield();
+            engine->unpublish (99);                         // not its own: changes nothing
+            engine->close();
+        }
+        stop = true;
+        audio.join(); panel.join();
+        std::printf ("[engine state] map opened and closed %d times under the audio thread: read %d times, torn %d\n", opened, read.load(), torn.load());
+        check (opened == 1500 && read.load() > 100 && torn.load() == 0, "engine state: always whole, and no write into memory that is gone");
+    }
+
+    // ---- The kept curves of the panel, with a history of several days and a measurement of two days ago
+    {
+        SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", "1");
+        const auto kept = sig.getChildFile ("LucidField-curves-v1.bin");
+        const auto start = [&] (std::vector<float>* sep = nullptr)          // true: the panel had its curves at once
+        {
+            Proc pp (createPluginFilter());
+            auto& p = dynamic_cast<ClearXtcProcessor&> (*pp);
+            const bool atOnce = p.getCurveVersion() == 1 && ! p.getCurves().f.empty();
+            if (sep != nullptr) *sep = p.getCurves().sep;
+            return atOnce;
+        };
+        kept.deleteFile();
+        std::vector<float> worked;
+        {
+            Proc pp (createPluginFilter());
+            auto& p = dynamic_cast<ClearXtcProcessor&> (*pp);
+            for (int w = 0; w < 400 && (p.getCurves().f.empty() || ! kept.existsAsFile()); ++w) juce::Thread::sleep (15);
+            worked = p.getCurves().sep;
+        }
+        juce::MemoryBlock good;
+        kept.loadFileAsData (good);
+        const auto* bytes = static_cast<const char*> (good.getData());
+        const auto* first = reinterpret_cast<const char*> (worked.data());
+        const size_t curveAt = worked.size() < 8 ? 0 : (size_t) (std::search (bytes, bytes + good.getSize(), first, first + 32) - bytes);
+        const auto put = [&] (float likeness, float share, int64_t ageMs, int spoilByte, size_t noNumberAt)
+        {
+            juce::MemoryBlock b (good);
+            auto* d = static_cast<char*> (b.getData());
+            const int64_t when = juce::Time::currentTimeMillis() - ageMs;
+            const int days = 3;
+            std::memcpy (d + 16, &when, 8); std::memcpy (d + 24, &likeness, 4); std::memcpy (d + 60, &days, 4); std::memcpy (d + 64, &share, 4);
+            if (noNumberAt > 0) { const float none = std::numeric_limits<float>::quiet_NaN(); std::memcpy (d + noNumberAt, &none, 4); }
+            const uint64_t sum = fnv1a64 (d, b.getSize() - 8);
+            std::memcpy (d + b.getSize() - 8, &sum, 8);
+            if (spoilByte >= 0) d[spoilByte] = (char) (d[spoilByte] ^ 4);
+            kept.replaceWithData (b.getData(), b.getSize());
+        };
+        const int64_t twoDays = 48ll * 3600ll * 1000ll;
+        const float alike = meas::roomInvariantMixFor (48.0, 0.95f), unlike = meas::roomInvariantMixFor (48.0, 0.0f);
+        std::vector<float> shown;
+        const bool plain = good.getSize() > 1000 && start (&shown) && shown == worked;
+        put (0.95f, alike, twoDays, -1, 0);              const bool room = start (&shown) && shown == worked;            // the webcam sees the same room: it used to be worked out anew at every start
+        put (0.95f, unlike, twoDays, -1, 0);             const bool otherShare = ! start() || std::abs (alike - unlike) < 0.05f;
+        put (0.95f, alike, twoDays, (int) good.getSize() / 2, 0); const bool spoilt = ! start();
+        put (0.95f, alike, twoDays, -1, curveAt);        const bool noNumber = curveAt + 32 < good.getSize() && ! start();
+        SetEnvironmentVariableA ("CLEARXTC_FORCE_EQAPO_GUI", nullptr);
+        std::printf ("[kept curves] used at once %d, with a history after two days %d (share %.3f, for an unlike room %.3f), other share refused %d, damaged refused %d, without a number refused %d\n",
+                     plain ? 1 : 0, room ? 1 : 0, alike, unlike, otherShare ? 1 : 0, spoilt ? 1 : 0, noNumber ? 1 : 0);
+        check (plain && room && std::abs (alike - unlike) > 0.05f && otherShare && spoilt && noNumber, "kept curves: used as long as they are right, worked out anew when damaged");
+    }
+
+    // ---- Two engines (two outputs) note how long he sits where, in the same file
+    {
+        const auto file = sig.getChildFile ("LucidField-habits.txt");
+        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", "1");
+        ht::HeadTrackSharedMap shm;
+        shm.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true);
+        ht::ControlBlock c {};
+        c.enabled = 1; c.updatedMs = ht::nowEpochMs(); c.cameraDistCm = 190.0f; c.acousticScaleFactor = 1.0f; c.zeroCx = 0.42f; c.zeroCy = 0.53f; c.zeroFaceW = 0.062f;
+        shm.writeControl (c);
+        auto a = make (48000.0, 480), b = make (48000.0, 480);
+        const int64_t until = juce::Time::currentTimeMillis() + 4300;
+        for (int k = 0; juce::Time::currentTimeMillis() < until; ++k)
+        {
+            ht::PoseBlock p {};
+            p.heartbeatMs = p.frameMs = ht::nowEpochMs();
+            p.status = ht::kStatusTracking; p.zeroCalibrated = ht::kZeroFits; p.xCm = 2.0f; p.zCm = 1.0f; p.rawCx = 0.42f; p.rawCy = 0.53f; p.rawFaceW = 0.062f; p.fps = 60.0f;
+            shm.writePose (p);
+            for (auto* e : { a.get(), b.get() }) run (*e, noise (480, false, 0.2f, k + 1), 480);
+            juce::Thread::sleep (8);
+        }
+        habits::ListeningHabits one, both;
+        a.reset();
+        const bool readOne = habits::ListeningHabits::parse (file.loadFileAsString().toStdString(), one);
+        b.reset();
+        const bool readBoth = habits::ListeningHabits::parse (file.loadFileAsString().toStdString(), both);
+        SetEnvironmentVariableA ("CLEARXTC_ENGINE_STATUS", nullptr);
+        shm.close();
+        std::printf ("[habits] %d s from the first engine, %d s from both, mean x %.2f cm\n", (int) one.totalSec, (int) both.totalSec, both.meanXCm());
+        check (readOne && readBoth && one.totalSec >= 2 && both.totalSec >= one.totalSec + 2 && both.sweetSec == both.totalSec && std::abs (both.meanXCm() - 2.0f) < 0.6f, "listening habits: two engines add up, neither puts its own total over the other's");
+    }
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+    useRealEars();
+    dir.deleteRecursively();
+}
+
 static void roomDiagnosisTest()      // its processors stand on the heap: those of main() fill half of the stack already
 {
     const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LucidField_room_" + juce::String (juce::Time::currentTimeMillis()));
@@ -1375,24 +1656,137 @@ static void roomDiagnosisTest()      // its processors stand on the heap: those 
             for (size_t i = 0; i < b.fullLeftDb.size(); ++i) b.fullLeftDb[i] -= 12.5f + 3.0f * std::sin ((float) i * 0.3f);
             return b;
         };
-        v.onNeedRoomXRay = [&p]
+        bool longestName = false;
+        v.onNeedRoomXRay = [&p, &longestName]
         {
             auto r = p.getRoomXRayReport();
             r.roomScore = 38; r.scoreDrr = 26; r.scoreEarly = 24; r.scoreSym = 18; r.scoreBass = 16; r.scoreXtc = 16;
             r.drrLeftDb = -11.2f; r.drrRightDb = -12.4f; r.drrAsymDb = -11.8f; r.lrSeatOffsetCm = -10.4f; r.historySittings = 3; r.historySimPct = 100.0f;
             r.t15LowMs = 1234.0f; r.t15MidMs = 1105.0f; r.t15HighMs = 1023.0f; r.contraEarlyDb = -12.5f;
             r.reflections.resize (3);
-            for (auto& f : r.reflections) { f.category = 3; f.side = 0; f.delayMs = 14.8f; f.pathCm = 508.0f; f.relDb = -10.8f; }
+            for (auto& f : r.reflections)
+            {
+                f.category = longestName ? 2 : 3; f.side = 0; f.delayMs = longestName ? 5.6f : 14.8f; f.pathCm = 34.3f * f.delayMs; f.relDb = -10.8f;
+                xtc::xray::detail::computeEllipseGeometry (f, r.speakerDistCm, r.speakerHalfAngleDeg);
+            }
             r.modes.resize (2);
             r.modes[0].freqHz = 104.0f; r.modes[0].excessDb = 12.8f; r.modes[1].freqHz = 128.0f; r.modes[1].excessDb = 11.4f;
             return r;
         };
         v.invalidateRoomViews();
         everything ("widest numbers");
+        // A reflection that reaches both ears alike has the longest name. Its place is only known if it was the ceiling or the floor
+        longestName = true;
+        v.invalidateRoomViews();
+        v.setRoomSubView (0);
+        for (const auto size : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+        {
+            e.setSize (size.x, size.y);
+            look ("longest name " + juce::String (size.x));
+        }
+        const auto named = v.roomSummaryText (juce::Time (2026, 11, 31, 7, 15));
+        juce::String namedTip;
+        for (float y = 200.0f; y < (float) v.getHeight() && ! namedTip.contains (juce::String::fromUTF8 ("일관성")); y += 6.0f) namedTip = tipAt (40.0f, y);
+        check (named.contains (juce::String::fromUTF8 ("1) 앞쪽 면·천장·바닥 5.6 ms (192 cm) -10.8 dB — 천장이나 바닥이면 귀-트위터 축에서 수직 약 "))
+               && namedTip.startsWith (juce::String::fromUTF8 ("앞쪽 면·천장·바닥 추정: 천장이나 바닥이면 귀-트위터 축에서 수직 ")),
+               "room diagnosis: a reflection at both ears alike may be the front surface, the ceiling or the floor, and says so");
         std::printf ("[room diagnosis] %d pictures of every combination: %d words touch, run out or are cut (%d with this room's numbers)\n", pictures, faults.size(), plainFaults);
         for (int i = 0; i < juce::jmin (12, faults.size()); ++i) std::printf ("    %s\n", faults[i].toRawUTF8());
-        check (faults.isEmpty() && pictures == 2 * 2 * 2 * (3 + 3 * 2 * 4), "room diagnosis: no word touches another, runs out of its place or is cut");
+        check (faults.isEmpty() && pictures == 2 * 2 * 2 * (3 + 3 * 2 * 4) + 2, "room diagnosis: no word touches another, runs out of its place or is cut");
     }
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+    dir.deleteRecursively();
+}
+
+static void auditStage3Test()
+{
+    const auto dir = testTempDir().getChildFile ("audit_stage3");
+    const auto sig = dir.getChildFile ("sig");
+    sig.createDirectory();
+    SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", sig.getFullPathName().toRawUTF8());
+
+    // 1) Processor footprint + explicit 0/0 distance-weight/lag reset even when distCm == 200 cm
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        std::printf ("[audit stage3] sizeof(ClearXtcProcessor) = %zu bytes\n", sizeof (ClearXtcProcessor));
+        const auto sigUtf8 = sig.getFullPathName().toStdString();
+        p.setSpeakerGeometry (26.0f, 200.0f, false, false, 6500.0f, 320.0f);
+        const auto c1 = xtc::ht::loadPersistedConfig (sigUtf8);
+        const bool setOk = c1.speakerDistWeight == 6500.0f && c1.speakerDistLagUs == 320.0f;
+        p.setSpeakerGeometry (26.0f, 200.0f, false, false, 0.0f, 0.0f);
+        const auto c2 = xtc::ht::loadPersistedConfig (sigUtf8);
+        const bool resetOk = c2.speakerDistWeight == 0.0f && c2.speakerDistLagUs == 0.0f;
+        p.setSpeakerGeometry (26.0f, 200.0f, false, false, 99999.0f, 1500.0f);
+        const auto c3 = xtc::ht::loadPersistedConfig (sigUtf8);
+        const bool clampOk = c3.speakerDistWeight == 10000.0f && c3.speakerDistLagUs == 950.0f;
+        check (setOk && resetOk && clampOk && sizeof (ClearXtcProcessor) < 65536,
+               "audit stage3: speaker distance weight/lag reset & clamping work cleanly");
+    }
+
+    // 2) Multi-window theme sync via ui::themeVersion() + SidePanel & all editor tabs WordBoxes check
+    {
+        const auto owner = std::make_unique<ClearXtcProcessor>();
+        auto& p = *owner;
+        p.prepareToPlay (48000.0, 480);
+        settle (p, 480);
+        std::unique_ptr<juce::AudioProcessorEditor> ed1 (p.createEditor());
+        std::unique_ptr<juce::AudioProcessorEditor> ed2 (p.createEditor());
+        auto& e1 = dynamic_cast<ClearXtcEditor&> (*ed1);
+        auto& e2 = dynamic_cast<ClearXtcEditor&> (*ed2);
+        const bool wasDark = e1.isDarkTheme();
+        e1.setDarkTheme (! wasDark, false);
+        e2.refreshUiNow();
+        const bool syncedTheme = (e2.isDarkTheme() == ! wasDark);
+        e1.setDarkTheme (wasDark, false);
+        e2.refreshUiNow();
+        const bool restoredTheme = (e2.isDarkTheme() == wasDark);
+        check (syncedTheme && restoredTheme, "audit stage3: multiple editor windows sync theme via themeVersion");
+
+        // Paint & WordBoxes check on Tab 0 (분리도), Tab 1 (필터), SidePanel (position & camera), and MeasurePanel
+        auto& v = e1.getResponseView();
+        auto& s = e1.getSidePanel();
+        int shots = 0;
+        juce::StringArray uiFaults;
+        auto inspectRegion = [&] (const juce::String& label, juce::Component& root, juce::Component& target)
+        {
+            juce::Image img (juce::Image::ARGB, root.getWidth(), root.getHeight(), true, juce::SoftwareImageType());
+            WordBoxes pen (img);
+            juce::Graphics g (pen);
+            root.paintEntireComponent (g, true);
+            ++shots;
+            for (const auto& f : pen.faults (root.getLocalArea (&target, target.getLocalBounds()).toFloat()))
+                uiFaults.add (label + ": " + f);
+        };
+        for (const auto size : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+        {
+            e1.setSize (size.x, size.y);
+            e1.refreshUiNow();
+            v.setTab (0);
+            inspectRegion ("Tab0 " + juce::String (size.x), e1, v);
+            v.setTab (1);
+            inspectRegion ("Tab1 " + juce::String (size.x), e1, v);
+            s.setTab (SidePanel::Tab::position);
+            inspectRegion ("SidePos " + juce::String (size.x), e1, s);
+            s.setTab (SidePanel::Tab::camera);
+            inspectRegion ("SideCam " + juce::String (size.x), e1, s);
+            s.setTab (SidePanel::Tab::position);
+        }
+        {
+            MeasurePanel mp (p);
+            for (const auto size : { juce::Point<int> (820, 510), juce::Point<int> (980, 610) })
+            {
+                mp.setSize (size.x, size.y);
+                mp.resized();
+                inspectRegion ("Measure " + juce::String (size.x), mp, mp);
+            }
+        }
+        std::printf ("[audit stage3] UI WordBoxes shots=%d faults=%d\n", shots, uiFaults.size());
+        for (int i = 0; i < juce::jmin (12, uiFaults.size()); ++i)
+            std::printf ("    %s\n", uiFaults[i].toRawUTF8());
+        check (uiFaults.isEmpty(), "audit stage3: Tab 0/1, SidePanel, and MeasurePanel have no overlapping or clipped words");
+    }
+
     SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
     dir.deleteRecursively();
 }
@@ -1401,7 +1795,7 @@ static void roomDiagnosisTest()      // its processors stand on the heap: those 
 // may run at the same time (each with its own TEMP folder); without it one process runs them all.
 static bool mine (bool theEnd = false)
 {
-    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20 };   // about, block by block: only to share the work out evenly
+    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20, 5, 9, 20, 6 };   // about, block by block: only to share the work out evenly
     constexpr int blocks = (int) std::size (seconds);
     static int part = 1, owner[blocks] = {}, block = 0;
     static double lastStart = 0.0;
@@ -4697,7 +5091,7 @@ int main()
                                                    && idFromHelper == juce::String::toHexString ((juce::int64) refH).toStdString();
 
                             // (Auto + 28-1) estimateSpeakerGeometry: acoustic-depth Shift-L/R (immune to yaw faceW bloat & off-axis zeroCx)
-                            //               + pure acoustic LeanFwd/Desk ITD triangulation (independent of webcam distance!)
+                            //               + the distance by the lag of the direct sound in LeanFwd/Desk (independent of webcam distance!)
                             auto testAutoGeom = [] (double trueAngDeg, double trueSpkDistCm, double trueCamDistCm,
                                                     double zeroCx, double yawBloat5, double z5AcCm, double& estAng, double& estDist)
                             {
@@ -4723,7 +5117,10 @@ int main()
                                     const double thFwd = std::atan2 (trueSpkDistCm * std::sin (rad), trueSpkDistCm * std::cos (rad) - dzCm);
                                     const double itdK  = woodUs * (thFwd + std::sin (thFwd));
                                     an.pos[k].itdL = itdK; an.pos[k].itdR = itdK;
+                                    const double lag = an.frontMeanItdUs * std::pow (rFwd / trueSpkDistCm, -xtc::meas::lagGrowth (xtc::meas::kGrowthOfMean, trueAngDeg, trueSpkDistCm, rFwd));
+                                    an.pos[k].lagsUs = { lag, lag, lag };
                                 };
+                                an.pos[0].lagsUs = an.pos[4].lagsUs = { an.frontMeanItdUs, an.frontMeanItdUs, an.frontMeanItdUs };
                                 setFwd (3, 22.0);
                                 setFwd (7, 36.0);
                                 std::vector<xtc::meas::OpticalZoneSample> oz (9);
@@ -5537,6 +5934,8 @@ int main()
                 stageDir.getChildFile ("LucidField.vst3").getChildFile ("Contents").getChildFile ("x86_64-win").getChildFile ("LucidField.vst3")
                         .replaceWithText ("NEW_VST3_BINARY_V1130");
                 oldVst.createDirectory();
+                const auto olderVst = cfgDir.getChildFile ("VST3").getChildFile ("LucidField-20261220-010101.vst3");
+                olderVst.getChildFile ("Contents").createDirectory();
                 const std::string origCfg = "Preamp: -6 dB\r\nInclude: dirac_art.txt\r\nVSTPlugin: Library \""
                     + oldVst.getChildFile ("Contents").getChildFile ("x86_64-win").getChildFile ("LucidField.vst3").getFullPathName().toStdString()
                     + "\" ChunkData \"AAAA_KEEP_MINUS_3DB\"\r\n";
@@ -5556,7 +5955,7 @@ int main()
                                        && newCfgTxt.contains ("ChunkData \"AAAA_KEEP_MINUS_3DB\"")
                                        && newCfgTxt.contains ("LucidField-v1.13.0-20261229-000001.vst3")
                                        && cfgDir.getChildFile ("config.txt.bak-20261229-000001").existsAsFile()
-                                       && ! oldVst.exists();
+                                       && oldVst.exists() && ! olderVst.exists();      // the version before stays, to go back to
 
                 // 5) Shared-memory idle kStatusOff heartbeat recognition when autoUpdate keeps tracker alive
                 bool shmIdleOk = false;
@@ -5680,12 +6079,29 @@ int main()
                 std::filesystem::create_directories (pDir13);
                 pht13.hasZero = true; pht13.zeroFaceW = 0.082f; pht13.faceDepthScale = 1.19f;
                 pht13.lensAcousticCalibrated = true; pht13.lensTanHalfHfov2 = 1.85f; pht13.lensRadialK1 = -0.10f;
+                pht13.speakerDistCm = 208.75f; pht13.speakerDistWeight = 6500.0f; pht13.speakerDistLagUs = 321.6f;
                 xtc::profiles::saveProfileHeadTrack (pDir13, pht13);
                 xtc::profiles::ProfileHeadTrack phtBack;
                 const bool profLens37Ok = xtc::profiles::loadProfileHeadTrack (pDir13, phtBack)
                                        && phtBack.lensAcousticCalibrated
                                        && std::abs (phtBack.lensTanHalfHfov2 - 1.85f) < 1.0e-3f
-                                       && std::abs (phtBack.lensRadialK1 - (-0.10f)) < 1.0e-3f;
+                                       && std::abs (phtBack.lensRadialK1 - (-0.10f)) < 1.0e-3f
+                                       && std::abs (phtBack.speakerDistCm - 208.75f) < 0.01f && phtBack.speakerDistWeight == 6500.0f
+                                       && std::abs (phtBack.speakerDistLagUs - 321.6f) < 0.01f;
+                // What stands behind the distance goes into the settings with it, stays while the distance stays, and goes with it
+                bool distKept13 = false;
+                {
+                    const auto cfgNow = [&sig13] { return xtc::ht::loadPersistedConfig (sig13.getFullPathName().toStdString()); };
+                    cp13->setSpeakerGeometry (28.0f, 206.0f, false, false, 5200.0f, 319.5f);
+                    const auto measured = cfgNow();
+                    cp13->setSpeakerGeometry (28.5f, 206.0f, false, false);
+                    const auto sameDist = cfgNow();
+                    cp13->setSpeakerGeometry (28.5f, 150.0f, true, false);
+                    const auto byHand = cfgNow();
+                    distKept13 = measured.speakerDistWeight == 5200.0f && std::abs (measured.speakerDistLagUs - 319.5f) < 0.01f
+                              && sameDist.speakerDistWeight == 5200.0f && std::abs (sameDist.speakerDistLagUs - 319.5f) < 0.01f
+                              && byHand.speakerDistWeight == 150.0f && byHand.speakerDistLagUs == 0.0f;
+                }
 
                 // Feed live SHM pose + 3-ruler PosePrecisionBlock into audio thread & verify heldYCm adaptive filter + 3-ruler Z
                 xtc::ht::HeadTrackSharedMap shm13;
@@ -5745,6 +6161,7 @@ int main()
                 v13Root.deleteRecursively();
                 std::printf ("[v1.13.1] cfgPersist=%d profLens=%d yFilter=%d prec3Ruler=%d\n",
                              cfgPersist13 ? 1 : 0, profLens37Ok ? 1 : 0, yFilterOk ? 1 : 0, prec3RulerOk ? 1 : 0);
+                check (distKept13, "what stands behind the loudspeakers' distance is stored with it and goes with it");
                 check (cfgPersist13 && profLens37Ok && yFilterOk && prec3RulerOk,
                        "v1.13.1 (37th): lens_acoustic/EarProfiles persistence, zero-bias adaptive heldYCm, and 3-ruler PosePrecisionBlock");
             }
@@ -6414,7 +6831,7 @@ int main()
                                 // (3) AppUpdater::reconcileUpdateState cleans LucidField-stage-v*
                                 bool stageCleanOk = false;
                                 {
-                                    const auto stDir = mcDir.getChildFile ("LucidField-stage-v1.15.0-999");
+                                    const auto stDir = mcDir.getChildFile ("updater").getChildFile ("LucidField-stage-v1.15.0-999");
                                     stDir.createDirectory();
                                     stDir.getChildFile ("dummy.txt").replaceWithText ("x");
                                     xtc::updater::UpdateState ust;
@@ -6572,10 +6989,14 @@ int main()
     }
 
     if (mine()) roomDiagnosisTest();
+    if (mine()) updatertest::run (check);
+    if (mine()) robusttest::run (check);
+    if (mine()) severalAtOnceTest();
+    if (mine()) auditStage3Test();
 
     mine (true);
     useNoEars();
-    realEarsFile().deleteFile();
+    testTempDir().deleteRecursively();
     std::printf (failures ? "\nPROCESSOR TESTS FAILED (%d)\n" : "\nALL PROCESSOR TESTS PASSED\n", failures);
     return failures;
 }

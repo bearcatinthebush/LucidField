@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -84,10 +85,17 @@ struct MicCalCurve
 
         auto parseDoubleStrict = [] (const std::string& tok, double& outVal) -> bool
         {
-            if (tok.empty()) return false;
-            char* endPtr = nullptr;
-            const double v = std::strtod (tok.c_str(), &endPtr);
-            if (endPtr != tok.c_str() + tok.size() || ! std::isfinite (v))
+            // Not strtod: its decimal point is the one of the host's language, and where that is a comma every file would be refused
+            const char* p = tok.data();
+            const char* e = p + tok.size();
+            if (p != e && *p == '+')
+            {
+                ++p;                                        // from_chars does not know it
+                if (p != e && *p == '-') return false;
+            }
+            double v = 0.0;
+            const auto got = std::from_chars (p, e, v);
+            if (got.ec != std::errc() || got.ptr != e || ! std::isfinite (v))
                 return false;
             outVal = v;
             return true;
@@ -383,13 +391,16 @@ struct MicCalCurve
             const double om = 2.0 * kPi * f;
             sw += 1.0; sW += om; sP += exPh[k]; sWW += om * om; sWP += om * exPh[k];
         }
-        double acausalAdvSec = 0.0;
+        double acausalAdvSec = 0.0, wholeTurns = 0.0;
         const double denom = sw * sWW - sW * sW;
         if (sw >= 8.0 && denom > 1.0e-6)
         {
             const double slopeSec = (sw * sWP - sW * sP) / denom;
             if (slopeSec > 0.0)
                 acausalAdvSec = slopeSec;   // strip non-causal advance; keep causal delay & zero-delay excess phase
+            // A file may begin at 720 instead of 0 degrees. Whole turns mean nothing, except where the phase is faded out below
+            // 18 Hz and above the last frequency of the file: there they would wind through all angles.
+            wholeTurns = 2.0 * kPi * std::round ((sP - slopeSec * sW) / sw / (2.0 * kPi));
         }
 
         outInv[0]     = cd (std::abs (outInv[0]), 0.0);
@@ -401,7 +412,7 @@ struct MicCalCurve
             const double f        = (double) k * binHz;
             const double fClamped = std::clamp (f, loEdge, hiEdge);
             const double phW      = octaveRamp (f, 10.0, 18.0) * (1.0 - octaveRamp (f, hiStop, std::min (0.49 * fs, hiStop * 1.15)));
-            const double exC      = (exPh[k] - acausalAdvSec * (2.0 * kPi * fClamped)) * phW;
+            const double exC      = (exPh[k] - wholeTurns - acausalAdvSec * (2.0 * kPi * fClamped)) * phW;
             const double totP     = logM[k].imag() + exC;
             outInv[k]             = std::polar (std::abs (outInv[k]), totP);
             outInv[N - k]         = std::conj (outInv[k]);

@@ -102,41 +102,63 @@ $progLucid = Join-Path $env:ProgramData 'LucidField'
 New-Item -ItemType Directory -Force $progLucid -ErrorAction SilentlyContinue | Out-Null
 try { & icacls.exe $progLucid /grant '*S-1-5-19:(OI)(CI)(M)' '*S-1-5-32-545:(OI)(CI)(M)' /T /C /Q 2>$null | Out-Null } catch {}
 
-# Clean obsolete v1.14 3D Room EQ flag and reconcile any stale updater state + orphaned temp stage folder
-Remove-Item -LiteralPath (Join-Path $progLucid 'LucidField-roomeq.flag') -Force -ErrorAction SilentlyContinue
-$updStateFile = Join-Path $env:ProgramData 'LucidField\LucidField-update-state.txt'
-if (Test-Path $updStateFile) {
+# Deletes a stage folder that an update has left, if it is one: a real folder (no link) named LucidField-stage-*, directly in %TEMP%
+# or in the updater's own folder. Whatever else a state file may name stays
+function Remove-StageFolder([string]$Dir) {
     try {
-        $origLines = [IO.File]::ReadAllLines($updStateFile)
-        foreach ($ol in $origLines) {
-            if ($ol -like 'staged_dir=*') {
-                $sd = $ol.Substring('staged_dir='.Length).Trim()
-                if (-not [string]::IsNullOrWhiteSpace($sd) -and ($sd -match 'LucidField-stage-|LucidFieldUpdate') -and (Test-Path -LiteralPath $sd)) {
-                    Remove-Item -LiteralPath $sd -Recurse -Force -ErrorAction SilentlyContinue
-                }
-            }
+        if ([string]::IsNullOrWhiteSpace($Dir) -or -not [IO.Path]::IsPathRooted($Dir) -or ($Dir -split '[\\/]') -contains '..') { return }
+        $fso = $null
+        try { $fso = New-Object -ComObject Scripting.FileSystemObject } catch {}
+        $norm = { param([string]$p)
+            $r = [IO.Path]::GetFullPath($p).TrimEnd('\')
+            if ($fso -and [IO.Directory]::Exists($r)) { try { $r = $fso.GetFolder($r).Path.TrimEnd('\') } catch {} }
+            return $r
         }
-        $uLines = $origLines | ForEach-Object {
-            if ($_ -like 'staged_dir=*') { 'staged_dir=' }
-            elseif ($_ -like 'status=*') { 'status=up_to_date' }
-            elseif ($_ -like 'progress_pct=*') { 'progress_pct=0' }
-            elseif ($_ -like 'just_updated_to=*') { 'just_updated_to=' }
-            elseif ($_ -like 'error_msg=*') { 'error_msg=' }
-            else { $_ }
+        $full = & $norm $Dir
+        if (-not [IO.Path]::GetFileName($full).StartsWith('LucidField-stage-', [StringComparison]::OrdinalIgnoreCase)) { return }
+        $homes = @([IO.Path]::GetTempPath(), (Join-Path $env:LOCALAPPDATA 'LucidField\updater')) | ForEach-Object { & $norm $_ }
+        if ($homes -notcontains [IO.Path]::GetDirectoryName($full) -or -not [IO.Directory]::Exists($full)) { return }
+        if (([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return }
+        # Links inside are removed, not followed; .NET Framework stops after each link, so retry in a bounded loop
+        for ($i = 0; $i -lt 16 -and [IO.Directory]::Exists($full); $i++) {
+            try { [IO.Directory]::Delete($full, $true); break } catch { if ($i -eq 15) { throw } }
         }
-        [IO.File]::WriteAllText($updStateFile, ($uLines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
     } catch {}
 }
 
-# Stop any older tracker companion daemon and update HKCU Run entry if head tracking is enabled
-$wasTrackerRunning = $false
-@('LucidFieldTracker', 'ClearXtcTracker', 'LucidField Tracker', 'ClearXTC Tracker') | ForEach-Object {
-    Get-Process $_ -ErrorAction SilentlyContinue | ForEach-Object {
-        $wasTrackerRunning = $true
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-    }
+# Ends the tracker and waits, up to 3 s, until it is gone: only then its files are free. Says whether one was running
+function Stop-Tracker {
+    $running = @(Get-Process LucidFieldTracker, ClearXtcTracker, 'LucidField Tracker', 'ClearXTC Tracker' -ErrorAction SilentlyContinue)
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $until = (Get-Date).AddSeconds(3)
+    while ($running.Count -gt 0 -and (Get-Date) -lt $until -and (Get-Process -Id $running.Id -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 100 }
+    return $running.Count -gt 0
 }
 
+# The tracker first: it holds the files of its bundle and may be at work on an update
+$wasTrackerRunning = Stop-Tracker
+
+foreach ($flag in 'LucidField-roomeq.flag', 'LucidField-allpass.flag') {       # of features that are gone
+    Remove-Item -LiteralPath (Join-Path $progLucid $flag) -Force -ErrorAction SilentlyContinue
+}
+# The updater's state: up to 1.18 it lay in ProgramData, where every account can write; that file goes. The new one starts afresh
+foreach ($state in (Join-Path $progLucid 'LucidField-update-state.txt'), (Join-Path $env:LOCALAPPDATA 'LucidField\updater\LucidField-update-state.txt')) {
+    if (-not (Test-Path -LiteralPath $state)) { continue }
+    try {
+        $lines = [IO.File]::ReadAllLines($state)
+        $lines | Where-Object { $_ -like 'staged_dir=*' } | ForEach-Object { Remove-StageFolder $_.Substring('staged_dir='.Length).Trim() }
+        if ($state.StartsWith($progLucid)) { Remove-Item -LiteralPath $state -Force; continue }
+        $lines = $lines | ForEach-Object {
+            if ($_ -match '^(staged_dir|staged_sha256|just_updated_to|error_msg)=') { $Matches[1] + '=' }
+            elseif ($_ -like 'status=*') { 'status=up_to_date' }
+            elseif ($_ -match '^(progress_pct|applying_since_ms)=') { $Matches[1] + '=0' }
+            else { $_ }
+        }
+        [IO.File]::WriteAllText($state, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+}
+
+# The new tracker, and its entry at login, if head tracking or automatic updates are on
 $newTrackerExe = Join-Path $dst 'Contents\x86_64-win\LucidFieldTracker.exe'
 $htEnabled = $false
 foreach ($htCfgPath in @(
@@ -213,7 +235,12 @@ public static class LucidFieldExplorerLauncher {
         Start-Sleep -Milliseconds 500
     } catch {}
     if (-not (Get-Process LucidFieldTracker -ErrorAction SilentlyContinue)) {
-        Start-Process -FilePath $FilePath -ArgumentList $Arguments -WindowStyle Hidden
+        # Never with administrator rights: it would keep them
+        if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-Host 'LucidFieldTracker starts at your next login (it is not started with administrator rights).' -ForegroundColor Yellow
+        } else {
+            Start-Process -FilePath $FilePath -ArgumentList $Arguments -WindowStyle Hidden
+        }
     }
 }
 
@@ -233,17 +260,30 @@ foreach ($fPath in $cfgFiles) {
     if (Test-Path -LiteralPath $fPath) { $cfgNowParts += [IO.File]::ReadAllText($fPath) }
 }
 $cfgNow = $cfgNowParts -join "`n"
-$oldVstDirs | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Directory } |
+# What the configuration names stays (the name as a whole part of a path), and so do the newest of the others, to go back to, and what
+# is still loaded. Each goes in one move, out of Equalizer APO's folder, and is deleted there: every file that goes below that folder
+# makes Equalizer APO load everything again
+$old = @($oldVstDirs | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Directory } |
     Where-Object { ($_.Name -like 'LucidField*.vst3' -or $_.Name -like 'ClearXTC*.vst3') -and $_.FullName -ne $dst } | ForEach-Object {
-    $old = $_
-    if ($cfgNow.IndexOf($old.Name, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-        Write-Host "Kept $($old.Name) (Equalizer APO config still uses it)"
-        return
+        if ($cfgNow -match ('(?im)(^|[\\/"\s])' + [regex]::Escape($_.Name) + '($|[\\/"\s])')) {
+            Write-Host "Kept $($_.Name) (Equalizer APO config still uses it)"
+        } else {
+            $made = if ($_.Name -match '-(\d{8}-\d{6})\.vst3$') { $Matches[1] } else { $_.LastWriteTime.ToString('yyyyMMdd-HHmmss') }
+            [pscustomobject]@{ Made = $made; Name = $_.Name; FullName = $_.FullName }
+        }
+    } | Sort-Object Made -Descending)
+if ($old.Count -gt 0) { Write-Host "Kept $($old[0].Name) (the version before, to go back to)" }
+$moved = @()
+foreach ($o in ($old | Select-Object -Skip 1)) {
+    $away = Join-Path ([IO.Path]::GetTempPath()) ('LucidField-stage-old-' + [IO.Path]::GetFileNameWithoutExtension($o.Name) + "-$PID")
+    try { [IO.Directory]::Move($o.FullName, $away); $moved += $away; Write-Host "Removed old $($o.Name)" }
+    catch {
+        try {
+            Get-ChildItem $o.FullName -Recurse -File -Filter '*.vst3' | Remove-Item -Force -ErrorAction Stop
+            Remove-Item -Recurse -Force $o.FullName -ErrorAction Stop
+            Write-Host "Removed old $($o.Name)"
+        }
+        catch { Write-Host "Kept $($o.Name) (still loaded; the tracker removes it after a restart of Windows)" }
     }
-    try {
-        Get-ChildItem $old.FullName -Recurse -File -Filter '*.vst3' | Remove-Item -Force -ErrorAction Stop
-        Remove-Item -Recurse -Force $old.FullName -ErrorAction Stop
-        Write-Host "Removed old $($old.Name)"
-    }
-    catch { Write-Host "Kept $($old.Name) (still loaded; removed on a later update)" }
 }
+$moved | ForEach-Object { Remove-StageFolder $_ }

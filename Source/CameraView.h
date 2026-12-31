@@ -25,6 +25,8 @@ public:
         if (picture.isNull() || picture.getWidth() != w || picture.getHeight() != h)
             picture = juce::Image (juce::Image::ARGB, w, h, true);
         mirrored = likeAMirror;
+        for (int i = 0; i < 4; ++i)
+            drawnRegion[i] = block->region[i];
         juce::Image::BitmapData bd (picture, juce::Image::BitmapData::writeOnly);
         for (int y = 0; y < h; ++y)
         {
@@ -41,7 +43,7 @@ public:
 
     bool hasPicture() const noexcept { return shown; }
     void clear() noexcept            { shown = false; lastSeq = 0; }
-    bool isMagnified() const noexcept { return shown && block->region[2] < 0.95f; }   // only a part of the camera's picture
+    bool isMagnified() const noexcept { return shown && drawnRegion[2] < 0.95f; }   // only a part of the camera's picture
     juce::Point<int> size() const noexcept { return { picture.getWidth(), picture.getHeight() }; }
 
     // Where the picture lies in the area it is given
@@ -55,8 +57,8 @@ public:
     // A point of the camera's picture (0..1) on the screen
     juce::Point<float> onScreen (juce::Rectangle<float> frame, float cx, float cy) const noexcept
     {
-        const float u = (cx - block->region[0]) / juce::jmax (0.01f, block->region[2]);
-        const float v = (cy - block->region[1]) / juce::jmax (0.01f, block->region[3]);
+        const float u = (cx - drawnRegion[0]) / juce::jmax (0.01f, drawnRegion[2]);
+        const float v = (cy - drawnRegion[1]) / juce::jmax (0.01f, drawnRegion[3]);
         return { frame.getX() + (mirrored ? 1.0f - u : u) * frame.getWidth(), frame.getY() + v * frame.getHeight() };
     }
 
@@ -105,6 +107,7 @@ public:
 private:
     std::unique_ptr<xtc::ht::PreviewBlock> block = std::make_unique<xtc::ht::PreviewBlock>();
     juce::Image picture;
+    float       drawnRegion[4] = { 0.0f, 0.0f, 1.0f, 1.0f };      // of the picture above, not of a newer one in the block
     uint64_t    lastSeq  = 0;
     bool        mirrored = true, shown = false;
 };

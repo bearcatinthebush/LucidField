@@ -18,6 +18,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -608,7 +609,7 @@ public:
     }
 
     // Clears signal history rings after sustained digital/side silence without resetting tracked pose targetWeights!
-    void clearSignalHistory() noexcept
+    void clearSignalHistory (bool mayChangeBank = true) noexcept
     {
         std::memset (xHist0, 0, sizeof (xHist0));
         pos0 = 0;
@@ -626,7 +627,7 @@ public:
         for (auto& r : x2Ring) r.fill (cf (0.0f, 0.0f));
         pos2 = 0; w2 = 0;
 
-        fetchActiveAndPin();
+        if (mayChangeBank) fetchActiveAndPin();
         const auto& b = *banks[(size_t) curAudioBank];
         readTargetWeights (b, curWeights);
         headCrossfading = false;
@@ -639,9 +640,11 @@ public:
     }
 
     // Safe only when audio rings are empty (waking from silence): snaps pose weights directly to latest head pose.
-    void snapWeightsToTarget() noexcept
+    // mayChangeBank = false: for convolvers that work together. They stay on their banks here and take the newest ones together at
+    // the beginning of processPair / processTriple.
+    void snapWeightsToTarget (bool mayChangeBank = true) noexcept
     {
-        fetchActiveAndPin();
+        if (mayChangeBank) fetchActiveAndPin();
         const auto& b = *banks[(size_t) curAudioBank];
         if (b.numPoses <= 0)
             return;
@@ -1012,36 +1015,18 @@ public:
         }
     }
 
+    static constexpr uint64_t kAnyCommit = ~0ull;
+
     // Lockstep dual-convolver processing on identical mono side input `inSide`:
     // computes forward rfft<128> and rfft<1024> ONCE per block and shares x1Ring/x2Ring/xHist0 directly with `companion`.
+    // onlyCommit: the commit count the caller chose two convolvers by. Banks of a later commit may be made for three of them, and
+    // without the third one their low bass would be missing: those are left for the next call.
     void processPair (const float* inSide, float* outL, float* outR,
                       DynamicSideConvolver& companion, float* compL, float* compR, int n,
-                      const std::atomic<uint64_t>* commitSeq = nullptr) noexcept
+                      const std::atomic<uint64_t>* commitSeq = nullptr, uint64_t onlyCommit = kAnyCommit) noexcept
     {
         if (n <= 0) return;
-        const bool coldCanSwap = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
-        if (cachedH1Gen == 0)
-        {
-            if (coldCanSwap) fetchActiveAndPin();
-            else             audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
-            const auto& b0 = *banks[(size_t) curAudioBank];
-            if (b0.numPoses > 0) coldStartBank (b0);
-        }
-        else
-        {
-            audioReadingBank.store (curAudioBank, std::memory_order_seq_cst);
-        }
-        if (companion.cachedH1Gen == 0)
-        {
-            if (coldCanSwap) companion.fetchActiveAndPin();
-            else             companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_seq_cst);
-            const auto& cb0 = *companion.banks[(size_t) companion.curAudioBank];
-            if (cb0.numPoses > 0) companion.coldStartBank (cb0);
-        }
-        else
-        {
-            companion.audioReadingBank.store (companion.curAudioBank, std::memory_order_seq_cst);
-        }
+        startTogether ({ this, &companion }, commitSeq, onlyCommit);
 
         if (banks[(size_t) curAudioBank]->numPoses <= 0
             && banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses <= 0)
@@ -1056,17 +1041,10 @@ public:
         for (int i = 0; i < n; ++i)
         {
             const bool atStage2Boundary = (pos2 == kB2);
-            if (atStage2Boundary)
-            {
-                const bool swapAllowed = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
-                if (swapAllowed)
-                {
-                    if (activeBank.load (std::memory_order_acquire) != curAudioBank)
-                        fetchActiveAndPin();
-                    if (companion.activeBank.load (std::memory_order_acquire) != companion.curAudioBank)
-                        companion.fetchActiveAndPin();
-                }
-            }
+            if (atStage2Boundary
+                && (activeBank.load (std::memory_order_acquire) != curAudioBank
+                    || companion.activeBank.load (std::memory_order_acquire) != companion.curAudioBank))
+                pinCommitTogether ({ this, &companion }, commitSeq, onlyCommit, false);
             const auto& b  = *banks[(size_t) curAudioBank];
             const auto& cb = *companion.banks[(size_t) companion.curAudioBank];
             const bool hasComp = (cb.numPoses > 0);
@@ -1138,24 +1116,7 @@ public:
                         const std::atomic<uint64_t>* commitSeq = nullptr) noexcept
     {
         if (n <= 0) return;
-        const bool coldCanSwap = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
-        auto prime = [coldCanSwap] (DynamicSideConvolver& c) noexcept
-        {
-            if (c.cachedH1Gen == 0)
-            {
-                if (coldCanSwap) c.fetchActiveAndPin();
-                else             c.audioReadingBank.store (c.curAudioBank, std::memory_order_seq_cst);
-                const auto& b0 = *c.banks[(size_t) c.curAudioBank];
-                if (b0.numPoses > 0) c.coldStartBank (b0);
-            }
-            else
-            {
-                c.audioReadingBank.store (c.curAudioBank, std::memory_order_seq_cst);
-            }
-        };
-        prime (*this);
-        prime (comp1);
-        prime (comp2);
+        startTogether ({ this, &comp1, &comp2 }, commitSeq, kAnyCommit);
 
         if (banks[(size_t) curAudioBank]->numPoses <= 0
             && banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses <= 0)
@@ -1172,19 +1133,11 @@ public:
         for (int i = 0; i < n; ++i)
         {
             const bool atStage2Boundary = (pos2 == kB2);
-            if (atStage2Boundary)
-            {
-                const bool swapAllowed = (commitSeq == nullptr) || ((commitSeq->load (std::memory_order_seq_cst) & 1ull) == 0ull);
-                if (swapAllowed)
-                {
-                    if (activeBank.load (std::memory_order_acquire) != curAudioBank)
-                        fetchActiveAndPin();
-                    if (comp1.activeBank.load (std::memory_order_acquire) != comp1.curAudioBank)
-                        comp1.fetchActiveAndPin();
-                    if (comp2.activeBank.load (std::memory_order_acquire) != comp2.curAudioBank)
-                        comp2.fetchActiveAndPin();
-                }
-            }
+            if (atStage2Boundary
+                && (activeBank.load (std::memory_order_acquire) != curAudioBank
+                    || comp1.activeBank.load (std::memory_order_acquire) != comp1.curAudioBank
+                    || comp2.activeBank.load (std::memory_order_acquire) != comp2.curAudioBank))
+                pinCommitTogether ({ this, &comp1, &comp2 }, commitSeq, kAnyCommit, false);
             const auto& b   = *banks[(size_t) curAudioBank];
             const auto& cb1 = *comp1.banks[(size_t) comp1.curAudioBank];
             const auto& cb2 = *comp2.banks[(size_t) comp2.curAudioBank];
@@ -1266,6 +1219,83 @@ public:
 
 private:
     using WeightArr = std::array<float, kMaxPoseBins>;
+
+    // Wait-free atomic multi-convolver bank swap: snapshots all candidate activeBank indices under a single even commitSeq
+    // BEFORE touching audioReadingBank/curAudioBank, so grouped convolvers can NEVER tear across commits or bypass onlyCommit.
+    static void pinCommitTogether (std::initializer_list<DynamicSideConvolver*> all,
+                                   const std::atomic<uint64_t>* commitSeq, uint64_t onlyCommit, bool onlyCold) noexcept
+    {
+        DynamicSideConvolver* items[4] = {};
+        int count = 0;
+        for (auto* c : all)
+            if (count < 4 && (! onlyCold || c->cachedH1Gen == 0))
+                items[count++] = c;
+        if (count == 0) return;
+
+        for (int tries = 0; tries < 64; ++tries)
+        {
+            const uint64_t s1 = (commitSeq == nullptr) ? 0ull : commitSeq->load (std::memory_order_seq_cst);
+            if ((s1 & 1ull) != 0ull)
+            {
+                if (tries > 0) continue;   // writer is inside ~20 ns commit; retry when already mid-loop
+                return;
+            }
+            if (onlyCommit != kAnyCommit && s1 != onlyCommit)
+                return;
+
+            int cand[4] = {};
+            bool anyChange = false;
+            for (int k = 0; k < count; ++k)
+            {
+                cand[k] = items[k]->activeBank.load (std::memory_order_seq_cst);
+                if (cand[k] != items[k]->curAudioBank) anyChange = true;
+            }
+            if (! anyChange)
+                return;
+
+            // Pre-pin verify: if commitSeq moved while reading activeBank, retry without unpinning curAudioBank
+            if (commitSeq != nullptr && commitSeq->load (std::memory_order_seq_cst) != s1)
+                continue;
+
+            // Publish hazard pins for the verified single-commit candidate slots
+            for (int k = 0; k < count; ++k)
+                items[k]->audioReadingBank.store (cand[k], std::memory_order_seq_cst);
+
+            // Post-pin verify: confirm all slots still belong to s1 (or at most one subsequent commit that could not reuse s1's active slots)
+            bool activeUnchanged = true;
+            for (int k = 0; k < count; ++k)
+                if (items[k]->activeBank.load (std::memory_order_seq_cst) != cand[k]) activeUnchanged = false;
+            const uint64_t s2 = (commitSeq == nullptr) ? 0ull : commitSeq->load (std::memory_order_seq_cst);
+            if ((s2 == s1 && activeUnchanged) || (onlyCommit != kAnyCommit && s2 == s1 + 2ull))
+            {
+                for (int k = 0; k < count; ++k)
+                    items[k]->curAudioBank = cand[k];
+                return;
+            }
+            // Only possible if a concurrent commit raced right after pin; if restricted by onlyCommit, fall back to latest even commit together so banks stay matched
+            if (onlyCommit != kAnyCommit)
+                onlyCommit = kAnyCommit;
+        }
+    }
+
+    // The banks a call begins with. A convolver that has not played yet takes the newest one at once, but only together with the
+    // first of them: when that one is playing and still has to change at the next boundary, the newcomer waits on its own present
+    // bank. (Warm start of the Equalizer APO editor: the low bass was there twice for up to 512 samples, in the old bank of one
+    // convolver and in the new bank of the other.) What was committed together is taken together, too: when the commit count moves
+    // while the banks are being taken, they are taken again.
+    static void startTogether (std::initializer_list<DynamicSideConvolver*> all, const std::atomic<uint64_t>* commitSeq, uint64_t onlyCommit) noexcept
+    {
+        const auto& first = **all.begin();
+        const bool  waits = first.cachedH1Gen != 0 && first.activeBank.load (std::memory_order_acquire) != first.curAudioBank;
+        for (auto* c : all)
+            c->audioReadingBank.store (c->curAudioBank, std::memory_order_seq_cst);
+        if (! waits)
+            pinCommitTogether (all, commitSeq, onlyCommit, true);
+        for (auto* c : all)
+            if (c->cachedH1Gen == 0)
+                if (const auto& b0 = *c->banks[(size_t) c->curAudioBank]; b0.numPoses > 0)
+                    c->coldStartBank (b0);
+    }
 
     struct ScopedSlotGuard
     {

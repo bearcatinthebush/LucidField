@@ -145,6 +145,11 @@ bool moveSharedCacheFileOver (const std::string& fromUtf8, const std::string& to
     std::filesystem::remove (src, ec);
     return moved;
 }
+
+bool readSharedCacheFile (const std::string& pathUtf8, std::vector<char>& bytes)
+{
+    return xtc::profiles::readBinaryResilient (std::filesystem::u8path (pathUtf8), bytes) && ! bytes.empty();
+}
 } // namespace
 
 juce::AudioProcessorValueTreeState::ParameterLayout ClearXtcProcessor::createLayout()
@@ -263,6 +268,7 @@ xtc::Params ClearXtcProcessor::readParams (double sampleRate, const xtc::Measure
     p.curvesOnly          = eqApoGuiHost;
     p.fitCachePathUtf8    = getFitCacheFile().getFullPathName().toStdString();
     p.fitCacheMoveFn      = &moveSharedCacheFileOver;
+    p.fitCacheReadFn      = &readSharedCacheFile;
     return p;
 }
 
@@ -502,13 +508,10 @@ void ClearXtcProcessor::redesign (bool loadNow)
         cachedGuiCenterHdBassR = r.hdBassR;
     }
     const int64_t measMsForCache = myEarsMeasuredEpochMs.load (std::memory_order_relaxed);
-    const int savedMixQForCache  = roomHistoryCount.load (std::memory_order_relaxed) > 0
-                                 ? (int) std::lround (20.0 * (double) std::clamp (roomInvariantMixVal.load (std::memory_order_relaxed), 0.0f, 1.0f))
-                                 : 0;
     const uint64_t cacheStaticKey = (active && ! useCand) ? computeGuiCurvesStaticKey (designRate) : 0;
     if (cacheStaticKey != 0)
     {
-        saveGuiCurvesCache (cacheStaticKey, measMsForCache, savedMixQForCache, c, anchors,
+        saveGuiCurvesCache (cacheStaticKey, measMsForCache, c, anchors,
                             r.hd, r.hdR, r.hdBass, r.hdBassR, (int) activeSet.roomEqPoses.size());
     }
 
@@ -1029,6 +1032,7 @@ void ClearXtcProcessor::checkMicCalFiles (bool forceReload)
     bool changed = false;
     {
         const juce::ScopedLock sl (micCalLock);
+        if (micCalStamp != st) return;                     // changed while this was read, and read again by another thread: that is the newer one
         changed = (fresh.mask() != micCal.mask()
                 || fresh.hashL() != micCal.hashL()
                 || fresh.hashR() != micCal.hashR()
@@ -1238,7 +1242,7 @@ uint64_t ClearXtcProcessor::computeGuiCurvesStaticKey (double targetRate) const
     return h == 0 ? 1ull : h;
 }
 
-void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
+void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs,
                                             const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
                                             const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
                                             const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR,
@@ -1252,11 +1256,11 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     }
     juce::MemoryBlock mb;
     juce::MemoryOutputStream o (mb, false);
-    o.writeInt ((int) 0x33434647u);   // "GFC3" v9 (lean startup cache: keeps nRmPoses & baked XTCM hashes, drops unused frontRm)
-    o.writeInt (9);
+    o.writeInt ((int) 0x33434647u);   // "GFC3" v10 (lean startup cache: keeps nRmPoses & baked XTCM hashes, drops unused frontRm)
+    o.writeInt (10);                  // since v10 with how much alike the room looked, and a checksum at the end
     o.writeInt64 ((int64_t) staticKey);
     o.writeInt64 (measEpochMs);
-    o.writeInt (savedMixQ);
+    o.writeFloat (cachedCurVisSim.load (std::memory_order_relaxed));
     o.writeDouble (c.sampleRate);
     o.writeInt (c.latency);
     o.writeInt (c.numPlants);
@@ -1304,6 +1308,8 @@ void ClearXtcProcessor::saveGuiCurvesCache (uint64_t staticKey, int64_t measEpoc
     }
     o.writeInt (std::clamp (roomEqPoseCnt, 0, 64));
     o.flush();
+    o.writeInt64 ((int64_t) xtc::fnv1a64 (mb.getData(), mb.getSize()));
+    o.flush();
 
     const auto dst = getGuiCurvesCacheFile();
     dst.getParentDirectory().createDirectory();
@@ -1320,13 +1326,23 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     const uint64_t wantKey = computeGuiCurvesStaticKey (wantRate);
     if (wantKey == 0) return false;
 
-    juce::MemoryBlock mb;
-    if (! getGuiCurvesCacheFile().loadFileAsData (mb) || mb.getSize() < 80) return false;
-    juce::MemoryInputStream in (mb, false);
-    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 9) return false;
+    std::vector<char> raw;
+    if (! readSharedCacheFile (getGuiCurvesCacheFile().getFullPathName().toStdString(), raw) || raw.size() < 88) return false;
+    const size_t body = raw.size() - 8;
+    {
+        uint64_t sum = 0;
+        std::memcpy (&sum, raw.data() + body, 8);
+        if (sum != xtc::fnv1a64 (raw.data(), body)) return false;
+    }
+    auto allReal = [] (const std::vector<float>& v) noexcept
+    {
+        return std::all_of (v.begin(), v.end(), [] (float x) { return std::isfinite (x); });
+    };
+    juce::MemoryInputStream in (raw.data(), body, false);
+    if ((uint32_t) in.readInt() != 0x33434647u || in.readInt() != 10) return false;
     if ((uint64_t) in.readInt64() != wantKey) return false;
     const int64_t measEpochMs = in.readInt64();
-    const int     savedMixQ   = in.readInt();
+    const float   savedVisSim = in.readFloat();
 
     Curves c;
     c.sampleRate  = in.readDouble();
@@ -1349,12 +1365,17 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     const int nPts = in.readInt();
     if (nPts <= 1 || nPts > 1024) return false;
 
-    // Verify multi-day age ramp matches the true room-history measurement epoch (even after profile switch mtime changes)
+    if (! (c.sampleRate >= 8000.0 && c.sampleRate <= 1.0e6) || ! std::isfinite (savedVisSim) || ! (invMix >= 0.0f && invMix <= 1.0f)
+        || ! allReal ({ cachedCl.measLowDb, cachedCl.measMidDb, cachedCl.measHighDb, cachedCl.postLowDb, cachedCl.postMidDb, cachedCl.postHighDb }))
+        return false;
+
+    // The share of the earlier days grows with the age of the measurement: the curves are good as long as it is the one they were
+    // worked out with, by the same rule as in run(). (Without the likeness of the room, that share looked wrong from the tenth hour
+    // on wherever the webcam sees the room unchanged, and every start worked everything out again.)
     if (histCnt > 0 && measEpochMs > 0)
     {
         const double ageH = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measEpochMs) / 3600000.0);
-        const int curMixQ = (int) std::lround (20.0 * std::clamp ((ageH - 6.0) / 12.0, 0.0, 1.0));
-        if (curMixQ != savedMixQ)
+        if (std::abs (xtc::meas::roomInvariantMixFor (ageH, savedVisSim) - invMix) >= 0.05f)
             return false;
     }
 
@@ -1365,6 +1386,8 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
             return false;
         v->resize ((size_t) vn);
         if (vn > 0 && in.read (v->data(), (size_t) vn * sizeof (float)) != (int) ((size_t) vn * sizeof (float)))
+            return false;
+        if (! allReal (*v))
             return false;
     }
     if ((int) c.f.size() != nPts || (int) c.sep.size() != nPts)
@@ -1379,6 +1402,8 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
         anchors[(size_t) i].yCm       = in.readFloat();
         anchors[(size_t) i].zCm       = in.readFloat();
         anchors[(size_t) i].synthetic = in.readByte() != 0;
+        if (! allReal ({ anchors[(size_t) i].xCm, anchors[(size_t) i].yCm, anchors[(size_t) i].zCm }))
+            return false;
     }
 
     const int nHd = in.readInt();
@@ -1404,6 +1429,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
 
     const int nRmPoses = in.readInt();
     if (nRmPoses < 0 || nRmPoses > 64) return false;
+    if (! allReal (hd) || ! allReal (hdR) || ! allReal (hdBass) || ! allReal (hdBassR)) return false;
 
     // Record exact file timestamps so run() tick 0 does NOT immediately re-read .xtch unless files actually change
     const auto f    = getMyEarsFile();
@@ -1439,6 +1465,7 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     reportedLatencySamples.store (c.latency, std::memory_order_relaxed);
     roomHistoryCount.store (histCnt, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
+    cachedCurVisSim.store (savedVisSim, std::memory_order_relaxed);
     closedLoopActive.store (cachedCl.active, std::memory_order_relaxed);
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -1864,7 +1891,7 @@ void ClearXtcProcessor::setHeadTrackAcousticScale (float scale)
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.acousticScaleFactor = scale;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
-        cfgScale.store (scale, std::memory_order_relaxed);
+        publishCfgZero (pcfg);
 
         xtc::ht::ControlBlock ctrl {};
         readOrInitControlBlock (pcfg, ctrl);
@@ -2212,18 +2239,40 @@ juce::String ClearXtcProcessor::getActiveEarProfileName() const
     return juce::String::fromUTF8 (xtc::profiles::defaultProfileNameUtf8().c_str());
 }
 
-void ClearXtcProcessor::syncActiveEarProfile()
+bool ClearXtcProcessor::syncActiveEarProfile()
 {
     const juce::ScopedLock sl (profileLock);
     const juce::ScopedLock slHt (htCtrlLock);
     const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
     const auto earsFile  = getMyEarsFile();
     if (earsFile == juce::File() || ! earsFile.existsAsFile())
-        return;
-    xtc::profiles::syncActiveProfile (sigFolder, earsFile.getFullPathName().toStdString());
+        return true;                                        // nobody has measured yet
+    return xtc::profiles::syncActiveProfile (sigFolder, earsFile.getFullPathName().toStdString());
 }
 
-void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual, bool syncActiveProfileNow)
+bool ClearXtcProcessor::reloadActiveEarProfile()
+{
+    const juce::ScopedLock slEars (myEarsCheckLock);
+    {
+        const juce::ScopedLock sl (profileLock);
+        const juce::ScopedLock slHt (htCtrlLock);
+        const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
+        const auto earsFile  = getMyEarsFile();
+        const auto activeId  = xtc::profiles::loadIndex (sigFolder).activeId;
+        xtc::profiles::ProfileHeadTrack ht;
+        bool hasRefTpl = false;
+        if (earsFile == juce::File() || activeId.empty()
+            || ! xtc::profiles::activateProfile (sigFolder, earsFile.getFullPathName().toStdString(), activeId, ht, hasRefTpl, false))
+            return false;
+        applyProfileHeadTrackState (ht);
+    }
+    bumpEarsStamp();
+    checkMyEarsFile (true);
+    return true;
+}
+
+void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual, bool syncActiveProfileNow,
+                                            float distWeight, float distLagUs)
 {
     halfAngleDeg = xtc::ht::clampSpeakerHalfAngle (halfAngleDeg);
     distCm       = xtc::ht::clampSpeakerDistCm (distCm);
@@ -2235,6 +2284,11 @@ void ClearXtcProcessor::setSpeakerGeometry (float halfAngleDeg, float distCm, bo
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.speakerHalfAngleDeg   = halfAngleDeg;
+        if (distWeight >= 0.0f || std::abs (pcfg.speakerDistCm - distCm) > 0.05f)
+        {
+            pcfg.speakerDistWeight = distWeight >= 0.0f ? xtc::ht::clampSpeakerDistWeight (distWeight) : xtc::ht::usualDistWeight (distCm);
+            pcfg.speakerDistLagUs  = distWeight >= 0.0f ? xtc::ht::clampSpeakerDistLagUs  (distLagUs)  : 0.0f;
+        }
         pcfg.speakerDistCm         = distCm;
         pcfg.speakerGeometryManual = manual;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
@@ -2291,6 +2345,8 @@ void ClearXtcProcessor::clearHeadTrackZeroForProfile()
     emptyHt.acousticScaleFactor   = 1.0f;
     emptyHt.speakerHalfAngleDeg   = getSpeakerHalfAngleDeg();
     emptyHt.speakerDistCm         = getSpeakerDistCm();
+    emptyHt.speakerDistWeight     = 0.0f;
+    emptyHt.speakerDistLagUs      = 0.0f;
     emptyHt.speakerGeometryManual = isSpeakerGeometryManual();
     applyProfileHeadTrackState (emptyHt);
 }
@@ -2394,12 +2450,21 @@ bool ClearXtcProcessor::deleteEarProfile (const std::string& profileId, juce::St
         errOut = juce::String::fromUTF8 ("측정 중에는 프로필을 삭제할 수 없어요.");
         return false;
     }
-    std::string fallbackId;
-    bool needSwitch = false;
+    // Strict lock hierarchy: myEarsCheckLock -> profileLock -> htCtrlLock -> ProfileProcessLock.
+    // Release ProfileProcessLock before checkMyEarsFile(true) so designLock never starves the 2 s cross-process mutex.
+    bool switched = false, deleted = false;
+    const juce::ScopedLock slEars (myEarsCheckLock);
     {
         const juce::ScopedLock sl (profileLock);
+        const juce::ScopedLock slHt (htCtrlLock);
         const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
         const auto earsFile  = getMyEarsFile();
+        const xtc::profiles::ProfileProcessLock whole (sigFolder);
+        if (! whole.ok())
+        {
+            errOut = juce::String::fromUTF8 ("프로필을 삭제하지 못했어요.");
+            return false;
+        }
         const auto st = xtc::profiles::ensureInitialized (sigFolder, earsFile != juce::File() ? earsFile.getFullPathName().toStdString() : std::string());
         if (st.list.size() <= 1)
         {
@@ -2408,24 +2473,34 @@ bool ClearXtcProcessor::deleteEarProfile (const std::string& profileId, juce::St
         }
         if (st.activeId == profileId)
         {
-            needSwitch = true;
+            std::string fallbackId;
             for (const auto& p : st.list)
                 if (p.id != profileId) { fallbackId = p.id; break; }
+            if (fallbackId.empty() || earsFile == juce::File())
+            {
+                errOut = juce::String::fromUTF8 ("선택한 프로필을 불러오지 못했어요.");
+                return false;
+            }
+            xtc::profiles::ProfileHeadTrack ht;
+            bool hasRefTpl = false;
+            if (! xtc::profiles::activateProfile (sigFolder, earsFile.getFullPathName().toStdString(), fallbackId, ht, hasRefTpl))
+            {
+                errOut = juce::String::fromUTF8 ("선택한 프로필을 불러오지 못했어요.");
+                return false;
+            }
+            applyProfileHeadTrackState (ht);
+            switched = true;
         }
+        deleted = xtc::profiles::deleteInactiveProfile (sigFolder, profileId);
+        if (! deleted)
+            errOut = juce::String::fromUTF8 ("프로필을 삭제하지 못했어요.");
     }
-    if (needSwitch)
+    if (switched)
     {
-        if (fallbackId.empty() || ! switchEarProfile (fallbackId, errOut))
-            return false;
+        bumpEarsStamp();
+        checkMyEarsFile (true);
     }
-    const juce::ScopedLock sl (profileLock);
-    const auto sigFolder = getSignalFolder().getFullPathName().toStdString();
-    if (! xtc::profiles::deleteInactiveProfile (sigFolder, profileId))
-    {
-        errOut = juce::String::fromUTF8 ("프로필을 삭제하지 못했어요.");
-        return false;
-    }
-    return true;
+    return deleted;
 }
 
 bool ClearXtcProcessor::readHeadTrackPreview (xtc::ht::PreviewBlock& picture, uint64_t& lastSeq) const
@@ -3018,15 +3093,11 @@ void ClearXtcProcessor::stepListeningHabits (int64_t nowMs)
     if (! habitsLoaded)
     {
         habitsLoaded = true;
-        const auto f = getHabitsFile();
-        if (f.existsAsFile())
-        {
-            if (! xtc::habits::ListeningHabits::parse (f.loadFileAsString().toStdString(), listeningHabits))
-            {
-                listeningHabits = {};
-                writeSignalFile (f, listeningHabits.serialize());   // reset legacy polluted v1 file to clean v2
-            }
-        }
+        std::string raw;
+        xtc::habits::ListeningHabits found {};
+        if (xtc::ht::readTextFileResilient (std::filesystem::u8path (getHabitsFile().getFullPathName().toStdString()), raw)
+            && ! xtc::habits::ListeningHabits::parse (raw, found))
+            writeSignalFile (getHabitsFile(), found.serialize());   // reset legacy polluted v1 file to clean v2
         lastHabitSaveMs = nowMs;
     }
 
@@ -3051,7 +3122,7 @@ void ClearXtcProcessor::stepListeningHabits (int64_t nowMs)
     }
     if (habitsDirty && (nowMs - lastHabitSaveMs) >= 30000)
     {
-        if (writeSignalFile (getHabitsFile(), listeningHabits.serialize()))
+        if (saveListeningHabits())
         {
             habitsDirty = false;
             lastHabitSaveMs = nowMs;
@@ -3059,11 +3130,32 @@ void ClearXtcProcessor::stepListeningHabits (int64_t nowMs)
     }
 }
 
+// Adds the seconds noted since the last time to those in the file. There can be two engines (two outputs, or the one before
+// during an update), and each of them used to put its own old total back over the other's.
+bool ClearXtcProcessor::saveListeningHabits()
+{
+    const auto f = getHabitsFile();
+    xtc::habits::ListeningHabits all {};
+    if (f.existsAsFile())
+    {
+        std::string raw;
+        if (! xtc::ht::readTextFileResilient (std::filesystem::u8path (f.getFullPathName().toStdString()), raw))
+            return false;                                   // in use: the seconds stay here until the next time
+        if (! xtc::habits::ListeningHabits::parse (raw, all))
+            all = {};
+    }
+    all.add (listeningHabits);
+    if (! writeSignalFile (f, all.serialize()))
+        return false;
+    listeningHabits = {};
+    return true;
+}
+
 void ClearXtcProcessor::flushListeningHabits()
 {
     if (! engineStatusWriter || ! habitsDirty)
         return;
-    if (writeSignalFile (getHabitsFile(), listeningHabits.serialize()))
+    if (saveListeningHabits())
         habitsDirty = false;
 }
 
@@ -3462,6 +3554,11 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
                 {
                     if (loadedHasAuto)
                     {
+                        if (std::abs (pcfg.speakerDistCm - syncDist) > 0.5f)
+                        {
+                            pcfg.speakerDistWeight = xtc::ht::usualDistWeight (syncDist);
+                            pcfg.speakerDistLagUs  = 0.0f;
+                        }
                         pcfg.speakerHalfAngleDeg = syncAng;
                         pcfg.speakerDistCm       = syncDist;
                     }
@@ -3564,11 +3661,7 @@ void ClearXtcProcessor::run()
                 if (engCfgLoaded)
                 {
                     htConfigEnabled.store (pcfg.enabled, std::memory_order_relaxed);
-                    cfgZeroCx.store       (pcfg.zeroCx, std::memory_order_relaxed);
-                    cfgZeroCy.store       (pcfg.zeroCy, std::memory_order_relaxed);
-                    cfgZeroFaceW.store    (pcfg.zeroFaceW, std::memory_order_relaxed);
-                    cfgScale.store        (pcfg.acousticScaleFactor, std::memory_order_relaxed);
-                    cfgHasZero.store           (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_release);
+                    publishCfgZero (pcfg);
                     cfgSpeakerGeomManual.store (pcfg.speakerGeometryManual, std::memory_order_relaxed);
                     const float prevAng  = cfgSpeakerHalfAngleDeg.exchange (pcfg.speakerHalfAngleDeg, std::memory_order_relaxed);
                     const float prevDist = cfgSpeakerDistCm.exchange       (pcfg.speakerDistCm, std::memory_order_relaxed);
@@ -3640,7 +3733,7 @@ void ClearXtcProcessor::run()
 void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
-    maxBlock = juce::jmax (1, samplesPerBlock);
+    maxBlock = juce::jlimit (1, 4096, samplesPerBlock);
     const juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maxBlock, 2 };
     const juce::dsp::ProcessSpec mono { sampleRate, (juce::uint32) maxBlock, 1 };
 
@@ -3729,7 +3822,7 @@ void ClearXtcProcessor::prepareAudioChainLocked (double sampleRate, int samplesP
 void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
-    maxBlock = juce::jmax (1, samplesPerBlock);
+    maxBlock = juce::jlimit (1, 4096, samplesPerBlock);
     const juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) maxBlock, 2 };
     const juce::dsp::ProcessSpec mono { sampleRate, (juce::uint32) maxBlock, 1 };
 
@@ -3805,8 +3898,16 @@ void ClearXtcProcessor::prepareGuiFastChainLocked (double sampleRate, int sample
         bassBank[0].hdR = (&cHdR == &cachedGuiCenterHd) ? bassBank[0].hd : xtc::addedBassFilter (cHdR, xtcDelay, sampleRate);
     }
 
+    // The third convolver begins with nothing: when the first full design arrives with a low bass of its own, all three go over from
+    // the banks above to the new ones in the same moment
+    std::vector<xtc::dyn::PoseFilterTapSet> noSub (1);
+    noSub[0].kind = xtc::dyn::kPoseCenter;
+    noSub[0].hd.assign (cachedGuiCenterHd.size(), 0.0f);
+    noSub[0].hdR = noSub[0].hd;
+
     dynamicConvolver.loadPoseBank (bank, nullptr, xtcDelay, useSplit);
     bassConvolver.loadPoseBank (bassBank, &dynamicConvolver, xtcDelay, useSplit);
+    subConvolver.loadPoseBank (noSub, &dynamicConvolver, xtcDelay, useSplit);
     splitBassPreDelay.store (useSplit, std::memory_order_release);
     subBandEnabled.store (false, std::memory_order_release);
     dynamicConvolver.reset();
@@ -4007,14 +4108,15 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     updateAudioHeadPose (nowMs, n);
 
     // If waking from deep silence (all audio delay/FIR rings guaranteed 0), snap tracked delay & weights directly to live pose
+    // (keep banks pinned until processPair/processTriple swaps all grouped convolvers atomically under bankCommitSeq)
     if (wasEngineSleeping && ! engineSleeping)
     {
         wavefrontTracker.snapToTarget();
         bassTracker.snapToTarget();
         subTracker.snapToTarget();
-        dynamicConvolver.snapWeightsToTarget();
-        bassConvolver.snapWeightsToTarget();
-        subConvolver.snapWeightsToTarget();
+        dynamicConvolver.snapWeightsToTarget (false);
+        bassConvolver.snapWeightsToTarget (false);
+        subConvolver.snapWeightsToTarget (false);
     }
 
     double sumMid2 = 0.0, sumSide2 = 0.0, sumDelta2 = 0.0;
@@ -4077,9 +4179,9 @@ void ClearXtcProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
                 centreDelay.reset();
                 sideRefDelay.reset();
                 bypassDelay.reset();
-                dynamicConvolver.clearSignalHistory();
-                bassConvolver.clearSignalHistory();
-                subConvolver.clearSignalHistory();
+                dynamicConvolver.clearSignalHistory (false);
+                bassConvolver.clearSignalHistory (false);
+                subConvolver.clearSignalHistory (false);
                 wavefrontTracker.clearSignalHistory();
                 bassTracker.clearSignalHistory();
                 subTracker.clearSignalHistory();
@@ -4280,6 +4382,7 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         const int sideDrainNeed = std::max ({ 1024, activeFilterTaps.load (std::memory_order_relaxed),
                                               (int) std::ceil (tailSeconds.load (std::memory_order_relaxed)
                                                                * std::max (8000.0, currentSampleRate.load (std::memory_order_relaxed))) }) + 1024;
+        const uint64_t commitSeen = bankCommitSeq.load (std::memory_order_seq_cst);   // before the next line: banks for three convolvers bring it with them
         const bool useSub = subBandEnabled.load (std::memory_order_acquire);
         const bool sideAsleepThisSub = (maxAbsSide <= 1.0e-15f && convolverSleeping);
         if (sideAsleepThisSub)
@@ -4299,27 +4402,27 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
             if (convolverSleeping)
             {
                 convolverSleeping = false;
-                dynamicConvolver.snapWeightsToTarget();
-                bassConvolver.snapWeightsToTarget();
-                if (useSub) subConvolver.snapWeightsToTarget();
+                dynamicConvolver.snapWeightsToTarget (false);     // the newest banks are taken together just below
+                bassConvolver.snapWeightsToTarget (false);
+                if (useSub) subConvolver.snapWeightsToTarget (false);
                 bassTracker.snapToTarget();
                 if (useSub) subTracker.snapToTarget();
             }
             if (useSub)
                 dynamicConvolver.processTriple (dIn, sbL, sbR, bassConvolver, upL, upR, subConvolver, subL, subR, m, &bankCommitSeq);
             else
-                dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, upL, upR, m, &bankCommitSeq);
+                dynamicConvolver.processPair (dIn, sbL, sbR, bassConvolver, upL, upR, m, &bankCommitSeq, commitSeen);
             if (maxAbsSide <= 1.0e-15f)
             {
                 sideSilentSamples += m;
                 if (sideSilentSamples >= sideDrainNeed)
                 {
-                    dynamicConvolver.clearSignalHistory();
-                    bassConvolver.clearSignalHistory();
+                    dynamicConvolver.clearSignalHistory (false);
+                    bassConvolver.clearSignalHistory (false);
                     bassTracker.clearSignalHistory();
                     if (useSub)
                     {
-                        subConvolver.clearSignalHistory();
+                        subConvolver.clearSignalHistory (false);
                         subTracker.clearSignalHistory();
                     }
                     convolverSleeping = true;
@@ -4451,9 +4554,10 @@ float ClearXtcProcessor::processChain (float* L, float* R, int n, double& outDel
         minShare = std::min (minShare, limiter.getLowestBassShare());
     }
     bassShare.store (minShare, std::memory_order_relaxed);
+    // For the screen only: 0.55 and 0.12 of the way per 10 ms, however long the host's blocks are
     const float prevG = meterGuardShare.load (std::memory_order_relaxed);
-    meterGuardShare.store (minGuard < prevG ? prevG + 0.55f * (minGuard - prevG) : prevG + 0.12f * (minGuard - prevG),
-                           std::memory_order_relaxed);
+    const float tens  = (float) n / (float) std::max (80.0, 0.010 * currentSampleRate.load (std::memory_order_relaxed));
+    meterGuardShare.store (minGuard + std::pow (minGuard < prevG ? 0.45f : 0.88f, tens) * (prevG - minGuard), std::memory_order_relaxed);
     return minGain;
 }
 

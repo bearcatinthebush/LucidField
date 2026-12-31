@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
+#include <thread>
 #include "XtcDesign.h"
 #include "Limiter.h"
 #include "EngineBridge.h"
@@ -188,7 +189,9 @@ public:
     float getSpeakerDistCm() const noexcept       { return cfgSpeakerDistCm.load (std::memory_order_relaxed); }
     bool  isSpeakerGeometryManual() const noexcept{ return cfgSpeakerGeomManual.load (std::memory_order_relaxed); }
     bool  isMyEarsFullLoadedForTest() const noexcept { return myEarsFullLoaded.load (std::memory_order_acquire); }
-    void  setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual = true, bool syncActiveProfileNow = true);
+    // distWeight, distLagUs: what is known about the distance (meas::PlacementInUse); < 0 = nothing but the distance itself
+    void  setSpeakerGeometry (float halfAngleDeg, float distCm, bool manual = true, bool syncActiveProfileNow = true,
+                              float distWeight = -1.0f, float distLagUs = 0.0f);
     void  setSpeakerGeometryAuto();
 
     // Multi-listener ear profiles (each listener keeps their own .xtch + face templates + seat zero; room map stays shared)
@@ -198,7 +201,8 @@ public:
     bool duplicateCurrentEarProfile (const juce::String& name, juce::String& errOut);
     bool renameEarProfile (const std::string& profileId, const juce::String& newName, juce::String& errOut);
     bool deleteEarProfile (const std::string& profileId, juce::String& errOut);
-    void syncActiveEarProfile();
+    bool syncActiveEarProfile();      // false: what the present listener uses could not be kept
+    bool reloadActiveEarProfile();    // back to what the active profile holds, without storing what is in use now
     void clearHeadTrackZeroForProfile();
     bool registerCurrentAsNewProfile (const juce::String& name, juce::String& errOut);
     void notifyEarsFileReplaced();
@@ -242,11 +246,12 @@ private:
     void writeEngineStatus();
     void stepListeningHabits (int64_t nowMs);
     void flushListeningHabits();
+    bool saveListeningHabits();
     void publishTelemetry (bool fromAudioThread, int64_t nowMs) noexcept;
     void checkMyEarsFile (bool forceReload = false);
     uint64_t computeGuiCurvesStaticKey (double targetRate) const;
     bool tryLoadGuiCurvesCache();
-    void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs, int savedMixQ,
+    void saveGuiCurvesCache (uint64_t staticKey, int64_t measEpochMs,
                              const Curves& c, const std::vector<PoseAnchorPoint>& anchors,
                              const std::vector<float>& centerHd, const std::vector<float>& centerHdR,
                              const std::vector<float>& centerHdBass, const std::vector<float>& centerHdBassR,
@@ -549,12 +554,15 @@ private:
     std::atomic<bool> htConfigEnabled { false };
     std::atomic<uint32_t> cfgZeroSeq { 0 };           // even-seq lock-free snapshot guard for cfgZero* + cfgScale
     std::atomic<bool> cfgHasZero { false };
+    std::atomic<bool> cfgZeroWriting { false };       // one writer at a time: the panel's thread or the worker
     std::atomic<float> cfgZeroCx { 0.5f }, cfgZeroCy { 0.5f }, cfgZeroFaceW { 0.18f }, cfgScale { 1.0f };
     bool profilesHealedOnce = false;
     void publishCfgZero (const xtc::ht::PersistedConfig& pcfg) noexcept
     {
-        const uint32_t s = cfgZeroSeq.load (std::memory_order_relaxed);
-        cfgZeroSeq.store ((s & ~1u) + 1u, std::memory_order_release);
+        // The only way to these values. Never called by the audio thread, which only reads them and never waits
+        while (cfgZeroWriting.exchange (true, std::memory_order_acquire))
+            std::this_thread::yield();
+        cfgZeroSeq.fetch_add (1u, std::memory_order_acq_rel);       // odd: being written
         std::atomic_thread_fence (std::memory_order_seq_cst);
         cfgZeroCx.store    (pcfg.zeroCx, std::memory_order_relaxed);
         cfgZeroCy.store    (pcfg.zeroCy, std::memory_order_relaxed);
@@ -562,7 +570,8 @@ private:
         cfgScale.store     (pcfg.acousticScaleFactor, std::memory_order_relaxed);
         cfgHasZero.store   (pcfg.hasZero && pcfg.zeroFaceW > 0.02f, std::memory_order_relaxed);
         std::atomic_thread_fence (std::memory_order_seq_cst);
-        cfgZeroSeq.store ((s & ~1u) + 2u, std::memory_order_release);
+        cfgZeroSeq.fetch_add (1u, std::memory_order_acq_rel);
+        cfgZeroWriting.store (false, std::memory_order_release);
     }
     std::atomic<float> cfgSpeakerHalfAngleDeg { xtc::ht::kDefaultSpeakerHalfAngleDeg };
     std::atomic<float> cfgSpeakerDistCm       { xtc::ht::kDefaultSpeakerDistCm };
@@ -588,7 +597,7 @@ private:
     float   sentSpkHalfAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg, sentSpkDistCm = xtc::ht::kDefaultSpeakerDistCm;
     float   cameraDistCm = 90.0f;            // the webcam's distance from the zero, for the head's rotation in the room (audio thread)
 
-    xtc::habits::ListeningHabits listeningHabits;
+    xtc::habits::ListeningHabits listeningHabits;      // only what is not in the file yet
     bool    habitsLoaded = false, habitsDirty = false;
     int64_t lastHabitSampleMs = 0, lastHabitSaveMs = 0;
 

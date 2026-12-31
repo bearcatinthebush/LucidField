@@ -983,6 +983,10 @@ constexpr uint32_t kFineCacheTagLF04   = 0x4C463034u;   // "LF04" (v1.4-v1.8 fil
 constexpr uint32_t kFineCacheTagLF05   = 0x4C463035u;   // "LF05" (v1.9-v1.15 files: front auto-upgraded to LF06 early-reflection subband 3, XTPM preserved)
 constexpr uint32_t kFineCacheTag       = 0x4C463036u;   // "LF06" (v1.16.0: coherent 1.5-12 ms early-reflection subband 3 + 6 ms direct-mag cone; the cone is gone, the fit itself unchanged)
 
+// A number that can stand in an ear file. Everything in there is around 1; what is a million times that (or no number at all)
+// comes from a damaged file, and its squares would run over further on.
+inline bool believable (float v) noexcept { return std::abs (v) <= 1.0e6f; }
+
 // geometricSides: combine the left-source and right-source interaural ratios by their geometric
 // mean instead of the arithmetic mean. For in-ear measurements this cancels a sensitivity / phase
 // mismatch between the two microphones exactly (it multiplies one side's ratio and divides the other's).
@@ -992,12 +996,17 @@ constexpr uint32_t kFineCacheTag       = 0x4C463036u;   // "LF06" (v1.16.0: cohe
 inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bool geometricSides = false,
                              double smoothOctaves = 1.0 / 6.0)
 {
+    if (data == nullptr || size < 20) return false;
     const auto* p = static_cast<const uint8_t*> (data);
     const uint8_t* end = p + size;
-    auto rd = [&] (void* dst, size_t n) { if (p + n > end) return false; std::memcpy (dst, p, n); p += n; return true; };
+    auto rd = [&] (void* dst, size_t n) { if (n > (size_t) (end - p)) return false; std::memcpy (dst, p, n); p += n; return true; };
+    auto real = [] (const std::vector<float>& v) { for (float f : v) if (! believable (f)) return false; return true; };
+    auto broken = [&out] { out = MeasuredSet(); return false; };        // nothing of a broken file stays
     char magic[4]; uint32_t version, fs, taps, nSub;
     if (! rd (magic, 4) || std::memcmp (magic, "XTCH", 4) != 0) return false;
     if (! rd (&version, 4) || (version != 1 && version != 2) || ! rd (&fs, 4) || ! rd (&taps, 4) || ! rd (&nSub, 4)) return false;
+    // What the head of the file says is only asked for in memory when it can be true
+    if (fs < 8000 || fs > 1000000 || taps < 16 || taps > 65536 || nSub < 1 || nSub > 1024) return false;
 
     out = MeasuredSet();
     out.ownEars = geometricSides;
@@ -1011,9 +1020,10 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
     for (uint32_t s = 0; s < nSub; ++s)
     {
         uint32_t nameLen, nAz; float prio;
-        if (! rd (&nameLen, 4) || nameLen > 256) return false;
+        if (! rd (&nameLen, 4) || nameLen > 256) return broken();
         std::string name (nameLen, ' ');
-        if (! rd (name.data(), nameLen) || ! rd (&prio, 4) || ! rd (&nAz, 4)) return false;
+        if (! rd (name.data(), nameLen) || ! rd (&prio, 4) || ! rd (&nAz, 4) || ! believable (prio) || prio < 0.0f) return broken();
+        if (nAz < 1 || nAz > 1024 || (size_t) (end - p) / (4 + 8 * (size_t) taps) < (size_t) nAz) return broken();
         // own-ear files name their positions "MyEars-<n>" and store priority 1: weight them by posture
         if (geometricSides && prio == 1.0f && name.rfind ("MyEars-", 0) == 0)
             prio = ownEarPositionWeight (std::atoi (name.c_str() + 7));
@@ -1023,7 +1033,8 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         for (auto& r : raw)
         {
             float az; r.l.resize (taps); r.r.resize (taps);
-            if (! rd (&az, 4) || ! rd (r.l.data(), taps * 4) || ! rd (r.r.data(), taps * 4)) return false;
+            if (! rd (&az, 4) || ! rd (r.l.data(), (size_t) taps * 4) || ! rd (r.r.data(), (size_t) taps * 4)) return broken();
+            if (! std::isfinite (az) || ! real (r.l) || ! real (r.r)) return broken();
             r.az = az;
         }
         if (geometricSides && ! gotFallbackAngle && ! raw.empty() && std::abs (raw[0].az) >= 5.0)
@@ -1081,9 +1092,10 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 const auto& co = side == 0 ? R : L;
                 double meanPow = 0; for (int k = 0; k < H; ++k) meanPow += std::norm (ip[(size_t) k]); meanPow /= H;
                 gSide[side].resize ((size_t) H);
+                const double reg = std::max (1e-3 * meanPow, 1e-30);
                 for (int k = 0; k < H; ++k)
                 {
-                    gSide[side][(size_t) k] = co[(size_t) k] * std::conj (ip[(size_t) k]) / (std::norm (ip[(size_t) k]) + 1e-3 * meanPow);
+                    gSide[side][(size_t) k] = co[(size_t) k] * std::conj (ip[(size_t) k]) / (std::norm (ip[(size_t) k]) + reg);
                     gAcc[(size_t) k] += gSide[side][(size_t) k];
                 }
                 ++nAcc;
@@ -1167,9 +1179,10 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     double meanPow = 0; for (int k = 0; k < H; ++k) meanPow += std::norm (den[(size_t) k]); meanPow /= H;
                     std::vector<float> l ((size_t) H);
                     std::vector<cd> cu ((size_t) H + 1, 0.0);
+                    const double reg = std::max (1e-3 * meanPow, 1e-30);
                     for (int k = 0; k < H; ++k)
                     {
-                        const cd g = num[(size_t) k] * std::conj (den[(size_t) k]) / (std::norm (den[(size_t) k]) + 1e-3 * meanPow);
+                        const cd g = num[(size_t) k] * std::conj (den[(size_t) k]) / (std::norm (den[(size_t) k]) + reg);
                         l[(size_t) k] = (float) std::log (std::max (std::abs (g), 1e-6));
                         cu[(size_t) k + 1] = cu[(size_t) k] + (std::abs (g) > 1e-12 ? g / std::abs (g) : cd (1.0));
                     }
@@ -1271,6 +1284,11 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     out.longFront[i].h[q].resize (ltaps);
                     rd (out.longFront[i].h[q].data(), (size_t) ltaps * 4);
                 }
+            bool whole = true;
+            for (const auto& f : out.longFront)
+                for (const auto& h : f.h)
+                    whole = whole && real (h);
+            if (! whole) { out.longFront.clear(); p = end; }
         }
         else p = end;
     }
@@ -1280,7 +1298,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         uint32_t fver = 0, tag = 0, nBins = 0; double binHz = 0.0;
         if (rd (&fver, 4) && rd (&tag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
             && fver == 1 && (tag == kFineCacheTag || tag == kFineCacheTagLF05 || tag == kFineCacheTagLF04 || tag == kFineCacheTagLegacy)
-            && binHz > 0.0 && nBins > 0 && nBins <= 131073
+            && std::isfinite (binHz) && binHz > 0.0 && nBins > 0 && nBins <= 131073
             && (size_t) (end - p) >= (size_t) nBins * 16)
         {
             const bool acceptCache = (tag == kFineCacheTag) || out.longFront.empty();
@@ -1289,13 +1307,22 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 out.cachedFineBinHz = binHz;
                 out.cachedFineHL.resize (nBins);
                 out.cachedFineHR.resize (nBins);
+                bool whole = true;
                 for (auto* dst : { &out.cachedFineHL, &out.cachedFineHR })
                     for (uint32_t k = 0; k < nBins; ++k)
                     {
                         float re = 0.0f, im = 0.0f;
                         rd (&re, 4); rd (&im, 4);
+                        whole = whole && believable (re) && believable (im);
                         (*dst)[k] = cd (re, im);
                     }
+                if (! whole)        // then it is worked out anew from the responses, and what follows is not to be trusted either
+                {
+                    out.cachedFineBinHz = 0.0;
+                    out.cachedFineHL.clear();
+                    out.cachedFineHR.clear();
+                    p = end;
+                }
             }
             else
             {
@@ -1323,18 +1350,29 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 if (! rd (&cp.kind, 4) || ! rd (&cp.xCm, 4) || ! rd (&cp.zCm, 4) || ! rd (&cp.yawDeg, 4)
                     || (pver >= 3 && ! rd (&cp.yCm, 4))
                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
-                    || cp.binHz <= 0.0 || pBins == 0 || pBins > 131073
+                    || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm) || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
+                    || ! std::isfinite (cp.binHz) || cp.binHz <= 0.0 || pBins == 0 || pBins > 131073
                     || (size_t) (end - p) < (size_t) pBins * 16)
+                {
+                    p = end;        // where the next part would begin is not known
                     break;
+                }
                 cp.hL.resize (pBins);
                 cp.hR.resize (pBins);
+                bool whole = true;
                 for (auto* dst : { &cp.hL, &cp.hR })
                     for (uint32_t k = 0; k < pBins; ++k)
                     {
                         float re = 0.0f, im = 0.0f;
                         rd (&re, 4); rd (&im, 4);
+                        whole = whole && believable (re) && believable (im);
                         (*dst)[k] = cd (re, im);
                     }
+                if (! whole)
+                {
+                    p = end;
+                    break;
+                }
                 out.cachedPoses.push_back (std::move (cp));
             }
         }
@@ -1378,9 +1416,11 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         if (rd (&rver, 4) && rd (&rBinHz, 8) && rd (&rBins, 4)
             && rd (&mLo, 4) && rd (&mMi, 4) && rd (&mHi, 4)
             && rd (&pLo, 4) && rd (&pMi, 4) && rd (&pHi, 4)
-            && rver == 1u && rBinHz > 0.0 && rBins > 0u && rBins <= 131073u
+            && rver == 1u && std::isfinite (rBinHz) && rBinHz > 0.0 && rBins > 0u && rBins <= 131073u
             && (size_t) (end - p) >= (size_t) rBins * 16)
         {
+            for (float* db : { &mLo, &mMi, &mHi, &pLo, &pMi, &pHi })       // only shown, never used for the filters
+                if (! std::isfinite (*db)) *db = 0.0f;
             ClosedLoopResidual cr;
             cr.binHz      = rBinHz;
             cr.measLowDb  = mLo; cr.measMidDb = mMi; cr.measHighDb = mHi;
@@ -1393,7 +1433,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 {
                     float re = 1.0f, im = 0.0f;
                     rd (&re, 4); rd (&im, 4);
-                    if (! std::isfinite (re) || ! std::isfinite (im)) finiteOk = false;
+                    if (! believable (re) || ! believable (im)) finiteOk = false;
                     (*dst)[k] = cd (re, im);
                 }
             if (finiteOk)
@@ -1539,6 +1579,8 @@ struct Params
     std::string fitCachePathUtf8;
     // Optional atomic rename/ACL-preserving mover (e.g. xtc::meas::moveFileOver) so LOCAL SERVICE and Users share the cache safely.
     bool (*fitCacheMoveFn) (const std::string&, const std::string&) = nullptr;
+    // Optional reader that lets another program replace the file while it is read
+    bool (*fitCacheReadFn) (const std::string&, std::vector<char>&) = nullptr;
     const MeasuredSet* measured = nullptr;
 };
 
@@ -3230,37 +3272,96 @@ inline FitCacheKey makeFitCacheKey (const std::vector<FrontResponses>& longFront
     return { lo, hi };
 }
 
-inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& want, PooledFit& out)
+// FNV-1a over bytes. The files that keep worked-out results end with it, so that a damaged one is worked out anew.
+inline uint64_t fnv1a64 (const void* data, size_t n) noexcept
 {
-    if (cachePathUtf8.empty()) return false;
-    std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
-    if (! in) return false;
-    uint32_t magic = 0, ver = 0, nSlots = 0;
-    if (! in.read ((char*) &magic, 4) || ! in.read ((char*) &ver, 4) || ! in.read ((char*) &nSlots, 4))
-        return false;
-    if (magic != 0x3143464Cu || (ver != 1u && ver != 2u) || nSlots == 0 || nSlots > 8)
-        return false;
-    for (uint32_t s = 0; s < nSlots; ++s)
+    const auto* p = static_cast<const unsigned char*> (data);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; ++i)
+        h = (h ^ (uint64_t) p[i]) * 1099511628211ull;
+    return h;
+}
+
+struct FitCacheSlot { FitCacheKey k; double binHz = 0.0; uint32_t nBins = 0, hasBase = 0; size_t at = 0; size_t bytes() const noexcept { return (size_t) nBins * (hasBase ? 32u : 16u); } };
+
+// Where the fits lie in the file, up to the first one that is not whole. Version 3 (from 2027-01-01) ends with a checksum over
+// everything before it. hasBase: 8 numbers per bin in the files of versions 1.6 to 1.17; the last four are not used any more.
+inline std::vector<FitCacheSlot> fitCacheSlots (const std::vector<char>& file)
+{
+    std::vector<FitCacheSlot> slots;
+    uint32_t head[3] = {};
+    if (file.size() < sizeof (head))
+        return slots;
+    std::memcpy (head, file.data(), sizeof (head));
+    if (head[0] != 0x3143464Cu || head[1] < 1u || head[1] > 3u || head[2] == 0 || head[2] > 8)
+        return slots;
+    size_t end = file.size(), pos = sizeof (head);
+    if (head[1] >= 3u)
     {
-        FitCacheKey k;
-        double binHz = 0.0;
-        uint32_t nBins = 0, hasBase = 0;
-        if (! in.read ((char*) &k.lo, 8) || ! in.read ((char*) &k.hi, 8)
-            || ! in.read ((char*) &binHz, 8) || ! in.read ((char*) &nBins, 4)
-            || binHz <= 0.0 || nBins == 0 || nBins > 131073)
-            return false;
-        if (ver >= 2u && (! in.read ((char*) &hasBase, 4) || hasBase > 1u))
-            return false;
-        const size_t floatsPerBin = hasBase ? 8u : 4u;   // 8 in the files of versions 1.6 to 1.17; the last four are not used any more
-        if (k == want)
+        uint64_t sum = 0;
+        if (end < pos + sizeof (sum))
+            return slots;
+        end -= sizeof (sum);
+        std::memcpy (&sum, file.data() + end, sizeof (sum));
+        if (sum != fnv1a64 (file.data(), end))
+            return slots;
+    }
+    auto rd = [&] (void* to, size_t n) noexcept
+    {
+        if (n > end - pos) return false;
+        std::memcpy (to, file.data() + pos, n);
+        pos += n;
+        return true;
+    };
+    for (uint32_t s = 0; s < head[2]; ++s)
+    {
+        FitCacheSlot e;
+        if (! rd (&e.k.lo, 8) || ! rd (&e.k.hi, 8) || ! rd (&e.binHz, 8) || ! rd (&e.nBins, 4)
+            || (head[1] >= 2u && ! rd (&e.hasBase, 4))
+            || ! std::isfinite (e.binHz) || e.binHz <= 0.0 || e.nBins == 0 || e.nBins > 131073 || e.hasBase > 1u
+            || e.bytes() > end - pos)
+            break;
+        e.at = pos;
+        pos += e.bytes();
+        slots.push_back (e);
+    }
+    return slots;
+}
+
+inline bool readFitCacheFile (const std::string& cachePathUtf8, std::vector<char>& out,
+                              bool (*readFn) (const std::string&, std::vector<char>&))
+{
+    out.clear();
+    if (cachePathUtf8.empty())
+        return false;
+    if (readFn != nullptr)
+        return readFn (cachePathUtf8, out);
+    std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
+    if (! in)
+        return false;
+    out.assign (std::istreambuf_iterator<char> (in), std::istreambuf_iterator<char>());
+    return ! out.empty();
+}
+
+inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& want, PooledFit& out,
+                          bool (*readFn) (const std::string&, std::vector<char>&) = nullptr)
+{
+    std::vector<char> file;
+    if (! readFitCacheFile (cachePathUtf8, file, readFn))
+        return false;
+    for (const auto& s : fitCacheSlots (file))
+        if (s.k == want)
         {
-            std::vector<float> buf ((size_t) nBins * floatsPerBin);
-            if (! in.read ((char*) buf.data(), (std::streamsize) (buf.size() * 4)))
-                return false;
-            out.binHz = binHz;
-            out.hL.resize (nBins);
-            out.hR.resize (nBins);
-            for (uint32_t i = 0; i < nBins; ++i)
+            const size_t floatsPerBin = s.hasBase ? 8u : 4u;
+            std::vector<float> buf ((size_t) s.nBins * floatsPerBin);
+            std::memcpy (buf.data(), file.data() + s.at, buf.size() * 4);
+            for (const float v : buf)
+                if (! std::isfinite (v))
+                    return false;
+            out.binHz = s.binHz;
+            out.hL.resize (s.nBins);
+            out.hR.resize (s.nBins);
+            for (uint32_t i = 0; i < s.nBins; ++i)
             {
                 const size_t o = (size_t) i * floatsPerBin;
                 out.hL[i] = cd (buf[o + 0], buf[o + 1]);
@@ -3268,13 +3369,12 @@ inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& w
             }
             return true;
         }
-        in.seekg ((std::streamoff) ((size_t) nBins * floatsPerBin * 4u), std::ios::cur);
-    }
     return false;
 }
 
 inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& key, const PooledFit& fit,
-                           bool (*moveFn) (const std::string&, const std::string&) = nullptr)
+                           bool (*moveFn) (const std::string&, const std::string&) = nullptr,
+                           bool (*readFn) (const std::string&, std::vector<char>&) = nullptr)
 {
     if (cachePathUtf8.empty() || fit.hL.empty() || fit.hL.size() != fit.hR.size() || fit.binHz <= 0.0)
         return;
@@ -3282,27 +3382,17 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
     constexpr size_t kMaxSlots = 6;
     std::vector<Entry> slots;
     {
-        std::ifstream in (std::filesystem::u8path (cachePathUtf8), std::ios::binary);
-        uint32_t magic = 0, ver = 0, nSlots = 0;
-        if (in && in.read ((char*) &magic, 4) && in.read ((char*) &ver, 4) && in.read ((char*) &nSlots, 4)
-            && magic == 0x3143464Cu && (ver == 1u || ver == 2u) && nSlots <= 8)
-        {
-            for (uint32_t s = 0; s < nSlots; ++s)
-            {
-                Entry e;
-                if (! in.read ((char*) &e.k.lo, 8) || ! in.read ((char*) &e.k.hi, 8)
-                    || ! in.read ((char*) &e.binHz, 8) || ! in.read ((char*) &e.nBins, 4)
-                    || e.binHz <= 0.0 || e.nBins == 0 || e.nBins > 131073)
-                    break;
-                if (ver >= 2u && (! in.read ((char*) &e.hasBase, 4) || e.hasBase > 1u))
-                    break;
-                e.data.resize ((size_t) e.nBins * (e.hasBase ? 8u : 4u));
-                if (! in.read ((char*) e.data.data(), (std::streamsize) (e.data.size() * 4)))
-                    break;
-                if (! (e.k == key))
+        std::vector<char> file;
+        if (readFitCacheFile (cachePathUtf8, file, readFn))
+            for (const auto& s : fitCacheSlots (file))
+                if (! (s.k == key))
+                {
+                    Entry e;
+                    e.k = s.k; e.binHz = s.binHz; e.nBins = s.nBins; e.hasBase = s.hasBase;
+                    e.data.resize (s.bytes() / 4);
+                    std::memcpy (e.data.data(), file.data() + s.at, s.bytes());
                     slots.push_back (std::move (e));
-            }
-        }
+                }
     }
     Entry cur;
     cur.k       = key;
@@ -3330,21 +3420,24 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
     const std::string tmpUtf8 = cachePathUtf8 + "." + std::to_string (uniq) + ".new";
     const auto tmp = std::filesystem::u8path (tmpUtf8);
     {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return;
-        const uint32_t magic = 0x3143464Cu, ver = 2u, nSlots = (uint32_t) slots.size();
-        o.write ((const char*) &magic, 4);
-        o.write ((const char*) &ver, 4);
-        o.write ((const char*) &nSlots, 4);
+        std::vector<char> file;
+        auto wr = [&file] (const void* from, size_t n) { const auto* p = static_cast<const char*> (from); file.insert (file.end(), p, p + n); };
+        const uint32_t head[3] = { 0x3143464Cu, 3u, (uint32_t) slots.size() };
+        wr (head, sizeof (head));
         for (const auto& e : slots)
         {
-            o.write ((const char*) &e.k.lo, 8);
-            o.write ((const char*) &e.k.hi, 8);
-            o.write ((const char*) &e.binHz, 8);
-            o.write ((const char*) &e.nBins, 4);
-            o.write ((const char*) &e.hasBase, 4);
-            o.write ((const char*) e.data.data(), (std::streamsize) (e.data.size() * 4));
+            wr (&e.k.lo, 8);
+            wr (&e.k.hi, 8);
+            wr (&e.binHz, 8);
+            wr (&e.nBins, 4);
+            wr (&e.hasBase, 4);
+            wr (e.data.data(), e.data.size() * 4);
         }
+        const uint64_t sum = fnv1a64 (file.data(), file.size());
+        wr (&sum, sizeof (sum));
+        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
+        if (! o) return;
+        o.write (file.data(), (std::streamsize) file.size());
         if (! o)
         {
             o.close();
@@ -3486,7 +3579,7 @@ inline Result design (const Params& p)
             const auto key = makeFitCacheKey (p.measured->longFront, p.measured->front, p.measured->gridFs,
                                               p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
                                               p.fadeStartHz, p.fadeEndHz, fine, useExtBass);
-            if (loadFitCache (p.fitCachePathUtf8, key, fit))
+            if (loadFitCache (p.fitCachePathUtf8, key, fit, p.fitCacheReadFn))
             {
                 fit.spectra = frontSpectraForDisplay (p.measured->front, p.measured->longFront, p.measured->gridFs);
             }
@@ -3494,7 +3587,7 @@ inline Result design (const Params& p)
             {
                 fit = fitLong (p.measured->front, p.measured->longFront, p.measured->gridFs,
                                p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, true, fine, useExtBass);
-                storeFitCache (p.fitCachePathUtf8, key, fit, p.fitCacheMoveFn);
+                storeFitCache (p.fitCachePathUtf8, key, fit, p.fitCacheMoveFn, p.fitCacheReadFn);
             }
         }
         // LF05 Frequency-Selective Hybrid Multi-Day Room-Invariant Core:
@@ -3510,11 +3603,11 @@ inline Result design (const Params& p)
                                                  p.delay48k, p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb,
                                                  p.fadeStartHz, p.fadeEndHz, true, false);
             PooledFit fitInv;
-            if (! loadFitCache (p.fitCachePathUtf8, invKey, fitInv))
+            if (! loadFitCache (p.fitCachePathUtf8, invKey, fitInv, p.fitCacheReadFn))
             {
                 fitInv = fitLong (allF6, allLf, p.measured->gridFs,
                                   p.maxBoostDb, p.minGainDb, p.bassEnvelopeDb, p.delay48k, p.fadeStartHz, p.fadeEndHz, false, true, false);
-                storeFitCache (p.fitCachePathUtf8, invKey, fitInv, p.fitCacheMoveFn);
+                storeFitCache (p.fitCachePathUtf8, invKey, fitInv, p.fitCacheMoveFn, p.fitCacheReadFn);
             }
             const double mix = std::clamp (p.roomInvariantMix, 0.0, 1.0);
             const size_t nb = std::min ({ fit.hL.size(), fit.hR.size(), fitInv.hL.size(), fitInv.hR.size() });

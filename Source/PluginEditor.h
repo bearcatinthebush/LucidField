@@ -401,6 +401,7 @@ private:
     juce::String trackingText;
     juce::int64 compareFlagWritten = 0, compareSwitchedAt = 0, trackingSwitchedAt = 0;
     juce::Point<int> sizeAtStart;
+    int themeShown = 0;                                         // ui::themeVersion() of what this window shows
 
     MeasurePanel measurePanel;
 
@@ -423,6 +424,22 @@ private:
         juce::String      pendingNotice;
         bool              pendingWarns = false;
         bool              hasPendingNotice = false;
+        bool              hasPendingInstall = false;
+        bool              pendingInstallManual = false;
+
+        void notify (const juce::String& text, bool warns)          // from the worker; pollUpdateState shows it
+        {
+            const std::lock_guard<std::mutex> l (noticeLock);
+            pendingNotice    = text;
+            pendingWarns     = warns;
+            hasPendingNotice = true;
+        }
+        void requestInstall (bool allowAdmin)                       // polled on UI timer (never callAsync from detached DLL thread)
+        {
+            const std::lock_guard<std::mutex> l (noticeLock);
+            hasPendingInstall    = true;
+            pendingInstallManual = allowAdmin;
+        }
     };
     std::shared_ptr<UpdateWorkerState> updateState = std::make_shared<UpdateWorkerState>();
     bool reconciledUpdateState = false;

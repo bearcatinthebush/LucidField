@@ -43,7 +43,7 @@ struct Reflection
     float contraDb  = -60.0f;  // strongest contralateral (LR/RL) reflection level rel ipsi direct (dB)
     float coherence = 1.0f;    // inter-sweep phase coherence across sweeps (0..1)
     int   side      = 0;       // -1 = Left stronger (>3 dB), 0 = Symmetric, +1 = Right stronger (>3 dB)
-    int   category  = 0;       // 0=desk/monitor, 1=near-side, 2=floor/ceiling, 3=side-wall, 4=rear-wall
+    int   category  = 0;       // 0=desk/monitor, 1=near-side, 2=front surface, ceiling or floor, 3=side-wall, 4=rear-wall
 
     // Where one flat surface would have to be to give this delay (first-order mirror image of the loudspeaker). An estimate
     bool  hasGeom       = false;
@@ -1438,7 +1438,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
         rf.side      = (c.lDb > c.rDb + 3.0f) ? -1 : (c.rDb > c.lDb + 3.0f) ? +1 : 0;
         if (rf.delayMs < deskCut && rf.side == 0)      rf.category = 0;   // desk / monitor
         else if (rf.delayMs < nearCut && rf.side != 0) rf.category = 1;   // near-side reflector
-        else if (rf.delayMs < symCut && rf.side == 0)  rf.category = 2;   // floor / ceiling 1st reflection
+        else if (rf.delayMs < symCut && rf.side == 0)  rf.category = 2;   // front surface, ceiling or floor: the delay does not tell them apart
         else if (rf.delayMs < sideCut)                 rf.category = 3;   // side wall / furniture
         else                                           rf.category = 4;   // rear wall / back reflection
         detail::computeEllipseGeometry (rf, rep.speakerDistCm, rep.speakerHalfAngleDeg);
@@ -1558,7 +1558,7 @@ inline Report analyze (const MeasuredSet& ms, float speakerHalfAngleDeg = 25.9f,
                             dot += (a[(size_t) q0][(size_t) k] * std::conj (b[(size_t) q0][(size_t) k])
                                   + a[(size_t) q1][(size_t) k] * std::conj (b[(size_t) q1][(size_t) k])) * ph;
                         }
-                        bestC = std::max (bestC, std::abs (dot) / std::sqrt (na * nb));
+                        bestC = std::max (bestC, dot.real() / std::sqrt (na * nb));      // the real part: turned over is not alike
                     }
                     return bestC;
                 };

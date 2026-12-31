@@ -40,7 +40,13 @@ inline std::atomic<bool>& darkFlag() noexcept
 }
 
 inline bool isDark() noexcept { return darkFlag().load (std::memory_order_relaxed); }
-inline void setDark (bool d) noexcept { darkFlag().store (d, std::memory_order_relaxed); }
+// All windows of a program share the colours: each looks at this number and draws itself anew when it has changed
+inline std::atomic<int>& themeVersion() noexcept
+{
+    static std::atomic<int> version { 0 };
+    return version;
+}
+inline void setDark (bool d) noexcept { if (darkFlag().exchange (d) != d) ++themeVersion(); }
 inline const Palette& pal() noexcept { return isDark() ? darkPalette() : lightPalette(); }
 
 inline juce::Colour bg() noexcept     { return pal().bg; }        // the window, and text on ink

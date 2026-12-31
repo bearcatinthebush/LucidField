@@ -50,7 +50,8 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
 
 // Ensures `utf8Path` inherits ACLs from its parent folder (critical on Windows when replacing files inside
 // Equalizer APO's config folder so audiodg.exe running as NT AUTHORITY\LOCAL SERVICE never loses read access).
-void ensureParentAclInheritance (const std::string& utf8Path);
+// fromElsewhere: it was moved here from another folder, whose rights it still has.
+void ensureParentAclInheritance (const std::string& utf8Path, bool fromElsewhere = false);
 
 // Atomic rename `from` -> `to` with brief busy retries + parent ACL inheritance enforcement.
 bool moveFileOver (const std::string& from, const std::string& to);

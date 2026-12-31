@@ -9,8 +9,10 @@ if(MSVC)
 endif()
 
 include(FetchContent)
+# JUCE 8.0.4 by its commit: the files behind a commit never change, a tag can be moved. (No URL_HASH: GitHub packs these archives
+# itself and may pack them differently one day, with the same files in them.)
 FetchContent_Declare(JUCE
-    URL https://github.com/juce-framework/JUCE/archive/refs/tags/8.0.4.zip
+    URL https://github.com/juce-framework/JUCE/archive/51d11a2be6d5c97ccf12b4e5e827006e19f0555a.zip
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(JUCE)
 
@@ -42,7 +44,7 @@ target_sources(ClearXTC PRIVATE
     Source/EarAimPanel.cpp
     Source/MeasureAudio.cpp)
 # in-ear measurement in the panel: WASAPI (COM), Windows voice (SAPI), native updater (WinHTTP + BCrypt)
-target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32 winhttp bcrypt)
+target_link_libraries(ClearXTC PRIVATE ole32 sapi advapi32 winhttp bcrypt userenv)
 
 target_compile_definitions(ClearXTC PUBLIC
     LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}"
@@ -121,7 +123,7 @@ set_target_properties(ClearXtcTracker PROPERTIES OUTPUT_NAME "LucidFieldTracker"
 # C++/WinRT needs coroutines. In C++17 it falls back to <experimental/coroutine>, which newer MSVC (Visual Studio 2026) refuses
 target_compile_options(ClearXtcTracker PRIVATE /await:strict)
 target_include_directories(ClearXtcTracker PRIVATE Source)
-target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp winhttp bcrypt)
+target_link_libraries(ClearXtcTracker PRIVATE mf mfplat mfreadwrite mfuuid ole32 advapi32 shell32 user32 gdi32 windowsapp winhttp bcrypt userenv)
 
 if(TARGET ClearXTC_VST3)
     add_dependencies(ClearXTC_VST3 ClearXtcTracker)

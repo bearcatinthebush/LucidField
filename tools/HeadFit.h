@@ -458,7 +458,7 @@ private:
             const float  y0 = q.v * f.shape;
             const float  y1 = y0 * cn + q.z * sn * perShape, z1 = -y0 * pointShape * sn + q.z * cn;
             const float  x2 = q.u * ct - z1 * st, z2 = q.u * st + z1 * ct;
-            const float  p  = f.w * (1.0f + nearness * (z2 - q.was));          // what comes closer to the camera grows
+            const float  p  = std::max (0.25f * f.w, f.w * (1.0f + nearness * (z2 - q.was)));     // what comes closer to the camera grows
             const float  x  = p * (x2 * c - y1 * s), y = p * (x2 * s + y1 * c);
             const float  facing = q.nx * st + (q.nz * cn - q.ny * sn) * ct;    // 0 and less: turned away from the camera
             float wt = std::clamp ((facing - 0.08f) * 4.0f, 0.0f, 1.0f);
@@ -757,6 +757,8 @@ private:
                     for (int j = i; j <= 4; ++j) q[o][j] -= g * q[i][j];
                 }
         }
+        if (! std::isfinite (q[2][4]) || ! std::isfinite (f.w) || f.w <= 0.0f)
+            return 1.0f;                                                        // a clamp lets something that is no number through
         const float dw = std::clamp ((float) q[2][4], -0.20f * f.w, 0.20f * f.w);
         return std::clamp ((f.w + dw) / f.w, 0.80f, 1.20f);
     }

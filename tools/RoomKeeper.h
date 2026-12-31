@@ -91,7 +91,8 @@ public:
         holdZero  = ! zeroReady && keepWatch && valid;
         if (opened && zeroReady && same (spotOf (zero), shown))
             writeDown (zero);                               // read from the file, and nobody has taken another zero since
-        opened = false;
+        if (zeroReady)
+            opened = false;                                 // not before there was a zero to look at: the file is still news until then
         if (zeroReady && ! same (spotOf (zero), shown))
         {
             shown = spotOf (zero);
@@ -261,7 +262,9 @@ public:
 private:
     static constexpr int   kPictures = 8;
     static constexpr size_t kKept    = 1000;                // corners of all lights together, evening and day; about 300 show at a time
-    static constexpr float kMoves = 0.0007f;                // a turn below this (picture widths; 2 mm at two metres) is left alone
+    // A turn below this (picture widths; 6 mm at two metres) is left alone. With 0.0007 a webcam that stood still was taken for
+    // turned 17 times in one week (by up to 0.09 deg, the zero moved 2 to 5 mm), and each time the filters started anew.
+    static constexpr float kMoves = 0.0020f;
 
     struct Done { bool note = false, learn = false, hasVisFp = false; std::array<uint8_t, 32> visFp {}; std::vector<Mark> marks, lasting; Compared found; int fresh = 0; };
 
@@ -437,6 +440,9 @@ private:
         {
             const Spot s = through (turn, seatPlace);
             seat.cx = std::clamp (s.cx, 0.05f, 0.95f); seat.cy = std::clamp (s.cy, 0.05f, 0.95f); seat.faceW = std::clamp (s.w, 0.02f, 0.85f);
+            if (seat.camDistCm > 0.0f)                      // read at its new place, like the zero's own distance
+                seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW, zero.lensTanHalfHfov2, zero.lensRadialK1,
+                                                                roomW > 0 ? (float) roomH / (float) roomW : 9.0f / 16.0f);
             xtc::ht::saveSeatZero (seat, folder);
             seat = xtc::ht::loadSeatZero (folder);          // as it reads after rounding
         }

@@ -23,7 +23,7 @@ juce::String reflectionName (const xtc::xray::Reflection& rf)
 {
     if (rf.category == 0) return K ("책상·모니터");
     if (rf.category == 1) return rf.side < 0 ? K ("좌측 근접") : K ("우측 근접");
-    if (rf.category == 2) return K ("천장·바닥");
+    if (rf.category == 2) return K ("앞쪽 면·천장·바닥");   // the delay alone does not tell these three apart
     if (rf.category == 3) return rf.side < 0 ? K ("좌측 벽") : rf.side > 0 ? K ("우측 벽") : K ("측벽 반사");
     return K ("뒷벽 반사");
 }
@@ -44,7 +44,7 @@ ResponseView::ResponseView()
     ui::style (filterTab, Kind::tab);
     ui::style (roomTab, Kind::tab);
 
-    const char* simNames[3] = { "측면 반사 흡음 (−10 dB)", "천장·책상 억제 (−10 dB)", "좌석 중앙 정렬 (0 cm)" };
+    const char* simNames[3] = { "측면 반사 흡음 (−10 dB)", "앞쪽 면·천장·책상 억제 (−10 dB)", "좌석 중앙 정렬 (0 cm)" };
     for (int i = 0; i < 3; ++i)
     {
         simButtons[i].setButtonText (K (simNames[i]));
@@ -761,7 +761,7 @@ juce::String ResponseView::reflectionTooltip (const xtc::xray::Reflection& rf) c
         t = (rf.geomKind == 2 ? K ("좌우 대칭 벽") : rf.side < 0 ? K ("좌측 벽") : K ("우측 벽")) + K (" 추정: 스피커 옆 ") + whole (rf.spkWallGapCm)
           + K (" cm (중앙에서 ") + whole (rf.wallDistCm) + K (" cm) · 반사점 귀 앞 ") + whole (rf.hitForwardCm) + " cm";
     else if (rf.geomKind == 3)
-        t = (rf.category == 0 ? K ("책상·모니터 면") : K ("천장·바닥 면")) + K (" 추정: 귀-트위터 축에서 수직 ") + whole (rf.planeOffsetCm)
+        t = (rf.category == 0 ? K ("책상·모니터 면 추정: ") : t + K (" 추정: 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 ") + whole (rf.planeOffsetCm)
           + K (" cm · 반사점 앞 ") + whole (rf.hitForwardCm) + " cm";
     else if (rf.geomKind == 4)
         t = K ("뒷벽 추정: 머리 뒤 약 ") + whole (rf.rearDistCm) + " cm";
@@ -799,7 +799,7 @@ juce::String ResponseView::roomSummaryText (juce::Time day)
         if (rf.geomKind == 1 || rf.geomKind == 2)
             t += K (" — 스피커 옆 약 ") + whole (rf.spkWallGapCm) + K (" cm · 반사점 귀 앞 ") + whole (rf.hitForwardCm) + " cm";
         else if (rf.geomKind == 3)
-            t += K (" — 귀-트위터 축에서 수직 약 ") + whole (rf.planeOffsetCm) + K (" cm · 앞 ") + whole (rf.hitForwardCm) + " cm";
+            t += (rf.category == 0 ? K (" — ") : K (" — 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 약 ") + whole (rf.planeOffsetCm) + K (" cm · 앞 ") + whole (rf.hitForwardCm) + " cm";
         else if (rf.geomKind == 4)
             t += K (" — 머리 뒤 약 ") + whole (rf.rearDistCm) + " cm";
         t += "\n";
@@ -960,15 +960,26 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     const float barY = (float) getHeight() - 6.0f;
     const float rowStep = juce::jlimit (15.5f, 20.5f, (barY - (lowY + 24.0f) - 36.0f) / 3.0f);
     const int nShow = (int) juce::jmin<size_t> (rep.reflections.size(), 3);
+    auto rowX    = [x0] (const xtc::xray::Reflection& rf) { return rf.relDb > -11.0f ? x0 + 11.0f : x0; };
+    auto rowText = [] (const xtc::xray::Reflection& rf, bool withWay)
+    {
+        return reflectionName (rf) + " " + juce::String (rf.delayMs, 1) + " ms" + (withWay ? " (" + whole (rf.pathCm) + " cm)" : juce::String());
+    };
+    auto rowValue = [] (const xtc::xray::Reflection& rf) { return ui::number (rf.relDb, 1) + " dB"; };
+    bool withWay = true;   // the smallest window has no room for the way in cm behind the longest name: then no row shows it
+    for (int i = 0; i < nShow; ++i)
+    {
+        const auto& rf = rep.reflections[(size_t) i];
+        withWay = withWay && ui::textWidth (tiny, rowText (rf, true)) <= leftEnd - rowX (rf) - ui::textWidth (tiny, rowValue (rf)) - 6.0f;
+    }
     for (int i = 0; i < nShow; ++i)
     {
         const auto& rf = rep.reflections[(size_t) i];
         const float by = lowY + 22.0f + (float) i * rowStep;
         if (rf.relDb > -11.0f)
             ui::warnDot (g, x0 + 3.0f, by, 9.0f);
-        const float tx = rf.relDb > -11.0f ? x0 + 11.0f : x0;
-        const juce::String desc = reflectionName (rf) + " " + juce::String (rf.delayMs, 1) + " ms (" + juce::String ((int) std::lround (rf.pathCm)) + " cm)";
-        const juce::String valStr = ui::number (rf.relDb, 1) + " dB";
+        const float tx = rowX (rf);
+        const juce::String desc = rowText (rf, withWay), valStr = rowValue (rf);
         const float vw = ui::say (g, tiny, rf.relDb > -11.0f ? ui::ink() : ui::sub(), valStr, leftEnd, by, 1.0f);
         ui::sayIn (g, tiny, ui::ink(), desc, tx, by, leftEnd - tx - vw - 6.0f);
     }
@@ -2237,8 +2248,9 @@ void SidePanel::syncCameraList()
         {
             lastProbeMs = now;
             auto st = camProbe;
-            std::thread ([st]
+            if (! xtc::updater::runPinned ([st]
             {
+                struct BusyReset { std::shared_ptr<CameraProbeState> s; ~BusyReset() { s->busy.store (false, std::memory_order_release); } } guard { st };
                 juce::StringArray found;
                 for (const auto& name : xtc::ht::listSystemVideoCameraNames())
                     found.add (juce::String::fromUTF8 (name.c_str()));
@@ -2246,8 +2258,8 @@ void SidePanel::syncCameraList()
                     const std::lock_guard<std::mutex> lk (st->mtx);
                     st->names = std::move (found);
                 }
+            }))
                 st->busy.store (false, std::memory_order_release);
-            }).detach();
         }
         fresh = probedCameras;
     }
@@ -2578,6 +2590,7 @@ void SidePanel::paintMessage (juce::Graphics& g, const Message& m, float baselin
 
 void SidePanel::paintPosition (juce::Graphics& g)
 {
+    habitsTipY = 0.0f;                                          // until the line it belongs to is drawn below
     // From above and to scale: the zero in the middle, 10 and 25 cm around it (60 cm while the listener is farther away)
     const float top = 40.0f, height = (float) bottom - (habits.totalSec >= 60 ? 134.0f : 116.0f) - top, width = (float) (right - left);
     const float r = juce::jmin (0.28f * width, (height - 10.0f) / 2.42f, 120.0f);
@@ -2732,10 +2745,6 @@ void SidePanel::paintPosition (juce::Graphics& g)
                + K (", 앞뒤 ") + ui::number (habits.meanZCm(), 1, true)
                + K (" cm · 정면 ") + juce::String (habits.sweetPct()) + "%");
         ui::sayIn (g, ui::font (10.5f), ui::mute(), summary, (float) left, habitsTipY, width);
-    }
-    else
-    {
-        habitsTipY = 0.0f;
     }
     struct Value { const char* name; float v; int decimals; const char* unit; };
     std::vector<Value> values { { "가로", xCm, 1, "cm" }, { "앞뒤", zCm, 1, "cm" } };
@@ -2915,6 +2924,7 @@ void ClearXtcEditor::setDarkTheme (bool dark, bool persist)
 
 void ClearXtcEditor::applyTheme()
 {
+    themeShown = ui::themeVersion().load();
     look.syncTheme();
     themeButton.setButtonText (ui::isDark() ? K ("밝게") : K ("어둡게"));
     if (output != nullptr)
@@ -3000,12 +3010,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
         if (showedJustUpdatedNotice && ! cachedUpdateState.justUpdatedTo.empty())
         {
             const auto sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
-            auto st = xtc::updater::loadUpdateState (sig);
-            if (! st.justUpdatedTo.empty())
-            {
-                st.justUpdatedTo.clear();
-                xtc::updater::saveUpdateState (sig, st);
-            }
+            xtc::updater::changeUpdateState (sig, 50, [] (auto& st) { st.justUpdatedTo.clear(); });
             cachedUpdateState.justUpdatedTo.clear();
         }
         tell ({});
@@ -3218,6 +3223,8 @@ void ClearXtcEditor::openProfileMenu()
     if (updateState->busy.load (std::memory_order_acquire) || (hasNewer && cachedUpdateState.status == "downloading"))
         menu.addItem (2030, (hasNewer ? latestLabel + K (" 업데이트 다운로드 중... (") + juce::String (cachedUpdateState.progressPct) + "%)"
                                       : K ("업데이트 확인 중...")), false, false);
+    else if (hasNewer && xtc::updater::isBeingApplied (cachedUpdateState))
+        menu.addItem (2030, latestLabel + K (" 설치 중..."), false, false);
     else if (hasNewer && cachedUpdateState.status == "waiting_editor_close")
         menu.addItem (2030, latestLabel + K (" 준비 완료 (편집기 닫으면 자동 적용)"), false, false);
     else if (hasNewer && (cachedUpdateState.status == "available" || cachedUpdateState.status == "ready_admin" || cachedUpdateState.status == "error"))
@@ -3621,69 +3628,52 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
 
     const std::string sig = ClearXtcProcessor::getSignalFolder().getFullPathName().toStdString();
     auto state = updateState;
-    juce::Component::SafePointer<ClearXtcEditor> safeThis (this);
-    std::thread ([state, safeThis, sig, manual]
+    if (! xtc::updater::runPinned ([state, sig, manual]
     {
         struct BusyReset
         {
             std::shared_ptr<UpdateWorkerState> s;
-            bool armed = true;
-            ~BusyReset() { if (armed) s->busy.store (false, std::memory_order_release); }
+            void now() { if (s != nullptr) s->busy.store (false, std::memory_order_release); s.reset(); }
+            ~BusyReset() { now(); }
         } guard { state };
-        auto postNotice = [&state] (const juce::String& msg, bool warn)
+        const auto folder = xtc::updater::updaterFolder (sig);
+        xtc::updater::UpdaterLock lock (folder, 3000);
+        if (! lock.ok())
         {
-            const std::lock_guard<std::mutex> lk (state->noticeLock);
-            state->pendingNotice    = msg;
-            state->pendingWarns     = warn;
-            state->hasPendingNotice = true;
-        };
+            if (manual) state->notify (K ("이미 업데이트를 진행하고 있어요."), false);
+            return;
+        }
         xtc::updater::ReleaseInfo info;
         bool hasUpd = false;
         std::string err;
-        auto st = xtc::updater::loadUpdateState (sig);
         const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &state->cancel);
+        if (state->cancel.load (std::memory_order_acquire)) return;
+        auto st = xtc::updater::loadUpdateStateIn (folder);
         st.lastCheckMs = xtc::ht::nowEpochMs();
+        if (ok) xtc::updater::takeOverRelease (st, info, hasUpd, folder);
+        xtc::updater::saveUpdateStateIn (folder, st);
+        if (state->cancel.load (std::memory_order_acquire)) return;
         if (! ok)
         {
-            if (manual && ! state->cancel.load (std::memory_order_acquire))
-                postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            xtc::updater::saveUpdateState (sig, st);
-            return;
+            if (manual) state->notify (juce::String::fromUTF8 (err.c_str()), true);
         }
-        st.latestVersion = info.normalizedVer;
-        st.zipName       = info.zipName;
-        st.zipUrl        = info.zipUrl;
-        st.zipSha256     = info.zipSha256;
-        if (! hasUpd)
+        else if (! hasUpd)
         {
-            st.status = "up_to_date";
-            st.errorMsg.clear();
-            xtc::updater::saveUpdateState (sig, st);
-            if (manual)
-                postNotice (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."), false);
-            return;
+            if (manual) state->notify (K ("현재 최신 버전(v") + juce::String (LUCIDFIELD_VERSION_STR) + K (")을 사용 중이에요."), false);
         }
-        st.status = "available";
-        st.errorMsg.clear();
-        xtc::updater::saveUpdateState (sig, st);
-
-        const bool wantAuto = manual || xtc::updater::isAutoUpdateEnabled (sig);
-        if (! wantAuto)
+        else if (! (manual || xtc::updater::isAutoUpdateEnabled (sig)))
         {
-            postNotice (K ("새 버전 v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
-                        + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
-            return;
+            state->notify (K ("새 버전 v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
+                           + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
         }
-        if (state->cancel.load (std::memory_order_acquire))
-            return;
-        guard.armed = false;
+        else
+        {
+            lock.release();
+            guard.now();
+            state->requestInstall (manual);
+        }
+    }))
         state->busy.store (false, std::memory_order_release);
-        juce::MessageManager::callAsync ([safeThis, manual]
-        {
-            if (safeThis != nullptr)
-                safeThis->startUpdateInstall (manual);
-        });
-    }).detach();
    #else
     (void) manual;
    #endif
@@ -3706,171 +3696,74 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
     const bool isStandaloneWrapper = (proc.wrapperType == juce::AudioProcessor::wrapperType_Standalone);
     auto state = updateState;
 
-    std::thread ([state, sig, mapPath, hostExe, liveTrackerPid, isStandaloneWrapper, allowAdminPrompt]
+    if (! xtc::updater::runPinned ([state, sig, mapPath, hostExe, liveTrackerPid, isStandaloneWrapper, allowAdminPrompt]
     {
         struct BusyReset { std::shared_ptr<UpdateWorkerState> s; ~BusyReset() { s->busy.store (false, std::memory_order_release); } } guard { state };
-        auto postNotice = [&state] (const juce::String& msg, bool warn)
+        const auto folder = xtc::updater::updaterFolder (sig);
+        xtc::updater::UpdaterLock lock (folder, 3000);
+        auto st = xtc::updater::loadUpdateStateIn (folder);
+        if (! lock.ok() || xtc::updater::isBeingApplied (st))
         {
-            const std::lock_guard<std::mutex> lk (state->noticeLock);
-            state->pendingNotice    = msg;
-            state->pendingWarns     = warn;
-            state->hasPendingNotice = true;
-        };
-        auto st = xtc::updater::loadUpdateState (sig);
+            state->notify (K ("이미 업데이트를 진행하고 있어요."), false);
+            return;
+        }
         if (st.latestVersion.empty() || ! xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
             return;
-        const juce::String verLbl = "v" + juce::String::fromUTF8 (st.latestVersion.c_str());
-        std::filesystem::path stageDir;
-        std::error_code ec;
-        const bool alreadyStaged = ! st.stagedDir.empty()
-                                && std::filesystem::is_regular_file (std::filesystem::u8path (st.stagedDir) / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec)
-                                && ! ec;
-        if (alreadyStaged)
+        const auto verLbl = [&st] { return "v" + juce::String::fromUTF8 (st.latestVersion.c_str()); };
+        std::string err;
+        if (! xtc::updater::ensureStaged (st, folder, LUCIDFIELD_VERSION_STR,
+                                          [&] (int pct) { state->notify (verLbl() + K (" 다운로드 중... ") + juce::String (pct) + "%", false); },
+                                          &state->cancel, err))
         {
-            stageDir = std::filesystem::u8path (st.stagedDir);
+            if (! err.empty()) state->notify (juce::String::fromUTF8 (err.c_str()), true);
+            return;
         }
-        else
-        {
-            xtc::updater::ReleaseInfo info;
-            if (! xtc::updater::isHex64 (st.zipSha256) || st.zipUrl.empty() || st.zipName.empty())
-            {
-                bool hasUpd = false; std::string chkErr;
-                if (xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, chkErr, &state->cancel) && hasUpd)
-                {
-                    st.latestVersion = info.normalizedVer;
-                    st.zipName       = info.zipName;
-                    st.zipUrl        = info.zipUrl;
-                    st.zipSha256     = info.zipSha256;
-                    st.lastCheckMs   = xtc::ht::nowEpochMs();
-                    xtc::updater::saveUpdateState (sig, st);
-                }
-            }
-            else
-            {
-                info.valid         = true;
-                info.tagName       = "v" + st.latestVersion;
-                info.normalizedVer = st.latestVersion;
-                info.zipName       = st.zipName;
-                info.zipUrl        = st.zipUrl;
-                info.zipSha256     = st.zipSha256;
-            }
-
-            st.status = "downloading";
-            st.progressPct = 0;
-            xtc::updater::saveUpdateState (sig, st);
-            postNotice (verLbl + K (" 다운로드 중... 0%"), false);
-
-            std::string dlErr;
-            const bool dlOk = xtc::updater::downloadAndStageRelease (
-                info, stageDir,
-                [&] (int pct)
-                {
-                    st.progressPct = pct;
-                    xtc::updater::saveUpdateState (sig, st);
-                    postNotice (verLbl + K (" 다운로드 중... ") + juce::String (pct) + "%", false);
-                },
-                &state->cancel, dlErr);
-            if (! dlOk)
-            {
-                st.status   = "error";
-                st.errorMsg = dlErr;
-                xtc::updater::saveUpdateState (sig, st);
-                if (! state->cancel.load (std::memory_order_acquire))
-                    postNotice (juce::String::fromUTF8 (dlErr.c_str()), true);
-                return;
-            }
-            st.stagedDir   = xtc::updater::utf8FromWide (stageDir.wstring());
-            st.progressPct = 100;
-            xtc::updater::saveUpdateState (sig, st);
-        }
-
         if (state->cancel.load (std::memory_order_acquire))
             return;
 
         const auto topo = xtc::updater::detectInstallTopology (hostExe);
-        if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
+        const bool isStandaloneApp = topo.hasStandaloneExe && isStandaloneWrapper && topo.kind != xtc::updater::InstallKind::eqApoAdmin;
+        xtc::updater::LaunchOrder order;
+        order.sigFolder      = sig;
+        order.waitTrackerPid = liveTrackerPid;
+        order.waitUiPid      = isStandaloneApp ? GetCurrentProcessId() : 0;
+        order.relaunchUiExe  = isStandaloneApp ? topo.standaloneExePath : std::string();
+        order.cancel         = &state->cancel;
+        switch (xtc::updater::installStaged (lock, st, topo, order, allowAdminPrompt, err))
         {
-            st.status = "ready_admin";
-            xtc::updater::saveUpdateState (sig, st);
-            if (! allowAdminPrompt)
+            case xtc::updater::InstallStep::needsAdmin:
+                state->notify (verLbl() + K (" 업데이트가 준비되었어요. 프로필 메뉴에서 관리자 승인으로 설치할 수 있어요."), false);
+                break;
+
+            case xtc::updater::InstallStep::waits:
             {
-                postNotice (verLbl + K (" 업데이트가 준비되었어요. 프로필 메뉴에서 관리자 승인으로 설치할 수 있어요."), false);
-                return;
-            }
-            if (xtc::updater::isEqualizerApoEditorRunning())
-            {
-                st.status = "waiting_editor_close";
-                xtc::updater::saveUpdateState (sig, st);
-                // Ensure tracker daemon is alive so the user can trigger UAC install from the tray once Editor.exe closes
+                // The tracker puts it in once the editor is closed (or offers it in the tray where an administrator has to agree)
                 xtc::ht::HeadTrackSharedMap tmpShm;
                 tmpShm.open (mapPath, false);
                 xtc::ht::ensureTrackerProcessState (true, tmpShm, true, false);
-                postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫은 뒤 트레이에서 설치해 주세요."), false);
-                return;
+                state->notify (verLbl() + (topo.kind == xtc::updater::InstallKind::eqApoAdmin ? K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫은 뒤 트레이에서 설치해 주세요.")
+                                           : xtc::updater::isMeasuringActive (sig)            ? K (" 업데이트 준비 완료 — 측정이 끝나면 자동 설치돼요.")
+                                                                                              : K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫는 즉시 자동 설치돼요.")), false);
+                break;
             }
-            if (liveTrackerPid != 0)
-                xtc::updater::requestGracefulTrackerStop (sig);
-            std::string err;
-            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, 0, {}, true, err))
-                postNotice (K ("LucidField ") + verLbl + K ("으로 업데이트되었어요."), false);
-            else
-                postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            return;
-        }
 
-        if (topo.kind == xtc::updater::InstallKind::eqApoXt)
-        {
-            if (xtc::updater::isEqualizerApoEditorRunning() || xtc::updater::isMeasuringActive (sig))
-            {
-                st.status = "waiting_editor_close";
-                xtc::updater::saveUpdateState (sig, st);
-                // Ensure tracker daemon is running so it applies the staged update within 2 s of Editor.exe closing
-                xtc::ht::HeadTrackSharedMap tmpShm;
-                tmpShm.open (mapPath, false);
-                xtc::ht::ensureTrackerProcessState (true, tmpShm, true, false);
-                postNotice (verLbl + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫는 즉시 자동 설치돼요."), false);
-                return;
-            }
-            if (liveTrackerPid != 0)
-                xtc::updater::requestGracefulTrackerStop (sig);
-            const bool isStandaloneApp = topo.hasStandaloneExe && isStandaloneWrapper;
-            const DWORD uiPid = isStandaloneApp ? GetCurrentProcessId() : 0;
-            const std::string relaunch = isStandaloneApp ? topo.standaloneExePath : std::string();
-            std::string err;
-            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, uiPid, relaunch, false, err))
-            {
+            case xtc::updater::InstallStep::started:
                 if (isStandaloneApp)
                     juce::MessageManager::callAsync ([] { juce::JUCEApplicationBase::quit(); });
+                else if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
+                    state->notify (K ("LucidField ") + verLbl() + K ("으로 업데이트되었어요."), false);
+                else if (topo.kind == xtc::updater::InstallKind::standaloneOnly)
+                    state->notify (K ("LucidField ") + verLbl() + K (" 업데이트 완료 — DAW에서 플러그인을 다시 불러오면 새 버전이 적용돼요."), false);
                 else
-                    postNotice (verLbl + K (" 업데이트를 적용하고 있어요..."), false);
-            }
-            else
-                postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            return;
-        }
+                    state->notify (verLbl() + K (" 업데이트를 적용하고 있어요..."), false);
+                break;
 
-        if (topo.kind == xtc::updater::InstallKind::standaloneOnly)
-        {
-            const bool isStandaloneApp = topo.hasStandaloneExe && isStandaloneWrapper;
-            if (liveTrackerPid != 0)
-                xtc::updater::requestGracefulTrackerStop (sig);
-            std::string err;
-            const DWORD uiPid = isStandaloneApp ? GetCurrentProcessId() : 0;
-            const std::string relaunch = isStandaloneApp ? topo.standaloneExePath : std::string();
-            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sig, liveTrackerPid, uiPid, relaunch, false, err))
-            {
-                if (isStandaloneApp)
-                    juce::MessageManager::callAsync ([] { juce::JUCEApplicationBase::quit(); });
-                else
-                    postNotice (K ("LucidField ") + verLbl + K (" 업데이트 완료 — DAW에서 플러그인을 다시 불러오면 새 버전이 적용돼요."), false);
-            }
-            else
-                postNotice (juce::String::fromUTF8 (err.c_str()), true);
-            return;
+            case xtc::updater::InstallStep::failed:
+                state->notify (juce::String::fromUTF8 (err.c_str()), true);
+                break;
         }
-
-        postNotice (K ("자동 설치 경로를 찾지 못했어요. GitHub Releases에서 직접 설치해 주세요."), true);
-    }).detach();
+    }))
+        state->busy.store (false, std::memory_order_release);
    #else
     (void) allowAdminPrompt;
    #endif
@@ -3879,6 +3772,7 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
 void ClearXtcEditor::pollUpdateState (bool trackerAlive)
 {
    #if JUCE_WINDOWS
+    bool triggerInstall = false, triggerInstallManual = false;
     {
         const std::lock_guard<std::mutex> lk (updateState->noticeLock);
         if (updateState->hasPendingNotice)
@@ -3886,7 +3780,15 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
             updateState->hasPendingNotice = false;
             tell (updateState->pendingNotice, updateState->pendingWarns);
         }
+        if (updateState->hasPendingInstall)
+        {
+            updateState->hasPendingInstall = false;
+            triggerInstall = true;
+            triggerInstallManual = updateState->pendingInstallManual;
+        }
     }
+    if (triggerInstall)
+        startUpdateInstall (triggerInstallManual);
     const int64_t nowMs = xtc::ht::nowEpochMs();
     if (lastUpdateStatePollMs != 0 && nowMs - lastUpdateStatePollMs < 2000)
         return;
@@ -3906,12 +3808,12 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
 
     if (! showedJustUpdatedNotice && ! cachedUpdateState.justUpdatedTo.empty()
         && xtc::ver::compare (cachedUpdateState.justUpdatedTo, LUCIDFIELD_VERSION_STR) == 0
-        && helperText.isEmpty())
+        && helperText.isEmpty()
+        && xtc::updater::changeUpdateState (sig, 0, [] (auto& st) { st.justUpdatedTo.clear(); }))      // busy: at the next look
     {
         showedJustUpdatedNotice = true;
         const juce::String justVer = juce::String::fromUTF8 (cachedUpdateState.justUpdatedTo.c_str());
         cachedUpdateState.justUpdatedTo.clear();
-        xtc::updater::saveUpdateState (sig, cachedUpdateState);
         tell (K ("LucidField v") + justVer + K ("으로 자동 업데이트되었어요."));
     }
     else if (! notifiedAvailableVersion
@@ -3938,7 +3840,7 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
     if (! startupUpdateCheckDone && ! xtc::updater::isNetworkUpdateDisabled())
     {
         startupUpdateCheckDone = true;
-        if (! trackerAlive && (nowMs - cachedUpdateState.lastCheckMs >= xtc::updater::kCheckThrottleMs))
+        if (! trackerAlive && (cachedUpdateState.lastCheckMs > nowMs || nowMs - cachedUpdateState.lastCheckMs >= xtc::updater::kCheckThrottleMs))
             startUpdateCheck (false);
     }
    #else
@@ -3987,6 +3889,8 @@ void ClearXtcEditor::updateSwitches()
 
 void ClearXtcEditor::timerCallback()
 {
+    if (themeShown != ui::themeVersion().load())                // changed in another window of the same program
+        applyTheme();
     if (activeHelper == HelperTask::audition && ! helperDone.load())
     {
         const int phase = auditionPhase.load();

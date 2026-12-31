@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read      # whatever a build runs (JUCE, the tests) cannot change the repository; only the last job may, for a release
 
 jobs:
   windows:
@@ -46,6 +46,9 @@ jobs:
         env:
           CLEARXTC_TEST_RECORDING: build/fake_recording.wav   # the panel analyses the self-test's fake recording
         run: build/processor_test_artefacts/Release/processor_test.exe
+      - name: Install script tests
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install_scripts_test.ps1
       - name: Package release ZIP
         shell: pwsh
         run: |
@@ -57,7 +60,10 @@ jobs:
           foreach ($f in @("install.ps1","install_eqapo.ps1","deploy_eqapo.ps1","README.md","LICENSE","THIRD_PARTY.md")) {
             Copy-Item -Force $f "$stage/$f"
           }
-          Copy-Item -Force "assets/OFL.txt" "$stage/OFL.txt"
+          foreach ($f in @("assets/OFL.txt","data/SADIE_II_LICENSE.txt")) {      # where THIRD_PARTY.md links to
+            New-Item -ItemType Directory -Force (Split-Path "$stage/$f") | Out-Null
+            Copy-Item -Force $f "$stage/$f"
+          }
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'win64' }
           $zipName = "LucidField-$tag-win64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath "build/$zipName" -Force
@@ -71,11 +77,24 @@ jobs:
             build/ClearXTC_artefacts/Release/VST3
             build/${{ env.ZIP_NAME }}
             build/SHA256SUMS.txt
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: LucidField-VST3-win64
+          path: build
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ZIP_NAME: LucidField-${{ github.ref_name }}-win64.zip
         run: |
           $notes = @'
           ## LucidField ${{ github.ref_name }} (Windows x64)
@@ -86,7 +105,7 @@ jobs:
           - `LucidField.vst3` (Windows 64비트 VST3 플러그인 + `LucidFieldTracker.exe` 헤드트래커 내장)
           - `LucidField.exe` (독립 실행 앱)
           - `install.ps1` (DAW 일반 설치) / `install_eqapo.ps1` (Program Files Equalizer APO) / `deploy_eqapo.ps1` (Equalizer APO-XT 무권한 설치)
-          - `README.md`, `LICENSE`, `THIRD_PARTY.md`, `OFL.txt`
+          - `README.md`, `LICENSE`, `THIRD_PARTY.md`, `assets/OFL.txt`, `data/SADIE_II_LICENSE.txt`
           - `SHA256SUMS.txt` (네이티브 자동 업데이트 무결성 검증 해시)
 
           ### 빠른 설치
@@ -103,6 +122,7 @@ jobs:
           gh release view "${{ github.ref_name }}" 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload "${{ github.ref_name }}" "build/${{ env.ZIP_NAME }}" "build/SHA256SUMS.txt" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit "${{ github.ref_name }}" --title "LucidField ${{ github.ref_name }}" --notes-file build/release_notes.md
           } else {
             gh release create "${{ github.ref_name }}" "build/${{ env.ZIP_NAME }}" "build/SHA256SUMS.txt" --title "LucidField ${{ github.ref_name }}" --notes-file build/release_notes.md

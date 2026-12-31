@@ -76,7 +76,7 @@ juce::File newestRecorderWav()
 }
 
 bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Adopted& how,
-                  const uint8_t* visFp32 = nullptr)
+                  const uint8_t* visFp32 = nullptr, bool* outPhysSetupChanged = nullptr)
 {
     target.getParentDirectory().createDirectory();
     const auto histFile = target.getSiblingFile ("room-history.bin");
@@ -101,6 +101,7 @@ bool installFile (const juce::File& src, const juce::File& target, xtc::meas::Ad
             }
         }
     }
+    if (outPhysSetupChanged != nullptr) *outPhysSetupChanged = physSetupChanged;
     if (how.ok && target.existsAsFile() && ! physSetupChanged)
         xtc::meas::appendRoomHistoryFromXtch (U (histFile.getFullPathName()), U (target.getFullPathName()),
                                               target.getLastModificationTime().toMilliseconds(), false);
@@ -717,6 +718,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
             case Outcome::measured:
             {
                 s.poses = s.pose = result.isContinuousScan || result.isRefinement ? 0 : result.poses;
+                s.reclined = s.poses > xtc::meas::Sequence::kReclinePose;
                 if (result.isRefinement)
                 {
                     s.head = K ("2차 정밀 보정을 만들었어요");
@@ -825,6 +827,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
 
             case Outcome::inUse:
                 s.poses = s.pose = (result.isRefinement || result.isContinuousScan) ? 0 : result.poses;
+                s.reclined = s.poses > xtc::meas::Sequence::kReclinePose;
                 s.head = result.isRefinement ? K ("2차 잔차 보정을 쓰고 있어요") : K ("새 측정값을 쓰고 있어요");
                 say (usedNote);
                 if (result.calibration.applied && result.calibration.hasZero)
@@ -1194,6 +1197,7 @@ void MeasurePanel::paintPoses (juce::Graphics& g, const Scene& s, float y)
     const auto f = ui::font (11.5f);
     auto name = [&s, this] (int i)
     {
+        if (s.reclined && i == xtc::meas::Sequence::kReclinePose) return K ("기대기");
         if (s.poses >= xtc::meas::Sequence::kDeskPose) return K (kPoses[juce::jlimit (0, (int) std::size (kPoses) - 1, i)].name);
         if (s.poses == 3) return i == 0 ? K ("정면") : i == 1 ? K ("정면, 한 번 더") : K ("마무리 보정");
         if (s.poses != 2) return juce::String (i + 1);
@@ -1604,8 +1608,9 @@ void MeasurePanel::useMeasurement()
     xtc::ht::RoomVisionBlock rvNow {};
     const bool hasVisFpNow = proc.getHeadTrackRoomVision (rvNow) && (rvNow.flags & 1u) != 0u;
     xtc::meas::Adopted how;
+    bool physSetupChanged = false;
     if (target == juce::File() || ! resultFile.existsAsFile()
-        || ! installFile (resultFile, target, how, hasVisFpNow ? rvNow.visFp : nullptr))
+        || ! installFile (resultFile, target, how, hasVisFpNow ? rvNow.visFp : nullptr, &physSetupChanged))
     {
         result.error = K ("귀 측정 파일을 저장하지 못했어요. 폴더의 권한을 확인해 주세요.");
         addLog (K ("저장하지 못한 파일: ") + target.getFullPathName());
@@ -1666,14 +1671,49 @@ void MeasurePanel::useMeasurement()
                 + (cal.mirrorFlipped ? K (" 좌우 반전도 바로잡았어요.") : juce::String()));
     }
     askForZero = (! cal.applied || ! cal.hasZero) && ! result.old && proc.isHeadTrackingEnabled();
+    const bool setupChanged = how.otherSetup || physSetupChanged;
     if (result.autoGeomValid)
-        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
-    else if (result.frontItdAngleValid && ! how.keptPoses)
-        proc.setSpeakerGeometry (result.frontItdAngle,
-                                 how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
-    else if (how.otherSetup || (proc.isSpeakerGeometryManual() && ! how.keptPoses))
-        proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg,
-                                 how.otherSetup ? xtc::ht::kDefaultSpeakerDistCm : proc.getSpeakerDistCm(), false, false);
+    {
+        if (setupChanged)
+        {
+            const float dCm  = result.seenDistOk ? result.seenDistCm     : xtc::ht::kDefaultSpeakerDistCm;
+            const float dW   = result.seenDistOk ? result.seenDistWeight : 0.0f;
+            const float dLag = result.seenDistOk ? result.seenDistLagUs  : 0.0f;
+            if (result.seenDistOk && std::abs (result.autoSpkDistCm - dCm) > 0.05f)
+            {
+                xtc::meas::RawFile rawNew;
+                const auto tmpXtch = target.getSiblingFile (target.getFileName() + ".new");
+                if (xtc::meas::readXtch (U (target.getFullPathName()), rawNew) && rawNew.hasAutoGeometry)
+                {
+                    rawNew.autoDistCm = dCm;
+                    if (rawNew.hasPoseGeometry) rawNew.poseDistCm = dCm;
+                    if (xtc::meas::writeXtch (U (tmpXtch.getFullPathName()), rawNew))
+                    {
+                        xtc::meas::moveFileOver (U (tmpXtch.getFullPathName()), U (target.getFullPathName()));
+                        proc.notifyEarsFileReplaced();
+                    }
+                    tmpXtch.deleteFile();
+                }
+            }
+            proc.setSpeakerGeometry (result.autoSpkAngle, dCm, false, false, dW, dLag);
+        }
+        else
+            proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false, result.autoSpkDistWeight, result.autoSpkDistLagUs);
+    }
+    else if (result.frontItdAngleValid)
+    {
+        if (setupChanged)
+            proc.setSpeakerGeometry (result.frontItdAngle, xtc::ht::kDefaultSpeakerDistCm, false, false, 0.0f, 0.0f);
+        else if (result.frontDistValid)
+            proc.setSpeakerGeometry (how.keptPoses ? proc.getSpeakerHalfAngleDeg() : result.frontItdAngle,
+                                     result.frontDistCm, false, false, result.frontDistWeight, result.frontDistLagUs);
+        else if (! how.keptPoses)
+            proc.setSpeakerGeometry (result.frontItdAngle, proc.getSpeakerDistCm(), false, false);
+    }
+    else if (setupChanged)
+        proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg, xtc::ht::kDefaultSpeakerDistCm, false, false, 0.0f, 0.0f);
+    else if (proc.isSpeakerGeometryManual() && ! how.keptPoses)
+        proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg, proc.getSpeakerDistCm(), false, false);
     proc.syncActiveEarProfile();
     if (onProfileChanged) onProfileChanged();
     updateButtons();
@@ -1706,7 +1746,15 @@ void MeasurePanel::saveAsNewProfile()
     namingProfile = false;
 
     // 1. Preserve the previously active listener's ears & zero BEFORE installing the new listener's measurement!
-    proc.syncActiveEarProfile();
+    if (! proc.syncActiveEarProfile())
+    {
+        result.error = K ("지금 쓰는 프로필을 저장하지 못해서 바꾸지 않았어요. 다시 눌러 주세요.");
+        addLog (result.error);
+        outcome = Outcome::failed;
+        updateButtons();
+        refresh();
+        return;
+    }
 
     const auto target = ClearXtcProcessor::getMyEarsFile();
     if (target == juce::File() || ! resultFile.existsAsFile()
@@ -1767,14 +1815,41 @@ void MeasurePanel::saveAsNewProfile()
         result.calibration.hasZero = false;
     }
 
+    // A brand-new listener profile must start from this take's standalone distance (never pooled with the previous listener's weight)
     if (result.autoGeomValid)
-        proc.setSpeakerGeometry (result.autoSpkAngle, result.autoSpkDistCm, false, false);
+    {
+        const float newDistCm  = result.seenDistOk ? result.seenDistCm     : xtc::ht::kDefaultSpeakerDistCm;
+        const float newDistW   = result.seenDistOk ? result.seenDistWeight : 0.0f;
+        const float newDistLag = result.seenDistOk ? result.seenDistLagUs  : 0.0f;
+        if (result.seenDistOk && std::abs (result.autoSpkDistCm - newDistCm) > 0.05f)
+        {
+            xtc::meas::RawFile rawNew;
+            const auto tmpXtch = target.getSiblingFile (target.getFileName() + ".new");
+            if (xtc::meas::readXtch (U (target.getFullPathName()), rawNew) && rawNew.hasAutoGeometry)
+            {
+                rawNew.autoDistCm = newDistCm;
+                if (rawNew.hasPoseGeometry) rawNew.poseDistCm = newDistCm;
+                if (xtc::meas::writeXtch (U (tmpXtch.getFullPathName()), rawNew))
+                {
+                    xtc::meas::moveFileOver (U (tmpXtch.getFullPathName()), U (target.getFullPathName()));
+                    proc.notifyEarsFileReplaced();
+                }
+                tmpXtch.deleteFile();
+            }
+        }
+        proc.setSpeakerGeometry (result.autoSpkAngle, newDistCm, false, false, newDistW, newDistLag);
+    }
     else if (result.frontItdAngleValid)
-        proc.setSpeakerGeometry (result.frontItdAngle, xtc::ht::kDefaultSpeakerDistCm, false, false);
+        proc.setSpeakerGeometry (result.frontItdAngle, xtc::ht::kDefaultSpeakerDistCm, false, false, 0.0f, 0.0f);
+    else
+        proc.setSpeakerGeometry (xtc::ht::kDefaultSpeakerHalfAngleDeg, xtc::ht::kDefaultSpeakerDistCm, false, false, 0.0f, 0.0f);
 
     juce::String profErr;
     if (! proc.registerCurrentAsNewProfile (desired, profErr))
     {
+        // The list still names the listener before. Their own files are put back into use: otherwise the next change of the zero
+        // would store this measurement over their ears.
+        applied = ! proc.reloadActiveEarProfile();
         result.error = profErr.isNotEmpty() ? profErr : K ("새 프로필을 저장하지 못했어요.");
         addLog (result.error);
         outcome = Outcome::failed;
@@ -2385,7 +2460,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     const auto baseFile = ClearXtcProcessor::getMyEarsFile();
 
     // 0) Auto-detect Live Active-XTC & Head-Tracking Real-Ear Verification (read-only: never modifies my-ears.xtch!)
-    if (job == Job::checkUsb || (job == Job::analyze && xtc::closedloop::isLiveVerifyRecording (rec, fs)))
+    if (job == Job::checkUsb || (job == Job::analyze && xtc::closedloop::isLiveVerifyRecording (rec, fs, {}, &cancel)))
     {
         if (! verifyPosture.valid)
         {
@@ -2485,9 +2560,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     // 1) Coherent 2nd-Stage Closed-Loop Residual Refinement ("XTCR" trailer, reversible, zero-C0^-1)
     if (job == Job::analyze)
     {
-        const bool isStdCl    = xtc::closedloop::isClosedLoopRecording (rec, fs);
+        const bool isStdCl    = xtc::closedloop::isClosedLoopRecording (rec, fs, {}, &cancel);
         const auto clInlineSp = xtc::closedloop::ClosedLoopSpec::makeInlineUsb();
-        const bool isInlineCl = ! isStdCl && xtc::closedloop::isClosedLoopRecording (rec, fs, clInlineSp);
+        const bool isInlineCl = ! isStdCl && xtc::closedloop::isClosedLoopRecording (rec, fs, clInlineSp, &cancel);
         if (isStdCl || isInlineCl)
         {
             RawFile baseRaw, refinedRaw;
@@ -2549,7 +2624,10 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     }
 
     // 1b) Legacy 45-Second Continuous Free-Move 3D Acoustic Scan WAV backward compatibility
-    if (job == Job::analyze && isContinuousScanRecording (rec, fs))
+    const bool isScan = job == Job::analyze && isContinuousScanRecording (rec, fs, {}, &cancel);
+    if (cancel.load())
+        return fail (K ("측정을 멈췄어요."));             // none of the above looked at all of it
+    if (isScan)
     {
         if (liveScanTraj.empty())
         {
@@ -2798,17 +2876,31 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         const auto cfgNow      = xtc::ht::loadPersistedConfig (sigFolderUtf8);
         inUse.halfAngleDeg     = spkAngle;
         inUse.distCm           = spkDistCm;
+        // Never pool an archived old WAV backwards into newer live weights, nor double-count
+        inUse.distWeight       = out.old ? 0.0 : cfgNow.speakerDistWeight;
+        inUse.distLagUs        = out.old ? 0.0 : cfgNow.speakerDistLagUs;
         inUse.scale            = cfgNow.acousticScaleFactor;
         inUse.lensTanHalfHfov2 = cfgNow.lensTanHalfHfov2;
         inUse.lensRadialK1     = cfgNow.lensRadialK1;
         // The usual angle beside a file that has none of its own says nothing about where the loudspeakers stood
         if (RawFile now; baseFile != juce::File() && baseFile.existsAsFile() && readXtch (U (baseFile.getFullPathName()), now)
                          && (now.hasAutoGeometry || std::abs (spkAngle - (double) xtc::ht::kDefaultSpeakerHalfAngleDeg) > 0.05))
+        {
             inUse.frontItdUs = frontMeanItdUs (now);
+            if (! out.old && inUse.distLagUs <= 0.0)
+                inUse.distLagUs = frontLagUs (now);
+        }
 
         const auto placed  = solvePlacement (a, optZones, at, inUse);
         effectiveSpkAngle  = placed.halfAngleDeg;
         effectiveSpkDistCm = placed.distCm;
+        out.seenDistOk     = placed.seen.ok();
+        if (out.seenDistOk)
+        {
+            out.seenDistCm     = (float) std::clamp (1.0 / placed.seen.perCm, 45.0, 500.0);
+            out.seenDistWeight = (float) std::min (6500.0, placed.seen.weight);
+            out.seenDistLagUs  = (float) std::max (0.0, placed.seen.frontLagUs);
+        }
         if (sessionMatches)
             out.calibration = placed.webcam;
         if (placed.valid)
@@ -2816,6 +2908,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             out.autoGeomValid = true;
             out.autoSpkAngle  = (float) placed.halfAngleDeg;
             out.autoSpkDistCm = (float) placed.distCm;
+            out.autoSpkDistWeight = (float) placed.distWeight;
+            out.autoSpkDistLagUs  = (float) placed.distLagUs;
         }
         else if (placed.byFront)
         {
@@ -2823,10 +2917,17 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             // is preserved when adopting poses, while relocated setups / new profiles cleanly apply frontItdAngle.
             out.frontItdAngleValid = true;
             out.frontItdAngle      = (float) placed.halfAngleDeg;
+            if (placed.distWeight > 0.0)
+            {
+                out.frontDistValid  = true;
+                out.frontDistCm     = (float) placed.distCm;
+                out.frontDistWeight = (float) placed.distWeight;
+                out.frontDistLagUs  = (float) placed.distLagUs;
+            }
         }
 
         if (placed.bySteps && placed.gotDist)
-            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m (이번 측정만으로는 %.2f m)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01, 0.01 / placed.seen.perCm));
         else if (placed.bySteps)
             text << S (format ("스피커 반각 자동 인식: %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
         else if (placed.valid || placed.byFront)
@@ -2914,7 +3015,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             {
                 const bool  savedAutoGeomValid = out.autoGeomValid;
                 const float savedAutoSpkAngle  = out.autoSpkAngle;
-                const float savedAutoSpkDistCm = out.autoSpkDistCm;
+                const float savedAutoSpkDistCm = out.autoSpkDistCm, savedAutoSpkDistWeight = out.autoSpkDistWeight, savedAutoSpkDistLagUs = out.autoSpkDistLagUs;
                 // For Quick Front with a compatible existing multi-pose file, pre-adopt off-center XTPM/XTCE & autoDistCm
                 // so Phase 2 designs C0 with the exact inherited geometry and keeps all poses in one unified .xtch!
                 if (runSeq.protocol == Protocol::quickFront2 && baseFile != juce::File() && baseFile.existsAsFile())
@@ -2928,16 +3029,31 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                         out.preAdoptedPoses = true;
                         if (stage1Raw.hasAutoGeometry)
                         {
-                            effectiveSpkAngle  = stage1Raw.autoHalfAngleDeg;
-                            effectiveSpkDistCm = stage1Raw.autoDistCm;
-                            out.autoGeomValid  = true;
-                            out.autoSpkAngle   = (float) effectiveSpkAngle;
-                            out.autoSpkDistCm  = (float) effectiveSpkDistCm;
+                            effectiveSpkAngle = stage1Raw.autoHalfAngleDeg;
+                            if (out.frontDistValid)
+                            {
+                                effectiveSpkDistCm    = out.frontDistCm;
+                                stage1Raw.autoDistCm  = (float) effectiveSpkDistCm;
+                                if (stage1Raw.hasPoseGeometry) stage1Raw.poseDistCm = (float) effectiveSpkDistCm;
+                                out.autoGeomValid     = true;
+                                out.autoSpkAngle      = (float) effectiveSpkAngle;
+                                out.autoSpkDistCm     = out.frontDistCm;
+                                out.autoSpkDistWeight = out.frontDistWeight;
+                                out.autoSpkDistLagUs  = out.frontDistLagUs;
+                            }
+                            else
+                            {
+                                effectiveSpkDistCm    = stage1Raw.autoDistCm;
+                                out.autoGeomValid     = true;
+                                out.autoSpkAngle      = (float) effectiveSpkAngle;
+                                out.autoSpkDistCm     = (float) effectiveSpkDistCm;
+                                out.autoSpkDistWeight = -1.0f;
+                            }
                         }
                         else if (stage1Raw.hasPoseGeometry)
                         {
                             effectiveSpkAngle  = stage1Raw.poseHalfAngleDeg;
-                            effectiveSpkDistCm = stage1Raw.poseDistCm;
+                            effectiveSpkDistCm = out.frontDistValid ? out.frontDistCm : stage1Raw.poseDistCm;
                         }
                     }
                     adoptedTmp.deleteFile();
@@ -3067,7 +3183,9 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                     out.preAdoptedPoses = false;
                     out.autoGeomValid   = savedAutoGeomValid;
                     out.autoSpkAngle    = savedAutoSpkAngle;
-                    out.autoSpkDistCm   = savedAutoSpkDistCm;
+                    out.autoSpkDistCm     = savedAutoSpkDistCm;
+                    out.autoSpkDistWeight = savedAutoSpkDistWeight;
+                    out.autoSpkDistLagUs  = savedAutoSpkDistLagUs;
                 }
             }
         }

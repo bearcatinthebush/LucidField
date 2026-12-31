@@ -513,8 +513,11 @@ struct CameraStream
 
         hr = MFCreateSourceReaderFromMediaSource (mediaSrc, rdAttr, &reader);
         if (rdAttr != nullptr) rdAttr->Release();
+        const bool reads = SUCCEEDED (hr) && reader != nullptr;
+        if (! reads)
+            mediaSrc->Shutdown();   // the reader does that for a source it has taken over; without one the camera would stay in use
         mediaSrc->Release();
-        if (FAILED (hr) || reader == nullptr)
+        if (! reads)
         {
             close();
             return false;
@@ -582,60 +585,55 @@ struct CameraStream
             chosen->Release();
         }
 
-        // Query actual negotiated current media type
-        IMFMediaType* cur = nullptr;
-        if (FAILED (reader->GetCurrentMediaType ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || cur == nullptr)
+        // Whatever was agreed on: it has to be one of the three formats that next() can read
+        if (! readType())
         {
             close();
             return false;
         }
-        UINT32 w = 0, h = 0, fn = 0, fd = 1;
+        if (! readable()) askFor (MFVideoFormat_NV12);
+        if (! readable()) askFor (MFVideoFormat_RGB32);
+        if (! readable())
+        {
+            close();
+            return false;
+        }
+        cameraName = cam.name;
+        symLink    = cam.symLink;
+        fresh      = true;
+        return true;
+    }
+
+    // The format in which the reader hands the pictures over now
+    bool readType() noexcept
+    {
+        IMFMediaType* cur = nullptr;
+        if (reader == nullptr || FAILED (reader->GetCurrentMediaType ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) || cur == nullptr)
+            return false;
+        UINT32 w = 0, h = 0, fn = 0, fd = 1, st = 0;
+        subtype = {};
         cur->GetGUID (MF_MT_SUBTYPE, &subtype);
         MFGetAttributeSize (cur, MF_MT_FRAME_SIZE, &w, &h);
         MFGetAttributeRatio (cur, MF_MT_FRAME_RATE, &fn, &fd);
-        UINT32 st = 0;
         if (SUCCEEDED (cur->GetUINT32 (MF_MT_DEFAULT_STRIDE, &st)))
             stride = (int32_t) st;
         else
             stride = (int32_t) (subtype == MFVideoFormat_YUY2 ? w * 2 : subtype == MFVideoFormat_RGB32 ? w * 4 : w);
         cur->Release();
-
-        if (w < 160 || h < 120 || (subtype != MFVideoFormat_NV12 && subtype != MFVideoFormat_YUY2 && subtype != MFVideoFormat_RGB32))
-        {
-            // Force NV12 fallback
-            IMFMediaType* nv = nullptr;
-            if (SUCCEEDED (MFCreateMediaType (&nv)) && nv)
-            {
-                nv->SetGUID (MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                nv->SetGUID (MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                hr = reader->SetCurrentMediaType ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, nv);
-                nv->Release();
-                if (SUCCEEDED (hr) && SUCCEEDED (reader->GetCurrentMediaType ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur)) && cur)
-                {
-                    cur->GetGUID (MF_MT_SUBTYPE, &subtype);
-                    MFGetAttributeSize (cur, MF_MT_FRAME_SIZE, &w, &h);
-                    MFGetAttributeRatio (cur, MF_MT_FRAME_RATE, &fn, &fd);
-                    if (SUCCEEDED (cur->GetUINT32 (MF_MT_DEFAULT_STRIDE, &st))) stride = (int32_t) st;
-                    else stride = (int32_t) w;
-                    cur->Release();
-                }
-            }
-        }
-        if (w < 160 || h < 120)
-        {
-            close();
-            return false;
-        }
         width      = w;
         height     = h;
         nominalFps = fd > 0 ? (float) fn / (float) fd : 30.0f;
-        cameraName = cam.name;
-        symLink    = cam.symLink;
         return true;
     }
 
-    // Waits for the next picture. false: the camera is gone. p.top stays nullptr when only an empty tick came.
-    // The picture stays at hand until done() or the next call.
+    bool readable() const noexcept
+    {
+        return width >= 160 && height >= 120
+            && (subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_YUY2 || subtype == MFVideoFormat_RGB32);
+    }
+
+    // Waits for the next picture. false: the camera is gone, or has to be opened anew. p.top stays nullptr when only an empty tick
+    // came. The picture stays at hand until done() or the next call.
     bool next (CameraPicture& p)
     {
         done();
@@ -645,10 +643,22 @@ struct CameraStream
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
         const HRESULT hr = reader->ReadSample ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
-        if (FAILED (hr) || (flags & MF_SOURCE_READERF_ERROR) != 0)
+        // After the end of the stream nothing comes any more: every further look would answer at once with an empty tick
+        if (FAILED (hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) != 0)
             return false;
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0)
+        {
+            // Pictures of another size or format: the camera is opened anew, and everything that was counted in the old ones with
+            // it. Some decoders say so with their first picture after every opening, though, and then it would never end.
+            const GUID     subWas = subtype;
+            const uint32_t wWas = width, hWas = height;
+            if (! readType() || ! readable()
+                || (! fresh && (! (subtype == subWas) || width != wWas || height != hWas)))
+                return false;
+        }
         if (sample == nullptr)
             return true;   // transient empty tick
+        fresh     = false;
         p.ts100ns = (int64_t) ts;
         if (FAILED (sample->ConvertToContiguousBuffer (&buf)) || buf == nullptr)
             return false;
@@ -714,11 +724,42 @@ struct CameraStream
     }
 
 private:
+    void askFor (const GUID& format) noexcept
+    {
+        IMFMediaType* mt = nullptr;
+        if (FAILED (MFCreateMediaType (&mt)) || mt == nullptr)
+            return;
+        mt->SetGUID (MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        mt->SetGUID (MF_MT_SUBTYPE, format);
+        const HRESULT hr = reader->SetCurrentMediaType ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mt);
+        mt->Release();
+        if (SUCCEEDED (hr))
+            readType();
+    }
+
     IMFSample*      sample   = nullptr;
     IMFMediaBuffer* buf      = nullptr;
     IMF2DBuffer*    buf2d    = nullptr;
     BYTE*           locked1d = nullptr;
     BYTE*           locked2d = nullptr;
+    bool            fresh    = true;      // no picture yet since the camera was opened
+};
+
+// Looks at the camera that bring no picture. One now and then is nothing. A camera that brings none for two seconds, more than
+// sixty times in a row, is opened anew; until 2027-01-01 the tracker asked it for ever, without a sign of life for the plugin.
+struct NoPicture
+{
+    void came (int64_t nowMs) noexcept { inRow = 0; lastMs = nowMs; }       // a picture, or the camera was opened
+    bool missed (int64_t nowMs) noexcept                                    // true: open it anew
+    {
+        ++inRow;
+        return inRow > 60 && nowMs - lastMs >= 2000;
+    }
+    bool brief (int64_t nowMs) const noexcept { return nowMs - lastMs < 500; }
+
+private:
+    int     inRow  = 0;
+    int64_t lastMs = 0;
 };
 
 //------------------------------------------------------------------------------
@@ -2644,6 +2685,7 @@ private:
 
     void take (const FaceBox& b, int64_t nowUs)   // b: in points of the present window
     {
+        asyncAnchor.flush();         // what is still being looked at belongs to the face before
         vision.silWidthAvg = 0.0f;   // learnt in another window or at another distance
         vision.silLocked   = false;
         vision.letGo();
@@ -2718,6 +2760,7 @@ private:
         {
             vision.trackingLocked = false;
             take (best, nowUs);
+            lumaGuard.reanchorWindow (meanLuma, dark.on);       // another part of the picture, not another light
             return true;
         }
         window = before;
@@ -3174,6 +3217,8 @@ struct PendingZeroSnapshot
             const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
             pcfg.speakerHalfAngleDeg    = disk.speakerHalfAngleDeg;
             pcfg.speakerDistCm          = disk.speakerDistCm;
+            pcfg.speakerDistWeight      = disk.speakerDistWeight;
+            pcfg.speakerDistLagUs       = disk.speakerDistLagUs;
             pcfg.speakerGeometryManual  = disk.speakerGeometryManual;
             pcfg.faceDepthScale         = disk.faceDepthScale;
             pcfg.lensTanHalfHfov2       = disk.lensTanHalfHfov2;
@@ -3307,7 +3352,7 @@ struct PanelPicture
         }
         int k = std::max (1, std::max ((pic.width + xtc::ht::kPreviewW - 1) / xtc::ht::kPreviewW, (pic.height + xtc::ht::kPreviewH - 1) / xtc::ht::kPreviewH));
         int w = pic.width / k, h = pic.height / k, x0 = 0, y0 = 0;
-        if (faceW > 0.0f && faceW < 0.125f && nowMs - seenMs < 2000)
+        if (faceW > 0.0f && faceW < 0.125f && nowMs - seenMs < 2000 && pic.width >= 320)
         {
             const float wide = std::clamp (faceW / 0.16f, 320.0f / (float) pic.width, 1.0f) * (float) pic.width;
             const int   kz = std::max (1, (int) std::lround (wide / (float) xtc::ht::kPreviewW));
@@ -3873,6 +3918,72 @@ struct TrayActions
         }
         if (! earsPath.empty())
             xtc::profiles::syncActiveProfile (sigFolder, earsPath);
+    }
+};
+
+// A webcam that answers as it was told to, for the self test
+struct ScriptedCamera final : IMFSourceReader
+{
+    struct Answer { DWORD flags = 0; bool picture = true; UINT32 w = 0, h = 0; GUID sub {}; HRESULT hr = S_OK; };     // w: from here on the pictures are like that
+    std::vector<Answer> script;
+    size_t at = 0;
+    UINT32 w = 320, h = 180;
+    GUID   sub = MFVideoFormat_YUY2;
+    ULONG  refs = 1;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface (REFIID, void** out) override { if (out != nullptr) *out = nullptr; return E_NOINTERFACE; }
+    ULONG   STDMETHODCALLTYPE AddRef()  override { return ++refs; }
+    ULONG   STDMETHODCALLTYPE Release() override { return --refs; }           // it lives on the stack
+    HRESULT STDMETHODCALLTYPE GetStreamSelection (DWORD, BOOL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetStreamSelection (DWORD, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetNativeMediaType (DWORD, DWORD, IMFMediaType**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCurrentMediaType (DWORD, IMFMediaType** out) override
+    {
+        const HRESULT hr = MFCreateMediaType (out);
+        if (FAILED (hr)) return hr;
+        (*out)->SetGUID (MF_MT_SUBTYPE, sub);
+        MFSetAttributeSize (*out, MF_MT_FRAME_SIZE, w, h);
+        MFSetAttributeRatio (*out, MF_MT_FRAME_RATE, 60, 1);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetCurrentMediaType (DWORD, DWORD*, IMFMediaType*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetCurrentPosition (REFGUID, REFPROPVARIANT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ReadSample (DWORD, DWORD, DWORD* stream, DWORD* flags, LONGLONG* when, IMFSample** out) override
+    {
+        const Answer a = at < script.size() ? script[at] : Answer { MF_SOURCE_READERF_ENDOFSTREAM, false };
+        ++at;
+        if (a.w != 0) { w = a.w; h = a.h; sub = a.sub; }
+        *stream = 0; *flags = a.flags; *when = (LONGLONG) at * 166667; *out = nullptr;
+        if (FAILED (a.hr) || ! a.picture) return a.hr;
+        IMFMediaBuffer* bytes = nullptr;
+        const DWORD size = w * h * 2;
+        if (FAILED (MFCreateSample (out)) || FAILED (MFCreateMemoryBuffer (size, &bytes))) return E_FAIL;
+        BYTE* p = nullptr;
+        if (SUCCEEDED (bytes->Lock (&p, nullptr, nullptr))) { std::memset (p, 100, size); bytes->Unlock(); }
+        bytes->SetCurrentLength (size);
+        (*out)->AddBuffer (bytes);
+        bytes->Release();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Flush (DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetServiceForStream (DWORD, REFGUID, REFIID, LPVOID*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPresentationAttribute (DWORD, REFGUID, PROPVARIANT*) override { return E_NOTIMPL; }
+
+    // What next() says to each answer, up to the first false. 'p' a picture, '-' an empty tick, 'x' to be opened anew
+    std::string played()
+    {
+        CameraStream cam;
+        cam.reader = this;
+        std::string said;
+        if (! cam.readType()) return "?";
+        for (CameraPicture p; at < script.size(); )
+        {
+            const bool on = cam.next (p);
+            said += ! on ? 'x' : p.top == nullptr ? '-' : p.width == (uint32_t) w && p.height == (uint32_t) h ? 'p' : '!';
+            if (! on) break;
+        }
+        cam.close();
+        return refs == 0 ? said : said + " still held";
     }
 };
 
@@ -4461,8 +4572,121 @@ int runSelfTest()
                 check ("room: adoptLoadedZero preserves shared room map after >5s zero-less profile and tracks turned webcam",
                        pInit && keptAfterProfile && followsB);
             }
+
+            // A webcam that stands still does not look quite the same every time: up to 0.09 deg in a week at the listener's (2027-01-01),
+            // and 17 times the zero was moved for it. A real turn counts, also one that comes in small steps
+            {
+                std::filesystem::remove (folder / "LucidField-room.bin", ec);
+                const auto rkStill = std::make_unique<RoomKeeper>();
+                start (*rkStill);
+                zero = {}; zero.hasZero = true; zero.zeroCx = 0.53f; zero.zeroCy = 0.47f; zero.zeroFaceW = 0.060f; zero.cameraDistCm = 190.0f;
+                xtc::ht::SeatZero sat;
+                sat.valid = true; sat.earsId = "drawn"; sat.camera = "drawn"; sat.cx = 0.52f; sat.cy = 0.48f; sat.faceW = 0.058f; sat.camDistCm = 123.0f; sat.savedMs = 7;
+                xtc::ht::saveSeatZero (sat, folder.u8string());
+                bool calm = ! watch (*rkStill, wall, Turn(), 1.0f, 0.0f, 0.0f, 3) && rkStill->knows();
+                const float noted = zero.zeroCx;
+                for (const Turn& read : { degrees (0.0f, 0.09f, 0.0f), degrees (-0.06f, -0.06f, 0.05f), degrees (0.09f, 0.0f, 0.0f) })
+                    calm = ! watch (*rkStill, wall, read, 1.0f, 0.0f, 0.0f, 3) && calm;
+                calm = calm && zero.zeroFollowed == 0 && zero.zeroCx == noted && xtc::ht::loadSeatZero (folder.u8string()).camDistCm == 123.0f;
+                int moves = 0;
+                for (int i = 1; i <= 8; ++i)
+                    moves += watch (*rkStill, wall, degrees (0.0f, 0.09f * (float) i, 0.0f), 1.0f, 0.0f, 0.0f, 3) ? 1 : 0;
+                const auto now = xtc::ht::loadSeatZero (folder.u8string());
+                const float byPlace = xtc::ht::calibratedDistanceCm (now.cx, now.cy, now.faceW, zero.lensTanHalfHfov2, zero.lensRadialK1, 9.0f / 16.0f);
+                const float left = off (degrees (0.0f, 0.72f, 0.0f), { noted, 0.47f, 0.060f }, zero.zeroCx, zero.zeroCy);
+                std::printf ("     0.72 deg in eight steps: %d times moved, the zero is %.2f cm off at the end, the seat %.1f cm away (%.1f by its place)\n", moves, left, now.camDistCm, byPlace);
+                check ("room: a webcam that stands still moves nothing, one that creeps is followed", calm && moves >= 2 && moves <= 4 && left < 0.65f && std::abs (now.camDistCm - byPlace) < 0.2f);
+            }
+
+            // The room was known, but the zero came some pictures later (a profile without one, a measurement): it is the one of the file all the same
+            {
+                const auto rkLate = std::make_unique<RoomKeeper>();
+                start (*rkLate);
+                auto none = zero;
+                none.hasZero = false;
+                rkLate->step (none, "drawn", true, t, false);
+                rkLate->step (none, "drawn", false, t + 16667, false);
+                rkLate->step (zero, "drawn", true, t + 33334, false);
+                const auto& in = rkLate->zeroInRoom (0.0f);
+                const Spot place = rkLate->toRoom ({ zero.zeroCx, zero.zeroCy, zero.zeroFaceW });
+                check ("room: a zero that comes some pictures after the room is written down in it", rkLate->knows() && rkLate->turned() && in.hasZero && std::abs (in.zeroCx - place.cx) < 1.0e-4f && std::abs (in.zeroFaceW - place.w) < 1.0e-4f);
+            }
         }
         std::filesystem::remove_all (folder, ec);
+    }
+
+    // What the webcam says besides pictures: the end, a fault, other pictures than before
+    {
+        const auto played = [] (std::vector<ScriptedCamera::Answer> script) { ScriptedCamera c; c.script = std::move (script); return c.played(); };
+        const DWORD other = MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED;
+        const GUID  yuy2 = MFVideoFormat_YUY2, nv12 = MFVideoFormat_NV12, h264 = MFVideoFormat_H264;
+        const std::string runs    = played ({ {}, { 0, false }, {}, {} }),
+                          ends    = played ({ {}, { MF_SOURCE_READERF_ENDOFSTREAM, false }, {} }),
+                          fault   = played ({ {}, { MF_SOURCE_READERF_ERROR, false }, {} }),
+                          refused = played ({ {}, { 0, false, 0, 0, {}, E_FAIL }, {} }),
+                          first   = played ({ { other, true, 640, 360, nv12 }, {}, {} }),     // some decoders say so after every opening
+                          same    = played ({ {}, { other, true }, {} }),
+                          larger  = played ({ {}, { other, true, 640, 360, yuy2 }, {} }),
+                          format  = played ({ {}, { other, true, 320, 180, nv12 }, {} }),
+                          unread  = played ({ { other, true, 640, 360, h264 }, {} });
+        std::printf ("     webcam: runs %s, ends %s, fault %s, refused %s, first %s, same %s, larger %s, format %s, unreadable %s\n",
+                     runs.c_str(), ends.c_str(), fault.c_str(), refused.c_str(), first.c_str(), same.c_str(), larger.c_str(), format.c_str(), unread.c_str());
+        check ("webcam: opened anew at the end of the stream, after a fault and when its pictures change",
+               runs == "p-pp" && ends == "px" && fault == "px" && refused == "px" && first == "ppp" && same == "ppp" && larger == "px" && format == "px" && unread == "x");
+
+        // Empty ticks: sixty in a moment are nothing, and one a second is a slow webcam; both together is one that has died
+        NoPicture quick, slow, ticks;
+        quick.came (1000); slow.came (1000); ticks.came (1000);
+        bool early = false, late = false, patient = false;
+        for (int i = 1; i <= 300; ++i) { const bool now = quick.missed (1000 + 5 * i); early = early || now; }
+        for (int i = 1; i <= 500; ++i) { const bool now = ticks.missed (1000 + 5 * i); late = late || now; }
+        for (int i = 1; i <= 40; ++i)  { const bool now = slow.missed (1000 + 1000 * i); patient = patient || now; }
+        const bool brief = quick.brief (1400) && ! quick.brief (1600);
+        quick.came (3000);
+        check ("webcam: opened anew when nothing but empty ticks has come for two seconds", ! early && late && ! patient && brief && ! quick.missed (9000));
+    }
+
+    // Numbers that cannot be: a face wider than its distance, and a very small picture for the panel
+    {
+        std::vector<uint8_t> image (320 * 180);
+        for (int y = 0; y < 180; ++y)
+            for (int x = 0; x < 320; ++x)
+                image[(size_t) (y * 320 + x)] = (uint8_t) (120.0f + 60.0f * std::sin (0.21f * (float) x) + 45.0f * std::cos (0.17f * (float) y + 0.05f * (float) x));
+        HeadFit fit;
+        std::vector<float> face;
+        bool finite = HeadFit::cut (image.data(), 320, 180, { 160.0f, 90.0f, 60.0f, 0.0f, 1.2f }, face);
+        fit.setPicture (face, 1.2f);
+        for (const float nearness : { 0.3f, 2.5f, 8.0f, 40.0f })
+            for (const float turn : { -0.8f, 0.0f, 0.8f })
+            {
+                fit.setCameraPicture (image.data(), 320, 180, 1.0f, nearness);
+                const auto f = fit.refine ({ 160.0f, 90.0f, 60.0f, 0.0f, 1.2f, -1.0f, turn }, 12);
+                for (const float v : { f.cx, f.cy, f.w, f.rollRad, f.shape, f.like, f.turnRad, f.nodRad, f.upperScaleRatio })
+                    finite = finite && std::isfinite (v);
+            }
+        check ("face: nothing but numbers comes out, however near it is said to be", finite);
+
+        const auto tiny = std::make_unique<FaceFollower>();
+        tiny->window.camW = 160; tiny->window.camH = 120;
+        tiny->vision.trackingLocked = true;
+        tiny->vision.bwPx = 0.05f * (float) kWorkW; tiny->vision.cxPx = 0.5f * (float) kWorkW; tiny->vision.cyPx = 0.5f * (float) kWorkH;
+        CameraPicture pic;
+        pic.top = image.data(); pic.pitch = 320; pic.width = 160; pic.height = 120; pic.step = 1;
+        const auto panel = std::make_unique<PanelPicture>();
+        const auto shown = std::make_unique<xtc::ht::PreviewBlock>();
+        panel->make (pic, *tiny, true, 1000, *shown);
+        check ("panel: the whole of a very small picture", shown->width == 160 && shown->height == 120 && shown->region[0] == 0.0f && shown->region[2] == 1.0f);
+    }
+
+    // The view goes over to a window around a face far away: another part of the picture is brighter or darker, the light is the same
+    {
+        TestRoom r (1920, 1080, 200.0f, 0.62f);
+        r.heads = { { 0.0f, 0.0f, 200.0f } };
+        int before = 0, unstable = 0;
+        while (! r.step() && ++before < 60) {}
+        const bool zoomed = ! r.fol.window.whole();
+        for (int i = 0; i < 20; ++i) { r.step(); unstable += r.fol.lumaUnstable ? 1 : 0; }
+        check ("a far face is found: the change of view is not taken for a change of light", zoomed && before < 60 && unstable == 0);
     }
 
     // PendingZone0 fresh template capture + exact rollback on cancel + promotion on adopt (pendingTplToken fix)
@@ -5078,7 +5302,7 @@ int runSelfTest()
 
             // 36-3: PID-isolated staging path prevents concurrent panel + daemon collision
             const std::wstring pidStr = std::to_wstring (GetCurrentProcessId());
-            const bool pidStage36Ok = xtc::updater::defaultStageDirForVersion ("9.9.9").filename().wstring().find (L"-" + pidStr) != std::wstring::npos;
+            const bool pidStage36Ok = xtc::updater::defaultStageDirForVersion ("9.9.9", L"C:\\x").filename().wstring().find (L"-" + pidStr) != std::wstring::npos;
 
             // Create local synthetic ZIP containing LucidField.vst3 bundle + verify BCrypt SHA-256 + 1-byte tamper rejection + atomic config.txt hot-swap
             const auto updTmp = std::filesystem::temp_directory_path() / ("lucidfield_upd_selftest_" + std::to_string (GetCurrentProcessId()));
@@ -5932,6 +6156,10 @@ private:
             const std::string s = "v" + updSt.latestVersion + " 업데이트 다운로드 중... (" + std::to_string (updSt.progressPct) + "%)";
             AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdUpdateAction, utf8W (s).c_str());
         }
+        else if (hasNewer && xtc::updater::isBeingApplied (updSt))
+        {
+            AppendMenuW (menu, MF_STRING | MF_DISABLED | MF_GRAYED, kCmdUpdateAction, utf8W ("v" + updSt.latestVersion + " 설치 중...").c_str());
+        }
         else if (hasNewer && updSt.status == "waiting_editor_close")
         {
             const std::string s = "v" + updSt.latestVersion + " 준비 완료 (편집기 닫으면 자동 적용)";
@@ -5979,6 +6207,7 @@ private:
             if (htOn) recenterDueMs = 0;
             else      xtc::updater::clearTrackerUserExited (sigFolder);
             TrayActions::setHeadTrackingEnabled (sigFolder, shm, ! htOn);
+            xtc::ht::syncTrackerAutostartRegistry (! htOn || xtc::updater::isAutoUpdateEnabled (sigFolder), xtc::ht::findTrackerExePath());
             refreshTrayVisuals (h);
         }
         else if (cmd == kCmdRecenter)
@@ -6233,7 +6462,7 @@ private:
 };
 
 // Dedicated background auto-updater thread inside Session-1 LucidFieldTracker.exe.
-// Checks GitHub Releases 15 s after startup (6-hour throttle), watches waiting_editor_close every 2 s,
+// Checks GitHub Releases 15 s after startup (6-hour throttle), looks every few seconds whether something staged waits to be put in,
 // downloads + BCrypt-verifies ZIPs, and triggers detached hot-swap cleanly without touching AUDIODG.EXE.
 class BackgroundUpdater
 {
@@ -6268,204 +6497,109 @@ public:
     }
 
 private:
-    void tryApplyStaged (xtc::updater::UpdateState& st, bool allowAdminUac)
-    {
-        std::error_code ec;
-        const auto stageDir = std::filesystem::u8path (st.stagedDir);
-        if (st.stagedDir.empty() || ! std::filesystem::is_regular_file (stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec))
-        {
-            // Staged folder was cleared (reboot / temp cleanup): unlock waiting_editor_close immediately so
-            // BackgroundUpdater stops 2 s spinning and menus re-enable "지금 업데이트"!
-            if (! st.stagedDir.empty() || st.status == "waiting_editor_close")
-            {
-                st.stagedDir.clear();
-                st.status = "available";
-                st.errorMsg.clear();
-                xtc::updater::saveUpdateState (sigFolder, st);
-            }
-            return;
-        }
+    bool requested() const { return manualCheckReq || manualInstallReq; }
 
-        const auto topo = xtc::updater::detectInstallTopology();
-        if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
+    void waitUpTo (int seconds)
+    {
+        std::unique_lock<std::mutex> lk (mtx);
+        cv.wait_for (lk, std::chrono::seconds (seconds), [this] { return stopFlag.load() || requested(); });
+    }
+
+    void install (xtc::updater::UpdaterLock& lock, xtc::updater::UpdateState& st, const xtc::updater::InstallTopology& topo, bool mayAskForAdmin)
+    {
+        std::string err;
+        xtc::updater::LaunchOrder order;
+        order.sigFolder      = sigFolder;
+        order.waitTrackerPid = GetCurrentProcessId();
+        order.standaloneExe  = topo.standaloneExePath;
+        order.cancel         = &stopFlag;
+        if (xtc::updater::installStaged (lock, st, topo, order, mayAskForAdmin, err) == xtc::updater::InstallStep::started && requestQuit)
+            requestQuit();
+    }
+
+    // A LucidField.exe beside this tracker is an installation without Equalizer APO
+    static xtc::updater::InstallTopology ownInstallation()
+    {
+        wchar_t own[MAX_PATH * 2] = {};
+        GetModuleFileNameW (nullptr, own, (DWORD) (sizeof (own) / sizeof (own[0])));
+        const auto beside = std::filesystem::path (own).parent_path() / L"LucidField.exe";
+        std::error_code ec;
+        return xtc::updater::detectInstallTopology (std::filesystem::is_regular_file (beside, ec) ? xtc::updater::utf8FromWide (beside.wstring()) : std::string());
+    }
+
+    // One look, by whoever holds the updater's lock: a staged release that waits for its moment, a wish from the tray menu, or, every
+    // six hours, whether there is a new release
+    void look (xtc::updater::UpdaterLock& lock, const std::filesystem::path& folder)
+    {
+        using namespace xtc::updater;
+        bool doCheck = false, doInstall = false;
         {
-            st.status = "ready_admin";
-            xtc::updater::saveUpdateState (sigFolder, st);
-            if (allowAdminUac && ! xtc::updater::isEqualizerApoEditorRunning() && ! xtc::updater::isMeasuringActive (sigFolder))
-            {
-                std::string err;
-                if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sigFolder, GetCurrentProcessId(), 0, {}, true, err))
-                {
-                    if (requestQuit) requestQuit();
-                }
-            }
-            return;
+            const std::lock_guard<std::mutex> lk (mtx);
+            std::swap (doCheck, manualCheckReq);
+            std::swap (doInstall, manualInstallReq);
         }
-        if (topo.kind == xtc::updater::InstallKind::eqApoXt || topo.kind == xtc::updater::InstallKind::standaloneOnly)
+        auto st = loadUpdateStateIn (folder);
+        if (isBeingApplied (st)) return;
+        const bool newer   = ! st.latestVersion.empty() && xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR);
+        const bool waiting = newer && st.status == "waiting_editor_close";
+        std::string err;
+        if (newer && (doInstall || waiting))
         {
-            if (xtc::updater::isEqualizerApoEditorRunning() || xtc::updater::isMeasuringActive (sigFolder))
+            const auto topo = ownInstallation();
+            const bool notNow = looksStaged (st) && mustWaitWithInstall (topo.kind, sigFolder);
+            if (notNow && ! waiting)
             {
-                if (st.status != "waiting_editor_close")
-                {
-                    st.status = "waiting_editor_close";
-                    xtc::updater::saveUpdateState (sigFolder, st);
-                }
-                return;
+                st.status = "waiting_editor_close";
+                saveUpdateStateIn (folder, st);
             }
-            std::string err;
-            if (xtc::updater::launchDetachedUpdater (stageDir, st.latestVersion, sigFolder, GetCurrentProcessId(), 0, {}, false, err))
-            {
-                if (requestQuit) requestQuit();
-            }
-            else
-            {
-                st.status   = "error";
-                st.errorMsg = err;
-                xtc::updater::saveUpdateState (sigFolder, st);
-            }
-            return;
+            if (! notNow && ensureStaged (st, folder, LUCIDFIELD_VERSION_STR, {}, &stopFlag, err) && ! stopFlag.load())
+                install (lock, st, topo, doInstall);
+            if (! notNow || doInstall) return;
         }
-        st.status   = "error";
-        st.errorMsg = "설치된 Equalizer APO 경로를 찾지 못했어요.";
-        xtc::updater::saveUpdateState (sigFolder, st);
+        const int64_t now = xtc::ht::nowEpochMs();
+        if (! doCheck && ! doInstall && st.lastCheckMs <= now && now - st.lastCheckMs < kCheckThrottleMs) return;
+
+        ReleaseInfo info;
+        bool hasUpd = false;
+        const bool ok = checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &stopFlag);
+        st.lastCheckMs = xtc::ht::nowEpochMs();
+        const bool found = ok && takeOverRelease (st, info, hasUpd, folder);
+        saveUpdateStateIn (folder, st);
+        if (found && ! stopFlag.load() && (st.status == "available" && isAutoUpdateEnabled (sigFolder))
+            && ensureStaged (st, folder, LUCIDFIELD_VERSION_STR, {}, &stopFlag, err) && ! stopFlag.load())
+            install (lock, st, ownInstallation(), false);
     }
 
     void runLoop()
     {
+        const auto folder = xtc::updater::updaterFolder (sigFolder);
         xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, true);
-        // Brief startup grace (15 s) so login/camera initialization is never slowed
+        waitUpTo (15);                  // brief startup grace so login/camera initialization is never slowed
+        if (stopFlag.load()) return;
         {
-            std::unique_lock<std::mutex> lk (mtx);
-            cv.wait_for (lk, std::chrono::seconds (15), [this] { return stopFlag.load() || manualCheckReq || manualInstallReq; });
+            xtc::updater::UpdaterLock lock (folder, 2000);
+            if (lock.ok())
+            {
+                xtc::updater::purgeStaleTempUpdaters (folder);
+                wchar_t own[MAX_PATH * 2] = {};
+                if (GetModuleFileNameW (nullptr, own, (DWORD) (sizeof (own) / sizeof (own[0]))) > 0)
+                    xtc::updater::sweepOldBundles (std::filesystem::path (own), sigFolder);
+            }
         }
         while (! stopFlag.load())
         {
-            bool doCheck = false, doInstall = false;
+            const auto st = xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, false);
             {
-                std::lock_guard<std::mutex> lk (mtx);
-                doCheck   = manualCheckReq;   manualCheckReq   = false;
-                doInstall = manualInstallReq; manualInstallReq = false;
+                // The panel may be at work: then a wish from the menu is kept until it has finished
+                xtc::updater::UpdaterLock lock (folder);
+                if (lock.ok()) look (lock, folder);
             }
-
-            auto st = xtc::updater::reconcileUpdateState (sigFolder, LUCIDFIELD_VERSION_STR, false);
-            const int64_t nowMs = xtc::ht::nowEpochMs();
-
-            // 1) Watch waiting_editor_close -> apply immediately once Editor.exe closes (or recover if stageDir was cleaned)
-            if (st.status == "waiting_editor_close"
-                && ! st.latestVersion.empty() && xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
-            {
-                tryApplyStaged (st, false);
-                if (stopFlag.load()) break;
-            }
-
-            // 2) Manual install of an already-discovered release
-            if (doInstall && ! st.latestVersion.empty() && xtc::ver::isNewerStable (st.latestVersion, LUCIDFIELD_VERSION_STR))
-            {
-                std::error_code ec;
-                const bool stagedOk = ! st.stagedDir.empty()
-                                   && std::filesystem::is_regular_file (std::filesystem::u8path (st.stagedDir) / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", ec);
-                if (! stagedOk)
-                {
-                    xtc::updater::ReleaseInfo info;
-                    if (! xtc::updater::isHex64 (st.zipSha256) || st.zipUrl.empty() || st.zipName.empty())
-                    {
-                        bool hasUpd = false; std::string chkErr;
-                        if (xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, chkErr, &stopFlag) && hasUpd)
-                        {
-                            st.latestVersion = info.normalizedVer;
-                            st.zipName       = info.zipName;
-                            st.zipUrl        = info.zipUrl;
-                            st.zipSha256     = info.zipSha256;
-                            st.lastCheckMs   = xtc::ht::nowEpochMs();
-                            xtc::updater::saveUpdateState (sigFolder, st);
-                        }
-                    }
-                    else
-                    {
-                        info.valid         = true;
-                        info.tagName       = "v" + st.latestVersion;
-                        info.normalizedVer = st.latestVersion;
-                        info.zipName       = st.zipName;
-                        info.zipUrl        = st.zipUrl;
-                        info.zipSha256     = st.zipSha256;
-                    }
-                    st.status = "downloading"; st.progressPct = 0;
-                    xtc::updater::saveUpdateState (sigFolder, st);
-                    std::filesystem::path stgDir; std::string dlErr;
-                    if (xtc::updater::downloadAndStageRelease (info, stgDir,
-                            [&] (int pct) { st.progressPct = pct; xtc::updater::saveUpdateState (sigFolder, st); },
-                            &stopFlag, dlErr))
-                    {
-                        st.stagedDir   = xtc::updater::utf8FromWide (stgDir.wstring());
-                        st.progressPct = 100;
-                        xtc::updater::saveUpdateState (sigFolder, st);
-                    }
-                    else
-                    {
-                        st.status = "error"; st.errorMsg = dlErr;
-                        xtc::updater::saveUpdateState (sigFolder, st);
-                    }
-                }
-                if (st.status != "error")
-                    tryApplyStaged (st, true);
-                if (stopFlag.load()) break;
-            }
-            else if (doCheck || (nowMs - st.lastCheckMs >= xtc::updater::kCheckThrottleMs))
-            {
-                xtc::updater::ReleaseInfo info;
-                bool hasUpd = false;
-                std::string err;
-                const bool ok = xtc::updater::checkLatestRelease (LUCIDFIELD_VERSION_STR, info, hasUpd, err, &stopFlag);
-                st.lastCheckMs = xtc::ht::nowEpochMs();
-                if (ok)
-                {
-                    st.latestVersion = info.normalizedVer;
-                    st.zipName       = info.zipName;
-                    st.zipUrl        = info.zipUrl;
-                    st.zipSha256     = info.zipSha256;
-                    if (! hasUpd)
-                    {
-                        st.status = "up_to_date";
-                        st.errorMsg.clear();
-                        xtc::updater::saveUpdateState (sigFolder, st);
-                    }
-                    else
-                    {
-                        st.status = "available";
-                        st.errorMsg.clear();
-                        xtc::updater::saveUpdateState (sigFolder, st);
-                        if (xtc::updater::isAutoUpdateEnabled (sigFolder))
-                        {
-                            st.status = "downloading"; st.progressPct = 0;
-                            xtc::updater::saveUpdateState (sigFolder, st);
-                            std::filesystem::path stgDir; std::string dlErr;
-                            if (xtc::updater::downloadAndStageRelease (info, stgDir,
-                                    [&] (int pct) { st.progressPct = pct; xtc::updater::saveUpdateState (sigFolder, st); },
-                                    &stopFlag, dlErr))
-                            {
-                                st.stagedDir   = xtc::updater::utf8FromWide (stgDir.wstring());
-                                st.progressPct = 100;
-                                xtc::updater::saveUpdateState (sigFolder, st);
-                                tryApplyStaged (st, false);
-                            }
-                            else
-                            {
-                                st.status = "error"; st.errorMsg = dlErr;
-                                xtc::updater::saveUpdateState (sigFolder, st);
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    xtc::updater::saveUpdateState (sigFolder, st);
-                }
-                if (stopFlag.load()) break;
-            }
-
-            const int waitSec = (st.status == "waiting_editor_close") ? 2 : 300;
+            if (stopFlag.load()) break;
+            // Every few seconds: also what the panel has staged is put in soon after the editor closes. GitHub is asked every six hours
             std::unique_lock<std::mutex> lk (mtx);
-            cv.wait_for (lk, std::chrono::seconds (waitSec), [this] { return stopFlag.load() || manualCheckReq || manualInstallReq; });
+            const bool kept = requested();
+            cv.wait_for (lk, std::chrono::seconds (st.status == "waiting_editor_close" ? 2 : 5),
+                         [this, kept] { return stopFlag.load() || (! kept && requested()); });
         }
     }
 
@@ -6514,7 +6648,6 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             CloseHandle (hWait);
         }
     }
-    xtc::updater::purgeStaleTempUpdaters();
     {
         wchar_t mod[MAX_PATH * 2] = {};
         if (GetModuleFileNameW (nullptr, mod, (DWORD) (sizeof (mod) / sizeof (mod[0]))) > 0)
@@ -6563,6 +6696,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         const auto disk = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.speakerHalfAngleDeg    = disk.speakerHalfAngleDeg;
         pcfg.speakerDistCm          = disk.speakerDistCm;
+        pcfg.speakerDistWeight      = disk.speakerDistWeight;
+        pcfg.speakerDistLagUs       = disk.speakerDistLagUs;
         pcfg.speakerGeometryManual  = disk.speakerGeometryManual;
         pcfg.faceDepthScale         = disk.faceDepthScale;
         pcfg.lensTanHalfHfov2       = disk.lensTanHalfHfov2;
@@ -6740,6 +6875,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     PanelPicture panel;
     const auto preview = std::make_unique<xtc::ht::PreviewBlock>();
     int64_t lastPreviewMs = 0;
+    NoPicture noPic;
+    xtc::ht::PoseBlock lastPose {};      // as it was published with the last picture
 
     const uint32_t myPid = (uint32_t) GetCurrentProcessId();
     auto qpcUs = [] () -> int64_t
@@ -6862,7 +6999,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             }
             filtX.reset(); filtZ.reset(); filtYaw.reset();
             reach.newZero();
-            taker.busy = false;
+            taker.busy = vision.eager = false;
             saveDaemonConfig();
             if (pcfg.hasZero && ! promotedFromPending)
                 room.adoptLoadedZero (pcfg);
@@ -6904,6 +7041,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             const auto diskGeom = xtc::ht::loadPersistedConfig (sigFolder);
             pcfg.speakerHalfAngleDeg   = diskGeom.speakerHalfAngleDeg;
             pcfg.speakerDistCm         = diskGeom.speakerDistCm;
+            pcfg.speakerDistWeight     = diskGeom.speakerDistWeight;
+            pcfg.speakerDistLagUs      = diskGeom.speakerDistLagUs;
             pcfg.speakerGeometryManual = diskGeom.speakerGeometryManual;
             pcfg.faceDepthScale        = diskGeom.faceDepthScale;
             auto toSave = pcfg;
@@ -7038,6 +7177,8 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                     filtX.reset(); filtZ.reset(); filtYaw.reset();
                     smoothedFps = cam.nominalFps;
                     prevFrameTickUs = qpcUs();
+                    noPic.came (xtc::ht::nowEpochMs());
+                    lastPose = {};
                 }
                 else
                 {
@@ -7050,18 +7191,21 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             }
         }
 
-        if (cam.reader == nullptr)
+        auto sayWaiting = [&] (uint32_t status, int64_t atMs)
         {
             xtc::ht::PoseBlock waitPose {};
-            waitPose.heartbeatMs = nowMs;
+            waitPose.heartbeatMs = atMs;
             waitPose.trackerPid  = myPid;
-            waitPose.status      = lastOpenFailed ? xtc::ht::kStatusCameraError
-                                                  : xtc::ht::kStatusWaitingCamera;
+            waitPose.status      = status;
             waitPose.cameraCount = (uint32_t) std::min<size_t> (camList.size(), xtc::ht::kMaxCameras);
             for (uint32_t i = 0; i < waitPose.cameraCount; ++i)
                 std::snprintf (waitPose.cameras[i], sizeof (waitPose.cameras[i]), "%s", camList[i].name.c_str());
             shm.writePose (waitPose);
             tray.setLiveStatus (waitPose.status, xtc::ht::kZeroNone, false);
+        };
+        if (cam.reader == nullptr)
+        {
+            sayWaiting (lastOpenFailed ? xtc::ht::kStatusCameraError : xtc::ht::kStatusWaitingCamera, nowMs);
             std::this_thread::sleep_for (std::chrono::milliseconds (250));
             continue;
         }
@@ -7078,9 +7222,30 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             continue;
         }
         if (pic.top == nullptr)
+        {
+            const int64_t atMs = xtc::ht::nowEpochMs();
+            if (noPic.missed (atMs))
+            {
+                cam.close();
+                prevSampleTs100ns = 0;
+                lastOpenFailed = false;
+                follower.forget();
+                continue;
+            }
+            // A sign of life for the plugin: for half a second with the last pose, from then on without one
+            if (noPic.brief (atMs) && lastPose.heartbeatMs > 0)
+            {
+                lastPose.heartbeatMs = atMs;
+                shm.writePose (lastPose);
+            }
+            else
+                sayWaiting (xtc::ht::kStatusWaitingCamera, atMs);
+            std::this_thread::sleep_for (std::chrono::milliseconds (5));
             continue;
+        }
 
         const int64_t frameCaptureMs = xtc::ht::nowEpochMs();
+        noPic.came (frameCaptureMs);
         const int64_t curTickUs = qpcUs();
         float dtSec = prevFrameTickUs > 0 ? std::clamp ((float) (curTickUs - prevFrameTickUs) * 1.0e-6f, 0.002f, 0.25f) : (1.0f / 60.0f);
         if (prevSampleTs100ns > 0 && pic.ts100ns > prevSampleTs100ns)
@@ -7287,8 +7452,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         shm.writePose (outPose);
         shm.writePrecision (prec);
+        lastPose = outPose;
         {
-            if (! following)
+            if (! vision.trackingLocked)            // one picture in which the face was not read is no reason to forget the other one
                 follower.resetSecondListener();
             xtc::ht::RoomVisionBlock rv {};
             rv.updatedMs = frameCaptureMs;
@@ -7298,9 +7464,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 std::memcpy (rv.visFp, fp.data(), 32);
                 rv.flags |= 1u;
             }
-            if (following && follower.isSecondListenerActive())
+            if (vision.trackingLocked && follower.isSecondListenerActive())
                 rv.flags |= 2u;
-            rv.faceCount = following ? follower.sustainedListenerCount() : 0u;
+            rv.faceCount = follower.sustainedListenerCount();
             shm.writeRoomVision (rv);
         }
         float coachX = outPose.xCm, coachZ = outPose.zCm;

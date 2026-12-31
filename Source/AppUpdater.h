@@ -6,14 +6,19 @@
 #include "Version.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -29,8 +34,11 @@
   #include <windows.h>
   #include <winhttp.h>
   #include <bcrypt.h>
+  #include <aclapi.h>
+  #include <sddl.h>
   #include <shellapi.h>
   #include <tlhelp32.h>
+  #include <userenv.h>
   #include <winsvc.h>
 #endif
 
@@ -43,6 +51,7 @@ static constexpr uint64_t    kMaxZipBytes          = 120ULL * 1024ULL * 1024ULL;
 static constexpr const char* kAutoUpdateFileName   = "LucidField-autoupdate.txt";
 static constexpr const char* kUpdateStateFileName  = "LucidField-update-state.txt";
 static constexpr const char* kUserExitedFileName   = "LucidField-tracker-exited.txt";
+static constexpr int64_t     kApplyingMs           = 2LL * 60LL * 1000LL;     // an update that has not been put in by then has failed
 
 struct ReleaseInfo
 {
@@ -65,7 +74,9 @@ struct UpdateState
     std::string zipUrl;
     std::string zipSha256;
     std::string stagedDir;
-    std::string status         = "up_to_date";   // up_to_date | available | downloading | waiting_editor_close | ready_admin | applied | error
+    std::string stagedSha256;                    // of everything in stagedDir (stagedTreeSha256): nothing else is ever run or put in
+    std::string status         = "up_to_date";   // up_to_date | available | downloading | waiting_editor_close | ready_admin | applying | applied | error
+    int64_t     applyingSinceMs = 0;
     int         progressPct    = 0;
     std::string justUpdatedTo;
     std::string errorMsg;
@@ -139,6 +150,202 @@ inline std::string sanitizeOneLine (std::string s)
         if (c == '\r' || c == '\n') c = ' ';
     return s;
 }
+
+#ifdef _WIN32
+// Runs fn on a thread of its own that keeps the module this code is in (the plugin's DLL) loaded until fn has ended, however soon
+// the host lets the plugin go. (The C++ runtime does the same for a std::thread since Visual Studio 2015; this does not lean on it)
+inline bool runPinned (std::function<void()> fn)
+{
+    struct Work { std::function<void()> fn; HMODULE module = nullptr; };
+    auto work = std::make_unique<Work>();
+    work->fn = std::move (fn);
+    if (! GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR> (&runPinned), &work->module))
+        return false;
+    const HMODULE module = work->module;
+    const HANDLE h = CreateThread (nullptr, 0, [] (LPVOID p) -> DWORD
+    {
+        HMODULE own = nullptr;
+        {
+            const std::unique_ptr<Work> w (static_cast<Work*> (p));
+            own = w->module;
+            try { w->fn(); } catch (...) {}
+        }
+        FreeLibraryAndExitThread (own, 0);
+    }, work.get(), 0, nullptr);
+    if (h == nullptr)
+    {
+        FreeLibrary (module);
+        return false;
+    }
+    work.release();
+    CloseHandle (h);
+    return true;
+}
+
+// Waits for a process (or the like) in steps, so that a panel being closed does not have to wait with it
+inline bool waitUnlessCancelled (HANDLE h, DWORD timeoutMs, const std::atomic<bool>* cancel)
+{
+    const ULONGLONG until = GetTickCount64() + timeoutMs;
+    for (;;)
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (WaitForSingleObject (h, (DWORD) std::min<ULONGLONG> (200, now < until ? until - now : 0)) == WAIT_OBJECT_0) return true;
+        if (GetTickCount64() >= until || (cancel != nullptr && cancel->load())) return false;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Where the updater keeps its state and what it has fetched: a folder that nobody but this user (and the system) can write to.
+// Up to 1.18 the state lay in C:\ProgramData\LucidField, where every account can write, and the program it named was run as it was.
+// A test with a signal folder of its own has the updater's one inside that
+inline std::filesystem::path updaterFolder (const std::string& sigFolder)
+{
+    const auto sig = std::filesystem::u8path (sigFolder);
+    if (! xtc::ht::isCrossSessionSignalPath (sig / L"x"))
+        return sig / L"updater";
+    PWSTR p = nullptr;
+    std::filesystem::path home;
+    if (SUCCEEDED (SHGetKnownFolderPath (FOLDERID_LocalAppData, 0, nullptr, &p)) && p != nullptr)
+        home = p;
+    CoTaskMemFree (p);
+    return home.empty() ? home : home / L"LucidField" / L"updater";
+}
+
+// Full access for this user, the system and administrators, none for anybody else
+class OwnersOnly
+{
+public:
+    explicit OwnersOnly (bool folder)
+    {
+        HANDLE tok = nullptr;
+        LPWSTR sid = nullptr;
+        if (OpenProcessToken (GetCurrentProcess(), TOKEN_QUERY, &tok))
+        {
+            alignas (TOKEN_USER) BYTE buf[256] = {};
+            DWORD n = 0;
+            if (GetTokenInformation (tok, TokenUser, buf, sizeof (buf), &n))
+                ConvertSidToStringSidW (reinterpret_cast<TOKEN_USER*> (buf)->User.Sid, &sid);
+            CloseHandle (tok);
+        }
+        if (sid == nullptr) return;
+        const std::wstring how  = folder ? L";OICI;FA;;;" : L";;GA;;;";
+        const std::wstring text = L"D:P(A" + how + L"SY)(A" + how + L"BA)(A" + how + sid + L")";
+        LocalFree (sid);
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW (text.c_str(), SDDL_REVISION_1, &sd, nullptr))
+        {
+            sa.nLength = sizeof (sa);
+            sa.lpSecurityDescriptor = sd;
+        }
+    }
+    ~OwnersOnly() { if (sd != nullptr) LocalFree (sd); }
+    OwnersOnly (const OwnersOnly&) = delete;
+    OwnersOnly& operator= (const OwnersOnly&) = delete;
+
+    bool ok() const noexcept { return sd != nullptr; }
+    SECURITY_ATTRIBUTES* attributes() noexcept { return ok() ? &sa : nullptr; }
+    PACL dacl() const noexcept
+    {
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL acl = nullptr;
+        return ok() && GetSecurityDescriptorDacl (sd, &present, &acl, &defaulted) && present ? acl : nullptr;
+    }
+
+private:
+    SECURITY_ATTRIBUTES sa {};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+};
+
+inline bool isPlainFolder (const std::filesystem::path& dir) noexcept
+{
+    const DWORD a = GetFileAttributesW (dir.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0 && (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+// Makes that folder, or sees to it once that nobody else can write to the one that is there. false: it cannot be had, or is a link
+inline bool makeUpdaterFolder (const std::filesystem::path& dir)
+{
+    static std::mutex lock;
+    static std::wstring made;
+    const std::lock_guard<std::mutex> l (lock);
+    if (dir.empty()) return false;
+    if (made == dir.wstring() && isPlainFolder (dir)) return true;
+    std::error_code ec;
+    std::filesystem::create_directories (dir.parent_path(), ec);
+    OwnersOnly own (true);
+    if (! own.ok()) return false;
+    if (! CreateDirectoryW (dir.c_str(), own.attributes())
+        && (! isPlainFolder (dir)
+            || SetNamedSecurityInfoW (const_cast<wchar_t*> (dir.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                      nullptr, nullptr, own.dacl(), nullptr) != ERROR_SUCCESS))
+        return false;
+    made = dir.wstring();
+    return true;
+}
+
+// Whoever changes the updater's state, fetches a release or puts one in holds this: the panel, the tracker and the program that
+// swaps the files are three processes. It belongs to the thread that took it
+class UpdaterLock
+{
+public:
+    explicit UpdaterLock (const std::filesystem::path& folder, DWORD waitMs = 0)
+    {
+        std::wstring name = L"Local\\LucidField_Updater_v1", low = toLowerWide (folder.wstring());
+        if (low.size() < 19 || low.compare (low.size() - 19, 19, L"\\lucidfield\\updater") != 0)      // a test's own
+        {
+            uint64_t id = 1469598103934665603ull;
+            for (wchar_t c : low) id = (id ^ (uint64_t) c) * 1099511628211ull;
+            name += L"_" + std::to_wstring (id);
+        }
+        OwnersOnly own (false);
+        h = CreateMutexW (own.attributes(), FALSE, name.c_str());
+        take (waitMs);
+    }
+    ~UpdaterLock() { release(); if (h != nullptr) CloseHandle (h); }
+    UpdaterLock (const UpdaterLock&) = delete;
+    UpdaterLock& operator= (const UpdaterLock&) = delete;
+
+    bool take (DWORD waitMs)
+    {
+        if (h == nullptr || held) return held;
+        const DWORD r = WaitForSingleObject (h, waitMs);
+        return held = (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+    }
+    void release() { if (held) { ReleaseMutex (h); held = false; } }
+    bool ok() const noexcept { return held; }
+
+private:
+    HANDLE h = nullptr;
+    bool held = false;
+};
+
+// Only what the updater itself has made is ever deleted: a folder (no link) whose name begins with LucidField-stage- and that lies
+// directly in the updater's own folder or, from versions up to 1.18, in this user's %TEMP%. Not by the look of its path alone
+inline bool isOurStageFolder (const std::filesystem::path& dir, const std::filesystem::path& updFolder, bool allowTemp = true)
+{
+    std::error_code ec;
+    if (! dir.is_absolute()) return false;
+    for (const auto& part : dir)
+        if (part == L"..") return false;
+    if (! isPlainFolder (dir)) return false;
+    const auto real = std::filesystem::canonical (dir, ec);
+    if (ec || toLowerWide (real.filename().wstring()).rfind (L"lucidfield-stage-", 0) != 0) return false;
+    wchar_t tmp[MAX_PATH + 1] = {};
+    const std::filesystem::path temp = (allowTemp && GetTempPathW (MAX_PATH + 1, tmp) > 0) ? std::filesystem::path (tmp) : std::filesystem::path();
+    for (const auto& home : { updFolder, temp })
+        if (! home.empty() && std::filesystem::equivalent (real.parent_path(), home, ec) && ! ec)
+            return true;
+    return false;
+}
+
+inline bool removeStageFolder (const std::string& stagedDirUtf8, const std::filesystem::path& updFolder)
+{
+    const auto dir = std::filesystem::u8path (stagedDirUtf8);
+    if (stagedDirUtf8.empty() || ! isOurStageFolder (dir, updFolder)) return false;
+    std::error_code ec;
+    std::filesystem::remove_all (dir, ec);
+    return ! ec;
+}
+#endif
 
 inline bool isHex64 (const std::string& s) noexcept
 {
@@ -227,12 +434,9 @@ inline bool wasTrackerUserExitedThisBoot (const std::string& sigFolder)
     catch (...) { return false; }
 }
 
-inline UpdateState loadUpdateState (const std::string& sigFolder)
+inline UpdateState parseUpdateState (const std::string& raw)
 {
     UpdateState st;
-    std::string raw;
-    if (! xtc::ht::readTextFileResilient (joinPath (sigFolder, kUpdateStateFileName), raw))
-        return st;
     std::istringstream iss (raw);
     std::string line;
     while (std::getline (iss, line))
@@ -250,6 +454,8 @@ inline UpdateState loadUpdateState (const std::string& sigFolder)
             else if (k == "zip_url")         st.zipUrl        = v;
             else if (k == "zip_sha256")      st.zipSha256     = v;
             else if (k == "staged_dir")      st.stagedDir     = v;
+            else if (k == "staged_sha256")   st.stagedSha256  = v;
+            else if (k == "applying_since_ms") st.applyingSinceMs = std::stoll (v);
             else if (k == "status")          st.status        = v.empty() ? "up_to_date" : v;
             else if (k == "progress_pct")    st.progressPct   = std::clamp (std::stoi (v), 0, 100);
             else if (k == "just_updated_to") st.justUpdatedTo = v;
@@ -260,8 +466,19 @@ inline UpdateState loadUpdateState (const std::string& sigFolder)
     return st;
 }
 
-inline bool saveUpdateState (const std::string& sigFolder, const UpdateState& st)
+#ifdef _WIN32
+inline UpdateState loadUpdateStateIn (const std::filesystem::path& updFolder)
 {
+    std::string raw;
+    return ! updFolder.empty() && xtc::ht::readTextFileResilient (updFolder / kUpdateStateFileName, raw) ? parseUpdateState (raw) : UpdateState {};
+}
+
+inline UpdateState loadUpdateState (const std::string& sigFolder) { return loadUpdateStateIn (updaterFolder (sigFolder)); }
+
+// Only by those who hold the UpdaterLock
+inline bool saveUpdateStateIn (const std::filesystem::path& updFolder, const UpdateState& st)
+{
+    if (! isPlainFolder (updFolder) && ! makeUpdaterFolder (updFolder)) return false;
     std::ostringstream o;
     o << "last_check_ms="   << st.lastCheckMs << "\n"
       << "latest_version="  << sanitizeOneLine (st.latestVersion) << "\n"
@@ -269,50 +486,103 @@ inline bool saveUpdateState (const std::string& sigFolder, const UpdateState& st
       << "zip_url="         << sanitizeOneLine (st.zipUrl) << "\n"
       << "zip_sha256="      << sanitizeOneLine (st.zipSha256) << "\n"
       << "staged_dir="      << sanitizeOneLine (st.stagedDir) << "\n"
+      << "staged_sha256="   << sanitizeOneLine (st.stagedSha256) << "\n"
       << "status="          << sanitizeOneLine (st.status.empty() ? "up_to_date" : st.status) << "\n"
+      << "applying_since_ms=" << st.applyingSinceMs << "\n"
       << "progress_pct="    << std::clamp (st.progressPct, 0, 100) << "\n"
       << "just_updated_to=" << sanitizeOneLine (st.justUpdatedTo) << "\n"
       << "error_msg="       << sanitizeOneLine (st.errorMsg) << "\n";
     const std::string body = o.str();
-    return xtc::ht::writeBytesResilient (joinPath (sigFolder, kUpdateStateFileName), body.data(), body.size());
+    return xtc::ht::writeBytesResilient (updFolder / kUpdateStateFileName, body.data(), body.size());
+}
+
+inline bool saveUpdateState (const std::string& sigFolder, const UpdateState& st) { return saveUpdateStateIn (updaterFolder (sigFolder), st); }
+
+// A small change of the state from outside the updater's own work. false: somebody is at work, nothing was changed
+template <typename Change>
+inline bool changeUpdateState (const std::string& sigFolder, DWORD waitMs, Change change)
+{
+    const auto folder = updaterFolder (sigFolder);
+    UpdaterLock lock (folder, waitMs);
+    if (! lock.ok()) return false;
+    auto st = loadUpdateStateIn (folder);
+    change (st);
+    return saveUpdateStateIn (folder, st);
+}
+
+inline void dropStaged (UpdateState& st, const std::filesystem::path& updFolder)
+{
+    removeStageFolder (st.stagedDir, updFolder);
+    st.stagedDir.clear();
+    st.stagedSha256.clear();
+}
+
+inline bool isBeingApplied (const UpdateState& st) noexcept
+{
+    const int64_t age = xtc::ht::nowEpochMs() - st.applyingSinceMs;
+    return st.status == "applying" && age >= 0 && age < kApplyingMs;
+}
+
+// The state file of versions up to 1.18, where everybody could write to it. When a release was last looked for and what has just
+// been put in are taken over from it, nothing else, and it goes. Its stage folder only goes if it is one
+inline void retireOldUpdateState (const std::string& sigFolder, const std::filesystem::path& updFolder)
+{
+    const auto oldFile = std::filesystem::u8path (joinPath (sigFolder, kUpdateStateFileName));
+    std::string raw;
+    std::error_code ec;
+    if (! std::filesystem::exists (oldFile, ec)) return;
+    if (xtc::ht::readTextFileResilient (oldFile, raw))
+    {
+        const auto old = parseUpdateState (raw);
+        // Legacy v1.18 only ever staged in %TEMP%: never allow world-writable ProgramData state to delete inside private updFolder
+        removeStageFolder (old.stagedDir, {});
+        if (! std::filesystem::exists (updFolder / kUpdateStateFileName, ec))
+        {
+            UpdateState st;
+            st.lastCheckMs   = old.lastCheckMs > 0 && old.lastCheckMs <= xtc::ht::nowEpochMs() ? old.lastCheckMs : 0;
+            st.justUpdatedTo = xtc::ver::normalize (old.justUpdatedTo);
+            saveUpdateStateIn (updFolder, st);
+        }
+    }
+    std::filesystem::remove (oldFile, ec);
 }
 
 // Reconciles stale LucidField-update-state.txt after manual deploy_eqapo/install*.ps1 upgrades or mid-download kills:
-// removes orphaned %TEMP% stage folders, clears stale waiting_editor_close/downloading states, and prevents 2 s spin loops.
+// removes orphaned stage folders, clears stale waiting_editor_close/downloading states, and prevents 2 s spin loops.
+// While somebody else is at work the state is only read
 inline UpdateState reconcileUpdateState (const std::string& sigFolder, const std::string& runningVersion,
                                          bool allowResetDownloading = true)
 {
-    auto st = loadUpdateState (sigFolder);
+    const auto folder = updaterFolder (sigFolder);
+    UpdaterLock lock (folder);
+    if (! lock.ok()) return loadUpdateStateIn (folder);
+    makeUpdaterFolder (folder);
+    retireOldUpdateState (sigFolder, folder);
+    auto st = loadUpdateStateIn (folder);
     bool changed = false;
     const bool hasNewer = ! st.latestVersion.empty()
                        && xtc::ver::isNewerStable (st.latestVersion, runningVersion);
-    if (! hasNewer && (! st.stagedDir.empty() || st.status == "waiting_editor_close"
+    if (! hasNewer && (! st.stagedDir.empty() || st.status == "waiting_editor_close" || st.status == "applying"
                        || st.status == "downloading" || st.status == "available" || st.status == "ready_admin"))
     {
-        if (! st.stagedDir.empty())
-        {
-            std::error_code ec;
-            const auto sp = std::filesystem::u8path (st.stagedDir);
-            const auto low = toLowerWide (sp.wstring());
-            if (low.find (L"lucidfield-stage-") != std::wstring::npos || low.find (L"lucidfieldupdate") != std::wstring::npos)
-                std::filesystem::remove_all (sp, ec);
-            st.stagedDir.clear();
-        }
+        dropStaged (st, folder);
         st.status      = "up_to_date";
         st.progressPct = 0;
         st.errorMsg.clear();
         changed = true;
     }
-    else if (hasNewer && allowResetDownloading && st.status == "downloading")
+    else if (hasNewer && ((allowResetDownloading && st.status == "downloading")
+                          || (st.status == "applying" && ! isBeingApplied (st))))
     {
         st.status      = "available";
         st.progressPct = 0;
         changed = true;
     }
     if (changed)
-        saveUpdateState (sigFolder, st);
+        saveUpdateStateIn (folder, st);
     return st;
 }
+#endif
 
 inline std::string trackerStopFlagPathUtf8 (const std::string& sigFolder)
 {
@@ -349,16 +619,37 @@ inline bool consumeGracefulTrackerStop (const std::string& sigFolder) noexcept
 
 //------------------------------------------------------------------------------
 // Pure C++ GitHub Release JSON & SHA256SUMS.txt parsers (offline unit-testable)
+// GitHub's two servers for the files of a release; github.com sends on to them. Not *.githubusercontent.com: raw., gist. and others
+// there serve what anybody has uploaded
+inline bool isReleaseFileHost (const std::wstring& hostRaw) noexcept
+{
+    const std::wstring h = toLowerWide (hostRaw);
+    return h == L"objects.githubusercontent.com" || h == L"release-assets.githubusercontent.com";
+}
+
 inline bool isAllowedGitHubHost (const std::wstring& hostRaw) noexcept
 {
     const std::wstring h = toLowerWide (hostRaw);
-    if (h == L"api.github.com" || h == L"github.com"
-        || h == L"objects.githubusercontent.com"
-        || h == L"release-assets.githubusercontent.com")
+    return h == L"api.github.com" || h == L"github.com" || isReleaseFileHost (h);
+}
+
+// https://github.com/<our repository>/releases/download/<tag>/<file> and nothing behind it
+inline bool isOwnReleaseUrl (const std::string& url)
+{
+    const std::string start = toLowerAscii (std::string ("https://github.com/") + kRepoOwner + "/" + kRepoName + "/releases/download/");
+    if (toLowerAscii (url).compare (0, start.size(), start) != 0) return false;
+    const std::string rest = url.substr (start.size());
+    const auto slash = rest.find ('/');
+    if (slash == std::string::npos) return false;
+    const auto plainName = [] (const std::string& s)
+    {
+        if (s.empty() || s.front() == '.' || s.find ("..") != std::string::npos) return false;
+        for (char c : s)
+            if (! ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == '+'))
+                return false;
         return true;
-    const std::wstring suffix = L".githubusercontent.com";
-    return h.size() > suffix.size()
-        && h.compare (h.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    return plainName (rest.substr (0, slash)) && plainName (rest.substr (slash + 1));
 }
 
 inline std::string parseSha256Sums (const std::string& text, const std::string& targetFileName)
@@ -411,8 +702,34 @@ inline bool readJsonString (const std::string& s, size_t& pos, std::string& out)
                 case 'r':  out.push_back ('\r'); break;
                 case 't':  out.push_back ('\t'); break;
                 case 'u':
-                    if (pos + 4 <= s.size()) pos += 4;
+                {
+                    const auto unit = [&s] (size_t at) -> int          // the four hex digits there; -1 = none
+                    {
+                        int v = 0;
+                        for (size_t i = at; i < at + 4; ++i)
+                        {
+                            const char h = i < s.size() ? s[i] : ' ';
+                            const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+                            if (d < 0) return -1;
+                            v = v * 16 + d;
+                        }
+                        return v;
+                    };
+                    int cp = unit (pos);
+                    if (cp < 0) return false;
+                    pos += 4;
+                    if (cp >= 0xD800 && cp < 0xDC00)                   // the first half of a pair
+                    {
+                        const int low = s.compare (pos, 2, "\\u") == 0 ? unit (pos + 2) : -1;
+                        if (low >= 0xDC00 && low < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00); pos += 6; }
+                    }
+                    if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+                    if (cp < 0x80)         out.push_back ((char) cp);
+                    else if (cp < 0x800)   { out.push_back ((char) (0xC0 | (cp >> 6))); out.push_back ((char) (0x80 | (cp & 0x3F))); }
+                    else if (cp < 0x10000) { out.push_back ((char) (0xE0 | (cp >> 12))); out.push_back ((char) (0x80 | ((cp >> 6) & 0x3F))); out.push_back ((char) (0x80 | (cp & 0x3F))); }
+                    else                   { out.push_back ((char) (0xF0 | (cp >> 18))); out.push_back ((char) (0x80 | ((cp >> 12) & 0x3F))); out.push_back ((char) (0x80 | ((cp >> 6) & 0x3F))); out.push_back ((char) (0x80 | (cp & 0x3F))); }
                     break;
+                }
                 default: out.push_back (e); break;
             }
         }
@@ -576,63 +893,104 @@ inline bool parseLatestReleaseJson (const std::string& json, ReleaseInfo& out)
     if (! parsed.valid) return false;
     out.normalizedVer = xtc::ver::normalize (out.tagName);
     if (parsed.prerelease) out.prerelease = true;
-    out.valid = ! out.zipUrl.empty() && ! out.zipName.empty();
+    if (! isOwnReleaseUrl (out.sumsUrl)) out.sumsUrl.clear();
+    out.valid = isOwnReleaseUrl (out.zipUrl) && ! out.zipName.empty();
     return out.valid;
 }
 
 #ifdef _WIN32
 //------------------------------------------------------------------------------
 // Windows BCrypt SHA-256 verification
+class Sha256
+{
+public:
+    Sha256()
+    {
+        DWORD objLen = 0, cb = 0;
+        ok = BCRYPT_SUCCESS (BCryptOpenAlgorithmProvider (&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
+          && BCRYPT_SUCCESS (BCryptGetProperty (alg, BCRYPT_OBJECT_LENGTH, (PUCHAR) &objLen, sizeof (objLen), &cb, 0));
+        obj.resize (objLen);
+        ok = ok && BCRYPT_SUCCESS (BCryptCreateHash (alg, &hash, obj.data(), objLen, nullptr, 0, 0));
+    }
+    ~Sha256()
+    {
+        if (hash != nullptr) BCryptDestroyHash (hash);
+        if (alg != nullptr)  BCryptCloseAlgorithmProvider (alg, 0);
+    }
+    Sha256 (const Sha256&) = delete;
+    Sha256& operator= (const Sha256&) = delete;
+
+    void add (const void* data, size_t n) { ok = ok && BCRYPT_SUCCESS (BCryptHashData (hash, (PUCHAR) const_cast<void*> (data), (ULONG) n, 0)); }
+    std::string hex()                                        // "" = it could not be computed
+    {
+        UCHAR digest[32] = {};
+        if (! ok || ! BCRYPT_SUCCESS (BCryptFinishHash (hash, digest, sizeof (digest), 0))) return {};
+        std::string s;
+        for (UCHAR b : digest) { s.push_back ("0123456789abcdef"[b >> 4]); s.push_back ("0123456789abcdef"[b & 15]); }
+        return s;
+    }
+
+private:
+    BCRYPT_ALG_HANDLE  alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::vector<UCHAR> obj;
+    bool ok = false;
+};
+
 inline std::string computeFileSha256Hex (const std::filesystem::path& filePath)
 {
     std::ifstream in (filePath, std::ios::binary);
     if (! in) return {};
-
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    if (! BCRYPT_SUCCESS (BCryptOpenAlgorithmProvider (&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
-        return {};
-
-    DWORD objLen = 0, cbData = 0, hashLen = 0;
-    std::string hex;
-    if (BCRYPT_SUCCESS (BCryptGetProperty (hAlg, BCRYPT_OBJECT_LENGTH, (PUCHAR) &objLen, sizeof (objLen), &cbData, 0))
-        && BCRYPT_SUCCESS (BCryptGetProperty (hAlg, BCRYPT_HASH_LENGTH, (PUCHAR) &hashLen, sizeof (hashLen), &cbData, 0))
-        && hashLen == 32)
+    Sha256 sha;
+    std::vector<char> buf (65536);
+    while (in)
     {
-        std::vector<UCHAR> hashObj (objLen);
-        if (BCRYPT_SUCCESS (BCryptCreateHash (hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0)))
-        {
-            std::vector<char> buf (65536);
-            bool ok = true;
-            while (in)
-            {
-                in.read (buf.data(), (std::streamsize) buf.size());
-                const std::streamsize got = in.gcount();
-                if (got > 0 && ! BCRYPT_SUCCESS (BCryptHashData (hHash, (PUCHAR) buf.data(), (ULONG) got, 0)))
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok && ! in.bad())
-            {
-                UCHAR digest[32] = {};
-                if (BCRYPT_SUCCESS (BCryptFinishHash (hHash, digest, 32, 0)))
-                {
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    hex.resize (64);
-                    for (int i = 0; i < 32; ++i)
-                    {
-                        hex[(size_t) (2 * i)]     = kHex[(digest[i] >> 4) & 0xF];
-                        hex[(size_t) (2 * i + 1)] = kHex[digest[i] & 0xF];
-                    }
-                }
-            }
-            BCryptDestroyHash (hHash);
-        }
+        in.read (buf.data(), (std::streamsize) buf.size());
+        if (in.gcount() > 0) sha.add (buf.data(), (size_t) in.gcount());
     }
-    BCryptCloseAlgorithmProvider (hAlg, 0);
-    return hex;
+    return in.bad() ? std::string() : sha.hex();
+}
+
+// One number for everything in a staged release: the names of its files and the SHA-256 of each. "" = there is a link in it, or
+// something cannot be read
+inline std::string stagedTreeSha256 (const std::filesystem::path& stageDir)
+{
+    std::error_code ec;
+    std::vector<std::string> files;
+    if (! isPlainFolder (stageDir)) return {};
+    for (std::filesystem::recursive_directory_iterator it (stageDir, ec), end; ! ec && it != end; it.increment (ec))
+    {
+        const DWORD a = GetFileAttributesW (it->path().c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return {};
+        if ((a & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        const std::string sha = computeFileSha256Hex (it->path());
+        if (sha.empty()) return {};
+        files.push_back (toLowerAscii (it->path().lexically_relative (stageDir).generic_u8string()) + "|" + sha + "\n");
+    }
+    if (ec || files.empty()) return {};
+    std::sort (files.begin(), files.end());
+    Sha256 all;
+    for (const auto& f : files) all.add (f.data(), f.size());
+    return all.hex();
+}
+
+inline std::filesystem::path stagedTrackerExe (const std::filesystem::path& stageDir)
+{
+    return stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe";
+}
+
+// Something is staged (a look). Whether it is what was unpacked there is asked before it is used: stagedIsWhole
+inline bool looksStaged (const UpdateState& st)
+{
+    std::error_code ec;
+    return ! st.stagedDir.empty() && isHex64 (st.stagedSha256)
+        && std::filesystem::is_regular_file (stagedTrackerExe (std::filesystem::u8path (st.stagedDir)), ec) && ! ec;
+}
+
+inline bool stagedIsWhole (const UpdateState& st, const std::filesystem::path& updFolder)
+{
+    return looksStaged (st) && isOurStageFolder (std::filesystem::u8path (st.stagedDir), updFolder, false)
+        && stagedTreeSha256 (std::filesystem::u8path (st.stagedDir)) == toLowerAscii (st.stagedSha256);
 }
 
 //------------------------------------------------------------------------------
@@ -656,8 +1014,12 @@ inline bool validateRedirectTargetW (const wchar_t* wInfo, DWORD infoLen) noexce
         || uc.lpszHostName == nullptr
         || uc.dwHostNameLength == 0)
         return false;
-    return isAllowedGitHubHost (std::wstring (uc.lpszHostName, uc.dwHostNameLength));
+    return isReleaseFileHost (std::wstring (uc.lpszHostName, uc.dwHostNameLength));
 }
+
+// What may be asked for in the first place: the look at the latest release, and the files of a release of ours
+inline std::string latestReleaseUrl() { return std::string ("https://api.github.com/repos/") + kRepoOwner + "/" + kRepoName + "/releases/latest"; }
+inline bool isOwnStartUrl (const std::string& url) { return url == latestReleaseUrl() || isOwnReleaseUrl (url); }
 
 inline bool winHttpDownload (const std::string& urlUtf8,
                              const std::string& acceptHeader,
@@ -668,6 +1030,11 @@ inline bool winHttpDownload (const std::string& urlUtf8,
                              const std::atomic<bool>* cancel,
                              std::string& errorOut)
 {
+    if (! isOwnStartUrl (urlUtf8))
+    {
+        errorOut = "안전하지 않은 업데이트 주소예요.";
+        return false;
+    }
     const std::wstring ua = wideFromUtf8 (std::string ("LucidField-Updater/") + LUCIDFIELD_VERSION_STR);
     HINTERNET hSession = WinHttpOpen (ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -731,7 +1098,7 @@ inline bool winHttpDownload (const std::string& urlUtf8,
             return false;
         }
         const std::wstring host (uc.lpszHostName, uc.dwHostNameLength);
-        if (! isAllowedGitHubHost (host))
+        if (hop == 0 ? ! isAllowedGitHubHost (host) : ! isReleaseFileHost (host))
         {
             cleanup (hConn, hReq);
             errorOut = hop == 0 ? "허용되지 않은 업데이트 호스트예요." : "허용되지 않은 리다이렉트 호스트가 차단됐어요.";
@@ -904,9 +1271,8 @@ inline bool checkLatestRelease (const std::string& currentVersion, ReleaseInfo& 
         return false;
     }
 
-    const std::string apiUrl = std::string ("https://api.github.com/repos/") + kRepoOwner + "/" + kRepoName + "/releases/latest";
     std::string json;
-    if (! detail::winHttpDownload (apiUrl, "application/vnd.github+json", 2ULL * 1024ULL * 1024ULL,
+    if (! detail::winHttpDownload (detail::latestReleaseUrl(), "application/vnd.github+json", 2ULL * 1024ULL * 1024ULL,
                                    &json, nullptr, {}, cancel, errorOut))
         return false;
 
@@ -931,13 +1297,22 @@ inline bool checkLatestRelease (const std::string& currentVersion, ReleaseInfo& 
         {
             const std::string parsedHash = parseSha256Sums (sumsTxt, outInfo.zipName);
             if (isHex64 (parsedHash))
+            {
+                if (isHex64 (outInfo.zipSha256) && outInfo.zipSha256 != parsedHash)      // GitHub's own number for the file says another one
+                {
+                    outHasUpdate = false;
+                    errorOut = "릴리스 파일의 검증 해시가 서로 달라 업데이트를 멈췄어요.";
+                    return false;
+                }
                 outInfo.zipSha256 = parsedHash;   // 1st priority: SHA256SUMS.txt
+            }
         }
     }
     return true;
 }
 
-inline bool runHiddenProcessWait (const std::wstring& cmdLine, DWORD timeoutMs, DWORD& exitCodeOut)
+inline bool runHiddenProcessWait (const std::wstring& cmdLine, DWORD timeoutMs, DWORD& exitCodeOut,
+                                  const std::atomic<bool>* cancel = nullptr)
 {
     STARTUPINFOW si {};
     si.cb = sizeof (si);
@@ -948,21 +1323,96 @@ inline bool runHiddenProcessWait (const std::wstring& cmdLine, DWORD timeoutMs, 
     if (! CreateProcessW (nullptr, mutableCmd.data(), nullptr, nullptr, FALSE,
                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         return false;
-    const DWORD waited = WaitForSingleObject (pi.hProcess, timeoutMs);
-    bool ok = (waited == WAIT_OBJECT_0);
+    const bool ok = waitUnlessCancelled (pi.hProcess, timeoutMs, cancel);
     exitCodeOut = 1;
     if (ok) GetExitCodeProcess (pi.hProcess, &exitCodeOut);
-    else    TerminateProcess (pi.hProcess, 1);
+    else
+    {
+        TerminateProcess (pi.hProcess, 1);
+        WaitForSingleObject (pi.hProcess, 2000);        // its files can only be deleted when it is gone
+        exitCodeOut = 1;
+    }
     CloseHandle (pi.hThread);
     CloseHandle (pi.hProcess);
     return ok && exitCodeOut == 0;
+}
+
+// Looks through a ZIP's list of contents before anything is unpacked. Refused are names that lead out of the folder (.., a slash in
+// front, a colon), control characters and what Windows cannot have in a name, links, encrypted entries, two entries of one name,
+// sizes beyond reason, and a list that says other than the entries themselves do
+inline bool zipContentsAreSafe (const std::filesystem::path& zipPath)
+{
+    std::ifstream in (zipPath, std::ios::binary);
+    in.seekg (0, std::ios::end);
+    const int64_t fileSize = in ? (int64_t) in.tellg() : 0;
+    const auto read = [&] (int64_t at, size_t n, std::string& out)
+    {
+        if (at < 0 || at + (int64_t) n > fileSize) return false;
+        out.resize (n);
+        in.clear();
+        in.seekg (at);
+        in.read (out.data(), (std::streamsize) n);
+        return in.gcount() == (std::streamsize) n;
+    };
+    const auto u16 = [] (const std::string& s, size_t at) { return (uint32_t) (uint8_t) s[at] | ((uint32_t) (uint8_t) s[at + 1] << 8); };
+    const auto u32 = [&u16] (const std::string& s, size_t at) { return u16 (s, at) | (u16 (s, at + 2) << 16); };
+
+    std::string tail, list;
+    const size_t tailSize = (size_t) std::min<int64_t> (fileSize, 65557);
+    if (tailSize < 22 || ! read (fileSize - (int64_t) tailSize, tailSize, tail)) return false;
+    size_t end = tailSize - 22;
+    while (! (u32 (tail, end) == 0x06054b50u && end + 22 + u16 (tail, end + 20) == tailSize))
+        if (end-- == 0) return false;
+    const uint32_t count = u16 (tail, end + 10), listSize = u32 (tail, end + 12), listAt = u32 (tail, end + 16);
+    const int64_t endAt = fileSize - (int64_t) tailSize + (int64_t) end;
+    if (u16 (tail, end + 4) != 0 || u16 (tail, end + 6) != 0 || u16 (tail, end + 8) != count || count == 0 || count > 4000
+        || listSize > (16u << 20) || (int64_t) listAt + listSize != endAt || ! read (listAt, listSize, list))
+        return false;
+
+    std::set<std::string> names;
+    uint64_t total = 0;
+    size_t at = 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (at + 46 > list.size() || u32 (list, at) != 0x02014b50u) return false;
+        const uint32_t flags = u16 (list, at + 8), method = u16 (list, at + 10), size = u32 (list, at + 24), attributes = u32 (list, at + 38), local = u32 (list, at + 42);
+        const size_t nameLen = u16 (list, at + 28), more = (size_t) u16 (list, at + 30) + u16 (list, at + 32);
+        if (at + 46 + nameLen + more > list.size() || nameLen == 0 || nameLen > 400) return false;
+        const std::string raw = list.substr (at + 46, nameLen);
+        at += 46 + nameLen + more;
+
+        const uint32_t unixKind = (attributes >> 16) & 0xF000u;
+        if ((flags & 1u) != 0 || (method != 0 && method != 8) || size == 0xFFFFFFFFu || local == 0xFFFFFFFFu
+            || (unixKind != 0 && unixKind != 0x8000u && unixKind != 0x4000u) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return false;
+        total += size;
+
+        std::string name = toLowerAscii (raw);
+        for (char& c : name)
+        {
+            if ((unsigned char) c < 0x20 || c == 0x7F || std::strchr (":*?\"<>|", c) != nullptr) return false;
+            if (c == '\\') c = '/';
+        }
+        if (! name.empty() && name.back() == '/') name.pop_back();
+        if (name.empty() || name.front() == '/' || ! names.insert (name).second) return false;
+        std::istringstream parts (name);
+        for (std::string part; std::getline (parts, part, '/');)
+            if (part.empty() || part.back() == '.' || part.back() == ' ') return false;      // "..", and what Windows makes that of
+
+        std::string own;
+        if ((int64_t) local + 30 + (int64_t) nameLen > (int64_t) listAt || ! read (local, 30 + nameLen, own) || u32 (own, 0) != 0x04034b50u
+            || u16 (own, 26) != nameLen || own.compare (30, nameLen, raw) != 0 || u16 (own, 8) != method)
+            return false;
+    }
+    return at == list.size() && total <= (800ull << 20);
 }
 
 // Offline-testable ZIP SHA-256 verification + extraction + bundle integrity verification.
 inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
                                     const std::string& expectedSha256,
                                     const std::filesystem::path& stageDir,
-                                    std::string& errorOut)
+                                    std::string& errorOut,
+                                    const std::atomic<bool>* cancel = nullptr)
 {
     auto wipeStage = [&]
     {
@@ -984,6 +1434,13 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
         return false;
     }
 
+    if (! zipContentsAreSafe (zipPath))
+    {
+        errorOut = "업데이트 압축 파일에 안전하지 않은 이름이 들어 있어요.";
+        wipeStage();
+        return false;
+    }
+
     wipeStage();
     std::error_code ec;
     std::filesystem::create_directories (stageDir, ec);
@@ -999,8 +1456,8 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
     const std::wstring sysDir = GetSystemDirectoryW (sysDirBuf, MAX_PATH) > 0
                               ? std::wstring (sysDirBuf) : std::wstring (L"C:\\Windows\\System32");
     DWORD code = 1;
-    bool extracted = runHiddenProcessWait (L"\"" + sysDir + L"\\tar.exe\" -xf \"" + wZip + L"\" -C \"" + wStage + L"\"", 60000, code);
-    if (! extracted)
+    bool extracted = runHiddenProcessWait (L"\"" + sysDir + L"\\tar.exe\" -xf \"" + wZip + L"\" -C \"" + wStage + L"\"", 60000, code, cancel);
+    if (! extracted && ! (cancel != nullptr && cancel->load()))
     {
         auto escPsSingle = [] (const std::wstring& s)
         {
@@ -1012,7 +1469,7 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
         const std::wstring psExe = sysDir + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
         const std::wstring psCmd = L"\"" + psExe + L"\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '"
                                  + escPsSingle (wZip) + L"' -DestinationPath '" + escPsSingle (wStage) + L"' -Force\"";
-        extracted = runHiddenProcessWait (psCmd, 90000, code);
+        extracted = runHiddenProcessWait (psCmd, 90000, code, cancel);
     }
     if (! extracted)
     {
@@ -1049,20 +1506,20 @@ inline bool verifyAndStageLocalZip (const std::filesystem::path& zipPath,
     return true;
 }
 
-inline std::filesystem::path defaultStageDirForVersion (const std::string& ver)
+inline std::filesystem::path defaultStageDirForVersion (const std::string& ver, const std::filesystem::path& updFolder)
 {
-    wchar_t tmp[MAX_PATH] = {};
-    GetTempPathW (MAX_PATH, tmp);
-    return std::filesystem::path (tmp) / wideFromUtf8 ("LucidField-stage-v" + ver + "-" + std::to_string (GetCurrentProcessId()));
+    return updFolder / wideFromUtf8 ("LucidField-stage-v" + ver + "-" + std::to_string (GetCurrentProcessId()));
 }
 
+// Fetches a release into the updater's folder. On success st names what lies there and its number
 inline bool downloadAndStageRelease (const ReleaseInfo& info,
-                                     std::filesystem::path& outStageDir,
+                                     const std::filesystem::path& updFolder,
+                                     UpdateState& st,
                                      const std::function<void (int pct)>& onProgress,
                                      const std::atomic<bool>* cancel,
                                      std::string& errorOut)
 {
-    if (! info.valid || info.normalizedVer.empty())
+    if (! info.valid || info.normalizedVer.empty() || xtc::ver::normalize (info.normalizedVer) != info.normalizedVer)
     {
         errorOut = "업데이트 릴리스 정보가 올바르지 않아요.";
         return false;
@@ -1072,21 +1529,63 @@ inline bool downloadAndStageRelease (const ReleaseInfo& info,
         errorOut = "릴리스 SHA-256 해시가 없어 안전을 위해 설치하지 않았어요.";
         return false;
     }
-    outStageDir = defaultStageDirForVersion (info.normalizedVer);
-    const auto zipPath = outStageDir.parent_path()
-                       / wideFromUtf8 ("LucidField-dl-v" + info.normalizedVer + "-" + std::to_string (GetCurrentProcessId()) + ".zip");
+    if (! makeUpdaterFolder (updFolder))
+    {
+        errorOut = "업데이트 폴더를 만들지 못했어요.";
+        return false;
+    }
+    dropStaged (st, updFolder);
+    const auto stageDir = defaultStageDirForVersion (info.normalizedVer, updFolder);
+    const auto zipPath  = updFolder / wideFromUtf8 ("LucidField-dl-v" + info.normalizedVer + "-" + std::to_string (GetCurrentProcessId()) + ".zip");
     std::error_code ec;
     std::filesystem::remove (zipPath, ec);
 
-    if (! detail::winHttpDownload (info.zipUrl, "application/octet-stream", kMaxZipBytes,
-                                   nullptr, &zipPath, onProgress, cancel, errorOut))
-    {
-        std::filesystem::remove (zipPath, ec);
-        return false;
-    }
-    const bool ok = verifyAndStageLocalZip (zipPath, info.zipSha256, outStageDir, errorOut);
+    bool ok = detail::winHttpDownload (info.zipUrl, "application/octet-stream", kMaxZipBytes, nullptr, &zipPath, onProgress, cancel, errorOut)
+           && verifyAndStageLocalZip (zipPath, info.zipSha256, stageDir, errorOut, cancel);
     std::filesystem::remove (zipPath, ec);
+    const std::string number = ok ? stagedTreeSha256 (stageDir) : std::string();
+    if (ok && number.empty())
+    {
+        errorOut = "업데이트 임시 폴더를 읽지 못했어요.";
+        std::filesystem::remove_all (stageDir, ec);
+        ok = false;
+    }
+    if (ok)
+    {
+        st.stagedDir    = utf8FromWide (stageDir.wstring());
+        st.stagedSha256 = number;
+    }
     return ok;
+}
+
+// What a look at the releases has found goes into the state. true: there is a newer version than the one that runs. A release that
+// lies staged already stays so and is not fetched a second time; another one's stage goes
+inline bool takeOverRelease (UpdateState& st, const ReleaseInfo& info, bool hasUpdate, const std::filesystem::path& updFolder)
+{
+    const bool same = hasUpdate && looksStaged (st) && st.latestVersion == info.normalizedVer
+                   && toLowerAscii (st.zipSha256) == toLowerAscii (info.zipSha256);
+    st.latestVersion = info.normalizedVer;
+    st.zipName       = info.zipName;
+    st.zipUrl        = info.zipUrl;
+    st.zipSha256     = info.zipSha256;
+    if (! same) dropStaged (st, updFolder);
+    if (! (same && (st.status == "waiting_editor_close" || st.status == "ready_admin")))
+        st.status = hasUpdate ? "available" : "up_to_date";
+    st.errorMsg.clear();
+    return hasUpdate;
+}
+
+// The release that the state speaks of, for fetching it without another look. Not valid: a look is needed
+inline ReleaseInfo releaseInState (const UpdateState& st)
+{
+    ReleaseInfo info;
+    info.normalizedVer = xtc::ver::normalize (st.latestVersion);
+    info.tagName       = "v" + info.normalizedVer;
+    info.zipName       = st.zipName;
+    info.zipUrl        = st.zipUrl;
+    info.zipSha256     = st.zipSha256;
+    info.valid         = ! info.normalizedVer.empty() && ! st.zipName.empty() && isHex64 (st.zipSha256) && isOwnReleaseUrl (st.zipUrl);
+    return info;
 }
 
 //------------------------------------------------------------------------------
@@ -1142,13 +1641,12 @@ inline bool isEqualizerApoEditorRunning()
     return found;
 }
 
+// Asks for the right to put a file there without putting one: Equalizer APO loads its whole configuration again, audibly, whenever a
+// file comes or goes below its folder, and while an update waits this is asked every few seconds
 inline bool canWriteDirectory (const std::filesystem::path& dir)
 {
-    std::error_code ec;
-    if (! std::filesystem::is_directory (dir, ec)) return false;
-    const auto probe = dir / (L".lf_write_probe_" + std::to_wstring (GetCurrentProcessId()) + L".tmp");
-    HANDLE h = CreateFileW (probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    const HANDLE h = CreateFileW (dir.c_str(), FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle (h);
     return true;
@@ -1184,9 +1682,17 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
     wchar_t envBuf[MAX_PATH] = {};
     if (GetEnvironmentVariableW (L"CommonProgramFiles", envBuf, MAX_PATH) > 0)
         topo.commonVst3Dir = utf8FromWide (std::wstring (envBuf) + L"\\VST3");
-    if (GetEnvironmentVariableW (L"LOCALAPPDATA", envBuf, MAX_PATH) > 0)
+    std::wstring localApp;
     {
-        const std::wstring localApp (envBuf);
+        PWSTR kf = nullptr;
+        if (SUCCEEDED (SHGetKnownFolderPath (FOLDERID_LocalAppData, 0, nullptr, &kf)) && kf != nullptr)
+            localApp = kf;
+        CoTaskMemFree (kf);
+        if (localApp.empty() && GetEnvironmentVariableW (L"LOCALAPPDATA", envBuf, MAX_PATH) > 0)
+            localApp = envBuf;
+    }
+    if (! localApp.empty())
+    {
         topo.userVst3Dir = utf8FromWide (localApp + L"\\Programs\\Common\\VST3");
         // Fallback when HKLM\SOFTWARE\EqualizerAPO is absent (matches HeadTrackBridge.h:460)
         if (topo.eqApoConfigDir.empty())
@@ -1281,6 +1787,13 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
     if (topo.kind == InstallKind::unknown && (topo.hasUserVst3 || topo.hasStandaloneExe))
         topo.kind = InstallKind::standaloneOnly;
     return topo;
+}
+
+// Is this a bad moment to swap the files? Not while something is being measured, and not while Equalizer APO's editor is open: it
+// would write the config.txt it has read back over ours. Where nothing of Equalizer APO is touched its editor does not matter
+inline bool mustWaitWithInstall (InstallKind kind, const std::string& sigFolder)
+{
+    return isMeasuringActive (sigFolder) || (kind != InstallKind::standaloneOnly && isEqualizerApoEditorRunning());
 }
 
 //------------------------------------------------------------------------------
@@ -1386,27 +1899,36 @@ inline void purgeStaleOldFiles (const std::filesystem::path& rootDir) noexcept
     }
 }
 
-inline void purgeStaleTempUpdaters() noexcept
+// What earlier updates have left: the program that swapped the files (it cannot delete itself; up to 1.18 it lay in %TEMP%), ZIPs
+// of downloads that were cut off, and stages that the state does not name. Only by those who hold the UpdaterLock
+inline void purgeStaleTempUpdaters (const std::filesystem::path& updFolder) noexcept
 {
-    wchar_t tmp[MAX_PATH] = {};
-    if (GetTempPathW (MAX_PATH, tmp) == 0) return;
-    const std::wstring selfName = [] ()
+    try
     {
-        wchar_t mod[MAX_PATH * 2] = {};
+        wchar_t tmp[MAX_PATH + 1] = {}, mod[MAX_PATH * 2] = {};
+        const std::filesystem::path temp = GetTempPathW (MAX_PATH + 1, tmp) > 0 ? std::filesystem::path (tmp) : std::filesystem::path();
         GetModuleFileNameW (nullptr, mod, (DWORD) (sizeof (mod) / sizeof (mod[0])));
-        return toLowerWide (std::filesystem::path (mod).filename().wstring());
-    }();
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator (std::filesystem::path (tmp), ec))
-    {
-        if (! entry.is_regular_file (ec)) continue;
-        const auto fn = toLowerWide (entry.path().filename().wstring());
-        if (fn != selfName && fn.rfind (L"lucidfieldupdater-", 0) == 0 && fn.size() > 4 && fn.substr (fn.size() - 4) == L".exe")
+        const std::wstring self = toLowerWide (std::filesystem::path (mod).filename().wstring());
+        const auto staged = std::filesystem::u8path (loadUpdateStateIn (updFolder).stagedDir).filename();
+        for (const auto& home : { temp, updFolder })
         {
-            std::error_code rmEc;
-            std::filesystem::remove (entry.path(), rmEc);
+            std::error_code ec;
+            if (home.empty() || ! std::filesystem::is_directory (home, ec)) continue;
+            std::vector<std::filesystem::path> gone;
+            for (std::filesystem::directory_iterator it (home, ec), end; ! ec && it != end; it.increment (ec))
+            {
+                const auto name = toLowerWide (it->path().filename().wstring());
+                const auto ends = [&name] (const wchar_t* e) { const std::wstring s (e); return name.size() > s.size() && name.compare (name.size() - s.size(), s.size(), s) == 0; };
+                std::error_code fe;
+                if (it->is_regular_file (fe) ? name != self && ((name.rfind (L"lucidfieldupdater-", 0) == 0 && ends (L".exe"))
+                                                                || (home == updFolder && name.rfind (L"lucidfield-dl-", 0) == 0 && ends (L".zip")))
+                                             : home == updFolder && it->path().filename() != staged && isOurStageFolder (it->path(), updFolder))
+                    gone.push_back (it->path());
+            }
+            for (const auto& p : gone) std::filesystem::remove_all (p, ec);
         }
     }
+    catch (...) {}
 }
 
 // Atomic NTFS rename-aside file copy that succeeds even while the target .exe/.vst3 is mapped in memory.
@@ -1428,11 +1950,14 @@ inline bool copyFileRenameAside (const std::filesystem::path& src, const std::fi
 inline bool copyTreeRenameAside (const std::filesystem::path& srcDir, const std::filesystem::path& dstDir)
 {
     std::error_code ec;
-    if (! std::filesystem::is_directory (srcDir, ec)) return false;
+    if (! isPlainFolder (srcDir)) return false;
     purgeStaleOldFiles (dstDir);
     std::filesystem::create_directories (dstDir, ec);
     for (const auto& entry : std::filesystem::recursive_directory_iterator (srcDir, ec))
     {
+        const DWORD attrs = GetFileAttributesW (entry.path().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return false;
         const auto rel = std::filesystem::relative (entry.path(), srcDir, ec);
         if (ec) return false;
         const auto target = dstDir / rel;
@@ -1446,6 +1971,52 @@ inline bool copyTreeRenameAside (const std::filesystem::path& srcDir, const std:
                 return false;
         }
     }
+    return ! ec;
+}
+
+// Starts a program with the rights of the desktop's own user, from a process that runs as administrator. false: it does not run at
+// all. It is never started with the administrator's rights instead: a tracker would keep them for good
+inline bool startAsDesktopUser (const std::filesystem::path& exe, const std::wstring& cmd)
+{
+    struct Handle { HANDLE h = nullptr; ~Handle() { if (h != nullptr) CloseHandle (h); } };
+    // 37-5: Enable SeImpersonatePrivilege on our elevated token and call CreateProcessWithTokenW
+    // without illegal DETACHED_PROCESS (which fails 100% with ERROR_INVALID_PARAMETER = 87).
+    {
+        Handle self;
+        if (OpenProcessToken (GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &self.h))
+        {
+            TOKEN_PRIVILEGES tp {};
+            if (LookupPrivilegeValueW (nullptr, L"SeImpersonatePrivilege", &tp.Privileges[0].Luid))
+            {
+                tp.PrivilegeCount = 1;
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges (self.h, FALSE, &tp, sizeof (tp), nullptr, nullptr);
+            }
+        }
+    }
+    const HWND shellWnd = GetShellWindow();
+    DWORD shellPid = 0;
+    if (shellWnd == nullptr || GetWindowThreadProcessId (shellWnd, &shellPid) == 0 || shellPid == 0) return false;
+    Handle shell, shellTok, tok;
+    shell.h = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+    if (shell.h == nullptr || ! OpenProcessToken (shell.h, TOKEN_DUPLICATE, &shellTok.h)
+        || ! DuplicateTokenEx (shellTok.h, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                               nullptr, SecurityImpersonation, TokenPrimary, &tok.h))
+        return false;
+    // Build the desktop user's own environment block (prevents Over-the-Shoulder UAC admin LOCALAPPDATA/TEMP pollution)
+    void* env = nullptr;
+    if (! CreateEnvironmentBlock (&env, tok.h, FALSE) || env == nullptr) return false;
+    struct EnvGuard { void* p = nullptr; ~EnvGuard() { if (p != nullptr) DestroyEnvironmentBlock (p); } } envGuard { env };
+    STARTUPINFOW si {}; si.cb = sizeof (si);
+    PROCESS_INFORMATION pi {};
+    std::wstring cmdMut = cmd;
+    const std::wstring workDir = exe.parent_path().wstring();
+    if (! CreateProcessWithTokenW (tok.h, 0, exe.c_str(), cmdMut.data(),
+                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                                   env, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi))
+        return false;
+    CloseHandle (pi.hThread);
+    CloseHandle (pi.hProcess);
     return true;
 }
 
@@ -1458,65 +2029,11 @@ inline bool spawnTrackerProcess (const std::filesystem::path& exe, DWORD waitOld
         cmd += L" --wait-pid " + std::to_wstring (waitOldPid);
 
     if (dropAdminViaExplorer)
-    {
-        // 37-5: Enable SeImpersonatePrivilege on our elevated token and call CreateProcessWithTokenW
-        // without illegal DETACHED_PROCESS (which fails 100% with ERROR_INVALID_PARAMETER = 87).
-        HANDLE hSelfTok = nullptr;
-        if (OpenProcessToken (GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hSelfTok))
-        {
-            TOKEN_PRIVILEGES tp {};
-            if (LookupPrivilegeValueW (nullptr, L"SeImpersonatePrivilege", &tp.Privileges[0].Luid))
-            {
-                tp.PrivilegeCount = 1;
-                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                AdjustTokenPrivileges (hSelfTok, FALSE, &tp, sizeof (tp), nullptr, nullptr);
-            }
-            CloseHandle (hSelfTok);
-        }
-        HWND shellWnd = GetShellWindow();
-        DWORD shellPid = 0;
-        if (shellWnd != nullptr && GetWindowThreadProcessId (shellWnd, &shellPid) != 0 && shellPid != 0)
-        {
-            HANDLE hShell = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
-            if (hShell != nullptr)
-            {
-                HANDLE hShellTok = nullptr;
-                if (OpenProcessToken (hShell, TOKEN_DUPLICATE, &hShellTok))
-                {
-                    HANDLE hPrimTok = nullptr;
-                    if (DuplicateTokenEx (hShellTok, TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-                                          nullptr, SecurityImpersonation, TokenPrimary, &hPrimTok))
-                    {
-                        STARTUPINFOW si {}; si.cb = sizeof (si);
-                        PROCESS_INFORMATION pi {};
-                        std::wstring cmdMut = cmd;
-                        const bool ok = CreateProcessWithTokenW (hPrimTok, 0, exe.c_str(), cmdMut.data(),
-                                                                 CREATE_NO_WINDOW,
-                                                                 nullptr, nullptr, &si, &pi) != FALSE;
-                        if (ok) { CloseHandle (pi.hThread); CloseHandle (pi.hProcess); }
-                        CloseHandle (hPrimTok);
-                        CloseHandle (hShellTok);
-                        CloseHandle (hShell);
-                        if (ok) return true;
-                    }
-                    else
-                    {
-                        CloseHandle (hShellTok);
-                        CloseHandle (hShell);
-                    }
-                }
-                else
-                {
-                    CloseHandle (hShell);
-                }
-            }
-        }
-    }
+        return startAsDesktopUser (exe, cmd);
 
     STARTUPINFOW si {}; si.cb = sizeof (si);
     PROCESS_INFORMATION pi {};
-    std::wstring cmdMut = cmd;
-    if (CreateProcessW (exe.c_str(), cmdMut.data(), nullptr, nullptr, FALSE,
+    if (CreateProcessW (exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
     {
         CloseHandle (pi.hThread);
@@ -1539,6 +2056,161 @@ inline std::string resolveCurrentTrackerExeUtf8()
     return found.empty() ? std::string() : utf8FromWide (found);
 }
 
+// config.txt and the files below its folder that it includes (three levels). Others are not touched: C:\...\config-old is not below
+// C:\...\config. allRead = false: one of them could not be read
+inline std::vector<std::filesystem::path> equalizerConfigFiles (const std::filesystem::path& eqApoConfigDir, bool* allRead = nullptr)
+{
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    if (allRead != nullptr) *allRead = true;
+    std::wstring root = toLowerWide (std::filesystem::weakly_canonical (eqApoConfigDir, ec).wstring());
+    while (! root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+    root.push_back (L'\\');
+    auto collect = [&] (auto&& self, const std::filesystem::path& filePath, int depth) -> void
+    {
+        if (depth > 3) return;
+        std::error_code fEc;
+        if (! std::filesystem::is_regular_file (filePath, fEc) || fEc) return;
+        const auto canon = std::filesystem::weakly_canonical (filePath, fEc);
+        if (toLowerWide (canon.wstring()).rfind (root, 0) != 0) return;
+        for (const auto& seen : files)
+            if (toLowerWide (seen.wstring()) == toLowerWide (canon.wstring())) return;
+        files.push_back (canon);
+        std::string txt;
+        if (! xtc::ht::readTextFileResilient (canon, txt))
+        {
+            if (allRead != nullptr && std::filesystem::file_size (canon, fEc) > 0) *allRead = false;
+            return;
+        }
+        std::istringstream iss (txt);
+        std::string ln;
+        bool firstLine = true;
+        while (std::getline (iss, ln))
+        {
+            if (! ln.empty() && ln.back() == '\r') ln.pop_back();
+            size_t i = 0;
+            if (firstLine && ln.size() >= 3 && (unsigned char) ln[0] == 0xEF && (unsigned char) ln[1] == 0xBB && (unsigned char) ln[2] == 0xBF)
+                i = 3;
+            firstLine = false;
+            while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+            if (toLowerAscii (ln).compare (i, 8, "include:") == 0)
+            {
+                i += 8;
+                while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
+                std::string inc = ln.substr (i);
+                while (! inc.empty() && (inc.back() == ' ' || inc.back() == '\t')) inc.pop_back();
+                if (inc.size() >= 2 && inc.front() == '"' && inc.back() == '"')
+                    inc = inc.substr (1, inc.size() - 2);
+                if (! inc.empty())
+                {
+                    std::filesystem::path incPath = std::filesystem::u8path (inc);
+                    if (incPath.is_relative()) incPath = canon.parent_path() / incPath;
+                    self (self, incPath, depth + 1);
+                }
+            }
+        }
+    };
+    collect (collect, eqApoConfigDir / L"config.txt", 0);
+    return files;
+}
+
+// Does a configuration name that folder, as a whole part of a path? LucidField-a.vst3 is not LucidField-a.vst3.old or MyLucidField-a.vst3
+inline bool configNamesBundle (const std::string& configLower, const std::string& nameLower)
+{
+    const auto edge = [&configLower] (size_t at) { return at >= configLower.size() || std::strchr ("\\/\" \t\r\n", configLower[at]) != nullptr; };
+    for (size_t at = configLower.find (nameLower); ! nameLower.empty() && at != std::string::npos; at = configLower.find (nameLower, at + 1))
+        if ((at == 0 || edge (at - 1)) && edge (at + nameLower.size()))
+            return true;
+    return false;
+}
+
+// "20270101-030405" of LucidField-20270101-030405.vst3 and LucidField-v1.19.0-20270101-030405.vst3; empty: a folder of another name
+inline std::wstring bundleStamp (const std::wstring& folderName)
+{
+    const std::wstring n = toLowerWide (folderName);
+    if (n.size() < 31 || n.rfind (L"lucidfield-", 0) != 0 || n.compare (n.size() - 5, 5, L".vst3") != 0 || n[n.size() - 21] != L'-') return {};
+    const std::wstring s = n.substr (n.size() - 20, 15);
+    for (size_t i = 0; i < s.size(); ++i)
+        if (i == 8 ? s[i] != L'-' : (s[i] < L'0' || s[i] > L'9')) return {};
+    return s;
+}
+
+// Clears bundles of earlier versions out of Equalizer APO-XT's VST3 folder. There stay: what the configuration names, `keep`, the
+// newest of the others (to go back to), and what a program still has open. onlyStamped: no folder that somebody else may have put
+// there. Returns how many went; none if the configuration could not be read.
+// Each goes in one move to `bin`, on the same disk but outside Equalizer APO's folder, and is deleted there: every file that goes
+// below that folder makes Equalizer APO load everything again. A bundle with a file that is still open cannot be moved
+inline int removeOldBundles (const std::filesystem::path& eqApoConfigDir, const std::vector<std::filesystem::path>& keep, bool onlyStamped,
+                             const std::filesystem::path& bin = {})
+{
+    bool allRead = true;
+    const auto files = equalizerConfigFiles (eqApoConfigDir, &allRead);
+    if (files.empty() || ! allRead) return 0;
+    std::string cfg;
+    for (const auto& f : files)
+    {
+        std::string part;
+        xtc::ht::readTextFileResilient (f, part);
+        cfg += toLowerAscii (part) + "\n";
+    }
+    const auto vstDir = eqApoConfigDir / L"VST3";
+    std::error_code ec;
+    std::vector<std::pair<std::wstring, std::filesystem::path>> old;
+    for (std::filesystem::directory_iterator it (vstDir, ec), end; ! ec && it != end; it.increment (ec))
+    {
+        if (! isPlainFolder (it->path())) continue;
+        const std::wstring name = toLowerWide (it->path().filename().wstring());
+        if (! ((name.rfind (L"lucidfield", 0) == 0 || name.rfind (L"clearxtc", 0) == 0) && name.size() > 5 && name.compare (name.size() - 5, 5, L".vst3") == 0)) continue;
+        std::wstring stamp = bundleStamp (name);
+        if (stamp.empty())
+        {
+            WIN32_FILE_ATTRIBUTE_DATA d {};
+            SYSTEMTIME utc {}, t {};
+            wchar_t buf[24] = {};
+            if (onlyStamped || ! GetFileAttributesExW (it->path().c_str(), GetFileExInfoStandard, &d)
+                || ! FileTimeToSystemTime (&d.ftLastWriteTime, &utc) || ! SystemTimeToTzSpecificLocalTime (nullptr, &utc, &t)) continue;
+            swprintf_s (buf, L"%04d%02d%02d-%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+            stamp = buf;
+        }
+        bool stays = configNamesBundle (cfg, toLowerAscii (utf8FromWide (name)));
+        for (const auto& k : keep) stays = stays || toLowerWide (k.filename().wstring()) == name;
+        if (! stays) old.push_back ({ stamp, it->path() });
+    }
+    std::sort (old.begin(), old.end(), [] (const auto& a, const auto& b) { return a.first > b.first; });
+    int gone = 0;
+    std::vector<std::filesystem::path> moved;
+    for (size_t i = 1; i < old.size(); ++i)
+    {
+        const auto away = bin / (L"LucidField-stage-old-" + old[i].second.stem().wstring());
+        if (! bin.empty() && MoveFileExW (old[i].second.c_str(), away.c_str(), 0)) { moved.push_back (away); ++gone; continue; }
+        // The DLL first: while AUDIODG.EXE still has it open the whole bundle stays, never half of one
+        std::error_code rm;
+        const auto dll = old[i].second / L"Contents" / L"x86_64-win" / L"LucidField.vst3";
+        if (std::filesystem::is_regular_file (dll, rm) && (! std::filesystem::remove (dll, rm) || rm)) continue;
+        std::filesystem::remove_all (old[i].second, rm);
+        if (! rm) ++gone;
+    }
+    for (const auto& m : moved) std::filesystem::remove_all (m, ec);
+    return gone;
+}
+
+// By the tracker, a while after it has started: bundles that were still in use when the next version was put in. Only one that runs
+// from the bundle in use does it, and not while somebody chooses or measures
+inline int sweepOldBundles (const std::filesystem::path& ownExe, const std::string& sigFolder)
+{
+    const auto bundle = ownExe.parent_path().parent_path().parent_path(), vstDir = bundle.parent_path(), cfgDir = vstDir.parent_path();
+    std::error_code ec;
+    if (bundleStamp (bundle.filename().wstring()).empty() || toLowerWide (vstDir.filename().wstring()) != L"vst3"
+        || ! std::filesystem::is_regular_file (cfgDir / L"config.txt", ec) || isMeasuringActive (sigFolder) || isEqualizerApoEditorRunning())
+        return 0;
+    std::string cfg;
+    if (! xtc::ht::readTextFileResilient (cfgDir / L"config.txt", cfg)) return 0;
+    for (const auto& f : equalizerConfigFiles (cfgDir)) { std::string part; if (xtc::ht::readTextFileResilient (f, part)) cfg += "\n" + part; }
+    if (! configNamesBundle (toLowerAscii (cfg), toLowerAscii (utf8FromWide (bundle.filename().wstring())))) return 0;
+    const auto bin = updaterFolder (sigFolder);
+    return removeOldBundles (cfgDir, { bundle }, true, makeUpdaterFolder (bin) ? bin : std::filesystem::path());
+}
+
 // Offline-testable Equalizer APO-XT atomic hot-swap installer (zero UAC, zero Audiosrv restart!).
 inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
                                         const std::string& versionStr,
@@ -1547,7 +2219,8 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
                                         const std::filesystem::path& standaloneExePath,
                                         const std::string& stamp,
                                         std::filesystem::path& outNewBundleDir,
-                                        std::string& errorOut)
+                                        std::string& errorOut,
+                                        const std::filesystem::path& updFolder = {})
 {
     std::error_code ec;
     const auto srcBundle = stageDir / L"LucidField.vst3";
@@ -1577,52 +2250,8 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
         return false;
     }
 
-    const auto cfgPath = eqApoConfigDir / L"config.txt";
-    // Collect config.txt + any bounded same-directory Include: sub-files so Include:-based setups rewrite & stay protected
-    std::vector<std::filesystem::path> eqCfgFiles;
-    auto collectIncludes = [&] (auto&& self, const std::filesystem::path& filePath, int depth) -> void
-    {
-        if (depth > 3) return;
-        std::error_code fEc;
-        if (! std::filesystem::is_regular_file (filePath, fEc) || fEc) return;
-        const auto canon = std::filesystem::weakly_canonical (filePath, fEc);
-        const auto rootCanon = std::filesystem::weakly_canonical (eqApoConfigDir, fEc);
-        if (! rootCanon.empty() && toLowerWide (canon.wstring()).rfind (toLowerWide (rootCanon.wstring()), 0) != 0)
-            return;
-        for (const auto& seen : eqCfgFiles)
-            if (toLowerWide (seen.wstring()) == toLowerWide (canon.wstring())) return;
-        eqCfgFiles.push_back (canon);
-        std::string txt;
-        if (! xtc::ht::readTextFileResilient (utf8FromWide (canon.wstring()), txt)) return;
-        std::istringstream iss (txt);
-        std::string ln;
-        bool firstLine = true;
-        while (std::getline (iss, ln))
-        {
-            if (! ln.empty() && ln.back() == '\r') ln.pop_back();
-            size_t i = 0;
-            if (firstLine && ln.size() >= 3 && (unsigned char) ln[0] == 0xEF && (unsigned char) ln[1] == 0xBB && (unsigned char) ln[2] == 0xBF)
-                i = 3;
-            firstLine = false;
-            while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
-            if (toLowerAscii (ln).compare (i, 8, "include:") == 0)
-            {
-                i += 8;
-                while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
-                std::string inc = ln.substr (i);
-                while (! inc.empty() && (inc.back() == ' ' || inc.back() == '\t')) inc.pop_back();
-                if (inc.size() >= 2 && inc.front() == '"' && inc.back() == '"')
-                    inc = inc.substr (1, inc.size() - 2);
-                if (! inc.empty())
-                {
-                    std::filesystem::path incPath = std::filesystem::u8path (inc);
-                    if (incPath.is_relative()) incPath = canon.parent_path() / incPath;
-                    self (self, incPath, depth + 1);
-                }
-            }
-        }
-    };
-    collectIncludes (collectIncludes, cfgPath, 0);
+    // config.txt + any bounded same-directory Include: sub-files so Include:-based setups rewrite & stay protected
+    const auto eqCfgFiles = equalizerConfigFiles (eqApoConfigDir);
 
     int totalRep = 0;
     const std::string bakStamp = stamp.empty() ? currentTimestampCompact() : stamp;
@@ -1676,51 +2305,7 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
             copyFileRenameAside (srcExe, standaloneExePath);
     }
 
-    // Safe old bundle cleanup:
-    //  - Never half-delete a bundle whose LucidField.vst3 DLL is still mapped by AUDIODG.EXE!
-    //  - Protect bundles referenced in config.txt OR any Include: sub-file!
-    //  - Keep the 1 newest previous bundle intact for manual rollback when >= 2 old bundles exist.
-    std::string cfgLower;
-    for (const auto& fPath : eqCfgFiles)
-    {
-        std::string part;
-        if (xtc::ht::readTextFileResilient (utf8FromWide (fPath.wstring()), part))
-        {
-            cfgLower += toLowerAscii (part);
-            cfgLower.push_back ('\n');
-        }
-    }
-    const std::wstring newNameLower = toLowerWide (outNewBundleDir.filename().wstring());
-    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> oldBundles;
-    for (const auto& entry : std::filesystem::directory_iterator (vstDir, ec))
-    {
-        if (! entry.is_directory (ec)) continue;
-        const std::wstring bn = toLowerWide (entry.path().filename().wstring());
-        if (bn == newNameLower) continue;
-        const bool isOurs = (bn.rfind (L"lucidfield", 0) == 0 || bn.rfind (L"clearxtc", 0) == 0)
-                         && bn.size() > 5 && bn.substr (bn.size() - 5) == L".vst3";
-        if (! isOurs) continue;
-        if (cfgLower.find (toLowerAscii (utf8FromWide (bn))) != std::string::npos) continue;
-        std::error_code tEc;
-        oldBundles.push_back ({ entry.last_write_time (tEc), entry.path() });
-    }
-    std::sort (oldBundles.begin(), oldBundles.end(),
-               [] (const auto& a, const auto& b) { return a.first > b.first; });   // newest first
-    const size_t keepRollback = (oldBundles.size() > 1) ? 1u : 0u;
-    for (size_t idx = keepRollback; idx < oldBundles.size(); ++idx)
-    {
-        const auto& bp = oldBundles[idx].second;
-        const auto innerDll = bp / L"Contents" / L"x86_64-win" / L"LucidField.vst3";
-        std::error_code rmEc;
-        if (std::filesystem::is_regular_file (innerDll, rmEc) && ! rmEc)
-        {
-            // Probe-delete the VST3 DLL FIRST: if AUDIODG.EXE still maps it, leave the entire bundle intact (no half-deleted bundle!)
-            if (! std::filesystem::remove (innerDll, rmEc) || rmEc)
-                continue;
-        }
-        rmEc.clear();
-        std::filesystem::remove_all (bp, rmEc);
-    }
+    removeOldBundles (eqApoConfigDir, { outNewBundleDir }, false, updFolder);
 
     // Prune older *.bak-* files across config.txt and any Include: sub-files, keeping the 3 most recent backups per file
     for (const auto& fPath : eqCfgFiles)
@@ -1794,117 +2379,204 @@ inline bool applyStagedUpdateAdmin (const std::filesystem::path& stageDir,
     return copyOk;
 }
 
-inline bool launchDetachedUpdater (const std::filesystem::path& stageDir,
-                                   const std::string& versionStr,
-                                   const std::string& sigFolder,
-                                   DWORD waitTrackerPid,
-                                   DWORD waitUiPid,
-                                   const std::string& relaunchUiExe,
-                                   bool needAdmin,
-                                   std::string& errorOut,
-                                   const std::string& oldTrackerExeUtf8 = {})
+// Sees to it that the release the state speaks of lies staged and whole, and fetches it if it does not. The caller holds the lock.
+// false: errorOut says why, or is empty if there is nothing newer or `cancel` was set
+inline bool ensureStaged (UpdateState& st, const std::filesystem::path& updFolder, const std::string& runningVersion,
+                          const std::function<void (int pct)>& onProgress, const std::atomic<bool>* cancel, std::string& errorOut)
 {
-    std::error_code ec;
-    const auto stagedTracker = stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe";
-    if (! std::filesystem::is_regular_file (stagedTracker, ec) || ec)
+    errorOut.clear();
+    if (stagedIsWhole (st, updFolder)) return true;
+    dropStaged (st, updFolder);
+    const auto failed = [&]
     {
-        errorOut = "스테이징된 업데이터 실행 파일이 없어요.";
+        const bool stopped = cancel != nullptr && cancel->load();
+        if (stopped) errorOut.clear();
+        st.status      = stopped ? "available" : "error";
+        st.errorMsg    = errorOut;
+        st.progressPct = 0;
+        saveUpdateStateIn (updFolder, st);
         return false;
-    }
-    wchar_t tmpDir[MAX_PATH] = {};
-    GetTempPathW (MAX_PATH, tmpDir);
-    const auto updaterCopy = std::filesystem::path (tmpDir)
-                           / wideFromUtf8 ("LucidFieldUpdater-v" + versionStr + "-" + std::to_string (GetCurrentProcessId()) + ".exe");
-    std::filesystem::copy_file (stagedTracker, updaterCopy, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec)
+    };
+    auto info = releaseInState (st);
+    if (! info.valid)
     {
-        errorOut = "임시 업데이터 파일을 복사하지 못했어요.";
-        return false;
+        bool hasUpdate = false;
+        if (! checkLatestRelease (runningVersion, info, hasUpdate, errorOut, cancel)) return failed();
+        st.lastCheckMs = xtc::ht::nowEpochMs();
+        if (! takeOverRelease (st, info, hasUpdate, updFolder)) { saveUpdateStateIn (updFolder, st); return false; }
     }
-
-    const std::string oldTrk = oldTrackerExeUtf8.empty() ? resolveCurrentTrackerExeUtf8() : oldTrackerExeUtf8;
-    const bool selfElevating = needAdmin && (waitTrackerPid != 0 && waitTrackerPid == GetCurrentProcessId());
-
-    std::wstring args = L"--apply-update \"" + stageDir.wstring() + L"\" --version \"" + wideFromUtf8 (versionStr)
-                      + L"\" --sig-dir \"" + wideFromUtf8 (sigFolder) + L"\"";
-    if (waitTrackerPid != 0) args += L" --wait-pid " + std::to_wstring (waitTrackerPid);
-    if (waitUiPid != 0)      args += L" --wait-ui-pid " + std::to_wstring (waitUiPid);
-    if (! relaunchUiExe.empty()) args += L" --relaunch-ui \"" + wideFromUtf8 (relaunchUiExe) + L"\"";
-    if (! oldTrk.empty())        args += L" --old-tracker \"" + wideFromUtf8 (oldTrk) + L"\"";
-    if (needAdmin)               args += L" --admin";
-    if (selfElevating)           args += L" --relaunch-tracker-non-elevated";
-
-    if (needAdmin)
+    const auto progress = [&] (int pct)
     {
-        SHELLEXECUTEINFOW sei {};
-        sei.cbSize       = sizeof (sei);
-        sei.fMask        = selfElevating ? 0u : SEE_MASK_NOCLOSEPROCESS;
-        sei.lpVerb       = L"runas";
-        sei.lpFile       = updaterCopy.c_str();
-        sei.lpParameters = args.c_str();
-        sei.nShow        = SW_HIDE;
-        if (! ShellExecuteExW (&sei))
-        {
-            std::filesystem::remove (updaterCopy, ec);
-            errorOut = "관리자 권한 승인이 취소됐어요.";
-            return false;
-        }
-        if (selfElevating)
-        {
-            // Do NOT wait on the elevated child (avoid 6 s self-deadlock!): caller will exit immediately
-            // and the elevated updater will finish + relaunch the new tracker non-elevated via Explorer's token.
-            if (sei.hProcess != nullptr) CloseHandle (sei.hProcess);
-            return true;
-        }
-        if (sei.hProcess != nullptr)
-        {
-            WaitForSingleObject (sei.hProcess, 60000);
-            DWORD ecAdmin = 1;
-            GetExitCodeProcess (sei.hProcess, &ecAdmin);
-            CloseHandle (sei.hProcess);
-            std::filesystem::remove (updaterCopy, ec);
-            if (ecAdmin == 2)
-            {
-                errorOut = "Equalizer APO 편집기나 측정이 열려 있어 보류됐어요. 닫은 뒤 다시 설치해 주세요.";
-                return false;
-            }
-            if (ecAdmin != 0)
-            {
-                errorOut = "관리자 권한 업데이트 적용에 실패했어요.";
-                return false;
-            }
-            // Refresh HKCU Run & relaunch tracker cleanly in the non-elevated user session!
-            const auto topo = detectInstallTopology (relaunchUiExe);
-            const auto newTrk = std::filesystem::u8path (topo.commonVst3Dir) / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe";
-            const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-            const bool wantDaemon = pcfg.enabled || isAutoUpdateEnabled (sigFolder);
-            xtc::ht::syncTrackerAutostartRegistry (wantDaemon, newTrk.wstring());
-            if (wantDaemon)
-                spawnTrackerProcess (newTrk, waitTrackerPid, false);
-        }
-        return true;
-    }
-
-    std::wstring fullCmd = L"\"" + updaterCopy.wstring() + L"\" " + args;
-    STARTUPINFOW si {};
-    si.cb = sizeof (si);
-    PROCESS_INFORMATION pi {};
-    if (! CreateProcessW (updaterCopy.c_str(), fullCmd.data(), nullptr, nullptr, FALSE,
-                          CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
-    {
-        errorOut = "업데이터 프로세스를 실행하지 못했어요.";
-        return false;
-    }
-    CloseHandle (pi.hThread);
-    CloseHandle (pi.hProcess);
+        st.progressPct = pct;
+        saveUpdateStateIn (updFolder, st);
+        if (onProgress) onProgress (pct);
+    };
+    st.status = "downloading";
+    st.errorMsg.clear();
+    progress (0);
+    if (! downloadAndStageRelease (info, updFolder, st, progress, cancel, errorOut)) return failed();
+    st.status      = "available";
+    st.progressPct = 100;
+    saveUpdateStateIn (updFolder, st);
     return true;
 }
 
-inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
+struct LaunchOrder
 {
-    purgeStaleTempUpdaters();
+    std::string sigFolder;
+    DWORD waitTrackerPid = 0;                       // the tracker that runs now; it is asked to end, and one is started afterwards
+    DWORD waitUiPid = 0;                            // LucidField.exe, which ends by itself, and what to start again then
+    std::string relaunchUiExe;
+    std::string standaloneExe;                      // a LucidField.exe that is to be swapped too and that nobody has open here
+    bool needAdmin = false;
+    const std::atomic<bool>* cancel = nullptr;      // of waiting for the program that swaps the files; it carries on by itself
+};
 
-    std::wstring stageDirW, versionW, sigDirW, relaunchUiW, oldTrackerW;
+// Starts the program that swaps the files: a copy of the staged tracker, in the updater's folder. Everything that was staged is
+// checked against its number once more before, and by that program again. The lock is given up as it starts. false: errorOut says
+// why, st what holds now
+inline bool launchDetachedUpdater (UpdaterLock& lock, UpdateState& st, const LaunchOrder& order, std::string& errorOut)
+{
+    const auto folder = updaterFolder (order.sigFolder);
+    const std::string version = xtc::ver::normalize (st.latestVersion);
+    if (version.empty() || ! stagedIsWhole (st, folder))
+    {
+        errorOut = "받아 둔 업데이트가 온전하지 않아 지웠어요. 다시 업데이트해 주세요.";
+        dropStaged (st, folder);
+        st.status = "available";
+        saveUpdateStateIn (folder, st);
+        return false;
+    }
+    std::error_code ec;
+    const auto stageDir    = std::filesystem::u8path (st.stagedDir);
+    const auto updaterCopy = folder / wideFromUtf8 ("LucidFieldUpdater-v" + version + "-" + std::to_string (GetCurrentProcessId()) + ".exe");
+    const auto failed = [&] (const char* why)
+    {
+        std::filesystem::remove (updaterCopy, ec);
+        errorOut = why;
+        if (lock.take (2000))
+        {
+            st.status   = order.needAdmin ? "ready_admin" : "error";
+            st.errorMsg = why;
+            saveUpdateStateIn (folder, st);
+        }
+        return false;
+    };
+    std::filesystem::copy_file (stagedTrackerExe (stageDir), updaterCopy, std::filesystem::copy_options::overwrite_existing, ec);
+    const std::string number = ec ? std::string() : computeFileSha256Hex (updaterCopy);
+    if (number.empty() || number != computeFileSha256Hex (stagedTrackerExe (stageDir)))
+        return failed ("업데이트 프로그램을 복사하지 못했어요.");
+
+    const std::string oldTrk = resolveCurrentTrackerExeUtf8();
+    const bool selfElevating = order.needAdmin && order.waitTrackerPid == GetCurrentProcessId();
+
+    std::wstring args = L"--apply-update \"" + stageDir.wstring() + L"\" --version " + wideFromUtf8 (version)
+                      + L" --tree-sha256 " + wideFromUtf8 (st.stagedSha256) + L" --upd-dir \"" + folder.wstring()
+                      + L"\" --sig-dir \"" + wideFromUtf8 (order.sigFolder) + L"\"";
+    if (order.waitTrackerPid != 0)     args += L" --wait-pid " + std::to_wstring (order.waitTrackerPid);
+    if (order.waitUiPid != 0)          args += L" --wait-ui-pid " + std::to_wstring (order.waitUiPid);
+    if (! order.relaunchUiExe.empty()) args += L" --relaunch-ui \"" + wideFromUtf8 (order.relaunchUiExe) + L"\"";
+    if (! order.standaloneExe.empty()) args += L" --standalone \"" + wideFromUtf8 (order.standaloneExe) + L"\"";
+    if (! oldTrk.empty())              args += L" --old-tracker \"" + wideFromUtf8 (oldTrk) + L"\"";
+    if (order.needAdmin)               args += L" --admin --relaunch-tracker-non-elevated";      // so that no tracker is missing if we do not wait
+
+    st.status          = "applying";
+    st.applyingSinceMs = xtc::ht::nowEpochMs();
+    st.errorMsg.clear();
+    saveUpdateStateIn (folder, st);
+    lock.release();
+    const auto stopTracker = [&]
+    {
+        if (order.waitTrackerPid != 0 && order.waitTrackerPid != GetCurrentProcessId())
+            requestGracefulTrackerStop (order.sigFolder);
+    };
+
+    if (! order.needAdmin)
+    {
+        std::wstring fullCmd = L"\"" + updaterCopy.wstring() + L"\" " + args;
+        STARTUPINFOW si {};
+        si.cb = sizeof (si);
+        PROCESS_INFORMATION pi {};
+        if (! CreateProcessW (updaterCopy.c_str(), fullCmd.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
+            return failed ("업데이트 프로그램을 실행하지 못했어요.");
+        CloseHandle (pi.hThread);
+        CloseHandle (pi.hProcess);
+        stopTracker();
+        return true;
+    }
+
+    SHELLEXECUTEINFOW sei {};
+    sei.cbSize       = sizeof (sei);
+    sei.fMask        = selfElevating ? 0u : SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = updaterCopy.c_str();
+    sei.lpParameters = args.c_str();
+    sei.nShow        = SW_HIDE;
+    if (! ShellExecuteExW (&sei))
+        return failed ("관리자 권한 승인이 취소됐어요.");
+    stopTracker();
+    if (sei.hProcess == nullptr) return true;           // the tracker itself: it ends now and does not wait for what waits for it
+
+    const bool ended = waitUnlessCancelled (sei.hProcess, 90000, order.cancel);
+    DWORD code = 1;
+    if (ended) GetExitCodeProcess (sei.hProcess, &code);
+    CloseHandle (sei.hProcess);
+    if (! ended)
+    {
+        errorOut = "업데이트가 오래 걸리고 있어요. 잠시 뒤 다시 확인해 주세요.";
+        return order.cancel != nullptr && order.cancel->load();
+    }
+    std::filesystem::remove (updaterCopy, ec);
+    st = loadUpdateStateIn (folder);
+    if (code != 0)
+    {
+        errorOut = code == 2 ? "Equalizer APO 편집기나 측정이 열려 있어 보류됐어요. 닫은 뒤 다시 설치해 주세요."
+                             : "관리자 권한 업데이트 적용에 실패했어요.";
+        return false;
+    }
+    // The entry that starts the tracker at login is this user's, not the administrator's
+    const auto topo = detectInstallTopology (order.relaunchUiExe);
+    const auto newTrk = stagedTrackerExe (std::filesystem::u8path (topo.commonVst3Dir));
+    const bool wantDaemon = xtc::ht::loadPersistedConfig (order.sigFolder).enabled || isAutoUpdateEnabled (order.sigFolder);
+    xtc::ht::syncTrackerAutostartRegistry (wantDaemon, newTrk.wstring());
+    if (wantDaemon)
+        spawnTrackerProcess (newTrk, order.waitTrackerPid);
+    return true;
+}
+
+enum class InstallStep { started, waits, needsAdmin, failed };
+
+// Puts the staged release in, if this is the moment for it. The caller holds the lock
+inline InstallStep installStaged (UpdaterLock& lock, UpdateState& st, const InstallTopology& topo, LaunchOrder order,
+                                  bool mayAskForAdmin, std::string& errorOut)
+{
+    const auto folder = updaterFolder (order.sigFolder);
+    const auto now = [&] (const char* status, InstallStep step)
+    {
+        if (st.status != status)
+        {
+            st.status = status;
+            saveUpdateStateIn (folder, st);
+        }
+        return step;
+    };
+    if (topo.kind == InstallKind::unknown)
+    {
+        errorOut = st.errorMsg = "설치된 LucidField를 찾지 못했어요. GitHub Releases에서 직접 설치해 주세요.";
+        return now ("error", InstallStep::failed);
+    }
+    order.needAdmin = topo.kind == InstallKind::eqApoAdmin;
+    if (order.needAdmin && ! mayAskForAdmin)         return now ("ready_admin", InstallStep::needsAdmin);
+    if (mustWaitWithInstall (topo.kind, order.sigFolder)) return now ("waiting_editor_close", InstallStep::waits);
+    return launchDetachedUpdater (lock, st, order, errorOut) ? InstallStep::started : InstallStep::failed;
+}
+
+// LucidFieldTracker.exe --apply-update: the program that swaps the files. 0 = done, 2 = put off, 1 = failed.
+// Versions up to 1.18 start the one of the new version without --tree-sha256 and --upd-dir. A test gives it an installation of its own
+inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv, const InstallTopology* given = nullptr)
+{
+    std::wstring stageDirW, versionW, sigDirW, updDirW, treeW, relaunchUiW, standaloneW, oldTrackerW;
     DWORD waitPid = 0, waitUiPid = 0;
     bool isAdminMode = false, relaunchNonElevated = false;
 
@@ -1913,7 +2585,10 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
         if      (argv[(size_t) i] == L"--apply-update" && i + 1 < argc) stageDirW   = argv[(size_t) ++i];
         else if (argv[(size_t) i] == L"--version"      && i + 1 < argc) versionW    = argv[(size_t) ++i];
         else if (argv[(size_t) i] == L"--sig-dir"      && i + 1 < argc) sigDirW     = argv[(size_t) ++i];
+        else if (argv[(size_t) i] == L"--upd-dir"      && i + 1 < argc) updDirW     = argv[(size_t) ++i];
+        else if (argv[(size_t) i] == L"--tree-sha256"  && i + 1 < argc) treeW       = argv[(size_t) ++i];
         else if (argv[(size_t) i] == L"--relaunch-ui"  && i + 1 < argc) relaunchUiW = argv[(size_t) ++i];
+        else if (argv[(size_t) i] == L"--standalone"   && i + 1 < argc) standaloneW = argv[(size_t) ++i];
         else if (argv[(size_t) i] == L"--old-tracker"  && i + 1 < argc) oldTrackerW = argv[(size_t) ++i];
         else if (argv[(size_t) i] == L"--wait-pid"     && i + 1 < argc) waitPid     = (DWORD) std::wcstoul (argv[(size_t) ++i].c_str(), nullptr, 10);
         else if (argv[(size_t) i] == L"--wait-ui-pid"  && i + 1 < argc) waitUiPid   = (DWORD) std::wcstoul (argv[(size_t) ++i].c_str(), nullptr, 10);
@@ -1922,8 +2597,9 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
     }
 
     const std::string sigFolder  = sigDirW.empty() ? xtc::ht::defaultSignalFolderUtf8() : utf8FromWide (sigDirW);
-    const std::string versionStr = utf8FromWide (versionW);
+    const std::string versionStr = xtc::ver::normalize (utf8FromWide (versionW));
     const std::filesystem::path stageDir (stageDirW);
+    const std::filesystem::path folder = updDirW.empty() ? updaterFolder (sigFolder) : std::filesystem::path (updDirW);
 
     auto waitForPid = [] (DWORD pid)
     {
@@ -1938,48 +2614,78 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
     waitForPid (waitPid);
     waitForPid (waitUiPid);
 
-    auto relaunchOldTracker = [&] ()
+    // The window that was closed for this comes back however it ends
+    const auto relaunchUi = [&]
     {
-        if (! isAdminMode || relaunchNonElevated)
+        std::error_code ec;
+        if (isAdminMode || relaunchUiW.empty() || ! std::filesystem::is_regular_file (relaunchUiW, ec)) return;
+        std::wstring uiCmd = L"\"" + relaunchUiW + L"\"";
+        STARTUPINFOW si {}; si.cb = sizeof (si);
+        PROCESS_INFORMATION pi {};
+        if (CreateProcessW (relaunchUiW.c_str(), uiCmd.data(), nullptr, nullptr, FALSE,
+                            DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
         {
-            const std::filesystem::path oldTrk = ! oldTrackerW.empty()
-                                               ? std::filesystem::path (oldTrackerW)
-                                               : std::filesystem::path (xtc::ht::findTrackerExePath());
-            if (! oldTrk.empty())
-                spawnTrackerProcess (oldTrk, waitPid, isAdminMode && relaunchNonElevated);
+            CloseHandle (pi.hThread);
+            CloseHandle (pi.hProcess);
         }
     };
-
-    // Re-check measuring & Equalizer APO Editor right before touching config.txt!
-    if (isMeasuringActive (sigFolder) || isEqualizerApoEditorRunning())
+    const auto relaunchOld = [&]
     {
-        auto st = loadUpdateState (sigFolder);
-        st.status    = "waiting_editor_close";
-        st.stagedDir = utf8FromWide (stageDir.wstring());
-        saveUpdateState (sigFolder, st);
-        relaunchOldTracker();
+        if (! isAdminMode || relaunchNonElevated)
+            spawnTrackerProcess (std::filesystem::path (! oldTrackerW.empty() ? oldTrackerW : xtc::ht::findTrackerExePath()), waitPid, isAdminMode);
+        relaunchUi();
+    };
+
+    UpdaterLock lock (folder, 15000);
+    if (! lock.ok())
+    {
+        relaunchOld();
+        return 2;
+    }
+    auto st = loadUpdateStateIn (folder);
+    if (! versionStr.empty()) st.latestVersion = versionStr;
+
+    // What lies there must be what the caller has checked (up to 1.18: at least something without links in it)
+    const std::string tree = versionStr.empty() ? std::string() : stagedTreeSha256 (stageDir);
+    const bool whole = ! tree.empty() && (treeW.empty() || tree == toLowerAscii (utf8FromWide (treeW)));
+    const auto topo  = given != nullptr ? *given : detectInstallTopology (utf8FromWide (relaunchUiW.empty() ? standaloneW : relaunchUiW));
+    const auto kind  = isAdminMode ? InstallKind::eqApoAdmin : topo.kind;
+
+    // Asked once more right before config.txt is touched
+    if (whole && mustWaitWithInstall (kind, sigFolder))
+    {
+        st.status       = "waiting_editor_close";
+        st.stagedDir    = utf8FromWide (stageDir.wstring());
+        st.stagedSha256 = tree;
+        saveUpdateStateIn (folder, st);
+        lock.release();
+        relaunchOld();
         return 2;   // distinct exit code: deferred, NOT applied
     }
 
-    const auto topo = detectInstallTopology (utf8FromWide (relaunchUiW));
     std::string err;
     std::filesystem::path newBundleDir;
     bool applied = false;
 
-    if (isAdminMode || topo.kind == InstallKind::eqApoAdmin)
+    if (! whole)
+    {
+        err = "받아 둔 업데이트가 온전하지 않아 설치하지 않았어요.";
+    }
+    else if (kind == InstallKind::eqApoAdmin)
     {
         applied = applyStagedUpdateAdmin (stageDir, std::filesystem::u8path (topo.commonVst3Dir), err);
         newBundleDir = std::filesystem::u8path (topo.commonVst3Dir) / L"LucidField.vst3";
     }
-    else if (topo.kind == InstallKind::eqApoXt)
+    else if (kind == InstallKind::eqApoXt)
     {
         applied = applyStagedUpdateToEqApoXt (stageDir, versionStr,
                                               std::filesystem::u8path (topo.eqApoConfigDir),
                                               std::filesystem::u8path (topo.userVst3Dir),
                                               std::filesystem::u8path (topo.standaloneExePath),
-                                              currentTimestampCompact(), newBundleDir, err);
+                                              currentTimestampCompact(), newBundleDir, err,
+                                              makeUpdaterFolder (folder) ? folder : std::filesystem::path());
     }
-    else if (topo.kind == InstallKind::standaloneOnly)
+    else if (kind == InstallKind::standaloneOnly)
     {
         if (topo.hasUserVst3)
         {
@@ -1995,66 +2701,56 @@ inline int runApplyUpdateCli (int argc, const std::vector<std::wstring>& argv)
             const auto dstExe = std::filesystem::u8path (topo.standaloneExePath);
             if (copyFileRenameAside (stageDir / L"LucidField.exe", dstExe))
                 applied = true;
-            const auto besideTrk = dstExe.parent_path() / L"LucidFieldTracker.exe";
-            copyFileRenameAside (stageDir / L"LucidField.vst3" / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe", besideTrk);
+            copyFileRenameAside (stagedTrackerExe (stageDir), dstExe.parent_path() / L"LucidFieldTracker.exe");
         }
-        if (! applied) err = "설치된 LucidField 경로를 찾지 못했어요.";
+        if (! applied) err = "설치된 LucidField 파일을 바꾸지 못했어요.";
     }
     else
     {
-        err = "설치된 Equalizer APO 경로를 찾지 못했어요.";
+        err = "설치된 LucidField를 찾지 못했어요. GitHub Releases에서 직접 설치해 주세요.";
     }
 
-    auto st = loadUpdateState (sigFolder);
-    if (applied)
+    if (! applied)
     {
-        st.status        = "applied";
-        st.justUpdatedTo = versionStr;
-        st.stagedDir.clear();
-        st.errorMsg.clear();
-        st.progressPct   = 100;
-        saveUpdateState (sigFolder, st);
-        std::error_code ec;
-        std::filesystem::remove_all (stageDir, ec);
-        std::filesystem::remove (std::filesystem::u8path (joinPath (sigFolder, "LucidField-roomeq.flag")), ec);
-
-        if (! isAdminMode || relaunchNonElevated)
-        {
-            std::filesystem::path newTrk = newBundleDir.empty()
-                                         ? std::filesystem::path()
-                                         : (newBundleDir / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe");
-            if ((newTrk.empty() || ! std::filesystem::is_regular_file (newTrk, ec)) && ! relaunchUiW.empty())
-                newTrk = std::filesystem::path (relaunchUiW).parent_path() / L"LucidFieldTracker.exe";
-            const auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-            const bool wantDaemon = pcfg.enabled || isAutoUpdateEnabled (sigFolder);
-            if (! newTrk.empty() && std::filesystem::is_regular_file (newTrk, ec))
-            {
-                if (! isAdminMode)
-                    xtc::ht::syncTrackerAutostartRegistry (wantDaemon, newTrk.wstring());
-                if (wantDaemon)
-                    spawnTrackerProcess (newTrk, waitPid, isAdminMode && relaunchNonElevated);
-            }
-            if (! isAdminMode && ! relaunchUiW.empty() && std::filesystem::is_regular_file (relaunchUiW, ec))
-            {
-                std::wstring uiCmd = L"\"" + relaunchUiW + L"\"";
-                STARTUPINFOW si {}; si.cb = sizeof (si);
-                PROCESS_INFORMATION pi {};
-                if (CreateProcessW (relaunchUiW.c_str(), uiCmd.data(), nullptr, nullptr, FALSE,
-                                    DETACHED_PROCESS, nullptr, nullptr, &si, &pi))
-                {
-                    CloseHandle (pi.hThread);
-                    CloseHandle (pi.hProcess);
-                }
-            }
-        }
-        return 0;
+        if (! whole) dropStaged (st, folder);
+        st.status   = whole ? "error" : "available";
+        st.errorMsg = err;
+        saveUpdateStateIn (folder, st);
+        lock.release();
+        relaunchOld();
+        return 1;
     }
 
-    st.status   = "error";
-    st.errorMsg = err;
-    saveUpdateState (sigFolder, st);
-    relaunchOldTracker();
-    return 1;
+    std::error_code ec;
+    removeStageFolder (utf8FromWide (stageDir.wstring()), folder);
+    st.status        = "applied";
+    st.justUpdatedTo = versionStr;
+    st.stagedDir.clear();
+    st.stagedSha256.clear();
+    st.errorMsg.clear();
+    st.progressPct   = 100;
+    saveUpdateStateIn (folder, st);
+    retireOldUpdateState (sigFolder, folder);
+    for (const char* flag : { "LucidField-roomeq.flag", "LucidField-allpass.flag" })       // of features that are gone
+        std::filesystem::remove (std::filesystem::u8path (joinPath (sigFolder, flag)), ec);
+    lock.release();
+
+    if (! isAdminMode || relaunchNonElevated)
+    {
+        auto newTrk = newBundleDir.empty() ? std::filesystem::path() : newBundleDir / L"Contents" / L"x86_64-win" / L"LucidFieldTracker.exe";
+        if ((newTrk.empty() || ! std::filesystem::is_regular_file (newTrk, ec)) && topo.hasStandaloneExe)
+            newTrk = std::filesystem::u8path (topo.standaloneExePath).parent_path() / L"LucidFieldTracker.exe";
+        const bool wantDaemon = xtc::ht::loadPersistedConfig (sigFolder).enabled || isAutoUpdateEnabled (sigFolder);
+        if (! newTrk.empty() && std::filesystem::is_regular_file (newTrk, ec))
+        {
+            if (! isAdminMode)
+                xtc::ht::syncTrackerAutostartRegistry (wantDaemon, newTrk.wstring());
+            if (wantDaemon)
+                spawnTrackerProcess (newTrk, waitPid, isAdminMode);
+        }
+    }
+    relaunchUi();
+    return 0;
 }
 #endif // _WIN32
 } // namespace xtc::updater
