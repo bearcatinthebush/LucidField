@@ -15,6 +15,7 @@
 #define NOMINMAX
 #include <windows.h>   // SetEnvironmentVariableA (points the plugin at a test "my ears" file)
 #include <timeapi.h>
+#include <tlhelp32.h>
 #pragma comment (lib, "winmm.lib")
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -1018,6 +1019,14 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 
 // 방 진단: comparing with a saved room or the measurement before, the curves of each loudspeaker, the export, and every
 // combination of the two views in the smallest and the usual window without a word on another or out of its place
+// juce::Thread says so when it ends a thread by force. Whatever lock that thread held is never given back
+struct KilledThreads final : juce::Logger
+{
+    std::atomic<int> seen { 0 };
+    void logMessage (const juce::String& text) override { if (text.contains ("killing thread")) ++seen; }
+};
+static KilledThreads killedThreads;
+
 // What several programs and threads share: the listeners' profiles, the kept curves of the panel, the listening habits and the state
 // of the engine (the audit of 2027-01-01). Every folder is one of its own
 static void severalAtOnceTest()
@@ -1156,6 +1165,43 @@ static void severalAtOnceTest()
         tray.join();
         std::printf ("[profiles] deleted while another program switched %d times: %d of %d, the rest whole every time: %d\n", turns.load(), deleted, kTimes, whole);
         check (deleted == kTimes && whole == kTimes, "profiles: the one in use is deleted in one go, whatever the tray does meanwhile");
+    }
+
+    // ---- Closed while its filters are still being computed, for three seconds here: the plugin waits for its thread
+    {
+        const auto threads = []
+        {
+            std::vector<DWORD> ids;
+            const HANDLE all = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
+            THREADENTRY32 t {};
+            t.dwSize = sizeof (t);
+            for (BOOL more = Thread32First (all, &t); more; more = Thread32Next (all, &t))
+                if (t.th32OwnerProcessID == GetCurrentProcessId()) ids.push_back (t.th32ThreadID);
+            CloseHandle (all);
+            return ids;
+        };
+        const auto others = threads();
+        Proc pp (createPluginFilter());
+        std::vector<HANDLE> own;
+        for (const DWORD id : threads())
+            if (std::find (others.begin(), others.end(), id) == others.end()) own.push_back (OpenThread (THREAD_SUSPEND_RESUME, FALSE, id));
+        std::atomic<bool> held { false };
+        std::thread slow ([&]
+        {
+            for (const HANDLE h : own) SuspendThread (h);
+            held = true;
+            Sleep (3000);
+            for (const HANDLE h : own) ResumeThread (h);
+        });
+        while (! held.load()) Sleep (1);
+        const int before = killedThreads.seen.load();
+        const auto t0 = GetTickCount64();
+        pp.reset();
+        const int ms = (int) (GetTickCount64() - t0), killed = killedThreads.seen.load() - before;
+        slow.join();
+        for (const HANDLE h : own) CloseHandle (h);
+        std::printf ("[closing] the plugin waited %d ms for its %d thread(s), killed %d\n", ms, (int) own.size(), killed);
+        check (! own.empty() && ms >= 2800 && killed == 0, "closing: the thread that still computes the filters is waited for and never killed");
     }
 
     // ---- The state of the engine: its map is opened and closed while the audio thread writes and the panel reads
@@ -1804,7 +1850,7 @@ static void auditStage3Test()
 // may run at the same time (each with its own TEMP folder); without it one process runs them all.
 static bool mine (bool theEnd = false)
 {
-    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20, 5, 14, 22, 6 };   // about, block by block: only to share the work out evenly
+    static const int seconds[] = { 15, 16, 12, 34, 46, 5, 2, 5, 0, 7, 3, 7, 0, 1, 8, 8, 42, 34, 20, 5, 14, 25, 6 };   // about, block by block: only to share the work out evenly
     constexpr int blocks = (int) std::size (seconds);
     static int part = 1, owner[blocks] = {}, block = 0;
     static double lastStart = 0.0;
@@ -1861,6 +1907,7 @@ int main()
         std::printf ("[clock] a 1 ms sleep takes %.1f ms\n", (juce::Time::getMillisecondCounterHiRes() - t0) / 100.0);
     }
     juce::ScopedJuceInitialiser_GUI init;
+    juce::Logger::setCurrentLogger (&killedThreads);
     {
         const auto d = realEarsData();
         realEarsFile().replaceWithData (d.getData(), d.getSize());
@@ -7005,6 +7052,8 @@ int main()
     if (mine()) auditStage3Test();
 
     mine (true);
+    juce::Logger::setCurrentLogger (nullptr);
+    check (killedThreads.seen.load() == 0, "no thread was ever ended by force");
     useNoEars();
     testTempDir().deleteRecursively();
     std::printf (failures ? "\nPROCESSOR TESTS FAILED (%d)\n" : "\nALL PROCESSOR TESTS PASSED\n", failures);

@@ -227,11 +227,32 @@ ClearXtcProcessor::ClearXtcProcessor()
     startThread (juce::Thread::Priority::low);
 }
 
+// Waits for the thread that computes the filters, however long its last design takes (a second or two, longer on a busy computer).
+// juce's stopThread (2000) killed it after two seconds. A killed thread never gives back the lock it holds, the one of the heap or of
+// the environment variables for example, and then the whole program around the plugin stands still for good (seen in a test, 2027-01-01).
+static void endThread (juce::Thread& thread)
+{
+   #if JUCE_WINDOWS
+    thread.signalThreadShouldExit();
+    thread.notify();
+    if (! thread.waitForThreadToExit (100))
+        if (const HANDLE h = OpenThread (SYNCHRONIZE | THREAD_SET_INFORMATION, FALSE, (DWORD) (juce::pointer_sized_uint) thread.getThreadId()))
+        {
+            SetThreadPriority (h, THREAD_PRIORITY_NORMAL);          // somebody waits for it now
+            while (! thread.waitForThreadToExit (100) && WaitForSingleObject (h, 0) == WAIT_TIMEOUT) {}
+            CloseHandle (h);
+        }
+    thread.stopThread (2000);       // it is over. Only when Windows has ended the thread itself, as the process closes, juce does not know yet
+   #else
+    thread.stopThread (-1);
+   #endif
+}
+
 ClearXtcProcessor::~ClearXtcProcessor()
 {
     if (aliveFlag != nullptr)
         aliveFlag->store (false, std::memory_order_release);
-    stopThread (2000);
+    endThread (*this);
     flushListeningHabits();
     if (engineStatusWriter)
         engineTelemetryOut.unpublish (cachedInstanceId);
