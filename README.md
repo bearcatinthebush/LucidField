@@ -21,6 +21,14 @@
 
 ---
 
+## 2027-01-01 업데이트 (`v1.19.0` · 스피커 거리 정밀 추정 · 업데이터 보안 강화 · 전수 안정화)
+소리는 `v1.18.0`과 같습니다(실제 귀 파일 기준 헤드트래킹 끔·켬 모두 오프라인 출력이 표본까지 비트 동일).
+- **스피커까지 거리 정밀 추정 (`Source/Measure.h`, `Source/HeadTrackBridge.h`, `Source/EarProfiles.h`, `Source/MeasurePanel.*`):** 고개를 숙인 자세·책상·기대기 자세에서 직접음 양귀 시각차가 늘어나는 비율(머리 회절 효과 포함)로 스피커 거리를 구하고, 같은 자리의 여러 측정을 무게별로 누적 평균합니다. 빠른 정면(`quickFront2`)에서 자리가 옮겨졌거나 스피커를 옮긴 경우를 감지해 갱신·초기화하며, 프로필과 설정에 거리의 무게와 기준 시각차를 함께 저장합니다.
+- **자동 업데이트 보안·안정성 강화 (`Source/AppUpdater.h`, `Source/PluginEditor.*`, `tools/xtc_tracker.cpp`, `deploy_eqapo.ps1`, `install.ps1`, `install_eqapo.ps1`):** 업데이트 상태와 임시 폴더를 사용자 전용 권한의 `%LOCALAPPDATA%\LucidField\updater\`로 옮기고, 공식 저장소 릴리스 주소·ZIP 목록 사전 검사·실행 직전 SHA-256 재검증·재파스 포인트 거부·단일 잠금(편집기/트래커 충돌 방지)·권한 강등 실패 시 트래커 실행 중단(`CreateEnvironmentBlock` 적용)을 넣었습니다. 이전 번들은 되돌리기용 직전 1개만 남기고 자동 정리합니다.
+- **DSP·프로필·측정·도구·편집기 전수 안정화 (`Source/DynamicConvolver.h`, `Source/PluginProcessor.cpp`, `Source/EarProfiles.h`, `Source/XtcDesign.h`, `Source/ClosedLoop.h`, `Source/MeasureAudio.cpp`, `tools/LoopbackTask.h`, `tools/xtc_measure.cpp`):**
+  - 2·3-콘볼버 뱅크 전환을 무대기 원자적으로 맞추고, `Equalizer APO Editor.exe` 65,536표본 분석 블록의 내부 작업 버퍼를 4,096표본 청크로 최적화해 분석 처리 시간을 대폭 단축했습니다(`audiodg.exe` 재생 경로는 불변).
+  - 손상된 귀 파일·WAV·캐시(v3 FNV-1a 체크섬) 거부, 공유 메모리·프로필 잠금 순서와 실패 시 롤백 완결, 로케일(소수점 쉼표) 독립 파싱, 녹음 감지기 즉시 취소, `loopback_check`·`xtc_measure` 인자 검증을 강화하고 회귀·UI(`WordBoxes`)·설치 스크립트 자동 시험을 추가했습니다.
+
 ## 2026-12-31 업데이트 (`v1.18.0` · 방 진단: 비교 · 좌우 룸 커브 · 3대역 잔향 · 반사면 위치 · 내보내기)
 소리는 `v1.17.0`과 같습니다(헤드트래킹을 끄고 비교해 출력이 비트까지 같음). 방 점수를 매기는 방법도 그대로입니다. 새 숫자와 곡선은 이미 잰 귀 측정에서 계산합니다(방을 바꾼 뒤를 비교할 때만 한 번 더 재면 됩니다).
 - **`비교` (`Source/RoomXRay.h`, `Source/PluginProcessor.*`, `Source/PluginEditor.*`):** 저장해 둔 기준이나 바로 앞 측정을 지금 측정 뒤에 점선으로 겹치고, 숫자마다 달라진 만큼을 적습니다. 비교하는 동안은 두 측정을 각각 잰 자리에서, 다른 날과 섞지 않고 그립니다.
