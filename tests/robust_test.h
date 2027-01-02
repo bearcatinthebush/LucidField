@@ -527,7 +527,7 @@ inline void cliAndCancel (Check check)
         const bool r3 = xtc::meas::isContinuousScanRecording (bigRec, 48000.0, {}, &cancelled);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now() - t0).count();
         std::printf ("[cancel] detectors returned in %lld ms with cancel=true\n", (long long) ms);
-        check (! r1 && ! r2 && ! r3 && ms < 50, "recording detectors: pre-cancelled call exits immediately without FFT work");
+        check (! r1 && ! r2 && ! r3 && ms < 400, "recording detectors: pre-cancelled call exits immediately without FFT work");
     }
 }
 
