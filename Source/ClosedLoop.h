@@ -320,7 +320,8 @@ inline bool makeClosedLoopSequence (const ClosedLoopSpec& s, double fs, const me
 inline bool isClosedLoopRecording (const std::vector<std::vector<float>>& rec, double fs, const ClosedLoopSpec& s = {},
                                    const std::atomic<bool>* cancel = nullptr)
 {
-    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || fs < 8000.0)
+    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || rec[0].empty() || rec[1].empty()
+        || s.pairs < 2 || ! meas::recordingTooCoarse (fs).empty())
         return false;
     const double minSpan = (s.startR (s.pairs - 1) + s.sweepSec + 0.8 - s.startL (0)) * fs;
     if ((double) rec[0].size() < minSpan)
@@ -485,7 +486,8 @@ struct LiveVerifyReport
 inline bool isLiveVerifyRecording (const std::vector<std::vector<float>>& rec, double fs,
                                    const LiveVerifySpec& spec = {}, const std::atomic<bool>* cancel = nullptr)
 {
-    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || rec[0].empty() || fs < 8000.0) return false;
+    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || rec[0].empty() || rec[1].empty()
+        || spec.pairs < 1 || ! meas::recordingTooCoarse (fs).empty()) return false;
     const auto sweep = meas::makeSweep (fs, 1.0, LiveVerifySpec::sweep);
     const size_t sweepN = sweep.size();
     const double minSpan = (spec.pairs - 1) * spec.period() + LiveVerifySpec::sweep + LiveVerifySpec::gapLR + LiveVerifySpec::sweep;
@@ -544,7 +546,8 @@ inline LiveVerifyReport analyzeLiveVerify (std::vector<std::vector<float>> rec, 
     LiveVerifyReport rep;
     rep.fs = fs;
     rep.posture = posture;
-    if (rec.size() < 2 || rec[0].empty()) { rep.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return rep; }
+    if (const auto coarse = meas::recordingTooCoarse (fs); ! coarse.empty()) { rep.error = coarse; return rep; }
+    if (rec.size() < 2 || rec[0].empty() || rec[1].empty() || spec.pairs < 1) { rep.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return rep; }
     auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
 
     const auto sweep = meas::makeSweep (fs, 1.0, LiveVerifySpec::sweep);
@@ -875,18 +878,30 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     ClosedLoopReport rep;
     rep.fs = fs;
     refinedOut = baseRaw;
-    if (rec.size() < 2 || rec[0].empty() || rec[1].empty() || fs < 8000.0)
+    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { refinedOut = baseRaw; rep.error = "분석을 멈췄어요."; return true; } return false; };
+    if (const auto coarse = meas::recordingTooCoarse (fs); ! coarse.empty())
+    {
+        rep.error = coarse;
+        return rep;
+    }
+    if (rec.size() < 2 || rec[0].empty() || rec[1].empty())
     {
         rep.error = "폐루프 녹음이 스테레오(2채널)가 아니에요.";
         return rep;
     }
+    if (s.pairs < 2)
+    {
+        rep.error = "2차 보정에는 최소 2쌍의 신호가 필요해요.";
+        return rep;
+    }
+    if (cancelled()) return rep;
     Result c0;
     if (! designFromRawFile (baseRaw, fs, c0, nullptr, true, true, opts))
     {
         rep.error = "기존 내 귀 측정 파일을 불러오지 못했어요.";
         return rep;
     }
-    auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
+    if (cancelled()) return rep;
 
     const auto sweep = meas::makeSweep (fs, 1.0, s.sweepSec);
     const size_t sweepN = sweep.size();
@@ -1097,6 +1112,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         rep.error = "2차 보정 녹음에 주변 소음이 너무 커요. 조용한 상태에서 스피커 볼륨을 조금 높여 다시 시도해 주세요.";
         return rep;
     }
+    if (cancelled()) return rep;
 
     // 1) Build closed-loop eardrum transfer spectra Tspec[k] (145 ms for 8192-tap extended bass C0, else 100 ms)
     const int H = nInv / 2 + 1;
@@ -1107,6 +1123,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     const std::vector<cd> ones ((size_t) H, cd (1.0));
     for (int k = 0; k < s.pairs; ++k)
     {
+        if (cancelled()) return rep;
         for (size_t q = 0; q < 4; ++q)
         {
             Tspec[(size_t) k][q].assign ((size_t) nInv, 0.0);
@@ -1277,6 +1294,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
     rep.postHighDb = pHi * invCnt;
     const double pooledGainDb = 0.45 * (rep.measLowDb - rep.postLowDb) + 0.55 * (rep.measMidDb - rep.postMidDb);
 
+    if (cancelled()) return rep;
     // 6) Accept and attach reversible "XTCR" trailer ONLY when cross-pair unseen verification proves real gain
     const bool acceptIlc = (rep.unseenGainDb >= 0.20 && dLowUnseen >= -0.35 && dMidUnseen >= -0.35 && pooledGainDb >= 0.20);
     if (acceptIlc)
@@ -1328,10 +1346,10 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
                 nL =  dm + ds * oL;
                 nR = -dm + ds * oR;
                 const double w = octaveRamp (f, 70.0, 115.0) * belowNaturalTop (f, kSideNaturalHz);
-                auto reClamp = [&] (cd z)
+                auto reClamp = [w] (cd z)
                 {
-                    const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -2.5, 2.5) * w;
-                    const double ang = std::clamp (std::arg (z), -0.60, 0.60) * w;
+                    const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -2.5 * w, 2.5 * w);
+                    const double ang = std::clamp (std::arg (z), -0.60 * w, 0.60 * w);
                     return std::polar (std::pow (10.0, mDb / 20.0), ang);
                 };
                 nL = reClamp (nL);
@@ -1340,6 +1358,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
             cr.deltaL[(size_t) b] = nL;
             cr.deltaR[(size_t) b] = nR;
         }
+        if (cancelled()) return rep;
         refinedOut = baseRaw;
         refinedOut.closedLoop = std::move (cr);
 
@@ -1350,6 +1369,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
             rep.error = "2차 보정 필터 검증에 실패했어요.";
             return rep;
         }
+        if (cancelled()) return rep;
         rep.applied = true;
     }
     else
@@ -1361,6 +1381,7 @@ inline ClosedLoopReport analyzeClosedLoopIlc (std::vector<std::vector<float>> re
         rep.applied = false;
     }
 
+    if (cancelled()) return rep;
     rep.ok = true;
     std::string txt = meas::format ("2차 폐루프 정밀 보정 (%.0f Hz, 시계 %+.0f ppm, 신호 대 잡음 %.0f dB, 일관도 %.0f%%)\n",
                                     fs, rep.clockPpm, rep.snrDb, rep.meanCoherence * 100.0);

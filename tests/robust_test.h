@@ -469,6 +469,27 @@ inline void bankChange (Check check)
         std::printf ("[filter change] concurrent race farthest from 1: %.5f, held after clearSignalHistory(false): %.5f\n",
                      raceWorst, heldAfterClear);
         check (raceWorst < 1.0e-3f && heldAfterClear < 1.0e-3f, "filter change: concurrent triple commits stay atomic and clearSignalHistory(false) never swaps banks");
+
+        // 42-1: setTargetPose() changing pose during stagePoseBank -> commitStagedBank must re-sync weights onto the new bank
+        {
+            auto conv = std::make_unique<DynamicSideConvolver>();
+            conv->prepare (48000.0);
+            std::vector<PoseFilterTapSet> poses (2);
+            poses[0].kind = kPoseCenter; poses[0].xCm = 0.0f; poses[0].hd.assign (1024, 0.0f); poses[0].hd[kLat] = 1.0f; poses[0].hdR = poses[0].hd;
+            poses[1].kind = 5;           poses[1].xCm = 15.0f; poses[1].hd.assign (1024, 0.0f); poses[1].hd[kLat] = 0.25f; poses[1].hdR = poses[1].hd;
+            conv->setTargetPose (0.0f, 0.0f, 0.0f, 0.0f, false);
+            const int b0 = conv->stagePoseBank (poses, nullptr, kLat, -1, true);
+            conv->commitStagedBank (b0);
+            conv->reset();
+            const int b1 = conv->stagePoseBank (poses, nullptr, kLat, -1, true);
+            // Pose shifts to x=+15 cm BEFORE commitStagedBank(b1) publishes the bank
+            conv->setTargetPose (15.0f, 0.0f, 0.0f, 0.0f, false);
+            conv->commitStagedBank (b1);
+            std::vector<float> in1 (kBlock, 1.0f), oL (kBlock, 0.0f), oR (kBlock, 0.0f);
+            for (int i = 0; i < 16; ++i) conv->process (in1.data(), oL.data(), oR.data(), kBlock);
+            const bool synced = std::abs (oL[kBlock - 1] - 0.25f) < 0.02f && std::abs (oR[kBlock - 1] - 0.25f) < 0.02f;
+            check (synced, "filter change: pose change during staging re-syncs weights on commit");
+        }
     }
 }
 
@@ -716,6 +737,19 @@ inline void settingsAbroad (Check check)
            && readMeasurePoseText (huge, without) && without.zones.size() == 7 && without.zones[5].zoneIndex == 6
            && ! readMeasurePoseText ("", rest) && ! readMeasurePoseText ("version=2\n" + cut.substr (cut.find ('\n') + 1), rest),
            "measuring poses: a damaged line is left out, a file of another kind is refused");
+
+    // 42-10b: strict full-token parsing & float narrowing bounds
+    {
+        double dv = 0.0;
+        float fv = 0.0f;
+        const bool strictOk = readNumber (" 0,5\r\n", dv) && std::abs (dv - 0.5) < 1.0e-9
+                           && readNumber ("+1.25", dv) && std::abs (dv - 1.25) < 1.0e-9
+                           && ! readNumber ("0.5corrupt", dv) && ! readNumber ("+-5", dv) && ! readNumber ("++5", dv)
+                           && ! readNumber ("1e400", dv) && ! readNumber ("", dv)
+                           && readFloat ("-12,5", fv) && std::abs (fv + 12.5f) < 1.0e-5f
+                           && ! readFloat ("1e200", fv) && ! readFloat ("0.5junk", fv);
+        check (strictOk, "numbers: strict full-token readNumber/readFloat reject trailing junk, +- signs and float overflow");
+    }
 }
 
 // The list of the profiles: held by another program, damaged, gone, from a later version. Nobody's measurement gets lost by it

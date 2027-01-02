@@ -72,6 +72,11 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
         std::vector<char> blob ((std::istreambuf_iterator<char> (f)), std::istreambuf_iterator<char>());
         loadMeasuredSet (blob.data(), blob.size(), sadie);
     }
+    if (raw.subj.size() <= 16 || sadie.subjects.size() <= 16)
+    {
+        std::printf ("자체 검사에는 17개 이상의 측정 개체가 포함된 SADIE 파일이 필요합니다.\n");
+        return 1;
+    }
     const double fs = raw.fs, angle = 26.0;
     Sequence s;
     s.wait = 20.0;   // like the recorder mode: time to walk back and sit down
@@ -651,10 +656,43 @@ int selftest (const char* sadiePath, const std::string& saveRecording)
     return failures;
 }
 
-std::string arg (int argc, char** argv, const char* name, const std::string& def = {})
+bool isValueOption (const std::string& s)
 {
-    for (int i = 2; i + 1 < argc; ++i) if (std::string (argv[i]) == name) return argv[i + 1];
+    for (const char* opt : { "--positions", "--wait", "--level", "--angle", "--window-ms",
+                             "--prompts", "--out", "--in", "--wav", "--file", "--base", "--save-recording" })
+        if (s == opt) return true;
+    return false;
+}
+
+std::string arg (int argc, char** argv, int optStart, const char* name, const std::string& def = {})
+{
+    for (int i = optStart; i < argc; )
+    {
+        const std::string cur = argv[i];
+        if (isValueOption (cur))
+        {
+            if (cur == name && i + 1 < argc) return argv[i + 1];
+            i += 2;
+        }
+        else
+            ++i;
+    }
     return def;
+}
+
+void printUsage()
+{
+    std::printf ("사용법:\n"
+                 "  xtc_measure list\n"
+                 "  xtc_measure play [--out <출력 장치 이름 일부>] [--positions 5] [--level -15] [--wait 20] [--voice | --prompts <안내 음성 폴더>]\n"
+                 "  xtc_measure live --in <입력 장치 이름 일부> [--out ...] [--wav 녹음.wav] [--wait ...] [--voice]\n"
+                 "  xtc_measure voice <폴더> [--wait 20]\n"
+                 "  xtc_measure analyze <녹음.wav> [--angle 25.2] [--file ClearXTC-my-ears.xtch]   (폐루프 WAV 자동 판별 포함)\n"
+                 "  xtc_measure closedloop-play [--file ClearXTC-my-ears.xtch] [--out ...] [--wait 15]\n"
+                 "  xtc_measure refine <폐루프녹음.wav> [--base ClearXTC-my-ears.xtch] [--file ClearXTC-my-ears.xtch]\n"
+                 "  xtc_measure apply <새 측정.xtch> <쓰던 측정.xtch> --file <결과.xtch>\n"
+                 "  xtc_measure compare <새 측정.xtch> <쓰던 측정.xtch>\n"
+                 "  xtc_measure selftest <sadie_hrir.xtch> [--save-recording 가짜.wav]\n");
 }
 
 int runAnalyze (const std::string& wav, const std::string& file, double angle, double windowMs, const Sequence& s, bool explicitPositions = false)
@@ -705,19 +743,58 @@ int main (int, char**)
     char** argv = argvU.data();
 
     const std::string mode = argc > 1 ? argv[1] : "";
-    auto hasFlag = [&] (const char* f) { for (int i = 2; i < argc; ++i) if (std::string (argv[i]) == f) return true; return false; };
-    const bool explicitPositions = hasFlag ("--positions");
-    // With an option that is missing its value, no number, or outside its limits nothing is played and nothing worked out
+    if (mode == "--help" || mode == "-h" || mode == "/?") { printUsage(); return 0; }
+    int reqPosArgs = -1;
+    if (mode == "list" || mode == "play" || mode == "live" || mode == "closedloop-play") reqPosArgs = 0;
+    else if (mode == "voice" || mode == "analyze" || mode == "refine" || mode == "selftest") reqPosArgs = 1;
+    else if (mode == "apply" || mode == "compare") reqPosArgs = 2;
+    if (reqPosArgs < 0) { printUsage(); return 1; }
+    for (int i = 2; i < std::min (argc, 2 + reqPosArgs); ++i)
+    {
+        const std::string cur = argv[i];
+        if (cur == "--help" || cur == "-h" || cur == "/?") { printUsage(); return 0; }
+    }
+    if (argc < 2 + reqPosArgs) { printUsage(); return 1; }
+
+    const int optStart = 2 + reqPosArgs;
     bool optionsOk = true;
-    for (const char* needVal : { "--positions", "--wait", "--level", "--angle", "--window-ms", "--prompts", "--out", "--in", "--wav", "--file", "--base", "--save-recording" })
-        if (argc > 2 && std::string (argv[argc - 1]) == needVal)
+    for (int i = optStart; i < argc; )
+    {
+        const std::string cur = argv[i];
+        if (cur == "--help" || cur == "-h" || cur == "/?") { printUsage(); return 0; }
+        if (isValueOption (cur))
         {
-            std::printf ("%s 뒤에 값을 적어 주세요.\n", needVal);
-            optionsOk = false;
+            if (i + 1 >= argc)
+            {
+                std::printf ("%s 뒤에 값을 적어 주세요.\n", cur.c_str());
+                optionsOk = false;
+                break;
+            }
+            i += 2;
         }
+        else if (cur == "--voice")
+            ++i;
+        else
+        {
+            std::printf ("알 수 없는 옵션입니다: %s\n", cur.c_str());
+            optionsOk = false;
+            ++i;
+        }
+    }
+    auto hasFlag = [&] (const char* f)
+    {
+        for (int i = optStart; i < argc; )
+        {
+            const std::string cur = argv[i];
+            if (cur == f) return true;
+            i += isValueOption (cur) ? 2 : 1;
+        }
+        return false;
+    };
+    const bool explicitPositions = hasFlag ("--positions");
     auto number = [&] (const char* name, double usual, double lo, double hi)
     {
-        const std::string given = arg (argc, argv, name);
+        const std::string given = arg (argc, argv, optStart, name);
         if (given.empty()) return usual;
         char* end = nullptr;
         const double v = std::strtod (given.c_str(), &end);
@@ -739,7 +816,7 @@ int main (int, char**)
     if (! tracking && reqPos != 2) { s.positions = reqPos; s.wait = reqWait; }
     s.levelDb = levelDb;
     Prompts prompts;
-    std::string promptDir = arg (argc, argv, "--prompts");
+    std::string promptDir = arg (argc, argv, optStart, "--prompts");
     if (promptDir.empty() && hasFlag ("--voice"))
     {
         wchar_t tmp[MAX_PATH + 1] = {};
@@ -751,7 +828,7 @@ int main (int, char**)
     if (! promptDir.empty())
         std::printf ("목소리 안내 %d개를 읽었습니다.\n", loadPrompts (promptDir, s.positions, prompts));
 
-    const std::string earsFile = arg (argc, argv, "--file", "ClearXTC-my-ears.xtch");
+    const std::string earsFile = arg (argc, argv, optStart, "--file", "ClearXTC-my-ears.xtch");
     auto progress = [last = -1] (double t) mutable { const int sec = (int) t; if (sec != last && sec % 5 == 0) { std::printf ("  %d초...\n", sec); last = sec; } };
     if (mode == "list")
     {
@@ -762,7 +839,7 @@ int main (int, char**)
         }
         return 0;
     }
-    if (mode == "voice" && argc > 2)
+    if (mode == "voice")
     {
         std::string err;
         const int n = makeVoicePrompts (argv[2], s.wait, s.positions, err, s.protocol);
@@ -773,7 +850,7 @@ int main (int, char**)
     {
         std::printf ("재생: %.0f초 (시작 전 대기 %.0f초 포함), 측정 위치 %d곳\n", s.length(), s.wait, s.positions);
         std::string err;
-        if (playAndRecord (arg (argc, argv, "--out"), {}, s, &prompts, nullptr, nullptr, err, progress)) return 0;
+        if (playAndRecord (arg (argc, argv, optStart, "--out"), {}, s, &prompts, nullptr, nullptr, err, progress)) return 0;
         std::printf ("%s\n", err.c_str());
         return 2;
     }
@@ -782,52 +859,52 @@ int main (int, char**)
         std::printf ("재생과 녹음: %.0f초 (시작 전 대기 %.0f초 포함), 측정 위치 %d곳\n", s.length(), s.wait, s.positions);
         std::vector<std::vector<float>> rec; double fs = 0;
         std::string err;
-        if (! playAndRecord (arg (argc, argv, "--out"), arg (argc, argv, "--in"), s, &prompts, &rec, &fs, err, progress))
+        if (! playAndRecord (arg (argc, argv, optStart, "--out"), arg (argc, argv, optStart, "--in"), s, &prompts, &rec, &fs, err, progress))
         { std::printf ("%s\n", err.c_str()); return 2; }
-        const std::string wav = arg (argc, argv, "--wav", "xtc_measure_recording.wav");
+        const std::string wav = arg (argc, argv, optStart, "--wav", "xtc_measure_recording.wav");
         if (rec.empty() || rec[0].empty()) { std::printf ("녹음된 소리가 없습니다.\n"); return 2; }
         if (! writeWav (wav, fs, rec)) { std::printf ("녹음을 저장하지 못했습니다: %s\n", wav.c_str()); return 4; }
         std::printf ("녹음 저장: %s\n", wav.c_str());
         return runAnalyze (wav, earsFile, angle, windowMs, s, true);
     }
-    if (mode == "analyze" && argc > 2)
+    if (mode == "analyze")
     {
         std::vector<std::vector<float>> rec; double fs = 0;
         if (readWav (argv[2], fs, rec) && recordingTooCoarse (fs).empty())
         {
-            const std::string baseP = arg (argc, argv, "--base", earsFile);
+            const std::string baseP = arg (argc, argv, optStart, "--base", earsFile);
             RawFile baseR;
             if (readXtch (baseP, baseR))
             {
                 const auto inlineSp = closedloop::ClosedLoopSpec::makeInlineUsb();
                 if (closedloop::isClosedLoopRecording (rec, fs))
-                    return runRefine (std::move (rec), fs, baseR, arg (argc, argv, "--file", baseP), {});
+                    return runRefine (std::move (rec), fs, baseR, arg (argc, argv, optStart, "--file", baseP), {});
                 if (closedloop::isClosedLoopRecording (rec, fs, inlineSp))
-                    return runRefine (std::move (rec), fs, baseR, arg (argc, argv, "--file", baseP), inlineSp);
+                    return runRefine (std::move (rec), fs, baseR, arg (argc, argv, optStart, "--file", baseP), inlineSp);
             }
         }
         return runAnalyze (argv[2], earsFile, angle, windowMs, s, explicitPositions);
     }
-    if (mode == "refine" && argc > 2)
+    if (mode == "refine")
     {
         std::vector<std::vector<float>> rec; double fs = 0;
         if (! readWav (argv[2], fs, rec)) { std::printf ("녹음 파일을 읽지 못했습니다: %s\n", argv[2]); return 2; }
         if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty()) { std::printf ("%s\n", coarse.c_str()); return 2; }
-        const std::string baseP = arg (argc, argv, "--base", "ClearXTC-my-ears.xtch");
+        const std::string baseP = arg (argc, argv, optStart, "--base", "ClearXTC-my-ears.xtch");
         RawFile baseR;
         if (! readXtch (baseP, baseR)) { std::printf ("기존 내 귀 측정 파일을 읽지 못했습니다: %s\n", baseP.c_str()); return 2; }
         const auto inlineSp = closedloop::ClosedLoopSpec::makeInlineUsb();
         const bool isInline = ! closedloop::isClosedLoopRecording (rec, fs) && closedloop::isClosedLoopRecording (rec, fs, inlineSp);
-        return runRefine (std::move (rec), fs, baseR, arg (argc, argv, "--file", baseP), isInline ? inlineSp : closedloop::ClosedLoopSpec {});
+        return runRefine (std::move (rec), fs, baseR, arg (argc, argv, optStart, "--file", baseP), isInline ? inlineSp : closedloop::ClosedLoopSpec {});
     }
     if (mode == "closedloop-play")
     {
-        const std::string baseP = arg (argc, argv, "--file", "ClearXTC-my-ears.xtch");
+        const std::string baseP = arg (argc, argv, optStart, "--file", "ClearXTC-my-ears.xtch");
         RawFile baseR;
         if (! readXtch (baseP, baseR)) { std::printf ("기존 내 귀 측정 파일을 읽지 못했습니다: %s\n", baseP.c_str()); return 2; }
         closedloop::ClosedLoopSpec cs; cs.wait = s.wait > 0 ? s.wait : 15.0; cs.levelDb = s.levelDb;
         std::string err;
-        const bool ok = playCustomAndRecord (arg (argc, argv, "--out"), {},
+        const bool ok = playCustomAndRecord (arg (argc, argv, optStart, "--out"), {},
             [&] (double fsOut, int, std::vector<std::vector<float>>& bufs, std::string& eOut)
             {
                 bufs.resize (2);
@@ -836,9 +913,9 @@ int main (int, char**)
         if (! ok) { std::printf ("%s\n", err.c_str()); return 2; }
         return 0;
     }
-    if (mode == "apply" && argc > 3)
+    if (mode == "apply")
     {
-        const std::string out = arg (argc, argv, "--file");
+        const std::string out = arg (argc, argv, optStart, "--file");
         if (out.empty()) { std::printf ("--file <결과.xtch>가 필요합니다.\n"); return 1; }
         const auto r = adoptMeasurement (argv[2], argv[3], out);
         if (! r.ok) { std::printf ("저장하지 못했습니다.\n"); return 4; }
@@ -850,25 +927,15 @@ int main (int, char**)
             std::printf ("새 측정 그대로\n");
         return 0;
     }
-    if (mode == "compare" && argc > 3)
+    if (mode == "compare")
     {
         const auto r = compareFrontFilters (argv[2], argv[3]);
         if (! r.ok) { std::printf ("견줄 수 없습니다. 정면을 두 번 잰 파일이 필요합니다.\n"); return 4; }
         std::printf ("반대쪽 귀에 남는 소리(250-1000 Hz): 쓰던 필터 %.1f dB, 새 필터 %.1f dB\n", r.before, r.now);
         return 0;
     }
-    if (mode == "selftest" && argc > 2) return selftest (argv[2], arg (argc, argv, "--save-recording"));
+    if (mode == "selftest") return selftest (argv[2], arg (argc, argv, optStart, "--save-recording"));
 
-    std::printf ("사용법:\n"
-                 "  xtc_measure list\n"
-                 "  xtc_measure play [--out <출력 장치 이름 일부>] [--positions 5] [--level -15] [--wait 20] [--voice | --prompts <안내 음성 폴더>]\n"
-                 "  xtc_measure live --in <입력 장치 이름 일부> [--out ...] [--wav 녹음.wav] [--wait ...] [--voice]\n"
-                 "  xtc_measure voice <폴더> [--wait 20]\n"
-                 "  xtc_measure analyze <녹음.wav> [--angle 25.2] [--file ClearXTC-my-ears.xtch]   (폐루프 WAV 자동 판별 포함)\n"
-                 "  xtc_measure closedloop-play [--file ClearXTC-my-ears.xtch] [--out ...] [--wait 15]\n"
-                 "  xtc_measure refine <폐루프녹음.wav> [--base ClearXTC-my-ears.xtch] [--file ClearXTC-my-ears.xtch]\n"
-                 "  xtc_measure apply <새 측정.xtch> <쓰던 측정.xtch> --file <결과.xtch>\n"
-                 "  xtc_measure compare <새 측정.xtch> <쓰던 측정.xtch>\n"
-                 "  xtc_measure selftest <sadie_hrir.xtch> [--save-recording 가짜.wav]\n");
+    printUsage();
     return 1;
 }

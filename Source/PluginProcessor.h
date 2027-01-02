@@ -280,8 +280,13 @@ private:
     std::atomic<bool> liveSecondListener { false };
     std::atomic<bool> simSecondListener { false };
     std::atomic<bool> liveVisFpValid { false };
+    std::atomic<bool> visFpEvaluatedForCurrentEars { false };
     std::array<uint8_t, 32> liveVisFp {};
     juce::SpinLock visFpLock;
+   #if JUCE_WINDOWS
+    juce::SpinLock designerHandleLock;
+    void*          designerNativeHandle = nullptr;
+   #endif
     std::atomic<float> cachedCurVisSim { -1.0f };
     std::atomic<int>  roomEqPoseCount { 0 };
     juce::CriticalSection dspFlagLock;
@@ -541,6 +546,7 @@ private:
     mutable xtc::ht::HeadTrackSharedMap headTrackCtrlShm;
     bool readOrInitControlBlock (const xtc::ht::PersistedConfig& pcfg, xtc::ht::ControlBlock& ctrl) const;
     void pollIdleHeadTrackTelemetry() noexcept;
+    void pollHeadTrackRoomVision() noexcept;
     std::string earsFileId();                         // content id of the active ear file (cached by its time and size)
     bool webcamElsewhere() const;
     bool webcamStands() const;

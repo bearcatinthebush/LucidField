@@ -227,8 +227,26 @@ try {
     Write-Host "Install failed: $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     if ($stoppedAudio -or (Get-Service Audiosrv -ErrorAction SilentlyContinue).Status -ne 'Running') {
-        try { Start-Service Audiosrv -ErrorAction Stop } catch {}
-        Write-Host 'Windows Audio started again.'
+        $audioRunning = $false
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $deadline) {
+            $svc = Get-Service Audiosrv -ErrorAction SilentlyContinue
+            if ($null -eq $svc) { break }
+            if ($svc.Status -eq 'Running') { $audioRunning = $true; break }
+            if ($svc.Status -eq 'Stopped') {
+                try { Start-Service Audiosrv -ErrorAction Stop } catch {}
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $audioRunning) {
+            $svc = Get-Service Audiosrv -ErrorAction SilentlyContinue
+            $audioRunning = ($null -ne $svc -and $svc.Status -eq 'Running')
+        }
+        if ($audioRunning) {
+            Write-Host 'Windows Audio started again.'
+        } else {
+            Write-Host 'Warning: Windows Audio (Audiosrv) did not reach Running state within 30 s.' -ForegroundColor Yellow
+        }
     }
 }
 

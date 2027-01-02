@@ -230,20 +230,53 @@ ClearXtcProcessor::ClearXtcProcessor()
 // Waits for the thread that computes the filters, however long its last design takes (a second or two, longer on a busy computer).
 // juce's stopThread (2000) killed it after two seconds. A killed thread never gives back the lock it holds, the one of the heap or of
 // the environment variables for example, and then the whole program around the plugin stands still for good (seen in a test, 2027-01-01).
-static void endThread (juce::Thread& thread)
+// During ExitProcess, Windows terminates worker threads before DLL teardown without clearing JUCE's handle; checking the native OS
+// handle directly avoids a 2.2 s hang and Debug jassertfalse while still never calling TerminateThread on an alive designer thread.
+static void endDesignerThread (juce::Thread& thread, juce::SpinLock& hLock, void*& nativeHandle)
 {
    #if JUCE_WINDOWS
     thread.signalThreadShouldExit();
     thread.notify();
-    if (! thread.waitForThreadToExit (100))
-        if (const HANDLE h = OpenThread (SYNCHRONIZE | THREAD_SET_INFORMATION, FALSE, (DWORD) (juce::pointer_sized_uint) thread.getThreadId()))
+    HANDLE h = nullptr;
+    {
+        const juce::SpinLock::ScopedLockType sl (hLock);
+        if (nativeHandle != nullptr)
+            DuplicateHandle (GetCurrentProcess(), (HANDLE) nativeHandle, GetCurrentProcess(),
+                             &h, SYNCHRONIZE | THREAD_SET_INFORMATION, FALSE, 0);
+    }
+    if (h != nullptr)
+    {
+        if (WaitForSingleObject (h, 100) == WAIT_TIMEOUT)
         {
             SetThreadPriority (h, THREAD_PRIORITY_NORMAL);          // somebody waits for it now
-            while (! thread.waitForThreadToExit (100) && WaitForSingleObject (h, 0) == WAIT_TIMEOUT) {}
-            CloseHandle (h);
+            WaitForSingleObject (h, INFINITE);
         }
-    thread.stopThread (2000);       // it is over. Only when Windows has ended the thread itself, as the process closes, juce does not know yet
+        CloseHandle (h);
+        if (! thread.waitForThreadToExit (50))
+        {
+            thread.stopThread (0);   // OS thread is already dead (ExitProcess): clear JUCE's stale handle so ~Thread() never hangs in stopThread(-1)
+            return;
+        }
+    }
+    else if (! thread.waitForThreadToExit (100))
+    {
+        if (const HANDLE fb = OpenThread (SYNCHRONIZE | THREAD_SET_INFORMATION, FALSE,
+                                          (DWORD) (juce::pointer_sized_uint) thread.getThreadId()))
+        {
+            SetThreadPriority (fb, THREAD_PRIORITY_NORMAL);
+            while (! thread.waitForThreadToExit (100) && WaitForSingleObject (fb, 0) == WAIT_TIMEOUT) {}
+            CloseHandle (fb);
+            if (! thread.waitForThreadToExit (50))
+            {
+                thread.stopThread (0);
+                return;
+            }
+        }
+        else
+            thread.stopThread (2000);
+    }
    #else
+    (void) hLock; (void) nativeHandle;
     thread.stopThread (-1);
    #endif
 }
@@ -252,7 +285,19 @@ ClearXtcProcessor::~ClearXtcProcessor()
 {
     if (aliveFlag != nullptr)
         aliveFlag->store (false, std::memory_order_release);
-    endThread (*this);
+   #if JUCE_WINDOWS
+    endDesignerThread (*this, designerHandleLock, designerNativeHandle);
+    {
+        const juce::SpinLock::ScopedLockType sl (designerHandleLock);
+        if (designerNativeHandle != nullptr)
+        {
+            CloseHandle ((HANDLE) designerNativeHandle);
+            designerNativeHandle = nullptr;
+        }
+    }
+   #else
+    stopThread (-1);
+   #endif
     flushListeningHabits();
     if (engineStatusWriter)
         engineTelemetryOut.unpublish (cachedInstanceId);
@@ -607,18 +652,21 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
                 bool parsed = false;
                 if (iss >> ver >> id >> dbI >> apI)
                 {
+                    auto readFloats = [&] ()
+                    {
+                        std::string tok[8];
+                        for (int k = 0; k < 8; ++k)
+                            if (! (iss >> tok[k])) return false;
+                        return xtc::ht::readFloat (tok[0], b100[0]) && xtc::ht::readFloat (tok[1], b100[1]) && xtc::ht::readFloat (tok[2], b100[2])
+                            && xtc::ht::readFloat (tok[3], b6[0])   && xtc::ht::readFloat (tok[4], b6[1])   && xtc::ht::readFloat (tok[5], b6[2])
+                            && xtc::ht::readFloat (tok[6], c100)    && xtc::ht::readFloat (tok[7], c6);
+                    };
                     if (ver == 2 || ver == 3)
-                        parsed = (bool) (iss >> rmMode >> taps >> ts
-                                             >> b100[0] >> b100[1] >> b100[2]
-                                             >> b6[0]   >> b6[1]   >> b6[2]
-                                             >> c100    >> c6);
+                        parsed = (bool) (iss >> rmMode >> taps >> ts) && readFloats();
                     else if (ver == 1)
                     {
                         rmMode = 0;
-                        parsed = (bool) (iss >> taps >> ts
-                                             >> b100[0] >> b100[1] >> b100[2]
-                                             >> b6[0]   >> b6[1]   >> b6[2]
-                                             >> c100    >> c6);
+                        parsed = (bool) (iss >> taps >> ts) && readFloats();
                     }
                 }
                 // Only accept standard-latency records (dbI == 0) measured without the high-band extension of versions
@@ -673,15 +721,13 @@ bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
 
     auto fmtLine = [&] (const std::string& id, const LiveVerifyRecord& r)
     {
-        char buf[320];
-        std::snprintf (buf, sizeof (buf),
-                       "2 %s 0 0 0 %d %lld %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f",
-                       id.c_str(), r.activeTaps,
-                       (long long) r.measuredMs,
-                       r.band100[0], r.band100[1], r.band100[2],
-                       r.band6[0],   r.band6[1],   r.band6[2],
-                       r.core100,    r.core6);
-        return juce::String (buf);
+        xtc::ht::TextOut out;
+        out << "2 " << id << " 0 0 0 " << r.activeTaps << ' ' << (long long) r.measuredMs
+            << std::fixed << std::setprecision (2)
+            << ' ' << r.band100[0] << ' ' << r.band100[1] << ' ' << r.band100[2]
+            << ' ' << r.band6[0]   << ' ' << r.band6[1]   << ' ' << r.band6[2]
+            << ' ' << r.core100    << ' ' << r.core6;
+        return juce::String (out.str());
     };
 
     juce::StringArray outLines;
@@ -699,7 +745,7 @@ bool ClearXtcProcessor::saveLiveVerifyRecord (const LiveVerifyRecord& rec)
             if (outLines.size() >= 17) break;
             const auto ln = raw.trim();
             if (ln.isEmpty() || ln.startsWithChar ('#')) continue;
-            std::istringstream iss (ln.toStdString());
+            xtc::ht::TextIn iss (ln.toStdString());
             int ver = 0, dbI = 0, apI = 1, rmMode = 0;
             std::string id;
             if ((iss >> ver >> id >> dbI >> apI) && (ver == 1 || ver == 2 || ver == 3))
@@ -1668,6 +1714,30 @@ void ClearXtcProcessor::checkHeadTrackBridge()
     // Open dedicated read-only audio-thread mapping once (never closed/unmapped while processor lives!)
     if (! headTrackAudioShm.isOpen())
         headTrackAudioShm.open (mapFile, false);
+    pollHeadTrackRoomVision();
+}
+
+void ClearXtcProcessor::pollHeadTrackRoomVision() noexcept
+{
+    bool secDet = simSecondListener.load (std::memory_order_acquire);
+    if (! secDet && ! isCompareOff() && headTrackAudioShm.isOpen())
+    {
+        xtc::ht::RoomVisionBlock rv {};
+        if (headTrackAudioShm.readRoomVision (rv) && rv.updatedMs > 0 && (xtc::ht::nowEpochMs() - rv.updatedMs) < 12000)
+        {
+            secDet = ((rv.flags & 2u) != 0u);
+            if ((rv.flags & 1u) != 0u)
+            {
+                const juce::SpinLock::ScopedTryLockType tl (visFpLock);
+                if (tl.isLocked())
+                {
+                    std::memcpy (liveVisFp.data(), rv.visFp, 32);
+                    liveVisFpValid.store (true, std::memory_order_release);
+                }
+            }
+        }
+    }
+    liveSecondListener.store (secDet, std::memory_order_relaxed);
 }
 
 bool ClearXtcProcessor::isHeadTrackingEnabled() const
@@ -3483,6 +3553,7 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
         snapVisFp = liveVisFp;
         haveVisFp = true;
     }
+    visFpEvaluatedForCurrentEars.store (haveVisFp, std::memory_order_relaxed);
     float curVisSim = -1.0f, bestHistVisSim = -1.0f;
     const int histCount = histFile.existsAsFile()
                         ? xtc::meas::attachRoomHistoryToMeasuredSet (histFile.getFullPathName().toStdString(), fresh, &histEpochMs,
@@ -3606,6 +3677,17 @@ void ClearXtcProcessor::checkMyEarsFile (bool forceReload)
 void ClearXtcProcessor::run()
 {
    #if JUCE_WINDOWS
+    {
+        HANDLE dup = nullptr;
+        if (DuplicateHandle (GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                             &dup, SYNCHRONIZE | THREAD_SET_INFORMATION, FALSE, 0))
+        {
+            const juce::SpinLock::ScopedLockType sl (designerHandleLock);
+            if (designerNativeHandle != nullptr)
+                CloseHandle ((HANDLE) designerNativeHandle);
+            designerNativeHandle = dup;
+        }
+    }
     HANDLE dirWatch = INVALID_HANDLE_VALUE;
     juce::String watchedDir;
     auto ensureDirWatch = [&] ()
@@ -3630,6 +3712,8 @@ void ClearXtcProcessor::run()
     for (int tick = 0; ! threadShouldExit(); ++tick)
     {
         wait (15);   // 15 ms tick; stopThread() wakes immediately via notify() with 0 ms blocking
+        if (threadShouldExit())
+            break;
         const int64_t nowMs = juce::Time::currentTimeMillis();
 
         // Zero-I/O in-memory expiry for compare_off and measuring leases
@@ -3715,6 +3799,17 @@ void ClearXtcProcessor::run()
                 headTrackAudioShm.open (getHeadTrackMapFile().getFullPathName().toStdString(), false);
         }
 
+        if (tick % 32 == 0)
+        {
+            pollHeadTrackRoomVision();
+            if (liveVisFpValid.load (std::memory_order_acquire)
+                && roomHistoryCount.load (std::memory_order_relaxed) > 0
+                && ! visFpEvaluatedForCurrentEars.exchange (true, std::memory_order_acq_rel))
+            {
+                checkMyEarsFile (true);
+            }
+        }
+
         if (tick % 66 == 0)
             stepListeningHabits (nowMs);
 
@@ -3734,13 +3829,19 @@ void ClearXtcProcessor::run()
             }
         }
 
+        if (threadShouldExit())
+            break;
         if (dirty.load())
         {
             if (! myEarsFullLoaded.load (std::memory_order_acquire))
                 checkMyEarsFile (true);
+            if (threadShouldExit())
+                break;
             redesign();
         }
 
+        if (threadShouldExit())
+            break;
         if (dirChanged || flagExpired || tick % 4 == 0)
         {
             writeEngineStatus();

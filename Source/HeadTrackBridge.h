@@ -248,11 +248,29 @@ inline bool readNumber (std::string text, double& out) noexcept
     if (comma != std::string::npos && text.find ('.') == std::string::npos) text[comma] = '.';
     const char* a = text.data(), *b = a + text.size();
     while (a != b && (*a == ' ' || *a == '\t')) ++a;
-    if (a != b && *a == '+') ++a;
+    while (b != a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) --b;
+    if (a != b && *a == '+')
+    {
+        ++a;
+        if (a == b || *a == '-' || *a == '+') return false;
+    }
     double v = 0.0;
-    if (std::from_chars (a, b, v).ec != std::errc() || ! std::isfinite (v)) return false;
+    const auto res = std::from_chars (a, b, v);
+    if (res.ec != std::errc() || res.ptr != b || ! std::isfinite (v)) return false;
     out = v;
     return true;
+}
+inline bool readFloat (const std::string& text, float& out) noexcept
+{
+    double v = 0.0;
+    if (! readNumber (text, v) || std::abs (v) > 3.4e38) return false;
+    out = (float) v;
+    return std::isfinite (out);
+}
+inline float floatIn (const std::string& text, float fallback = 0.0f) noexcept
+{
+    float v = fallback;
+    return readFloat (text, v) ? v : fallback;
 }
 inline double numberIn (const std::string& text) noexcept   // 0 when it is none
 {
@@ -267,8 +285,8 @@ struct TextIn  : std::istringstream { explicit TextIn (const std::string& text) 
 inline float usualDistWeight (float distCm) noexcept { return std::abs (distCm - kDefaultSpeakerDistCm) > 0.05f ? 150.0f : 0.0f; }
 inline float storedNumber (const std::string& text, float most) noexcept        // of a settings file: 0 when it is none
 {
-    const float v = (float) numberIn (text);
-    return std::isfinite (v) ? std::clamp (v, 0.0f, most) : 0.0f;
+    float v = 0.0f;
+    return readFloat (text, v) ? std::clamp (v, 0.0f, most) : 0.0f;
 }
 
 inline float clampSpeakerDistCm (float cm) noexcept
@@ -906,12 +924,12 @@ inline bool readMeasurePoseText (const std::string& text, MeasurePoseSession& ou
         else if (k == "webcam_driven")    out.webcamDriven              = (v == "1");
         else if (k == "webcam_used")      out.webcamUsed                = (v == "1");
         else if (k == "mirror_x")         out.mirrorXAtCapture          = (v == "1");
-        else if (k == "cam_dist_cm")      out.camDistAtCapture          = asDistanceCm ((float) n);
-        else if (k == "scale")            out.scaleAtCapture            = std::clamp ((float) n, 0.35f, 2.8f);
-        else if (k == "face_depth_scale") out.faceDepthScaleAtCapture   = std::clamp ((float) n, 0.72f, 1.32f);
-        else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) n);
-        else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 ((float) n);
-        else if (k == "frame_aspect")     out.frameAspectAtCapture      = std::clamp ((float) n, 0.35f, 1.5f);
+        else if (k == "cam_dist_cm")      out.camDistAtCapture          = asDistanceCm (floatIn (v));
+        else if (k == "scale")            out.scaleAtCapture            = std::clamp (floatIn (v), 0.35f, 2.8f);
+        else if (k == "face_depth_scale") out.faceDepthScaleAtCapture   = std::clamp (floatIn (v), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 (floatIn (v));
+        else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 (floatIn (v));
+        else if (k == "frame_aspect")     out.frameAspectAtCapture      = std::clamp (floatIn (v), 0.35f, 1.5f);
         else if (k == "sweep_sec")        out.sweepSec                  = std::clamp (n, 0.5, 10.0);
         else if (k == "gap_lr_sec")       out.gapLRSec                  = std::clamp (n, 0.2, 5.0);
         else if (k == "heard_after_sec")  out.heardAfterSec             = std::clamp (n, -1.0, 60.0);
@@ -1266,24 +1284,24 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         const std::string v = line.substr (eq + 1);
         if      (k == "enabled")          cfg.enabled             = (v == "1" || v == "true");
         else if (k == "mirror_x")         cfg.mirrorX             = (v == "1" || v == "true");
-        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = asDistanceCm ((float) numberIn (v));
-        else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp ((float) numberIn (v), 0.35f, 2.8f);
+        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = asDistanceCm (floatIn (v));
+        else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp (floatIn (v), 0.35f, 2.8f);
         else if (k == "preferred_camera") cfg.preferredCamera     = v;
         else if (k == "has_zero")         cfg.hasZero             = (v == "1" || v == "true");
-        else if (k == "zero_cx")          cfg.zeroCx              = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
-        else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
-        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) numberIn (v), 0.02f, 0.85f);
-        else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) numberIn (v), -45.0f, 45.0f);
+        else if (k == "zero_cx")          cfg.zeroCx              = std::clamp (floatIn (v), 0.05f, 0.95f);
+        else if (k == "zero_cy")          cfg.zeroCy              = std::clamp (floatIn (v), 0.05f, 0.95f);
+        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp (floatIn (v), 0.02f, 0.85f);
+        else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp (floatIn (v), -45.0f, 45.0f);
         else if (k == "recenter_token")        cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
         else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
-        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) numberIn (v));
-        else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) numberIn (v));
+        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle (floatIn (v));
+        else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm (floatIn (v));
         else if (k == "speaker_dist_weight")    { cfg.speakerDistWeight = storedNumber (v, 1.0e4f); sawDistWeight = true; }
         else if (k == "speaker_dist_lag_us")    cfg.speakerDistLagUs      = storedNumber (v, 950.0f);
         else if (k == "speaker_geom_manual")    { cfg.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
-        else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp ((float) numberIn (v), 0.72f, 1.32f);
-        else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 ((float) numberIn (v));
-        else if (k == "lens_k1")                 rawLensK1                 = clampRadialK1 ((float) numberIn (v));
+        else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp (floatIn (v), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 (floatIn (v));
+        else if (k == "lens_k1")                 rawLensK1                 = clampRadialK1 (floatIn (v));
         else if (k == "lens_acoustic")           cfg.lensAcousticCalibrated = (v == "1" || v == "true");
     }
     if (! sawGeomManual && (std::abs (cfg.speakerHalfAngleDeg - kDefaultSpeakerHalfAngleDeg) > 0.15f
@@ -1442,11 +1460,11 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
         const std::string k = line.substr (0, eq), v = line.substr (eq + 1);
         if      (k == "ears")     s.earsId  = v;
         else if (k == "camera")   s.camera  = v;
-        else if (k == "cx")     { s.cx      = std::clamp ((float) numberIn (v), 0.05f, 0.95f); haveCx = true; }
-        else if (k == "cy")       s.cy      = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
-        else if (k == "face_w") { s.faceW   = std::clamp ((float) numberIn (v), 0.02f, 0.85f); haveW = true; }
-        else if (k == "yaw")      s.yawDeg  = std::clamp ((float) numberIn (v), -45.0f, 45.0f);
-        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) numberIn (v), 0.0f, kFarthestCm);
+        else if (k == "cx")     { float fv = 0.0f; if (readFloat (v, fv)) { s.cx    = std::clamp (fv, 0.05f, 0.95f); haveCx = true; } }
+        else if (k == "cy")       s.cy      = std::clamp (floatIn (v, s.cy), 0.05f, 0.95f);
+        else if (k == "face_w") { float fv = 0.0f; if (readFloat (v, fv)) { s.faceW = std::clamp (fv, 0.02f, 0.85f); haveW = true; } }
+        else if (k == "yaw")      s.yawDeg  = std::clamp (floatIn (v), -45.0f, 45.0f);
+        else if (k == "cam_dist") s.camDistCm = std::clamp (floatIn (v), 0.0f, kFarthestCm);
         else if (k == "saved_ms") s.savedMs = (int64_t) std::strtoll (v.c_str(), nullptr, 10);
     }
     s.valid = haveCx && haveW && ! s.earsId.empty();

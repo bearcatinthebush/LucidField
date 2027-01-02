@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -16,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <iterator>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -166,14 +169,19 @@ inline std::vector<double> makeSweep (double fs, double amp, double durSec = Seq
 {
     const int n = (int) std::lround (durSec * fs);
     const double L = durSec / std::log (Sequence::f2 / Sequence::f1);
-    std::vector<double> x ((size_t) n);
-    const int fin = (int) (0.05 * fs), fout = (int) (0.01 * fs);
+    std::vector<double> x ((size_t) std::max (0, n), 0.0);
+    const int fin = std::max (1, (int) (0.05 * fs)), fout = std::max (1, (int) (0.01 * fs));
+    const double fNyq0 = 0.46 * fs, fNyq1 = 0.49 * fs;
     for (int i = 0; i < n; ++i)
     {
         const double t = i / fs;
+        const double fInst = Sequence::f1 * std::exp (t / L);
+        if (fInst >= fNyq1) break;
         double w = 1.0;
         if (i < fin) w = 0.5 - 0.5 * std::cos (kPi * i / fin);
-        if (n - 1 - i < fout) w = 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
+        if (n - 1 - i < fout) w *= 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
+        if (fInst > fNyq0)
+            w *= 0.5 + 0.5 * std::cos (kPi * (fInst - fNyq0) / std::max (1.0, fNyq1 - fNyq0));
         x[(size_t) i] = amp * w * std::sin (2 * kPi * Sequence::f1 * L * (std::exp (t / L) - 1.0));
     }
     return x;
@@ -182,18 +190,23 @@ inline std::vector<double> makeSweep (double fs, double amp, double durSec = Seq
 inline std::vector<double> makeBandSweep (double fs, double amp, double durSec, double f1Hz = 90.0, double f2Hz = 16000.0)
 {
     const int n = std::max (64, (int) std::lround (durSec * fs));
-    const double lo = std::clamp (f1Hz, 15.0, 0.40 * fs);
-    const double hi = std::clamp (f2Hz, lo * 2.0, 0.48 * fs);
+    const double lo = std::clamp (f1Hz, 15.0, std::max (15.0, 0.40 * fs));
+    const double hi = std::max (f2Hz, lo * 2.0);
     const double L = durSec / std::log (hi / lo);
-    std::vector<double> x ((size_t) n);
+    std::vector<double> x ((size_t) n, 0.0);
     const int fin  = std::min (n / 6, std::max (16, (int) std::lround (0.020 * fs)));
     const int fout = std::min (n / 8, std::max (8,  (int) std::lround (0.008 * fs)));
+    const double fNyq0 = 0.46 * fs, fNyq1 = 0.49 * fs;
     for (int i = 0; i < n; ++i)
     {
         const double t = i / fs;
+        const double fInst = lo * std::exp (t / L);
+        if (fInst >= fNyq1) break;
         double w = 1.0;
         if (i < fin) w = 0.5 - 0.5 * std::cos (kPi * i / fin);
-        if (n - 1 - i < fout) w = 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
+        if (n - 1 - i < fout) w *= 0.5 - 0.5 * std::cos (kPi * (n - 1 - i) / fout);
+        if (fInst > fNyq0)
+            w *= 0.5 + 0.5 * std::cos (kPi * (fInst - fNyq0) / std::max (1.0, fNyq1 - fNyq0));
         x[(size_t) i] = amp * w * std::sin (2.0 * kPi * lo * L * (std::exp (t / L) - 1.0));
     }
     return x;
@@ -275,7 +288,9 @@ inline void makeSequence (const Sequence& s, double fs, std::vector<float>& L, s
 // from it would take hours: they are solved at about 8 kHz, and a rate so near to it cannot be halved any more
 inline std::string recordingTooCoarse (double fs)
 {
-    if (fs >= 16000.0) return {};
+    if (std::isfinite (fs) && fs >= 16000.0 && fs <= 1000000.0) return {};
+    if (! std::isfinite (fs) || fs <= 0.0 || fs > 1000000.0)
+        return "녹음의 샘플레이트가 올바르지 않아서 쓸 수 없어요. 48 kHz로 맞추고 다시 녹음해 주세요.";
     char kHz[32];
     std::snprintf (kHz, sizeof (kHz), "%d.%d", (int) (fs / 1000.0), (int) (fs / 100.0) % 10);
     return std::string ("녹음의 샘플레이트가 너무 낮아서 쓸 수 없어요(") + kHz + " kHz). 48 kHz로 맞추고 다시 녹음해 주세요.";
@@ -353,6 +368,7 @@ inline bool writeWav (const std::string& path, double fs, const std::vector<std:
     f.write ("data", 4); w32 (dataLen);
     for (unsigned i = 0; i < frames; ++i)
         for (unsigned c = 0; c < nch; ++c) f.write ((const char*) &ch[c][i], 4);
+    f.close();
     return (bool) f;
 }
 
@@ -778,6 +794,7 @@ inline Analysis analyze (std::vector<std::vector<float>> rec, double fs, const S
     Analysis a;
     a.protocol = s.protocol;
     a.fs = fs;
+    if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty()) { a.error = coarse; return a; }
     if (rec.size() < 2) { a.error = "스테레오 녹음이 아니에요. 녹음기가 스테레오로 녹음하는지 확인해 주세요."; return a; }
     {
         float loudest = 0.0f, apart = 0.0f, loud[2] = {};
@@ -2913,22 +2930,27 @@ inline void appendPosesTrailer (std::ostream& o, const std::vector<CachedPoseSpe
     auto u32 = [&] (uint32_t v) { o.write ((const char*) &v, 4); };
     auto f32 = [&] (float v)    { o.write ((const char*) &v, 4); };
     uint32_t validCount = 0;
-    bool truePoses = true;
-    bool hasHeight = false;
+    bool truePoses  = true;
+    bool hasHeight  = false;
+    bool anyLegacy  = false;
+    bool anyPreLF05 = false;
     for (const auto& cp : poses)
         if (! cp.hL.empty() && cp.hL.size() == cp.hR.size() && cp.binHz > 0.0 && validCount < 32)
         {
             ++validCount;
-            truePoses = truePoses && cp.truePose;
+            truePoses  = truePoses && cp.truePose;
+            anyLegacy  = anyLegacy || cp.legacyTag;
+            anyPreLF05 = anyPreLF05 || cp.preLF05;
             if (std::abs (cp.yCm) > 0.01f || cp.kind == 8u || cp.kind >= 16u)
                 hasHeight = true;
         }
     if (validCount == 0) return;
 
     const uint32_t pver = truePoses ? (hasHeight ? 3u : 2u) : 1u;
+    const uint32_t ptag = anyLegacy ? kFineCacheTagLegacy : (anyPreLF05 ? kFineCacheTagLF04 : kFineCacheTag);
     o.write ("XTPM", 4);
     u32 (pver);
-    u32 (kFineCacheTag);
+    u32 (ptag);
     u32 (validCount);
     uint32_t written = 0;
     for (const auto& cp : poses)
@@ -4190,7 +4212,7 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
                                   && a.micCalHashL == b.micCalHashL
                                   && a.micCalHashR == b.micCalHashR);
             res.keptPoses   = sameMicCal && (res.match.similarity >= kSameSetupSimilarity);
-            res.otherSetup  = (res.match.similarity < kSameSetupSimilarity);
+            res.otherSetup  = ! (res.match.similarity >= kSameSetupSimilarity);
             res.otherMic    = ! sameMicCal;
             res.bassChanged = res.match.bassStateChanged;
         }
@@ -4607,6 +4629,10 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                 if (! rd (sit.front[i].h[q].data(), (size_t) sTaps * 4)
                     || ! rd (sit.longFront[i].h[q].data(), (size_t) lTaps * 4))
                     return ! out.empty();
+                for (float v : sit.front[i].h[q])
+                    if (! believable (v)) return ! out.empty();
+                for (float v : sit.longFront[i].h[q])
+                    if (! believable (v)) return ! out.empty();
             }
         if (ver >= 2)
         {
@@ -4629,11 +4655,12 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                     return ! out.empty();
                 cp.truePose  = (flags & 1u) != 0u;
                 cp.legacyTag = (flags & 2u) != 0u;
+                cp.preLF05   = (flags & 4u) != 0u;
                 std::vector<float> pbuf ((size_t) pBins * 4);
                 if (! rd (pbuf.data(), pbuf.size() * 4))
                     return ! out.empty();
                 for (float v : pbuf)
-                    if (! std::isfinite (v))
+                    if (! believable (v))
                         return ! out.empty();
                 cp.hL.resize (pBins);
                 cp.hR.resize (pBins);
@@ -4703,7 +4730,7 @@ inline bool saveRoomHistory (const std::string& path, double fs,
         for (const auto* cp : validPoses)
         {
             const uint32_t pBins = (uint32_t) cp->hL.size();
-            const uint32_t flags = (cp->truePose ? 1u : 0u) | (cp->legacyTag ? 2u : 0u);
+            const uint32_t flags = (cp->truePose ? 1u : 0u) | (cp->legacyTag ? 2u : 0u) | (cp->preLF05 ? 4u : 0u);
             u32 (cp->kind);
             f32 (cp->xCm); f32 (cp->yCm); f32 (cp->zCm); f32 (cp->yawDeg);
             u32 (flags);
@@ -4898,7 +4925,7 @@ inline int attachRoomHistoryToMeasuredSet (const std::string& historyPath, Measu
 
         // Reject any sitting from a relocated speaker setup OR a changed bass/Dirac state (prevents Dirac OFF <-> ART ON contamination!)
         const auto m = matchSetups (ms.longFront, sit.longFront, ms.gridFs);
-        if (m.similarity < kSameSetupSimilarity || m.bassStateChanged)
+        if (! (m.similarity >= kSameSetupSimilarity) || m.bassStateChanged)
             continue;
 
         // Align past sitting's speed-of-sound thermal drift (v1.14.0) + right speaker arrival lag (+m.speakerLagUs)
@@ -5057,9 +5084,11 @@ inline bool saveScanTrajectory (const std::string& path, const std::vector<ScanP
 {
     std::ofstream o (pathOf (path), std::ios::binary);
     if (! o) return false;
+    o.imbue (std::locale::classic());
     o << "# LucidFieldScanTraj v1\n";
     for (const auto& s : traj)
-        o << format ("%.4f %.3f %.3f %.3f %.3f %d\n", s.tSec, s.xCm, s.yCm, s.zCm, s.yawDeg, s.seen ? 1 : 0);
+        o << std::fixed << std::setprecision (4) << s.tSec << std::setprecision (3)
+          << ' ' << s.xCm << ' ' << s.yCm << ' ' << s.zCm << ' ' << s.yawDeg << ' ' << (s.seen ? 1 : 0) << '\n';
     o.close();
     return (bool) o;
 }
@@ -5069,14 +5098,47 @@ inline bool loadScanTrajectory (const std::string& path, std::vector<ScanPoseSam
     out.clear();
     std::ifstream in (pathOf (path));
     if (! in) return false;
+    auto parseDouble = [] (std::string tok, double& dst) noexcept -> bool
+    {
+        const auto comma = tok.find (',');
+        if (comma != std::string::npos && tok.find ('.') == std::string::npos) tok[comma] = '.';
+        const char* a = tok.data();
+        const char* b = a + tok.size();
+        while (a != b && (*a == ' ' || *a == '\t')) ++a;
+        while (b != a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) --b;
+        if (a != b && *a == '+')
+        {
+            ++a;
+            if (a == b || *a == '-' || *a == '+') return false;
+        }
+        double v = 0.0;
+        const auto res = std::from_chars (a, b, v);
+        if (res.ec != std::errc() || res.ptr != b || ! std::isfinite (v)) return false;
+        dst = v;
+        return true;
+    };
+    auto parseFloat = [&] (const std::string& tok, float& dst) noexcept -> bool
+    {
+        double v = 0.0;
+        if (! parseDouble (tok, v) || std::abs (v) > 3.4e38) return false;
+        dst = (float) v;
+        return std::isfinite (dst);
+    };
     std::string line;
     while (std::getline (in, line))
     {
         if (line.empty() || line[0] == '#') continue;
         ScanPoseSample s;
+        std::string t0, t1, t2, t3, t4;
         int seenInt = 0;
         std::istringstream iss (line);
-        if (iss >> s.tSec >> s.xCm >> s.yCm >> s.zCm >> s.yawDeg >> seenInt)
+        iss.imbue (std::locale::classic());
+        if ((iss >> t0 >> t1 >> t2 >> t3 >> t4 >> seenInt)
+            && parseDouble (t0, s.tSec)
+            && parseFloat  (t1, s.xCm)
+            && parseFloat  (t2, s.yCm)
+            && parseFloat  (t3, s.zCm)
+            && parseFloat  (t4, s.yawDeg))
         {
             s.seen = seenInt != 0;
             out.push_back (s);
@@ -5160,7 +5222,9 @@ inline void makeContinuousScanSequence (const ContinuousScanSpec& s, double fs,
 inline bool isContinuousScanRecording (const std::vector<std::vector<float>>& rec, double fs,
                                        const ContinuousScanSpec& s = {}, const std::atomic<bool>* cancel = nullptr)
 {
-    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || rec[0].empty() || fs < 8000.0) return false;
+    if ((cancel != nullptr && cancel->load()) || rec.size() < 2 || rec[0].empty() || rec[1].empty()
+        || ! recordingTooCoarse (fs).empty())
+        return false;
     const double minSpan = (s.closeStartR() + s.anchorSweepSec - s.openStartL()) * fs;
     if ((double) rec[0].size() < minSpan * 0.92) return false;
 
@@ -5219,10 +5283,41 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     rep.fs = fs;
     rep.framesTotal = s.frames;
     outRaw = RawFile();
-    if (rec.size() < 2 || rec[0].empty() || fs < 8000.0)
+    if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty())
+    {
+        rep.error = coarse;
+        return rep;
+    }
+    if (rec.size() < 2 || rec[0].empty() || rec[1].empty())
     {
         rep.error = "녹음이 스테레오(2채널)가 아니에요.";
         return rep;
+    }
+    {
+        float loudest = 0.0f, apart = 0.0f, loud[2] = {};
+        for (size_t c = 0; c < 2; ++c)
+        {
+            std::vector<float> some;
+            for (size_t i = 0; i < rec[c].size(); ++i)
+            {
+                loudest = std::max (loudest, std::abs (rec[c][i]));
+                if (i % 7 == 0) some.push_back (std::abs (rec[c][i]));
+            }
+            if (some.empty()) continue;
+            const auto tenth = some.begin() + (ptrdiff_t) (some.size() * 9 / 10);
+            std::nth_element (some.begin(), tenth, some.end());
+            loud[c] = *tenth;
+        }
+        for (size_t i = 0; i < rec[0].size() && i < rec[1].size(); ++i)
+            apart = std::max (apart, std::abs (rec[0][i] - rec[1][i]));
+        if (! (loudest > 1.0e-7f))
+            rep.error = "녹음에 소리가 거의 없어요.";
+        else if (std::min (loud[0], loud[1]) < 0.01f * std::max (loud[0], loud[1]))
+            rep.error = kOneEarSilent;
+        else if (apart < 0.01f * loudest)
+            rep.error = kBothTheSame;
+        if (! rep.error.empty())
+            return rep;
     }
     auto cancelled = [&] { if (cancel != nullptr && cancel->load()) { rep.error = "분석을 멈췄어요."; return true; } return false; };
 

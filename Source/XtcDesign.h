@@ -1263,6 +1263,8 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         out.frontItdUs = fItdCnt > 0 ? (fItdSum / (double) fItdCnt)
                        : anyItdCnt > 0 ? (anyItdSum / (double) anyItdCnt) : 0.0;
     }
+    if (out.subjects.empty())
+        return broken();
     out.perEar = ! out.subjects.empty();
     for (const auto& s : out.subjects) out.perEar = out.perEar && ! s.xLogMag.empty();
 
@@ -1331,6 +1333,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 p += (size_t) nBins * 16;
             }
         }
+        else p = end;
     }
     if (geometricSides && version == 2 && end - p >= 16 && std::memcmp (p, "XTPM", 4) == 0)
     {
@@ -1340,6 +1343,8 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
             && (pver == 1 || pver == 2 || pver == 3) && (ptag == kFineCacheTag || ptag == kFineCacheTagLF05 || ptag == kFineCacheTagLF04 || ptag == kFineCacheTagLegacy)
             && nPoses > 0 && nPoses <= 32)
         {
+            std::vector<CachedPoseSpectrum> parsedPoses;
+            bool allPosesOk = true;
             for (uint32_t m = 0; m < nPoses; ++m)
             {
                 CachedPoseSpectrum cp;
@@ -1354,6 +1359,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     || ! std::isfinite (cp.binHz) || cp.binHz <= 0.0 || pBins == 0 || pBins > 131073
                     || (size_t) (end - p) < (size_t) pBins * 16)
                 {
+                    allPosesOk = false;
                     p = end;        // where the next part would begin is not known
                     break;
                 }
@@ -1370,12 +1376,16 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     }
                 if (! whole)
                 {
+                    allPosesOk = false;
                     p = end;
                     break;
                 }
-                out.cachedPoses.push_back (std::move (cp));
+                parsedPoses.push_back (std::move (cp));
             }
+            if (allPosesOk)
+                out.cachedPoses = std::move (parsedPoses);
         }
+        else p = end;
     }
     // Optional backward-compatible "XTPG" trailer:
     //   v1 (16 bytes): speaker geometry (bakedAng, bakedDist) baked into XTPM
@@ -1385,13 +1395,13 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         p += 4;
         uint32_t gver = 0; float gAng = 0.0f, gDist = 0.0f;
         if (rd (&gver, 4) && rd (&gAng, 4) && rd (&gDist, 4)
-            && (gver == 1 || gver == 2) && std::isfinite (gAng) && std::isfinite (gDist)
+            && (gver == 1 || (gver == 2 && end - p >= 12)) && std::isfinite (gAng) && std::isfinite (gDist)
             && gAng >= 8.0f && gAng <= 55.0f && gDist >= 45.0f && gDist <= 500.0f)
         {
             out.poseHalfAngleDeg = (double) gAng;
             out.poseDistCm       = (double) gDist;
             out.hasPoseGeometry  = true;
-            if (gver >= 2 && end - p >= 12)
+            if (gver >= 2)
             {
                 float aAng = 0.0f, aDist = 0.0f; uint32_t hasAuto = 0;
                 if (rd (&aAng, 4) && rd (&aDist, 4) && rd (&hasAuto, 4)
@@ -1404,6 +1414,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 }
             }
         }
+        else p = end;
     }
     // Optional backward-compatible "XTCR" trailer (v1.8.0):
     // Coherent 2nd-stage closed-loop multiplicative residual DeltaC(f) (pure LTI centre 0.000 dB, reversible).
@@ -1441,7 +1452,9 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                 cr.valid = true;
                 out.closedLoopResidual = std::move (cr);
             }
+            else p = end;
         }
+        else p = end;
     }
     // Optional backward-compatible "XTCE" trailer (v1 legacy / v2 Room EQ v2):
     // Compact 54-bin 1/12-octave 3D spatial room-acoustics map (25.0-534 Hz) for Front + off-center / 45s scan anchors.
@@ -1449,26 +1462,42 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
     {
         p += 4;
         uint32_t ever = 0, eBins = 0, nMaps = 0;
+        const size_t poseBytes = 20u + (size_t) kRoomEqBins * 8u;
         if (rd (&ever, 4) && rd (&eBins, 4) && rd (&nMaps, 4)
-            && (ever == 1u || ever == 2u) && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u)
+            && (ever == 1u || ever == 2u) && eBins == (uint32_t) kRoomEqBins && nMaps > 0u && nMaps <= 32u
+            && (size_t) (end - p) >= (size_t) nMaps * poseBytes)
         {
-            out.roomEqVersion = ever;
-            const size_t poseBytes = 20u + (size_t) kRoomEqBins * 8u;
-            for (uint32_t m = 0; m < nMaps && (size_t) (end - p) >= poseBytes; ++m)
+            std::vector<RoomEqPoseMap> parsedMaps;
+            bool allMapsOk = true;
+            for (uint32_t m = 0; m < nMaps; ++m)
             {
                 RoomEqPoseMap rm;
                 if (! rd (&rm.kind, 4) || ! rd (&rm.xCm, 4) || ! rd (&rm.yCm, 4) || ! rd (&rm.zCm, 4) || ! rd (&rm.validLoHz, 4)
                     || ! rd (rm.midErrDb.data(), (size_t) kRoomEqBins * 4u)
                     || ! rd (rm.stereoErrDb.data(), (size_t) kRoomEqBins * 4u))
+                {
+                    allMapsOk = false;
                     break;
+                }
                 bool finOk = std::isfinite (rm.xCm) && std::isfinite (rm.yCm) && std::isfinite (rm.zCm) && std::isfinite (rm.validLoHz);
                 for (int b = 0; b < kRoomEqBins && finOk; ++b)
                     if (! std::isfinite (rm.midErrDb[(size_t) b]) || ! std::isfinite (rm.stereoErrDb[(size_t) b]))
                         finOk = false;
-                if (finOk)
-                    out.roomEqPoses.push_back (std::move (rm));
+                if (! finOk)
+                {
+                    allMapsOk = false;
+                    break;
+                }
+                parsedMaps.push_back (std::move (rm));
             }
+            if (allMapsOk)
+            {
+                out.roomEqVersion = ever;
+                out.roomEqPoses   = std::move (parsedMaps);
+            }
+            else p = end;
         }
+        else p = end;
     }
     // Optional backward-compatible "XTCM" trailer: dual L/R microphone calibration provenance baked into this file
     if (geometricSides && version == 2 && end - p >= 28 && std::memcmp (p, "XTCM", 4) == 0)
@@ -1973,6 +2002,8 @@ inline cd softCap (cd h, double ceiling, double floor = 0.0)
 inline cd fitDifference (const std::vector<cd>& G, const std::vector<Plant>& plants, double ceiling, double floor = 0.0, int iterations = 30)
 {
     const size_t K = G.size();
+    if (K == 0)
+        return cd (1.0);
     if (K == 1)
     {
         const cd xs = 1.0 + G[0], xd = 1.0 - G[0];
@@ -1980,7 +2011,14 @@ inline cd fitDifference (const std::vector<cd>& G, const std::vector<Plant>& pla
         return softCap (m < 1e-12 ? cd (1e6) : xs / xd, ceiling, floor);
     }
     std::vector<double> w (K), err (K);
-    for (size_t k = 0; k < K; ++k) w[k] = plants[k].priority;
+    double wSum = 0.0;
+    for (size_t k = 0; k < K; ++k)
+    {
+        w[k] = std::max (0.0, plants[k].priority);
+        wSum += w[k];
+    }
+    if (! (wSum > 0.0))
+        return cd (1.0);
     cd h = 1.0;
     for (int it = 0; it < std::max (1, iterations); ++it)
     {
@@ -2528,7 +2566,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     };
     const auto baseL = realiseBase (std::move (baseFit.hL));
     const auto baseR = realiseBase (std::move (baseFit.hR));
-    if (! roomTail)
+    if (! roomTail || ! (fs >= 12000.0))
     {
         PooledFit out;
         out.binHz = binHz;
@@ -3357,7 +3395,7 @@ inline bool loadFitCache (const std::string& cachePathUtf8, const FitCacheKey& w
             std::vector<float> buf ((size_t) s.nBins * floatsPerBin);
             std::memcpy (buf.data(), file.data() + s.at, buf.size() * 4);
             for (const float v : buf)
-                if (! std::isfinite (v))
+                if (! believable (v))
                     return false;
             out.binHz = s.binHz;
             out.hL.resize (s.nBins);
@@ -3407,6 +3445,9 @@ inline void storeFitCache (const std::string& cachePathUtf8, const FitCacheKey& 
         cur.data[o + 1] = (float) fit.hL[i].imag();
         cur.data[o + 2] = (float) fit.hR[i].real();
         cur.data[o + 3] = (float) fit.hR[i].imag();
+        for (size_t q = 0; q < 4u; ++q)
+            if (! believable (cur.data[o + q]))
+                return;
     }
     slots.push_back (std::move (cur));
     while (slots.size() > kMaxSlots)

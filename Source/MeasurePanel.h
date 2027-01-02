@@ -120,6 +120,8 @@ private:
         float frontDistCm = xtc::ht::kDefaultSpeakerDistCm, frontDistWeight = 0.0f, frontDistLagUs = 0.0f;
         bool frontItdAngleValid = false;                   // front-pose Woodworth ITD angle fallback for relocated quickFront2
         float frontItdAngle = xtc::ht::kDefaultSpeakerHalfAngleDeg;
+        bool dropsMovementPoses = false;                   // Quick Front will drop previously measured multi-pose filters on apply
+        juce::String dropsMovementWhy;
     };
 
     void setMode (Mode m);
@@ -173,7 +175,11 @@ private:
     std::unique_ptr<Scene> shownForPicture;
 
     std::atomic<bool> usbRecorder { false };               // one is connected: it is asked for first, and the quick front is quicker
-    std::shared_ptr<std::atomic<bool>> looking = std::make_shared<std::atomic<bool>> (false);
+    struct RecorderProbeState
+    {
+        std::atomic<bool> busy { false }, ready { false }, present { false };
+    };
+    std::shared_ptr<RecorderProbeState> recProbe = std::make_shared<RecorderProbeState>();
     juce::int64 lookedMs = 0;
 
     Mode mode = Mode::poses8;
@@ -183,6 +189,7 @@ private:
     Outcome outcome = Outcome::none;
     Finished result;
     juce::String usedNote;                                 // after [이 측정값 쓰기]: what is used now
+    bool usedNoteWarns = false;
     bool askForZero = false;                               // ... and the webcam does not know this seat yet
     bool previewing = false;
     int64_t previewRenewedMs = 0;

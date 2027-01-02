@@ -1219,6 +1219,41 @@ static void severalAtOnceTest()
         for (const HANDLE h : own) CloseHandle (h);
         std::printf ("[closing] the plugin waited %d ms for its %d thread(s), killed %d\n", ms, (int) own.size(), killed);
         check (! own.empty() && ms >= 2800 && killed == 0, "closing: the thread that still computes the filters is waited for and never killed");
+
+        // 42-8: Process-exit teardown where Windows kills the designer thread BEFORE DLL_PROCESS_DETACH deletes the plugin:
+        // must finish cleanly in < 1.5 s (never deadlock in ~Thread()->stopThread(-1) and never stall 2.2 s).
+        {
+            wchar_t selfExe[MAX_PATH * 2] = {};
+            const DWORD nExe = GetModuleFileNameW (nullptr, selfExe, (DWORD) std::size (selfExe));
+            std::wstring cmd = std::wstring (L"\"") + selfExe + L"\" --exit-check";
+            STARTUPINFOW si {}; si.cb = sizeof (si);
+            PROCESS_INFORMATION pi {};
+            const auto tExit0 = GetTickCount64();
+            const BOOL launched = (nExe > 0) && CreateProcessW (selfExe, cmd.data(), nullptr, nullptr, FALSE,
+                                                                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+            bool exitOk = false;
+            DWORD exitCode = 999;
+            int exitMs = 9999;
+            if (launched)
+            {
+                const DWORD wr = WaitForSingleObject (pi.hProcess, 3000);
+                exitMs = (int) (GetTickCount64() - tExit0);
+                if (wr == WAIT_OBJECT_0)
+                {
+                    GetExitCodeProcess (pi.hProcess, &exitCode);
+                    exitOk = (exitCode == 0 && exitMs < 1500);
+                }
+                else
+                {
+                    TerminateProcess (pi.hProcess, 1);
+                }
+                CloseHandle (pi.hThread);
+                CloseHandle (pi.hProcess);
+            }
+            std::printf ("[closing] ExitProcess teardown (42-8): launched=%d code=%lu took=%d ms\n",
+                         launched ? 1 : 0, (unsigned long) exitCode, exitMs);
+            check (exitOk, "closing: plugin destroyed during ExitProcess exits fast without hanging in ~Thread");
+        }
     }
 
     // ---- The state of the engine: its map is opened and closed while the audio thread writes and the panel reads
@@ -1410,8 +1445,10 @@ static void roomDiagnosisTest()      // its processors stand on the heap: those 
             f.longFront.push_back (set[(size_t) i]);
             f.subjects.push_back (std::move (q));
         }
-        ears.deleteFile();
-        return xtc::meas::writeXtch (ears.getFullPathName().toStdString(), f);
+        // in one step, as the measuring screen does it: a processor that looks while the file is gone has nothing to compare any more
+        const auto made = ears.getSiblingFile ("ears.new");
+        return xtc::meas::writeXtch (made.getFullPathName().toStdString(), f)
+            && xtc::meas::moveFileOver (made.getFullPathName().toStdString(), ears.getFullPathName().toStdString());
     };
     auto sitting = [] (const std::vector<xtc::FrontResponses>& set, int64_t when)
     {
@@ -1614,7 +1651,8 @@ static void roomDiagnosisTest()      // its processors stand on the heap: those 
             xtc::meas::saveRoomHistory (history.getFullPathName().toStdString(), 48000.0, { sitting (before, t0 - 86400000), sitting (now, t0), sitting (next, t0 + 60000) });
             writeEars (next, 0u);
             bool arrived = false;
-            for (int i = 0; i < 400 && ! arrived; ++i)
+            int looks = 0;
+            for (; looks < 400 && ! arrived; ++looks)
             {
                 juce::Thread::sleep (50);
                 e.refreshUiNow();
@@ -1622,8 +1660,12 @@ static void roomDiagnosisTest()      // its processors stand on the heap: those 
             }
             const auto summary = v.roomSummaryText (juce::Time (2026, 11, 31, 7, 15));
             const auto b = p.getRoomBaselineSnapshot();
-            check (arrived && b.frontFingerprint == shownNow.frontFingerprint && b.savedEpochMs == t0 && b.roomScore == shownNow.roomScore && summary.contains (juce::String::fromUTF8 ("이전 측정 대비: 방 점수 ")),
-                   "room diagnosis: a new measurement is compared with the one before at once");
+            const bool against = b.frontFingerprint == shownNow.frontFingerprint && b.savedEpochMs == t0 && b.roomScore == shownNow.roomScore, told = summary.contains (juce::String::fromUTF8 ("이전 측정 대비: 방 점수 "));
+            if (! (arrived && against && told))
+                std::printf ("[room diagnosis] a new one: there %d after %d looks (the room itself %d, still comparing %d), before it: the one shown %d, its time %+lld ms, score %d (want %d), in words %d\n",
+                             arrived ? 1 : 0, looks, p.getCurrentRoomSnapshot().frontFingerprint == xtc::meas::fingerprintFront (next) ? 1 : 0, v.isComparingRooms() ? 1 : 0,
+                             b.frontFingerprint == shownNow.frontFingerprint ? 1 : 0, (long long) (b.savedEpochMs - t0), (int) b.roomScore, (int) shownNow.roomScore, told ? 1 : 0);
+            check (arrived && against && told, "room diagnosis: a new measurement is compared with the one before at once");
             v.setRoomCompare (false);
         }
 
@@ -1909,8 +1951,31 @@ static bool mine (bool theEnd = false)
     return owner[block++] == part;
 }
 
-int main()
+static juce::AudioProcessor* gExitCheckProc = nullptr;
+static void NTAPI onExitCheckTlsDetach (void*, DWORD reason, void*)
 {
+    if (reason != DLL_PROCESS_DETACH || gExitCheckProc == nullptr)
+        return;
+    auto* p = gExitCheckProc;
+    gExitCheckProc = nullptr;
+    delete p;
+}
+#pragma comment (linker, "/INCLUDE:_tls_used")
+#pragma comment (linker, "/INCLUDE:clearxtcExitCheckTls")
+#pragma const_seg (".CRT$XLF")
+extern "C" const PIMAGE_TLS_CALLBACK clearxtcExitCheckTls = onExitCheckTlsDetach;
+#pragma const_seg ()
+
+int main (int argc, char** argv)
+{
+    if (argc > 1 && std::strcmp (argv[1], "--exit-check") == 0)
+    {
+        auto* keepGui = new juce::ScopedJuceInitialiser_GUI();
+        (void) keepGui;
+        gExitCheckProc = createPluginFilter();
+        Sleep (80);
+        return 0;
+    }
     std::setvbuf (stdout, nullptr, _IONBF, 0);
     timeBeginPeriod (1);   // a 1 ms sleep takes up to 16 ms otherwise; the ear-aim test waits for thousands of them and ran out of its minute now and then
     {
@@ -6968,6 +7033,93 @@ int main()
                                 std::printf ("  [Self-Audit Proc] fdw450=%d oddSeq=%d stageClean=%d layout820=%d\n",
                                              fdw450Ok ? 1 : 0, oddSeqOk ? 1 : 0, stageCleanOk ? 1 : 0, layout820Ok ? 1 : 0);
                                 check (auditProcOk, "Self-audit processor regressions: 450ms FDW preserve, odd-seqlock recovery, stage-dir cleanup & 820x510 MeasurePanel");
+
+                                // [42nd audit Proc] 42-3 (RoomVision background polling), 42-7b (comma-locale LiveVerifyRecord), 42-12 (NTP backward step)
+                                bool rvBgOk = false, lvLocaleOk = false, ntpBackOk = false;
+                                {
+                                    // 42-7b: saveLiveVerifyRecord writes '.' under comma locale & refreshLiveVerifyRecord parses legacy ','
+                                    ClearXtcProcessor::LiveVerifyRecord lvIn {};
+                                    lvIn.valid = true; lvIn.measuredMs = 1798700000000ll; lvIn.activeTaps = 8192;
+                                    lvIn.band100[0] = -11.25f; lvIn.band100[1] = -16.50f; lvIn.band100[2] = -7.75f;
+                                    lvIn.band6[0]   = -14.25f; lvIn.band6[1]   = -19.50f; lvIn.band6[2]   = -9.75f;
+                                    lvIn.core100    = -15.75f; lvIn.core6      = -18.25f;
+                                    bool savedComma = false, parsedComma = false, noCommaWritten = false;
+                                    {
+                                        const char* prevLoc = std::setlocale (LC_NUMERIC, nullptr);
+                                        const std::string savedLoc = prevLoc != nullptr ? prevLoc : "C";
+                                        const bool setDe = (std::setlocale (LC_NUMERIC, "de-DE") != nullptr);
+                                        savedComma = pMc.saveLiveVerifyRecord (lvIn);
+                                        const auto lvFile = ClearXtcProcessor::getLiveVerifyResultFile();
+                                        const auto writtenTxt = lvFile.loadFileAsString();
+                                        noCommaWritten = writtenTxt.isNotEmpty() && ! writtenTxt.containsChar (',');
+                                        // Simulate a legacy comma-decimal file saved before v1.19.4
+                                        lvFile.replaceWithText (writtenTxt.replaceCharacter ('.', ','));
+                                        pMc.refreshLiveVerifyRecord();
+                                        const auto lvBack = pMc.getLiveVerifyRecord();
+                                        parsedComma = lvBack.valid
+                                                   && std::abs (lvBack.band100[0] - (-11.25f)) < 0.02f
+                                                   && std::abs (lvBack.core100 - (-15.75f)) < 0.02f
+                                                   && std::abs (lvBack.core6 - (-18.25f)) < 0.02f;
+                                        std::setlocale (LC_NUMERIC, savedLoc.c_str());
+                                        (void) setDe;
+                                    }
+                                    lvLocaleOk = savedComma && noCommaWritten && parsedComma;
+
+                                    // 42-3: RoomVisionBlock written to HeadTrackSharedMap is picked up on background designer thread even without processBlock()
+                                    xtc::ht::HeadTrackSharedMap htWr;
+                                    if (htWr.open (xtc::ht::sharedMapFilePathUtf8 (mcDir.getFullPathName().toStdString()), true))
+                                    {
+                                        xtc::ht::RoomVisionBlock rv {};
+                                        rv.updatedMs = xtc::ht::nowEpochMs();
+                                        rv.flags = 3u;
+                                        for (int i = 0; i < 32; ++i) rv.visFp[i] = (uint8_t) (i * 7 + 1);
+                                        rv.faceCount = 2;
+                                        htWr.writeRoomVision (rv);
+                                        for (int t = 0; t < 40 && ! pMc.isSecondListenerDetected(); ++t)
+                                            juce::Thread::sleep (30);
+                                        rvBgOk = pMc.isSecondListenerDetected();
+                                        rv.flags = 1u; rv.faceCount = 1; rv.updatedMs = xtc::ht::nowEpochMs();
+                                        htWr.writeRoomVision (rv);
+                                        htWr.close();
+                                    }
+
+                                    // 42-12: EngineBridge backward NTP clock-step resilience (-300 ms keeps alive; -3000 ms recovers stuck odd seqlock)
+                                    const auto ntpFile = mcDir.getChildFile ("ntp_back.bin");
+                                    xtc::bridge::SharedTelemetryMap wrN, rdN;
+                                    if (wrN.open (ntpFile, true) && rdN.open (ntpFile, false))
+                                    {
+                                        xtc::bridge::EngineTelemetry a0 {};
+                                        a0.heartbeatMs = 20000; a0.lastAudioMs = 20000; a0.instanceId = 10; a0.sampleRate = 48000;
+                                        wrN.publish (a0);
+                                        xtc::bridge::EngineTelemetry bSmall {};
+                                        bSmall.heartbeatMs = 19700; bSmall.lastAudioMs = 0; bSmall.instanceId = 20; bSmall.sampleRate = 96000;
+                                        wrN.publish (bSmall);   // -300 ms NTP step: active owner 10 must NOT be overwritten by idle 20
+                                        xtc::bridge::EngineTelemetry got1 {};
+                                        const bool keptActive = rdN.read (got1) && got1.instanceId == 10 && got1.sampleRate == 48000;
+                                        wrN.close(); rdN.close();
+                                        // Corrupt seq to odd & publish with -3000 ms backward step -> staleOdd must recover cleanly
+                                        juce::MemoryBlock mb;
+                                        if (ntpFile.loadFileAsData (mb) && mb.getSize() >= (int) sizeof (xtc::bridge::EngineTelemetry))
+                                        {
+                                            reinterpret_cast<xtc::bridge::EngineTelemetry*> (mb.getData())->seq = 9ull;
+                                            ntpFile.replaceWithData (mb.getData(), mb.getSize());
+                                        }
+                                        bool recBack = false;
+                                        if (wrN.open (ntpFile, true) && rdN.open (ntpFile, false))
+                                        {
+                                            xtc::bridge::EngineTelemetry bBig {};
+                                            bBig.heartbeatMs = 17000; bBig.lastAudioMs = 17000; bBig.instanceId = 30; bBig.sampleRate = 44100;
+                                            wrN.publish (bBig);
+                                            xtc::bridge::EngineTelemetry got2 {};
+                                            recBack = rdN.read (got2) && got2.instanceId == 30 && got2.sampleRate == 44100 && (got2.seq & 1ull) == 0ull;
+                                        }
+                                        ntpBackOk = keptActive && recBack;
+                                    }
+                                }
+                                std::printf ("  [42nd Audit Proc] rvBg=%d lvLocale=%d ntpBack=%d\n",
+                                             rvBgOk ? 1 : 0, lvLocaleOk ? 1 : 0, ntpBackOk ? 1 : 0);
+                                check (rvBgOk && lvLocaleOk && ntpBackOk,
+                                       "42nd audit processor regressions: RoomVision background poll, comma-locale LiveVerifyRecord & NTP backward clock-step");
                             }
 
                             // Clear L -> only R remains; clear R -> returns to exact baseline Room Curve map!

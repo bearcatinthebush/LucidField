@@ -6363,6 +6363,150 @@ int main (int argc, char** argv)
         }
     }
 
+    // ---- 4j. 42nd-audit regression checks (42-6a, 42-7c, 42-9, 42-11) ----------------
+    {
+        std::error_code ec;
+        const auto tmp42 = std::filesystem::temp_directory_path() / "clearxtc_audit42_test";
+        std::filesystem::remove_all (tmp42, ec);
+        std::filesystem::create_directories (tmp42, ec);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const double dnan = std::numeric_limits<double>::quiet_NaN();
+        const double dinf = std::numeric_limits<double>::infinity();
+
+        // 42-6a: XTRH NaN sitting rejection, preLF05 flag preservation & appendPosesTrailer tag preservation
+        bool hist42Ok = false;
+        {
+            meas::RoomHistorySitting goodSit;
+            goodSit.epochMs = 1798700000000ll; goodSit.fingerprint = 424242ull;
+            goodSit.front.resize (1); goodSit.longFront.resize (1);
+            for (size_t q = 0; q < 4; ++q) { goodSit.front[0].h[q].assign (64, 0.25f); goodSit.longFront[0].h[q].assign (256, 0.25f); }
+            CachedPoseSpectrum pre5;
+            pre5.kind = 1u; pre5.xCm = 0.0f; pre5.yawDeg = -15.0f; pre5.truePose = true; pre5.preLF05 = true;
+            pre5.binHz = 48000.0 / 16384.0;
+            pre5.hL.assign (16, cd (0.8, 0.1)); pre5.hR = pre5.hL;
+            goodSit.poses.push_back (pre5);
+
+            const auto pGood = (tmp42 / "hist_prelf05.bin").u8string();
+            std::vector<meas::RoomHistorySitting> rdGood;
+            const bool pre5Rt = meas::saveRoomHistory (pGood, 48000.0, { goodSit })
+                             && meas::loadRoomHistory (pGood, 48000.0, rdGood)
+                             && rdGood.size() == 1 && rdGood[0].poses.size() == 1
+                             && rdGood[0].poses[0].preLF05 && ! rdGood[0].poses[0].legacyTag;
+
+            auto badSit = goodSit;
+            badSit.longFront[0].h[0][10] = qnan;
+            const auto pBad = (tmp42 / "hist_nan.bin").u8string();
+            std::vector<meas::RoomHistorySitting> rdBad;
+            const bool nanRej = meas::saveRoomHistory (pBad, 48000.0, { badSit })
+                             && ! meas::loadRoomHistory (pBad, 48000.0, rdBad) && rdBad.empty();
+
+            std::ostringstream oss (std::ios::binary);
+            meas::appendPosesTrailer (oss, { pre5 });
+            const std::string tr = oss.str();
+            uint32_t tagWritten = 0;
+            if (tr.size() >= 12) std::memcpy (&tagWritten, tr.data() + 8, 4);
+            const bool tagPreserved = (tr.size() >= 12 && std::memcmp (tr.data(), "XTPM", 4) == 0 && tagWritten == kFineCacheTagLF04);
+            hist42Ok = pre5Rt && nanRej && tagPreserved;
+        }
+
+        // 42-7c: saveScanTrajectory / loadScanTrajectory locale invariance + legacy comma reading
+        bool traj42Ok = false;
+        {
+            const std::vector<meas::ScanPoseSample> trajIn {
+                { 1.2500, -3.500f, 1.125f, 12.750f, -8.500f, true },
+                { 2.5000,  4.250f, 0.000f, -5.125f,  6.250f, false }
+            };
+            const auto pTraj = (tmp42 / "scan_traj.txt").u8string();
+            const char* prev = std::setlocale (LC_NUMERIC, nullptr);
+            const std::string savedLoc = prev != nullptr ? prev : "C";
+            std::setlocale (LC_NUMERIC, "de-DE");
+            const bool saved = meas::saveScanTrajectory (pTraj, trajIn);
+            std::ifstream tf (meas::pathOf (pTraj), std::ios::binary);
+            std::string txt ((std::istreambuf_iterator<char> (tf)), std::istreambuf_iterator<char>());
+            tf.close();
+            std::vector<meas::ScanPoseSample> backDot, backComma;
+            const bool rdDot = meas::loadScanTrajectory (pTraj, backDot);
+            // Also test legacy comma-decimal file + trailing garbage rejection
+            std::string commaTxt = txt;
+            for (char& ch : commaTxt) if (ch == '.') ch = ',';
+            commaTxt += "3,0 1,0corrupt 0,0 0,0 0,0 1\n";
+            const auto pComma = (tmp42 / "scan_traj_comma.txt").u8string();
+            { std::ofstream o (meas::pathOf (pComma), std::ios::binary); o << commaTxt; }
+            const bool rdComma = meas::loadScanTrajectory (pComma, backComma);
+            std::setlocale (LC_NUMERIC, savedLoc.c_str());
+            traj42Ok = saved && txt.find (',') == std::string::npos
+                    && rdDot && backDot.size() == 2 && std::abs (backDot[0].xCm - (-3.5f)) < 1.0e-3f && ! backDot[1].seen
+                    && rdComma && backComma.size() == 2 && std::abs (backComma[1].zCm - (-5.125f)) < 1.0e-3f;
+        }
+
+        // 42-9: Nyquist-safe sweeps at 16 kHz, recordingTooCoarse Inf/NaN/>1MHz, empty/low-fs/pairs guards & reClamp idempotence
+        bool meas42Ok = false;
+        {
+            const auto sw16 = meas::makeSweep (16000.0, 1.0, 0.5);
+            const auto bs16 = meas::makeBandSweep (16000.0, 1.0, 0.5, 4000.0, 16000.0);
+            bool swFin = ! sw16.empty() && ! bs16.empty();
+            for (double v : sw16) swFin = swFin && std::isfinite (v);
+            for (double v : bs16) swFin = swFin && std::isfinite (v);
+            const bool tailZero = ! sw16.empty() && std::abs (sw16.back()) == 0.0;
+            const bool coarseGuards = ! meas::recordingTooCoarse (dnan).empty()
+                                   && ! meas::recordingTooCoarse (dinf).empty()
+                                   && ! meas::recordingTooCoarse (-48000.0).empty()
+                                   && ! meas::recordingTooCoarse (2000000.0).empty()
+                                   &&   meas::recordingTooCoarse (16000.0).empty()
+                                   &&   meas::recordingTooCoarse (48000.0).empty();
+            std::vector<std::vector<float>> halfEmpty = { std::vector<float> (48000, 0.1f), {} };
+            meas::RawFile dummyRaw;
+            const auto aLow  = meas::analyze (halfEmpty, 8000.0, meas::Sequence::makeQuickFront2 (0.0));
+            const auto scBad = meas::analyzeContinuousScan (halfEmpty, 48000.0, {}, {}, 25.9, 200.0, dummyRaw);
+            const auto lvBad = closedloop::analyzeLiveVerify (halfEmpty, 48000.0, {});
+            closedloop::ClosedLoopSpec onePair; onePair.pairs = 1;
+            const auto clBad = closedloop::analyzeClosedLoopIlc (halfEmpty, 48000.0, onePair, dummyRaw, dummyRaw);
+            // Idempotent reClamp check at 1250 Hz (w ~ 0.5)
+            const double w1250 = octaveRamp (1250.0, 70.0, 115.0) * belowNaturalTop (1250.0, kSideNaturalHz);
+            auto reClamp = [w1250] (cd z)
+            {
+                const double mDb = std::clamp (20.0 * std::log10 (std::max (std::abs (z), 1.0e-6)), -2.5 * w1250, 2.5 * w1250);
+                const double ang = std::clamp (std::arg (z), -0.60 * w1250, 0.60 * w1250);
+                return std::polar (std::pow (10.0, mDb / 20.0), ang);
+            };
+            const cd z1 = reClamp (std::polar (std::pow (10.0, 1.0 / 20.0), 0.2));
+            const cd z2 = reClamp (z1);
+            const bool idemOk = w1250 > 0.35 && w1250 < 0.65 && std::abs (z2 - z1) < 1.0e-12;
+            meas42Ok = swFin && tailZero && coarseGuards
+                    && ! aLow.error.empty() && ! scBad.error.empty() && ! lvBad.error.empty() && ! clBad.error.empty()
+                    && idemOk;
+        }
+
+        // 42-11: 0-subject XTCH rejected, fitDifference K=0/wSum=0 -> 1.0, fitLong low-fs guard, unbelievable FitCache rejected
+        bool xtc42Ok = false;
+        {
+            std::string emptyXtch;
+            auto put32 = [&] (uint32_t v) { emptyXtch.append (reinterpret_cast<const char*> (&v), 4); };
+            emptyXtch.append ("XTCH", 4); put32 (2); put32 (48000); put32 (512); put32 (0);
+            MeasuredSet zeroSet;
+            const bool zeroSubjRej = ! loadMeasuredSet (emptyXtch.data(), emptyXtch.size(), zeroSet, true);
+
+            const cd fd0 = fitDifference ({}, {}, 2.0);
+            std::vector<Plant> zeroPrio (2);
+            zeroPrio[0].priority = 0.0; zeroPrio[1].priority = 0.0;
+            const cd fdZeroW = fitDifference ({ cd (0.2, 0.1), cd (0.3, -0.1) }, zeroPrio, 2.0);
+            const bool fdOk = (fd0 == cd (1.0)) && (fdZeroW == cd (1.0));
+
+            const auto badCache = (tmp42 / "unbelievable_fit.bin").u8string();
+            const FitCacheKey fk { 1ull, 2ull };
+            PooledFit cf, cfBack; cf.binHz = 48000.0 / 16384.0; cf.hL.assign (8, cd (1.0e20, 0.0)); cf.hR = cf.hL;
+            storeFitCache (badCache, fk, cf);
+            const bool cacheRej = ! std::filesystem::exists (meas::pathOf (badCache)) && ! loadFitCache (badCache, fk, cfBack);
+            xtc42Ok = zeroSubjRej && fdOk && cacheRej;
+        }
+
+        std::filesystem::remove_all (tmp42, ec);
+        std::printf ("\n[42nd audit] hist=%d traj=%d meas=%d xtc=%d\n",
+                     hist42Ok ? 1 : 0, traj42Ok ? 1 : 0, meas42Ok ? 1 : 0, xtc42Ok ? 1 : 0);
+        check (hist42Ok && traj42Ok && meas42Ok && xtc42Ok,
+               "42nd audit: XTRH/preLF05, comma-locale scan trajectory, Nyquist sweeps & reClamp, XTCH/fitDifference/FitCache guards");
+    }
+
     // ---- 5. transparency at amount 0 ------------------------------------------------
     {
         Params p0; p0.amount = 0.0; p0.measured = &ms;

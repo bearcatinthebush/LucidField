@@ -480,14 +480,17 @@ public:
     ~PictureWatch()
     {
         if (! watcher.joinable()) return;
-        bool held;
+        bool held = false;
         {
-            const std::lock_guard<std::mutex> g (s->lock);
-            s->ends = true;
+            std::unique_lock<std::mutex> g (s->lock);
+            s->ends   = true;
+            s->camera = nullptr;
+            s->wanted = nullptr;   // release [&] stack captures before any possible detach
+            s->wake.notify_all();
+            s->wake.wait_for (g, std::chrono::milliseconds (500), [this] { return ! s->telling; });
             held = s->telling;
         }
-        s->wake.notify_all();
-        if (held) watcher.detach();     // the driver does not let go of it. What it uses stays, and the program is about to end
+        if (held) watcher.detach();     // kernel UVC driver genuinely wedged inside QueueEvent/Release
         else      watcher.join();
     }
 
@@ -542,6 +545,7 @@ private:
             camera->Release();
             g.lock();
             s->telling = false;
+            s->wake.notify_all();
         }
     }
 
@@ -871,13 +875,14 @@ private:
 // There is one place for a tracker in each session. nullptr: another one has it
 static HANDLE takePlace()
 {
-    HANDLE place = CreateMutexW (nullptr, TRUE, L"Local\\ClearXTC_Tracker_Singleton_v1");
-    if (place != nullptr && GetLastError() == ERROR_ALREADY_EXISTS)
-    {
-        CloseHandle (place);
-        place = nullptr;
-    }
-    return place;
+    HANDLE place = CreateMutexW (nullptr, FALSE, L"Local\\ClearXTC_Tracker_Singleton_v1");
+    if (place == nullptr)
+        return nullptr;
+    const DWORD r = WaitForSingleObject (place, 0);
+    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED)
+        return place;
+    CloseHandle (place);
+    return nullptr;
 }
 
 // The tracker that gave this sign of life, opened so that it can be ended. nullptr: the number has gone to another program since, or to
@@ -6122,6 +6127,96 @@ int runSelfTest()
                 check ("v1.17.0 breakthroughs: OneEuro accel-braking safety, illumination-invariant room visFp & 2nd-listener hysteresis",
                        accSafeOk && visFpOk && slOk);
             }
+
+            // [42nd audit] 42-2 (PictureWatch teardown + WAIT_ABANDONED takeover) & 42-6b (Turn::move NaN + RoomKeeper::load validation)
+            {
+                // 42-2a: PictureWatch destroyed while wanted()/telling is active must wait safely without dangling capture
+                std::atomic<int> cbRuns { 0 };
+                bool watchTeardownOk = false;
+                {
+                    ScriptedSource src42;
+                    auto watch = std::make_unique<PictureWatch>();
+                    watch->set ([&cbRuns] { cbRuns.fetch_add (1); std::this_thread::sleep_for (std::chrono::milliseconds (35)); return false; }, 10);
+                    watch->waits (&src42, 5);
+                    for (int t = 0; t < 40 && cbRuns.load() == 0; ++t)
+                        std::this_thread::sleep_for (std::chrono::milliseconds (5));
+                    watch->came();
+                    watch.reset();
+                    watchTeardownOk = (cbRuns.load() >= 1);
+                }
+
+                // 42-2b: WAIT_ABANDONED mutex takeover pattern (CreateMutexW FALSE + WaitForSingleObject 0)
+                bool abandonedOk = false;
+                {
+                    const std::wstring mName = L"Local\\LucidField_Selftest_Abandon_" + std::to_wstring (GetCurrentProcessId());
+                    std::thread owner ([&]
+                    {
+                        HANDLE h = CreateMutexW (nullptr, FALSE, mName.c_str());
+                        if (h != nullptr)
+                        {
+                            WaitForSingleObject (h, 0);
+                            // Intentionally exit thread without ReleaseMutex to simulate crashed holder
+                            Sleep (15);
+                        }
+                    });
+                    owner.join();
+                    HANDLE taker = CreateMutexW (nullptr, FALSE, mName.c_str());
+                    if (taker != nullptr)
+                    {
+                        const DWORD wr = WaitForSingleObject (taker, 0);
+                        abandonedOk = (wr == WAIT_ABANDONED);
+                        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) ReleaseMutex (taker);
+                        CloseHandle (taker);
+                    }
+                }
+
+                // 42-6b: Turn::move NaN rejection & RoomKeeper::load corruption guards (NaN turn, bad det, out-of-range spot, NaN mark)
+                bool roomGuardOk = false;
+                {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    xtc::room::Turn idTurn {};
+                    float mx = 0.0f, my = 0.0f;
+                    const bool nanMoveRej = ! idTurn.move (qnan, 0.0f, 0.7f, mx, my)
+                                         && ! idTurn.move (0.0f, qnan, 0.7f, mx, my)
+                                         && ! idTurn.move (0.0f, 0.0f, qnan, mx, my);
+                    const auto rDir = std::filesystem::temp_directory_path() / (L"lucidfield_room42_" + std::to_wstring (GetCurrentProcessId()));
+                    std::error_code ec;
+                    std::filesystem::remove_all (rDir, ec);
+                    std::filesystem::create_directories (rDir, ec);
+                    auto writeRoomBin = [&] (float m0, float placeCx, float markX)
+                    {
+                        std::string buf;
+                        auto put = [&] (auto v) { buf.append (reinterpret_cast<const char*> (&v), sizeof (v)); };
+                        put ((uint32_t) 0x4D4F4F52u); put ((uint32_t) 2u); put ((int32_t) 640); put ((int32_t) 360); put (0.65f);
+                        const float tm[9] = { m0, 0, 0, 0, 1, 0, 0, 0, 1 };
+                        for (float v : tm) put (v);
+                        put (placeCx); put (0.5f); put (0.1f);
+                        put (0.5f);    put (0.5f); put (0.1f);
+                        char nm[128] = "TestCam";
+                        buf.append (nm, sizeof (nm));
+                        put ((uint32_t) 8u);
+                        for (int k = 0; k < 8; ++k)
+                        {
+                            put (k == 0 ? markX : 0.1f); put (0.1f); put ((uint8_t) 12);
+                            char look[xtc::room::kLook] = {};
+                            buf.append (look, sizeof (look));
+                        }
+                        std::ofstream (rDir / L"LucidField-room.bin", std::ios::binary | std::ios::trunc).write (buf.data(), (std::streamsize) buf.size());
+                        xtc::room::RoomKeeper rk;
+                        rk.open (rDir.u8string());
+                        return rk.knows();
+                    };
+                    const bool goodOk   =   writeRoomBin (1.0f, 0.5f, 0.1f);
+                    const bool badNanM  = ! writeRoomBin (qnan, 0.5f, 0.1f);
+                    const bool badDet   = ! writeRoomBin (0.5f, 0.5f, 0.1f);
+                    const bool badSpot  = ! writeRoomBin (1.0f, 5.0f, 0.1f);
+                    const bool badMark  = ! writeRoomBin (1.0f, 0.5f, qnan);
+                    std::filesystem::remove_all (rDir, ec);
+                    roomGuardOk = nanMoveRej && goodOk && badNanM && badDet && badSpot && badMark;
+                }
+                check ("42nd audit tracker: PictureWatch safe teardown, WAIT_ABANDONED takeover, Turn::move NaN & RoomKeeper::load guards",
+                       watchTeardownOk && abandonedOk && roomGuardOk);
+            }
         }
     }
 
@@ -7019,10 +7114,12 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     if (singleton == nullptr)
     {
         xtc::ht::HeadTrackSharedMap its;
-        HANDLE next = CreateMutexW (nullptr, TRUE, L"Local\\LucidField_Tracker_Next_v1");       // one that looks after it is enough
-        const bool alone = next != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+        HANDLE next = CreateMutexW (nullptr, FALSE, L"Local\\LucidField_Tracker_Next_v1");       // one that looks after it is enough
+        const DWORD nr = next != nullptr ? WaitForSingleObject (next, 0) : WAIT_FAILED;
+        const bool alone = (nr == WAIT_OBJECT_0 || nr == WAIT_ABANDONED);
         if (alone && its.open (xtc::ht::sharedMapFilePathUtf8 (xtc::ht::defaultSignalFolderUtf8()), false))
             singleton = placeOfAnother (its, takePlace);
+        if (alone) ReleaseMutex (next);
         if (next != nullptr) CloseHandle (next);
         if (singleton == nullptr)
             return 0;   // another tracker instance is already serving
@@ -7031,19 +7128,22 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     winrt::init_apartment (winrt::apartment_type::multi_threaded);
     if (FAILED (MFStartup (MF_VERSION)))
     {
+        ReleaseMutex (singleton);
         CloseHandle (singleton);
         return 1;
     }
 
+    int exitCode = 0;
+    {
     const std::string sigFolder = xtc::ht::defaultSignalFolderUtf8();
     const std::string activeEarsPath = xtc::ht::findActiveEarsFileUtf8 (sigFolder);
     xtc::ht::HeadTrackSharedMap shm;
     if (! shm.open (xtc::ht::sharedMapFilePathUtf8 (sigFolder), true))
     {
-        MFShutdown();
-        CloseHandle (singleton);
-        return 1;
+        exitCode = 1;
     }
+    else
+    {
 
     TrayController tray (sigFolder, activeEarsPath, shm);
     BackgroundUpdater bgUpdater (sigFolder, [&tray] { tray.requestExternalQuit(); });
@@ -7905,11 +8005,13 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     }
     shm.clearPreview();
     shm.close();
-    // Release singleton BEFORE MFShutdown so a freshly spawned tracker process never collides with shutdown teardown!
+    }
+    }
+    // All COM/WinRT/MediaFoundation/worker objects are now destroyed before releasing singleton and calling MFShutdown().
     ReleaseMutex (singleton);
     CloseHandle (singleton);
     MFShutdown();
-    return 0;
+    return exitCode;
 }
 } // namespace
 

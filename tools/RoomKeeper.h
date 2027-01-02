@@ -517,8 +517,19 @@ private:
         }
         roomW = w; roomH = h;
         bool fine = true;
-        for (float& v : turn.m) fine = fine && get (i, v) && std::abs (v) <= 1.01f;
-        for (Spot* s : { &place, &shown }) fine = fine && get (i, s->cx) && get (i, s->cy) && get (i, s->w);
+        const auto validSpot = [] (const Spot& s) noexcept
+        {
+            return std::isfinite (s.cx) && std::isfinite (s.cy) && std::isfinite (s.w)
+                && s.cx >= 0.01f && s.cx <= 0.99f && s.cy >= 0.01f && s.cy <= 0.99f
+                && s.w >= 0.015f && s.w <= 0.95f;
+        };
+        for (float& v : turn.m) fine = fine && get (i, v) && std::isfinite (v) && std::abs (v) <= 1.01f;
+        const float det = turn.m[0] * (turn.m[4] * turn.m[8] - turn.m[5] * turn.m[7])
+                        - turn.m[1] * (turn.m[3] * turn.m[8] - turn.m[5] * turn.m[6])
+                        + turn.m[2] * (turn.m[3] * turn.m[7] - turn.m[4] * turn.m[6]);
+        fine = fine && std::isfinite (det) && std::abs (det - 1.0f) < 0.05f;
+        for (Spot* s : { &place, &shown })
+            fine = fine && get (i, s->cx) && get (i, s->cy) && get (i, s->w) && validSpot (*s);
         char name[128] = {};
         fine = fine && (bool) i.read (name, sizeof (name)) && get (i, n) && n >= 8 && n <= 1000;
         if (! fine) return false;
@@ -528,7 +539,9 @@ private:
         for (auto& k : *m)
         {
             // Before 2026-12-25 the hour was not written
-            if (! get (i, k.x) || ! get (i, k.y) || (version > 1 && ! get (i, k.hour)) || ! i.read ((char*) k.look.data(), kLook)) return false;
+            if (! get (i, k.x) || ! get (i, k.y) || ! std::isfinite (k.x) || ! std::isfinite (k.y)
+                || std::abs (k.x) > 2.0f || std::abs (k.y) > 2.0f
+                || (version > 1 && ! get (i, k.hour)) || ! i.read ((char*) k.look.data(), kLook)) return false;
             k.hour = std::min (k.hour, kNoHour);
         }
         marks  = std::move (m);

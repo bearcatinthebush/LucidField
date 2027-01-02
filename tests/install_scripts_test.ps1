@@ -57,6 +57,8 @@ try {
     $FromUser = $true
     $wait = (Get-Command Wait-AndExit).ScriptBlock.ToString()
     Check ($wait -match 'if \(-not \$FromUser\) \{ Read-Host') 'install_eqapo.ps1 asks for a key only where somebody can press one'
+    $ieText = [IO.File]::ReadAllText("$repo\install_eqapo.ps1")
+    Check ($ieText -match 'AddSeconds\(30\)' -and $ieText -match "Status -eq 'Stopped'" -and $ieText -match 'Start-Service Audiosrv -ErrorAction Stop') 'install_eqapo.ps1 retries Audiosrv start up to 30 s until Running'
 
     # A complete run of deploy_eqapo.ps1
     $vst = "$box\eq\config\VST3"

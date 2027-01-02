@@ -119,13 +119,30 @@ int main (int argc, char** argv)
     IAudioRenderClient* rr = nullptr;
     IAudioCaptureClient* cap = nullptr;
     WAVEFORMATEX* wf = nullptr;
+    struct ComGuard
+    {
+        IMMDeviceEnumerator*& en; IMMDevice*& dev; IAudioClient*& rc; IAudioClient*& cc;
+        IAudioRenderClient*& rr; IAudioCaptureClient*& cap; WAVEFORMATEX*& wf;
+        ~ComGuard()
+        {
+            if (cap) cap->Release();
+            if (rr)  rr->Release();
+            if (cc)  cc->Release();
+            if (rc)  rc->Release();
+            if (dev) dev->Release();
+            if (en)  en->Release();
+            if (wf)  CoTaskMemFree (wf);
+            CoUninitialize();
+        }
+    } comGuard { en, dev, rc, cc, rr, cap, wf };
     auto fail = [] (const char* what, HRESULT hr) { std::printf ("FAILED: %s (0x%08lx)\n", what, (unsigned long) hr); return 2; };
 
     HRESULT hr = CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS (&en));
     if (FAILED (hr)) return fail ("device enumerator", hr);
     // optional: CLEARXTC_DEVICE=<part of the endpoint id> picks a specific output instead of the default
     wchar_t want[128] = {};
-    if (GetEnvironmentVariableW (L"CLEARXTC_DEVICE", want, 128) > 0)
+    const DWORD nWant = GetEnvironmentVariableW (L"CLEARXTC_DEVICE", want, 128);
+    if (nWant > 0 && nWant < 128)
     {
         IMMDeviceCollection* all = nullptr;
         UINT count = 0;
@@ -140,6 +157,7 @@ int main (int argc, char** argv)
                     CoTaskMemFree (id);
                 }
             }
+        if (all != nullptr) all->Release();
         if (dev == nullptr) { std::printf ("No active output device matches CLEARXTC_DEVICE\n"); return 2; }
     }
     else if (FAILED (hr = en->GetDefaultAudioEndpoint (eRender, eConsole, &dev))) return fail ("default output", hr);
@@ -374,7 +392,6 @@ int main (int argc, char** argv)
     {
         UINT32 n = 0;
         if (! room (n)) return fail ("output device", hr);
-        n = std::min<UINT32> (n, (UINT32) (written < (size_t) total ? total - written : 0));
         if (n > 0)
         {
             BYTE* p = nullptr;
@@ -382,8 +399,13 @@ int main (int argc, char** argv)
             {
                 float* f = (float*) p;
                 for (UINT32 i = 0; i < n; ++i)
+                {
+                    const size_t idx = written + i;
+                    const float l = idx < (size_t) total ? sigL[idx] : 0.0f;
+                    const float r = idx < (size_t) total ? sigR[idx] : 0.0f;
                     for (int c = 0; c < ch; ++c)
-                        f[(size_t) i * ch + c] = c == 0 ? sigL[written + i] : c == 1 ? sigR[written + i] : 0.0f;
+                        f[(size_t) i * ch + c] = c == 0 ? l : c == 1 ? r : 0.0f;
+                }
                 rr->ReleaseBuffer (n, 0);
                 written += n;
             }
@@ -452,14 +474,15 @@ int main (int argc, char** argv)
 
     // 1. crosstalk canceller output on the opposite channel
     const int a = pL - (int) (0.005 * fs), b = pL + (int) (0.040 * fs);
+    const double eMain = std::min (energy (hLL, a, b), energy (hRR, a, b));
     const double xL = 10.0 * std::log10 (energy (hRL, a, b) / std::max (energy (hLL, a, b), 1e-30));
     const double xR = 10.0 * std::log10 (energy (hLR, a, b) / std::max (energy (hRR, a, b), 1e-30));
     std::printf ("\n[1] XTC: opposite-channel output for one-sided input: L->R %+.1f dB, R->L %+.1f dB\n", xL, xR);
     std::printf ("    (plain stereo / bypass: below about -40 dB; ClearXTC active: roughly -15..-3 dB)\n");
-    // Also require real opposite-channel signal during the bursts: with no processing the deconvolution
-    // window can sit at the array edge (latency 0) and pick up numerical noise.
+    // Also require real opposite-channel signal during the bursts (and non-silent main paths): with muted/silent
+    // output, near-zero noise can produce a bogus ~0 dB ratio.
     std::printf ("    opposite channel during the bursts: %+.1f dB\n", burstOppDb);
-    const bool xtcOn = xL > -30.0 && xR > -30.0 && burstOppDb > -40.0;
+    const bool xtcOn = eMain >= 1e-5 && xL > -30.0 && xR > -30.0 && xL < -0.5 && xR < -0.5 && burstOppDb > -40.0;
     std::printf ("    => %s\n", xtcOn ? "XTC IS APPLIED to the real output" : "NO crosstalk cancellation in the real output");
 
     // 1b. centre (L+R) must be a pure delay: ClearXTC leaves the sum channel untouched.
@@ -481,6 +504,5 @@ int main (int argc, char** argv)
     std::printf ("\n[2] Symmetry: R path vs L path delay %+.3f samples (%+.1f us), level %+.2f dB\n", tau, tau / fs * 1e6, gdb);
     std::printf ("    => %s\n", std::abs (tau) < 0.1 && std::abs (gdb) < 0.2 ? "left and right are processed identically"
                                                                             : "left and right differ - see numbers above");
-    CoTaskMemFree (wf);
     return 0;
 }

@@ -21,6 +21,18 @@
 
 ---
 
+## 2027-01-02 업데이트 (`v1.19.4` · 42차 전수 검수 12건 하드닝 · 런타임·트래커·측정·파서 안정화)
+소리는 `v1.19.3`과 같습니다(실제 귀 파일로 오프라인 비교: 헤드트래킹 끔·켬 모두 표본까지 비트 동일).
+- **오디오 스레드 뱅크 전환 무잠금 안전성 (`Source/DynamicConvolver.h`):** 3개 콘볼버 뱅크를 한꺼번에 바꿀 때 후보 슬롯을 `audioCandBank`로 따로 고정해 현재 재생 슬롯(`audioReadingBank`)이 잠깐이라도 풀리지 않도록 했고, 스테이징 도중 머리 자세가 바뀌어도 커밋 시점에 가중치를 재동기화합니다.
+- **트래커 종료·뮤텍스·방 캐시 안전성 (`tools/xtc_tracker.cpp`, `tools/RoomAnchor.h`, `tools/RoomKeeper.h`):** 웹캠 감시자(`PictureWatch`) 종료 시 콜백이 실행 중일 때의 댕글링 참조를 막고, 프로세스 비정상 종료 뒤 `WAIT_ABANDONED` 뮤텍스를 정상 인계받으며, 모든 COM/WinRT/Media Foundation 객체가 `MFShutdown()` 이전에 안전하게 정리되도록 스코프를 분리했습니다. `LucidField-room.bin` 읽기 시 회전행렬 행렬식·유한성·좌표 범위를 검증합니다.
+- **프로세서·편집기·측정 패널 안정화 (`Source/PluginProcessor.*`, `Source/PluginEditor.cpp`, `Source/MeasurePanel.*`):**
+  - 플러그인 종료 시 스레드 강제 종료(`TerminateThread`)와 불필요한 2초 대기 없이 네이티브 핸들로 깔끔하게 종료되며, `processBlock`이 멈춰 있는 편집기·대기 상태에서도 `RoomVisionBlock`(2인 감지·방 시각 지문)을 백그라운드에서 주기 갱신합니다.
+  - `빠른 정면` 적용·새 프로필 저장 시 측정 파일(`ears.xtch`)의 저장 거리(`autoDistCm`/`poseDistCm`)가 활성 거리와 어긋나지 않게 자동 동기화하고, 이전 자세 필터를 못 이어 쓸 때의 사전·사후 경고를 빠짐없이 표시합니다. 녹음기 탐색 백그라운드 작업도 `runPinned`와 타이머 폴링으로 통합해 DLL 언로드 안전성을 높였습니다.
+  - 효과 확인 기록(`verify-records.txt`)과 연속 스캔 궤적(`saveScanTrajectory`/`loadScanTrajectory`)이 소수점 쉼표 로케일에서도 깨지지 않게 입출력합니다.
+- **측정·폐루프·파서·설치 스크립트·CLI (`Source/Measure.h`, `Source/ClosedLoop.h`, `Source/XtcDesign.h`, `Source/AppUpdater.h`, `Source/HeadTrackBridge.h`, `Source/EngineBridge.h`, `install_eqapo.ps1`, `tools/xtc_measure.cpp`, `tools/loopback_check.cpp`):**
+  - 저샘플레이트(`16 kHz`) 스윕의 나이퀴스트 에일리어싱 방지 페이드, 비정상 샘플레이트(`NaN`/`Inf`/`>1 MHz`)·빈 채널·취소 플래그 즉시 검사, 2차 폐루프 `reClamp` 멱등성 수정, 다중일 이력(`XTRH`)의 `preLF05` 플래그 보존 및 `NaN` 차단을 넣었습니다.
+  - 깃허브 릴리스 JSON 닫힘 괄호 검증, `< 22 B` ZIP 거부, 숫자 파서(`readNumber`/`readFloat`) 후행 문자·`+-`·오버플로 엄격 거부, 손상된 `.xtch` 트레일러(`XTCF`/`XTPM`/`XTPG`/`XTCR`/`XTCE`) 및 `fitDifference`/`fitLong` 방어, NTP 시계 역행 시 `EngineBridge` 복구, `install_eqapo.ps1` `Audiosrv` 30초 재시작 확인 루프, `xtc_measure` `--help`/미지정 옵션 사전 거부와 `loopback_check` COM 정리·버퍼 패딩을 보강했습니다.
+
 ## 2027-01-02 업데이트 (`v1.19.3` · 둘째 점검 수정: 멈춘 웹캠 · 메모리 · 남은 옛 파일)
 소리는 `v1.19.2`와 같습니다(실제 귀 파일로 오프라인 비교: 헤드트래킹을 끄면 표본까지 비트 동일, 켜면 같은 판을 두 번 돌릴 때 나는 차이 이내).
 - **웹캠이 말없이 멈출 때 (`tools/xtc_tracker.cpp`):** 웹캠이 그림도 오류도 보내지 않으면 추적이 영영 서 있었습니다. 이제 5초(첫 그림은 10초) 뒤에 스스로 빠져나와 다시 엽니다. 추적 프로그램 자체가 멈추면 15초 뒤에 새로 켜진 것이 자리를 넘겨받습니다.

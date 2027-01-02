@@ -546,9 +546,11 @@ void ResponseView::mouseMove (const juce::MouseEvent& e)
     {
         const auto pa = roomEqPlotArea();
         const float frac = juce::jlimit (0.0f, 1.0f, (e.position.x - pa.getX()) / juce::jmax (1.0f, pa.getWidth()));
-        const double lo = roomCurveWide ? 20.0 : 25.0, hi = roomCurveWide ? 16000.0 : 600.0;
+        const bool wide = showsFullCurve() && roomCurveWide;
+        const double lo = wide ? 20.0 : 25.0, hi = wide ? 16000.0 : 600.0;
         const double fHz = lo * std::pow (hi / lo, (double) frac);
         const auto freq = roomFrequencies();                          // evenly spaced in octaves
+        if (freq.size() < 2) return;
         const double steps = std::log2 (fHz / (double) freq.front()) / std::log2 ((double) freq[1] / (double) freq[0]);
         now = juce::jlimit (0, (int) freq.size() - 1, (int) std::lround (steps));
     }
@@ -3151,7 +3153,11 @@ void ClearXtcEditor::openProfileMenu()
             menu.addItem (i + 1, juce::String::fromUTF8 (p.name.c_str()), true, p.id == st.activeId);
         }
         menu.addSeparator();
-        const bool secNow = proc.isSecondListenerDetected();
+        bool fromExt = false;
+        const auto liveTel = proc.getLiveTelemetry (fromExt);
+        const bool secNow = proc.isSecondListenerDetected()
+                         || (fromExt && (liveTel.flags & xtc::bridge::kFlagEngineNotRunning) == 0
+                             && (liveTel.flags & xtc::bridge::kFlagSecondListener) != 0);
         menu.addItem (2027, secNow ? K ("2인 청취 자동 완화 · 2인 감지 중") : K ("2인 청취 자동 완화 (웹캠 감지)"),
                       true, proc.isDualZoneEnabled());
         menu.addItem (2025, K ("역위상 보호 (인공 역위상 완화)"), true, proc.isPhaseGuardEnabled());
@@ -3570,6 +3576,7 @@ void ClearXtcEditor::stopHelper()
     helperDone = false;
     auditionPhase = -1;
     helperResult = {};
+    helperResultWarns = false;
     auditionButton.setButtonText (K ("입체 체감음"));
     resized();
 }
@@ -3908,11 +3915,12 @@ void ClearXtcEditor::timerCallback()
     if (helperDone.load())
     {
         juce::String result;
+        bool warns = false;
         {
             const std::lock_guard<std::mutex> l (resultLock);
             result = helperResult;
+            warns  = helperResultWarns;
         }
-        const bool warns = helperResultWarns;
         stopHelper();
         tell (result, warns);
     }

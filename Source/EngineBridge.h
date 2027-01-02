@@ -190,12 +190,15 @@ public:
             return;
        #if JUCE_WINDOWS
         // Never let an unused/less-recent secondary endpoint instance overwrite an alive primary audio instance
+        const int64_t hbAge = src.heartbeatMs - to->heartbeatMs;
         if (to->magic == kMagic && to->version == kVersion
             && to->instanceId != 0 && to->instanceId != src.instanceId)
         {
-            const bool curAlive  = to->heartbeatMs > 0 && (src.heartbeatMs - to->heartbeatMs) < 1500;
-            const bool curActive = to->lastAudioMs > 0 && (src.heartbeatMs - to->lastAudioMs) < 450;
-            const bool srcActive = src.lastAudioMs > 0 && (src.heartbeatMs - src.lastAudioMs) < 450;
+            const int64_t curAuAge = src.heartbeatMs - to->lastAudioMs;
+            const int64_t srcAuAge = src.heartbeatMs - src.lastAudioMs;
+            const bool curAlive  = to->heartbeatMs > 0 && hbAge >= -500 && hbAge < 1500;
+            const bool curActive = to->lastAudioMs > 0 && curAuAge >= -500 && curAuAge < 450;
+            const bool srcActive = src.lastAudioMs > 0 && srcAuAge >= -500 && srcAuAge < 450;
             if ((! srcActive && curActive) || (curAlive && to->lastAudioMs > src.lastAudioMs))
                 return;
         }
@@ -204,10 +207,10 @@ public:
         uint64_t writeSeq = curSeq + 1ull;
         if ((curSeq & 1ull) != 0ull)
         {
-            // Reclaim an orphaned odd seqlock left behind if an earlier audiodg.exe crashed mid-publish
+            // Reclaim an orphaned odd seqlock left behind if an earlier audiodg.exe crashed mid-publish (or NTP stepped backwards)
             const bool staleOdd = (to->magic != kMagic || to->version != kVersion
                                    || to->heartbeatMs <= 0
-                                   || (src.heartbeatMs > 0 && (src.heartbeatMs - to->heartbeatMs) > 2500));
+                                   || (src.heartbeatMs > 0 && (hbAge > 2500 || hbAge < -2500)));
             if (! staleOdd)
                 return;   // another live instance is mid-write; skip non-blockingly on RT thread
             writeSeq = curSeq + 2ull;   // keep odd while reclaiming via atomic CAS

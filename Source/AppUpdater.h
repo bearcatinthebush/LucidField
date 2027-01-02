@@ -808,11 +808,12 @@ inline bool parseLatestReleaseJson (const std::string& json, ReleaseInfo& out)
         return false;
     ++pos;
 
+    bool closedRoot = false;
     while (pos < json.size())
     {
         detail::skipWs (json, pos);
-        if (pos >= json.size()) break;
-        if (json[pos] == '}') break;
+        if (pos >= json.size()) return false;
+        if (json[pos] == '}') { closedRoot = true; ++pos; break; }
         if (json[pos] == ',') { ++pos; continue; }
 
         std::string key;
@@ -837,20 +838,22 @@ inline bool parseLatestReleaseJson (const std::string& json, ReleaseInfo& out)
         else if (key == "assets" && pos < json.size() && json[pos] == '[')
         {
             ++pos;
+            bool closedAssets = false;
             while (pos < json.size())
             {
                 detail::skipWs (json, pos);
-                if (pos >= json.size()) break;
-                if (json[pos] == ']') { ++pos; break; }
+                if (pos >= json.size()) return false;
+                if (json[pos] == ']') { closedAssets = true; ++pos; break; }
                 if (json[pos] == ',') { ++pos; continue; }
                 if (json[pos] != '{') { if (! detail::skipJsonValue (json, pos)) return false; continue; }
                 ++pos;
                 std::string aName, aUrl, aDigest;
+                bool closedAsset = false;
                 while (pos < json.size())
                 {
                     detail::skipWs (json, pos);
-                    if (pos >= json.size()) break;
-                    if (json[pos] == '}') { ++pos; break; }
+                    if (pos >= json.size()) return false;
+                    if (json[pos] == '}') { closedAsset = true; ++pos; break; }
                     if (json[pos] == ',') { ++pos; continue; }
                     std::string ak;
                     if (! detail::readJsonString (json, pos, ak)) return false;
@@ -859,14 +862,21 @@ inline bool parseLatestReleaseJson (const std::string& json, ReleaseInfo& out)
                     ++pos;
                     detail::skipWs (json, pos);
                     if (ak == "name" && pos < json.size() && json[pos] == '"')
-                        detail::readJsonString (json, pos, aName);
+                    {
+                        if (! detail::readJsonString (json, pos, aName)) return false;
+                    }
                     else if (ak == "browser_download_url" && pos < json.size() && json[pos] == '"')
-                        detail::readJsonString (json, pos, aUrl);
+                    {
+                        if (! detail::readJsonString (json, pos, aUrl)) return false;
+                    }
                     else if (ak == "digest" && pos < json.size() && json[pos] == '"')
-                        detail::readJsonString (json, pos, aDigest);
+                    {
+                        if (! detail::readJsonString (json, pos, aDigest)) return false;
+                    }
                     else
                         if (! detail::skipJsonValue (json, pos)) return false;
                 }
+                if (! closedAsset) return false;
                 if (detail::startsWithNoCase (aName, "LucidField-") && detail::endsWithNoCase (aName, "-win64.zip")
                     && out.zipUrl.empty())
                 {
@@ -883,12 +893,14 @@ inline bool parseLatestReleaseJson (const std::string& json, ReleaseInfo& out)
                     out.sumsUrl = aUrl;
                 }
             }
+            if (! closedAssets) return false;
         }
         else
         {
             if (! detail::skipJsonValue (json, pos)) return false;
         }
     }
+    if (! closedRoot) return false;
 
     const auto parsed = xtc::ver::parse (out.tagName);
     if (! parsed.valid) return false;
@@ -1359,8 +1371,9 @@ inline bool zipContentsAreSafe (const std::filesystem::path& zipPath)
     const auto u32 = [&u16] (const std::string& s, size_t at) { return u16 (s, at) | (u16 (s, at + 2) << 16); };
 
     std::string tail, list;
+    if (fileSize < 22) return false;
     const size_t tailSize = (size_t) std::min<int64_t> (fileSize, 65557);
-    if (tailSize < 22 || ! read (fileSize - (int64_t) tailSize, tailSize, tail)) return false;
+    if (! read (fileSize - (int64_t) tailSize, tailSize, tail)) return false;
     size_t end = tailSize - 22;
     while (! (u32 (tail, end) == 0x06054b50u && end + 22 + u16 (tail, end + 20) == tailSize))
         if (end-- == 0) return false;

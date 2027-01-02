@@ -590,6 +590,24 @@ void run (Check&& check)
         check (wrongOk && doneOk && eqOk && nowhereOk, "updater: the program that swaps the files puts in what was checked and nothing else, and says how it ended");
     }
 
+    // 42-10a: Truncated GitHub release JSON (missing closing delimiters) and tiny (< 22 B) ZIP files must be rejected cleanly
+    {
+        const std::string fullJson = "{\"tag_name\":\"v9.9.9\",\"draft\":false,\"prerelease\":false,"
+                                     "\"assets\":[{\"name\":\"LucidField-v9.9.9-win64.zip\","
+                                     "\"browser_download_url\":\"" + repo + "v9.9.9/LucidField-v9.9.9-win64.zip\","
+                                     "\"digest\":\"sha256:" + a64 + "\"}]}";
+        ReleaseInfo rFull {}, rNoRoot {}, rNoAssets {}, rNoAsset {};
+        const bool okFull     = parseLatestReleaseJson (fullJson, rFull);
+        const bool rejRoot    = ! parseLatestReleaseJson (fullJson.substr (0, fullJson.size() - 1), rNoRoot);
+        const bool rejAssets  = ! parseLatestReleaseJson (fullJson.substr (0, fullJson.size() - 2), rNoAssets);
+        const bool rejAsset   = ! parseLatestReleaseJson (fullJson.substr (0, fullJson.size() - 3), rNoAsset);
+        const auto tinyZip = root / L"tiny.zip";
+        put (tinyZip, "PK\x05\x06");
+        const bool rejTinyZip = ! zipContentsAreSafe (tinyZip);
+        check (okFull && rejRoot && rejAssets && rejAsset && rejTinyZip,
+               "updater: truncated release JSON and <22-byte ZIP files are rejected cleanly");
+    }
+
     // A worker that outlives the panel, and one that is told to stop
     {
         std::atomic<int> ran { 0 };

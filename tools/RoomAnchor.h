@@ -72,7 +72,7 @@ struct Turn
     bool move (float x, float y, float f, float& ox, float& oy) const noexcept
     {
         const float a = m[0] * x + m[1] * y + m[2] * f, b = m[3] * x + m[4] * y + m[5] * f, c = m[6] * x + m[7] * y + m[8] * f;
-        if (c < 0.2f * f) return false;
+        if (! (c >= 0.2f * f)) return false;
         ox = f * a / c;
         oy = f * b / c;
         return true;

@@ -497,13 +497,14 @@ public:
     static constexpr int kK2   = kN2 / 2 + 1;   // 513
     static constexpr int kMaxP2    = 128;       // up to 512 + 128*512 = 66048 taps (8192*8 @ 352.8/384 kHz!)
     static constexpr int kRing2    = 128;       // power of 2 >= kMaxP2
-    static constexpr int kNumBanks = 4;         // 4-slot pool: 1 active + 1 audioReading + 1 poseReading + 1 guaranteed-idle writer slot
+    static constexpr int kNumBanks = 5;         // 5-slot pool: 1 active + 1 audioReading + 1 audioCand + 1 poseReading + 1 guaranteed-idle writer slot
 
     using cf = std::complex<float>;
 
     struct FilterBank
     {
         uint64_t generation = 0;
+        uint64_t seededPoseSeq = 0;
         int numPoses = 0;
         int numP2    = 0;
         int tapCount = 0;
@@ -666,15 +667,16 @@ public:
         std::lock_guard<std::mutex> writeLk (writerMutex);
         const int curIdx     = activeBank.load (std::memory_order_seq_cst);
         const int readingIdx = audioReadingBank.load (std::memory_order_seq_cst);
+        const int candIdx    = audioCandBank.load (std::memory_order_seq_cst);
         const int poseIdx    = poseReadingBank.load (std::memory_order_seq_cst);
         int nextIdx = -1;
         for (int c = 0; c < kNumBanks; ++c)
-            if (c != curIdx && c != readingIdx && c != poseIdx) { nextIdx = c; break; }
+            if (c != curIdx && c != readingIdx && c != candIdx && c != poseIdx) { nextIdx = c; break; }
         if (nextIdx < 0)
         {
-            // Defensive fallback (pigeonhole with 4 slots & 3 readers guarantees loop above always succeeds)
+            // Defensive fallback (pigeonhole with 5 slots & 4 readers guarantees loop above always succeeds)
             for (int c = 0; c < kNumBanks; ++c)
-                if (c != curIdx && c != readingIdx) { nextIdx = c; break; }
+                if (c != curIdx && c != readingIdx && c != candIdx) { nextIdx = c; break; }
             if (nextIdx < 0) nextIdx = (curIdx + 1) % kNumBanks;
         }
         auto& b = *banks[(size_t) nextIdx];
@@ -874,13 +876,7 @@ public:
         }
 
         // Seed per-bank targetWeights from the latest tracked head pose so bank swaps while stationary never go stale
-        seedBankTargetWeights (b,
-                               lastPoseXCm.load (std::memory_order_relaxed),
-                               lastPoseZCm.load (std::memory_order_relaxed),
-                               lastPoseYawDeg.load (std::memory_order_relaxed),
-                               lastPoseTrackedHi.load (std::memory_order_relaxed),
-                               lastPoseCamDistCm.load (std::memory_order_relaxed),
-                               lastPoseYCm.load (std::memory_order_relaxed));
+        refreshBankWeightsFromLastPose (b);
 
         b.generation = nextBankGen.fetch_add (1u, std::memory_order_relaxed) + 1u;
         return nextIdx;
@@ -888,8 +884,14 @@ public:
 
     void commitStagedBank (int stagedIdx) noexcept
     {
-        if (stagedIdx >= 0 && stagedIdx < kNumBanks)
-            activeBank.store (stagedIdx, std::memory_order_seq_cst);
+        if (stagedIdx < 0 || stagedIdx >= kNumBanks) return;
+        auto& b = *banks[(size_t) stagedIdx];
+        if (lastPoseSeq.load (std::memory_order_seq_cst) != b.seededPoseSeq)
+            refreshBankWeightsFromLastPose (b);
+        const uint64_t seqBefore = b.seededPoseSeq;
+        activeBank.store (stagedIdx, std::memory_order_seq_cst);
+        if (lastPoseSeq.load (std::memory_order_seq_cst) != seqBefore)
+            refreshBankWeightsFromLastPose (b);
     }
 
     // Convenience single-convolver load + publish (wraps stagePoseBank + commitStagedBank).
@@ -920,6 +922,7 @@ public:
         lastPoseYawDeg.store (yawDeg, std::memory_order_relaxed);
         lastPoseTrackedHi.store (trackedHiBand, std::memory_order_relaxed);
         lastPoseCamDistCm.store (cameraDistCm, std::memory_order_relaxed);
+        lastPoseSeq.fetch_add (1u, std::memory_order_seq_cst);
 
         // Publish-confirm hazard handshake guarantees writer never recycles bIdx while seeding weights
         int bIdx = activeBank.load (std::memory_order_seq_cst);
@@ -1220,8 +1223,22 @@ public:
 private:
     using WeightArr = std::array<float, kMaxPoseBins>;
 
+    void refreshBankWeightsFromLastPose (FilterBank& b) noexcept
+    {
+        const uint64_t seq = lastPoseSeq.load (std::memory_order_seq_cst);
+        seedBankTargetWeights (b,
+                               lastPoseXCm.load (std::memory_order_relaxed),
+                               lastPoseZCm.load (std::memory_order_relaxed),
+                               lastPoseYawDeg.load (std::memory_order_relaxed),
+                               lastPoseTrackedHi.load (std::memory_order_relaxed),
+                               lastPoseCamDistCm.load (std::memory_order_relaxed),
+                               lastPoseYCm.load (std::memory_order_relaxed));
+        b.seededPoseSeq = seq;
+    }
+
     // Wait-free atomic multi-convolver bank swap: snapshots all candidate activeBank indices under a single even commitSeq
-    // BEFORE touching audioReadingBank/curAudioBank, so grouped convolvers can NEVER tear across commits or bypass onlyCommit.
+    // and pins candidates in dedicated audioCandBank BEFORE touching audioReadingBank/curAudioBank, so curAudioBank is
+    // NEVER unpinned prematurely and grouped convolvers can NEVER tear across commits or read a slot being reallocated.
     static void pinCommitTogether (std::initializer_list<DynamicSideConvolver*> all,
                                    const std::atomic<uint64_t>* commitSeq, uint64_t onlyCommit, bool onlyCold) noexcept
     {
@@ -1232,16 +1249,26 @@ private:
                 items[count++] = c;
         if (count == 0) return;
 
+        auto clearCandPins = [&] () noexcept
+        {
+            for (int k = 0; k < count; ++k)
+                items[k]->audioCandBank.store (-1, std::memory_order_seq_cst);
+        };
+
         for (int tries = 0; tries < 64; ++tries)
         {
             const uint64_t s1 = (commitSeq == nullptr) ? 0ull : commitSeq->load (std::memory_order_seq_cst);
             if ((s1 & 1ull) != 0ull)
             {
                 if (tries > 0) continue;   // writer is inside ~20 ns commit; retry when already mid-loop
+                clearCandPins();
                 return;
             }
             if (onlyCommit != kAnyCommit && s1 != onlyCommit)
+            {
+                clearCandPins();
                 return;
+            }
 
             int cand[4] = {};
             bool anyChange = false;
@@ -1251,31 +1278,42 @@ private:
                 if (cand[k] != items[k]->curAudioBank) anyChange = true;
             }
             if (! anyChange)
+            {
+                clearCandPins();
                 return;
+            }
 
             // Pre-pin verify: if commitSeq moved while reading activeBank, retry without unpinning curAudioBank
             if (commitSeq != nullptr && commitSeq->load (std::memory_order_seq_cst) != s1)
                 continue;
 
-            // Publish hazard pins for the verified single-commit candidate slots
+            // Publish candidate hazard pins WITHOUT unpinning curAudioBank in audioReadingBank
             for (int k = 0; k < count; ++k)
-                items[k]->audioReadingBank.store (cand[k], std::memory_order_seq_cst);
+                items[k]->audioCandBank.store (cand[k], std::memory_order_seq_cst);
 
-            // Post-pin verify: confirm all slots still belong to s1 (or at most one subsequent commit that could not reuse s1's active slots)
+            // Post-pin verify: confirm all candidate slots still belong to the exact commit s1
             bool activeUnchanged = true;
             for (int k = 0; k < count; ++k)
                 if (items[k]->activeBank.load (std::memory_order_seq_cst) != cand[k]) activeUnchanged = false;
             const uint64_t s2 = (commitSeq == nullptr) ? 0ull : commitSeq->load (std::memory_order_seq_cst);
-            if ((s2 == s1 && activeUnchanged) || (onlyCommit != kAnyCommit && s2 == s1 + 2ull))
+            if (s2 == s1 && activeUnchanged)
             {
                 for (int k = 0; k < count; ++k)
+                {
                     items[k]->curAudioBank = cand[k];
+                    items[k]->audioReadingBank.store (cand[k], std::memory_order_seq_cst);
+                    items[k]->audioCandBank.store (-1, std::memory_order_seq_cst);
+                }
                 return;
             }
-            // Only possible if a concurrent commit raced right after pin; if restricted by onlyCommit, fall back to latest even commit together so banks stay matched
+            // Only possible if a concurrent commit raced right after pin; if restricted by onlyCommit, keep curAudioBank cleanly
             if (onlyCommit != kAnyCommit)
-                onlyCommit = kAnyCommit;
+            {
+                clearCandPins();
+                return;
+            }
         }
+        clearCandPins();
     }
 
     // The banks a call begins with. A convolver that has not played yet takes the newest one at once, but only together with the
@@ -1802,7 +1840,9 @@ private:
     std::atomic<uint64_t> nextBankGen { 0 };
     std::atomic<int>  activeBank { 0 };
     std::atomic<int>  audioReadingBank { 0 };
+    std::atomic<int>  audioCandBank { -1 };
     std::atomic<int>  poseReadingBank { -1 };
+    std::atomic<uint64_t> lastPoseSeq { 0 };
     int               curAudioBank = 0;
 
     std::atomic<float> lastPoseXCm { 0.0f }, lastPoseYCm { 0.0f }, lastPoseZCm { 0.0f };
