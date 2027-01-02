@@ -1006,7 +1006,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
     if (! rd (magic, 4) || std::memcmp (magic, "XTCH", 4) != 0) return false;
     if (! rd (&version, 4) || (version != 1 && version != 2) || ! rd (&fs, 4) || ! rd (&taps, 4) || ! rd (&nSub, 4)) return false;
     // What the head of the file says is only asked for in memory when it can be true
-    if (fs < 8000 || fs > 1000000 || taps < 16 || taps > 65536 || nSub < 1 || nSub > 1024) return false;
+    if (fs < 12000 || fs > 1000000 || taps < 16 || taps > 65536 || nSub < 1 || nSub > 1024) return false;      // below 12 kHz: see DEC in fitLong
 
     out = MeasuredSet();
     out.ownEars = geometricSides;
@@ -2540,6 +2540,7 @@ inline PooledFit fitLong (const std::vector<FrontResponses>& front6, const std::
     }
 
     // 2) 3-band 2D Time-Frequency Precedence + ADMM envelope-constrained time-domain solve at ~8 kHz.
+    // (Below 12 kHz there is nothing to lower, the work grows two hundredfold and never ends: recordings and ear files so coarse are refused)
     const int DEC = std::max (1, (int) std::lround (fs / 8000.0));
     const double f2 = fs / double (DEC);
     const int N2 = (N / DEC) & ~1, K2 = N2 / 2 + 1;

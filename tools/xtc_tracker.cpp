@@ -464,9 +464,97 @@ struct CameraPicture
     }
 };
 
+// A webcam can stop answering without a word, and the wait for its next picture has no limit: until 1.19.2 the tracker then stood still
+// for ever. This looks on from another thread. While a wait lasts it asks whether the picture is still wanted, which is where the
+// tracker gives its signs of life. When it is not, or the wait has lasted too long, it says in the webcam's name that this has failed,
+// and the wait ends with an error. (Shutting the webcam down does not end it: the reader then waits for ever, as tried with Windows' own.)
+// It counts its own looks: the clock goes on while the computer sleeps
+class PictureWatch
+{
+public:
+    static constexpr int kLooks = 11, kFirst = 21, kFirstMost = 121;    // how many looks a wait may last: 5 s; 10 s and more for the first picture
+
+    PictureWatch() = default;
+    PictureWatch (const PictureWatch&) = delete;
+    PictureWatch& operator= (const PictureWatch&) = delete;
+    ~PictureWatch()
+    {
+        if (! watcher.joinable()) return;
+        bool held;
+        {
+            const std::lock_guard<std::mutex> g (s->lock);
+            s->ends = true;
+            held = s->telling;
+        }
+        s->wake.notify_all();
+        if (held) watcher.detach();     // the driver does not let go of it. What it uses stays, and the program is about to end
+        else      watcher.join();
+    }
+
+    // Before the first wait. wanted: asked from the third look on, while whoever waits stands still
+    void set (std::function<bool()> wanted, int lookMs = 500) { s->wanted = std::move (wanted); s->lookMs = lookMs; }
+
+    void waits (IMFMediaSource* camera, int looks)
+    {
+        if (camera == nullptr) return;
+        if (! watcher.joinable())
+            try { watcher = std::thread (run, s); } catch (...) { return; }
+        const std::lock_guard<std::mutex> g (s->lock);
+        s->camera = camera;
+        s->left   = looks;
+        s->looks  = 0;
+        s->told   = false;
+    }
+
+    // The wait is over. true: it was ended here
+    bool came()
+    {
+        const std::lock_guard<std::mutex> g (s->lock);
+        s->camera = nullptr;
+        return std::exchange (s->told, false);
+    }
+
+private:
+    struct State
+    {
+        std::mutex lock;
+        std::condition_variable wake;
+        std::function<bool()> wanted;
+        IMFMediaSource* camera = nullptr;       // only while it is waited for
+        int  lookMs = 500, looks = 0, left = 0;
+        bool told = false, telling = false, ends = false;
+    };
+
+    static void run (std::shared_ptr<State> s)
+    {
+        std::unique_lock<std::mutex> g (s->lock);
+        while (! s->wake.wait_for (g, std::chrono::milliseconds (s->lookMs), [&s] { return s->ends; }))
+        {
+            if (s->camera == nullptr) continue;
+            const bool on = --s->left > 0;
+            if (on && (++s->looks < 3 || ! s->wanted || s->wanted())) continue;
+            IMFMediaSource* camera = s->camera;
+            camera->AddRef();
+            s->camera = nullptr;                // from here on no sign of life comes from here: if that does not help either, the next tracker sees it
+            s->told = s->telling = true;
+            g.unlock();                         // it can last, when it is the driver that hangs
+            camera->QueueEvent (MEError, GUID_NULL, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, nullptr);
+            camera->Release();
+            g.lock();
+            s->telling = false;
+        }
+    }
+
+    std::shared_ptr<State> s = std::make_shared<State>();
+    std::thread watcher;
+};
+
 struct CameraStream
 {
     IMFSourceReader* reader = nullptr;
+    IMFMediaSource*  source = nullptr;      // the webcam behind it, for the watch
+    PictureWatch     watch;
+    bool             gaveUp = false;        // the last wait was ended by the watch
     GUID             subtype {};
     uint32_t         width  = 0;
     uint32_t         height = 0;
@@ -484,6 +572,11 @@ struct CameraStream
         {
             reader->Release();
             reader = nullptr;
+        }
+        if (source != nullptr)
+        {
+            source->Release();
+            source = nullptr;
         }
         width = height = 0;
         nominalFps = 0.0f;
@@ -517,12 +610,10 @@ struct CameraStream
 
         hr = MFCreateSourceReaderFromMediaSource (mediaSrc, rdAttr, &reader);
         if (rdAttr != nullptr) rdAttr->Release();
-        const bool reads = SUCCEEDED (hr) && reader != nullptr;
-        if (! reads)
-            mediaSrc->Shutdown();   // the reader does that for a source it has taken over; without one the camera would stay in use
-        mediaSrc->Release();
-        if (! reads)
+        source = mediaSrc;
+        if (FAILED (hr) || reader == nullptr)
         {
+            source->Shutdown();     // the reader does that for a source it has taken over; without one the camera would stay in use
             close();
             return false;
         }
@@ -636,17 +727,25 @@ struct CameraStream
             && (subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_YUY2 || subtype == MFVideoFormat_RGB32);
     }
 
-    // Waits for the next picture. false: the camera is gone, or has to be opened anew. p.top stays nullptr when only an empty tick
-    // came. The picture stays at hand until done() or the next call.
+    // Waits for the next picture, but not for ever. false: the camera is gone, or has to be opened anew. p.top stays nullptr when only
+    // an empty tick came. The picture stays at hand until done() or the next call.
     bool next (CameraPicture& p)
     {
         done();
         p = CameraPicture {};
+        gaveUp = false;
         if (reader == nullptr)
             return false;
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
+        watch.waits (source, fresh ? firstLooks : PictureWatch::kLooks);
         const HRESULT hr = reader->ReadSample ((DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &streamIdx, &flags, &ts, &sample);
+        gaveUp = watch.came();
+        if (gaveUp)
+        {
+            if (fresh) firstLooks = std::min (2 * firstLooks, PictureWatch::kFirstMost);      // it may be one that takes very long to begin
+            return false;
+        }
         // After the end of the stream nothing comes any more: every further look would answer at once with an empty tick
         if (FAILED (hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) != 0)
             return false;
@@ -662,7 +761,8 @@ struct CameraStream
         }
         if (sample == nullptr)
             return true;   // transient empty tick
-        fresh     = false;
+        fresh      = false;
+        firstLooks = PictureWatch::kFirst;
         p.ts100ns = (int64_t) ts;
         if (FAILED (sample->ConvertToContiguousBuffer (&buf)) || buf == nullptr)
             return false;
@@ -747,6 +847,7 @@ private:
     BYTE*           locked1d = nullptr;
     BYTE*           locked2d = nullptr;
     bool            fresh    = true;      // no picture yet since the camera was opened
+    int             firstLooks = PictureWatch::kFirst;      // how long the watch waits for that one
 };
 
 // Looks at the camera that bring no picture. One now and then is nothing. A camera that brings none for two seconds, more than
@@ -765,6 +866,73 @@ private:
     int     inRow  = 0;
     int64_t lastMs = 0;
 };
+
+//------------------------------------------------------------------------------
+// There is one place for a tracker in each session. nullptr: another one has it
+static HANDLE takePlace()
+{
+    HANDLE place = CreateMutexW (nullptr, TRUE, L"Local\\ClearXTC_Tracker_Singleton_v1");
+    if (place != nullptr && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle (place);
+        place = nullptr;
+    }
+    return place;
+}
+
+// The tracker that gave this sign of life, opened so that it can be ended. nullptr: the number has gone to another program since, or to
+// a tracker that has only just started and has given none yet
+static HANDLE trackerBehind (const xtc::ht::PoseBlock& pose)
+{
+    DWORD mine = 0, its = 0;
+    if (pose.trackerPid == 0 || pose.trackerPid == GetCurrentProcessId()
+        || ! ProcessIdToSessionId (GetCurrentProcessId(), &mine) || ! ProcessIdToSessionId (pose.trackerPid, &its) || mine != its)
+        return nullptr;
+    HANDLE p = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pose.trackerPid);
+    if (p == nullptr)
+        return nullptr;
+    wchar_t image[MAX_PATH * 4] = {};
+    DWORD n = (DWORD) (sizeof (image) / sizeof (image[0]));
+    FILETIME made {}, no1 {}, no2 {}, no3 {};
+    if (! QueryFullProcessImageNameW (p, 0, image, &n) || _wcsicmp (std::filesystem::path (image).filename().c_str(), L"LucidFieldTracker.exe") != 0
+        || ! GetProcessTimes (p, &made, &no1, &no2, &no3)
+        || (int64_t) ((((uint64_t) made.dwHighDateTime << 32) | made.dwLowDateTime) / 10000u) - 11644473600000LL > pose.heartbeatMs)
+    {
+        CloseHandle (p);
+        p = nullptr;
+    }
+    return p;
+}
+
+// Another tracker has the place. A healthy one gives a sign of life at least once a second, also while it waits for its webcam, and then
+// this one is not needed. One that is stuck in a driver would keep the place for ever: after fifteen seconds without any it is ended.
+// take: takes the place if it is free. nullptr: the other one keeps it
+template <class Take>
+static HANDLE placeOfAnother (const xtc::ht::HeadTrackSharedMap& shm, Take&& take, int looks = 60, DWORD lookMs = 250)
+{
+    xtc::ht::PoseBlock first {}, now {};
+    bool seen = shm.readPose (first);
+    for (int i = 0; i < looks; ++i)             // counted, not by the clock, which goes on while the computer sleeps
+    {
+        Sleep (lookMs);
+        if (HANDLE place = take()) return place;                    // it was just about to end
+        if (! shm.readPose (now)) continue;
+        if (! seen) { first = now; seen = true; }
+        if (now.heartbeatMs != first.heartbeatMs || now.trackerPid != first.trackerPid) return nullptr;
+    }
+    HANDLE stuck = seen ? trackerBehind (first) : nullptr;
+    if (stuck == nullptr)
+        return nullptr;
+    TerminateProcess (stuck, 1);
+    WaitForSingleObject (stuck, 5000);
+    CloseHandle (stuck);
+    for (int i = 0; i < 20; ++i)
+    {
+        if (HANDLE place = take()) return place;
+        Sleep (100);
+    }
+    return nullptr;
+}
 
 //------------------------------------------------------------------------------
 // Dark rooms: once the camera cannot gain any more light, the contrast of its picture sinks while the noise stays. With a
@@ -3933,10 +4101,38 @@ struct TrayActions
     }
 };
 
-// A webcam that answers as it was told to, for the self test
+// A webcam that answers as it was told to, for the self test. What lies behind it only takes the news that it has failed
+struct ScriptedSource final : IMFMediaSource
+{
+    HANDLE             gone = CreateEventW (nullptr, TRUE, FALSE, nullptr);
+    std::atomic<ULONG> refs { 1 };
+    std::atomic<int>   failed { 0 };
+
+    ~ScriptedSource() { CloseHandle (gone); }
+    HRESULT STDMETHODCALLTYPE QueryInterface (REFIID, void** out) override { if (out != nullptr) *out = nullptr; return E_NOINTERFACE; }
+    ULONG   STDMETHODCALLTYPE AddRef()  override { return ++refs; }
+    ULONG   STDMETHODCALLTYPE Release() override { return --refs; }           // it lives on the stack
+    HRESULT STDMETHODCALLTYPE GetEvent (DWORD, IMFMediaEvent**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE BeginGetEvent (IMFAsyncCallback*, IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EndGetEvent (IMFAsyncResult*, IMFMediaEvent**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE QueueEvent (MediaEventType what, REFGUID, HRESULT why, const PROPVARIANT*) override
+    {
+        if (what == MEError && FAILED (why)) { ++failed; SetEvent (gone); }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCharacteristics (DWORD*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreatePresentationDescriptor (IMFPresentationDescriptor**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Start (IMFPresentationDescriptor*, const GUID*, const PROPVARIANT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Stop() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Pause() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Shutdown() override { return S_OK; }              // whoever waits goes on waiting, as with Windows' own reader
+};
+
 struct ScriptedCamera final : IMFSourceReader
 {
-    struct Answer { DWORD flags = 0; bool picture = true; UINT32 w = 0, h = 0; GUID sub {}; HRESULT hr = S_OK; };     // w: from here on the pictures are like that
+    // w: from here on the pictures are like that. waitMs: how long the answer takes, below 0 until the webcam has failed
+    struct Answer { DWORD flags = 0; bool picture = true; UINT32 w = 0, h = 0; GUID sub {}; HRESULT hr = S_OK; int waitMs = 0; };
+    ScriptedSource source;
     std::vector<Answer> script;
     size_t at = 0;
     UINT32 w = 320, h = 180;
@@ -3964,6 +4160,11 @@ struct ScriptedCamera final : IMFSourceReader
     {
         const Answer a = at < script.size() ? script[at] : Answer { MF_SOURCE_READERF_ENDOFSTREAM, false };
         ++at;
+        if (a.waitMs != 0 && WaitForSingleObject (source.gone, a.waitMs < 0 ? INFINITE : (DWORD) a.waitMs) == WAIT_OBJECT_0)
+        {
+            *stream = 0; *flags = MF_SOURCE_READERF_ERROR; *when = 0; *out = nullptr;
+            return MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED;
+        }
         if (a.w != 0) { w = a.w; h = a.h; sub = a.sub; }
         *stream = 0; *flags = a.flags; *when = (LONGLONG) at * 166667; *out = nullptr;
         if (FAILED (a.hr) || ! a.picture) return a.hr;
@@ -3996,6 +4197,43 @@ struct ScriptedCamera final : IMFSourceReader
         }
         cam.close();
         return refs == 0 ? said : said + " still held";
+    }
+
+    // The same with the watch beside it. asked: how often it wanted to know whether the picture is still wanted, which it is
+    // `wantedTimes` times. opened: so often in a row, with the same script; lasted: each of them
+    struct Watched { std::string said; int asked = 0, failed = 0; std::vector<double> lasted; };
+    Watched watched (int wantedTimes, int opened, int lookMs)
+    {
+        Watched r;
+        std::atomic<int> asked { 0 };
+        std::atomic<bool> inside { false };
+        {
+            CameraStream cam;
+            cam.watch.set ([&] { if (! inside) r.said += '!'; return ++asked <= wantedTimes; }, lookMs);
+            for (int k = 0; k < opened; ++k)
+            {
+                at = 0;
+                ResetEvent (source.gone);
+                AddRef(); cam.reader = this;
+                source.AddRef(); cam.source = &source;
+                if (! cam.readType()) return {};
+                const auto t0 = std::chrono::steady_clock::now();
+                for (CameraPicture p; at < script.size(); )
+                {
+                    inside = true;
+                    const bool on = cam.next (p);
+                    inside = false;
+                    r.said += ! on ? (cam.gaveUp ? 'X' : 'x') : p.top == nullptr ? '-' : 'p';
+                    if (! on) break;
+                }
+                r.lasted.push_back (std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count());
+                cam.close();
+            }
+        }
+        r.asked = asked;
+        r.failed = source.failed;
+        if (refs != 1 || source.refs != 1) r.said += " still held";
+        return r;
     }
 };
 
@@ -4669,6 +4907,92 @@ int runSelfTest()
         const bool brief = quick.brief (1400) && ! quick.brief (1600);
         quick.came (3000);
         check ("webcam: opened anew when nothing but empty ticks has come for two seconds", ! early && late && ! patient && brief && ! quick.missed (9000));
+
+        // One that stops answering without a word. Here the watch looks ten times as often as in the tracker: what are 5 and 10 s there are 0.5 and 1 s
+        const auto beside = [] (std::vector<ScriptedCamera::Answer> script, int wantedTimes = 1000, int opened = 1, int lookMs = 50)
+        {
+            ScriptedCamera c;
+            c.script = std::move (script);
+            return c.watched (wantedTimes, opened, lookMs);
+        };
+        const auto after = [] (int ms) { ScriptedCamera::Answer a; a.waitMs = ms; return a; };
+        const auto silent = beside ({ {}, {}, after (-1), {} }), tardy = beside ({ after (600), {}, after (200), {} }), dropped = beside ({ after (-1) }, 3), never = beside ({ after (-1) }, 1000, 3, 15),
+                   again = beside ({ {}, after (-1) }, 1000, 2);
+        std::printf ("     webcam without an answer: %s after %.2f s, asked %d; a slow one %s, asked %d; not wanted any more %s after %.2f s; never one %s after %.2f, %.2f, %.2f s\n",
+                     silent.said.c_str(), silent.lasted[0], silent.asked, tardy.said.c_str(), tardy.asked, dropped.said.c_str(), dropped.lasted[0],
+                     never.said.c_str(), never.lasted[0], never.lasted[1], never.lasted[2]);
+        check ("webcam: one that stops answering is let go of after a while, and the tracker gives its signs of life meanwhile",
+               silent.said == "ppX" && silent.failed == 1 && silent.asked >= 5 && silent.lasted[0] > 0.45 && silent.lasted[0] < 2.0 && again.said == "pXpX" && again.failed == 2);
+        check ("webcam: a slow one is waited for", tardy.said == "pppp" && tardy.failed == 0 && tardy.asked >= 2);
+        check ("webcam: let go of at once when it is not wanted any more", dropped.said == "X" && dropped.asked == 4 && dropped.lasted[0] < 0.8);
+        check ("webcam: one that never answers gets longer each time", never.said == "XXX" && never.failed == 3 && never.lasted[1] > 1.5 * never.lasted[0] && never.lasted[2] > 1.5 * never.lasted[1]);
+    }
+
+    // Another tracker has the place. One that lives keeps it, one that is stuck is ended, and nothing else ever is
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto dir = fs::temp_directory_path (ec) / ("LucidField-place-" + std::to_string (GetCurrentProcessId()));
+        fs::create_directories (dir, ec);
+        wchar_t system[MAX_PATH] = {};
+        GetSystemDirectoryW (system, MAX_PATH);
+        // ping.exe under the tracker's name, and under another: programs that run for a minute and never give a sign of life
+        const auto start = [&] (const wchar_t* name)
+        {
+            const auto exe = dir / name;
+            fs::copy_file (fs::path (system) / L"PING.EXE", exe, fs::copy_options::skip_existing, ec);
+            std::wstring cmd = L"\"" + exe.wstring() + L"\" -n 60 127.0.0.1";
+            STARTUPINFOW si {};
+            si.cb = sizeof (si);
+            PROCESS_INFORMATION pi {};
+            if (CreateProcessW (exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) CloseHandle (pi.hThread);
+            return pi;
+        };
+        const auto lives = [] (const PROCESS_INFORMATION& pi) { return pi.hProcess != nullptr && WaitForSingleObject (pi.hProcess, 0) == WAIT_TIMEOUT; };
+        const auto tracker = start (L"LucidFieldTracker.exe"), other = start (L"Another.exe");
+        std::this_thread::sleep_for (std::chrono::milliseconds (200));
+        xtc::ht::HeadTrackSharedMap shm;
+        bool kept = false, free = false, spared = false, ended = false;
+        if (lives (tracker) && lives (other) && shm.open ((dir / "map.bin").u8string(), true))
+        {
+            const auto sign = [&] (DWORD pid, int64_t atMs)
+            {
+                xtc::ht::PoseBlock p {};
+                p.heartbeatMs = atMs; p.trackerPid = pid; p.status = xtc::ht::kStatusWaitingCamera;
+                shm.writePose (p);
+            };
+            const HANDLE place = (HANDLE) 1;
+            const auto never = [] { return (HANDLE) nullptr; };
+            const auto onceFree = [&] { return lives (tracker) ? nullptr : place; };
+            const int64_t now = xtc::ht::nowEpochMs();
+            {
+                std::atomic<bool> stop { false };
+                sign (tracker.dwProcessId, now);
+                std::thread giving ([&] { for (int i = 1; ! stop; ++i) { std::this_thread::sleep_for (std::chrono::milliseconds (60)); sign (tracker.dwProcessId, now + i); } });
+                kept = placeOfAnother (shm, onceFree, 60, 10) == nullptr && lives (tracker);
+                stop = true;
+                giving.join();
+            }
+            int asked = 0;
+            sign (tracker.dwProcessId, now);
+            free = placeOfAnother (shm, [&] { return ++asked == 3 ? place : nullptr; }, 20, 10) == place && asked == 3 && lives (tracker);
+            sign (other.dwProcessId, now);                          // another program has that number by now
+            spared = placeOfAnother (shm, never, 5, 10) == nullptr;
+            sign (GetCurrentProcessId(), now);
+            spared = spared && placeOfAnother (shm, never, 5, 10) == nullptr;
+            sign (0, now);
+            spared = spared && placeOfAnother (shm, never, 5, 10) == nullptr;
+            sign (tracker.dwProcessId, now - 60000);                // given before it began: by the one that had the number before
+            spared = spared && placeOfAnother (shm, never, 5, 10) == nullptr && lives (tracker) && lives (other);
+            sign (tracker.dwProcessId, now);
+            ended = placeOfAnother (shm, onceFree, 5, 10) == place && ! lives (tracker) && lives (other);
+        }
+        shm.close();
+        for (const auto* p : { &tracker, &other })
+            if (p->hProcess != nullptr) { TerminateProcess (p->hProcess, 0); WaitForSingleObject (p->hProcess, 5000); CloseHandle (p->hProcess); }
+        fs::remove_all (dir, ec);
+        check ("tracker: one that lives keeps its place, one that is just ending gives it up", kept && free);
+        check ("tracker: one that is stuck is ended and its place taken, any other program is left alone", spared && ended);
     }
 
     // Numbers that cannot be: a face wider than its distance, and a very small picture for the panel
@@ -6691,11 +7015,17 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             xtc::updater::purgeStaleOldFiles (std::filesystem::path (mod).parent_path());
     }
 
-    HANDLE singleton = CreateMutexW (nullptr, TRUE, L"Local\\ClearXTC_Tracker_Singleton_v1");
-    if (singleton == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
+    HANDLE singleton = takePlace();
+    if (singleton == nullptr)
     {
-        if (singleton) CloseHandle (singleton);
-        return 0;   // another tracker instance is already serving
+        xtc::ht::HeadTrackSharedMap its;
+        HANDLE next = CreateMutexW (nullptr, TRUE, L"Local\\LucidField_Tracker_Next_v1");       // one that looks after it is enough
+        const bool alone = next != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+        if (alone && its.open (xtc::ht::sharedMapFilePathUtf8 (xtc::ht::defaultSignalFolderUtf8()), false))
+            singleton = placeOfAnother (its, takePlace);
+        if (next != nullptr) CloseHandle (next);
+        if (singleton == nullptr)
+            return 0;   // another tracker instance is already serving
     }
 
     winrt::init_apartment (winrt::apartment_type::multi_threaded);
@@ -6923,6 +7253,26 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         QueryPerformanceCounter (&c);
         return (int64_t) ((double) c.QuadPart * 1.0e6 / (double) std::max<LONGLONG> (1, f.QuadPart));
     };
+
+    const auto sayWaiting = [&] (uint32_t status, int64_t atMs)
+    {
+        xtc::ht::PoseBlock waitPose {};
+        waitPose.heartbeatMs = atMs;
+        waitPose.trackerPid  = myPid;
+        waitPose.status      = status;
+        waitPose.cameraCount = (uint32_t) std::min<size_t> (camList.size(), xtc::ht::kMaxCameras);
+        for (uint32_t i = 0; i < waitPose.cameraCount; ++i)
+            std::snprintf (waitPose.cameras[i], sizeof (waitPose.cameras[i]), "%s", camList[i].name.c_str());
+        shm.writePose (waitPose);
+        tray.setLiveStatus (waitPose.status, xtc::ht::kZeroNone, false);
+    };
+    // Called from another thread, but only while this one stands in cam.next(): a sign of life, and is a picture of this webcam still wanted?
+    cam.watch.set ([&]
+    {
+        sayWaiting (xtc::ht::kStatusWaitingCamera, xtc::ht::nowEpochMs());
+        xtc::ht::ControlBlock c {};
+        return ! tray.shouldQuit() && (! shm.readControl (c) || (c.enabled != 0 && activePrefCam == c.preferredCamera));
+    });
 
     int idleOffTicks = 0;
     while (! tray.shouldQuit())
@@ -7228,18 +7578,6 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             }
         }
 
-        auto sayWaiting = [&] (uint32_t status, int64_t atMs)
-        {
-            xtc::ht::PoseBlock waitPose {};
-            waitPose.heartbeatMs = atMs;
-            waitPose.trackerPid  = myPid;
-            waitPose.status      = status;
-            waitPose.cameraCount = (uint32_t) std::min<size_t> (camList.size(), xtc::ht::kMaxCameras);
-            for (uint32_t i = 0; i < waitPose.cameraCount; ++i)
-                std::snprintf (waitPose.cameras[i], sizeof (waitPose.cameras[i]), "%s", camList[i].name.c_str());
-            shm.writePose (waitPose);
-            tray.setLiveStatus (waitPose.status, xtc::ht::kZeroNone, false);
-        };
         if (cam.reader == nullptr)
         {
             sayWaiting (lastOpenFailed ? xtc::ht::kStatusCameraError : xtc::ht::kStatusWaitingCamera, nowMs);
@@ -7251,7 +7589,9 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         CameraPicture pic;
         if (! cam.next (pic))
         {
-            // Camera unplugged or stream reset -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
+            // Camera unplugged, stream reset or no answer any more -> close and enter hot-plug wait cleanly (preserve calibrated refTpl!)
+            if (cam.gaveUp)
+                sayWaiting (xtc::ht::kStatusCameraError, xtc::ht::nowEpochMs());    // closing and opening such a one can last
             cam.close();
             prevSampleTs100ns = 0;
             lastOpenFailed = false;

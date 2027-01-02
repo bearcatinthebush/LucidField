@@ -47,6 +47,19 @@ inline void write (const std::string& path, const std::string& bytes)
     std::ofstream o (fs::u8path (path), std::ios::binary | std::ios::trunc);
     o.write (bytes.data(), (std::streamsize) bytes.size());
 }
+// A file as another program holds it: nobody else may write it, nor read it unless share says so. Not only one try, as a virus scanner
+// may still be at one that has just been written
+inline HANDLE heldByAnother (const std::wstring& path, DWORD share = 0)
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 100 && h == INVALID_HANDLE_VALUE; ++i)
+    {
+        if (i > 0) Sleep (50);
+        h = CreateFileW (path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE && i > 0) std::printf ("[held] a file could be held only at try %d\n", i + 1);
+    }
+    return h;
+}
 template <class T> std::string with (std::string bytes, size_t at, T v) { std::memcpy (bytes.data() + at, &v, sizeof (v)); return bytes; }
 
 // The host's language: numbers with a comma
@@ -247,6 +260,16 @@ inline void earFiles (Check check)
     for (const float v : { kNoNumber, std::numeric_limits<float>::infinity(), 3.0e30f })
         values = values && refused (with (good, first + 4 * 30, v)) && (v == 3.0e30f || (refused (with (good, prio, v)) && refused (with (good, az, v))));
     check (head && values, "ear file: refused when its head or its responses cannot be");
+
+    // Below 12 kHz working out the filters would take hours: such a file is not for listening, nor such a recording for measuring
+    {
+        MeasuredSet m;
+        const bool coarse = refused (with (good, 8, 8000u)) && refused (with (good, 8, 11025u)) && loadMeasuredSet (with (good, 8, 16000u).data(), good.size(), m, true) && m.gridFs == 16000.0;
+        const auto why = meas::recordingTooCoarse (11025.0);
+        const bool said = meas::recordingTooCoarse (16000.0).empty() && meas::recordingTooCoarse (44100.0).empty() && meas::recordingTooCoarse (48000.0).empty()
+                       && ! meas::recordingTooCoarse (15999.0).empty() && ! meas::recordingTooCoarse (8000.0).empty() && why.find ("(11.0 kHz)") != std::string::npos;
+        check (coarse && said, "ear file and recording: refused when made at a sample rate too low for the filters");
+    }
 
     // The parts behind them: the damaged one and what follows it are left out, and the filters are worked out anew from the responses
     const auto gives = [&] (const std::string& bytes) { MeasuredSet m; m.subjects.clear(); if (! loadMeasuredSet (bytes.data(), bytes.size(), m, true) || ! believable (m)) m.subjects.clear(); return m; };
@@ -684,11 +707,13 @@ inline void settingsAbroad (Check check)
            "settings, zero, profiles and measuring poses: the same files where a comma stands before the decimals, and old ones are understood");
 
     // A line cut off or damaged is left out, the others stay
-    std::string cut = measurePoseText (m), odd = cut;
+    std::string cut = measurePoseText (m), odd = cut, huge = cut;
     cut.resize (cut.rfind ("zone=7") + 30);
     odd.replace (odd.find ("15.1250", odd.find ("zone=5")), 7, "nan    ");
-    MeasurePoseSession left, rest;
+    huge.replace (huge.find ("15.1250", huge.find ("zone=5")), 7, "1.0e300");          // infinite as a float
+    MeasurePoseSession left, rest, without;
     check (readMeasurePoseText (cut, left) && left.zones.size() == 7 && readMeasurePoseText (odd, rest) && rest.zones.size() == 7 && rest.zones[5].zoneIndex == 6
+           && readMeasurePoseText (huge, without) && without.zones.size() == 7 && without.zones[5].zoneIndex == 6
            && ! readMeasurePoseText ("", rest) && ! readMeasurePoseText ("version=2\n" + cut.substr (cut.find ('\n') + 1), rest),
            "measuring poses: a damaged line is left out, a file of another kind is refused");
 }
@@ -707,7 +732,7 @@ inline void profileList (Check check)
             if (e.is_regular_file()) all[e.path().u8string()] = bytesOf (e.path().u8string());
         return all;
     };
-    const auto shut = [] (const std::string& path) { return CreateFileW (fs::u8path (path).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); };
+    const auto shut = [] (const std::string& path) { return heldByAnother (fs::u8path (path).wstring()); };
     const auto whole = [&] { auto how = pro::IndexFile::none; pro::loadIndex (sig, &how); return how == pro::IndexFile::whole; };
     const auto nameOf = [] (const pro::ProfileStoreState& s, const std::string& id) { const auto* p = s.find (id); return p != nullptr ? p->name : std::string ("(gone)"); };
     pro::ProfileHeadTrack h;

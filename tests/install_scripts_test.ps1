@@ -83,7 +83,11 @@ try {
     Copy-Item "$env:SystemRoot\System32\PING.EXE" "$box\LucidFieldTracker.exe"
     $tracker = Start-Process "$box\LucidFieldTracker.exe" -ArgumentList '-n 60 127.0.0.1' -WindowStyle Hidden -PassThru
     $open = [IO.File]::Open("$vst\LucidField-20261203-010101.vst3\Contents\x86_64-win\LucidField.vst3", 'Open', 'Read', 'Read')
-    try { & "$repo\deploy_eqapo.ps1" -Build "$box\build" *>&1 | ForEach-Object { Write-Host "       $_" } } finally { $open.Close() }
+    # Left in %TEMP% by earlier runs: one that is free now, one that is still open, and a link of that name to somebody's folder
+    foreach ($n in 'LucidField-stage-old-LucidField-20261101-010101-11', 'LucidField-stage-old-LucidField-20261102-010101-12') { Put "$box\tmp\$n\Contents\x86_64-win\LucidField.vst3" 'OLD' }
+    $held = [IO.File]::Open("$box\tmp\LucidField-stage-old-LucidField-20261102-010101-12\Contents\x86_64-win\LucidField.vst3", 'Open', 'Read', 'Read')
+    & cmd /c mklink /J "$box\tmp\LucidField-stage-old-link" $precious | Out-Null
+    try { & "$repo\deploy_eqapo.ps1" -Build "$box\build" *>&1 | ForEach-Object { Write-Host "       $_" } } finally { $open.Close(); $held.Close() }
 
     $cfg = $bytes.GetString([IO.File]::ReadAllBytes("$box\eq\config\config.txt"))
     $now = if ($cfg -match 'VSTPlugin: Library (\S+)') { $Matches[1] } else { '' }
@@ -98,7 +102,9 @@ try {
     $new = [IO.File]::ReadAllText("$box\la\LucidField\updater\LucidField-update-state.txt")
     Check (-not (Test-Path "$pd\LucidField-update-state.txt") -and -not (Test-Path "$box\tmp\LucidField-stage-v9.9.9-7") -and (Test-Path "$precious\keep.txt") -and
            $new -eq "last_check_ms=5`nlatest_version=9.9.9`nstaged_dir=`nstaged_sha256=`nstatus=up_to_date`napplying_since_ms=0`n") 'deploy: the state everybody could write to goes, the new one starts afresh'
-    Check (@(Get-ChildItem "$box\tmp" -Filter 'LucidField-stage-*').Count -eq 0) 'deploy: nothing is left in %TEMP%'
+    $left = @(Get-ChildItem "$box\tmp" -Filter 'LucidField-stage-*' | ForEach-Object { $_.Name })
+    Check ($left.Count -eq 2 -and $left -contains 'LucidField-stage-old-link' -and $left -contains 'LucidField-stage-old-LucidField-20261102-010101-12' -and (Test-Path "$precious\keep.txt")) 'deploy: nothing is left in %TEMP%, also of earlier runs, but what is still open'
+    [IO.Directory]::Delete("$box\tmp\LucidField-stage-old-link")
     Check ($global:TestRun.Count -eq 0) 'deploy: no tracker at login when head tracking and automatic updates are off'
 }
 finally {

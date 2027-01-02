@@ -2471,6 +2471,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
     {
         if (! readWav (U (wav.getFullPathName()), fs, rec) || rec.empty() || rec[0].empty())
             return fail (K ("파일을 읽지 못했어요. WAV 파일(16, 24, 32비트)인지 확인해 주세요."));
+        if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty())
+            return fail (S (coarse));
         newRecordDir();
         wav.copyFileTo (recordDir.getChildFile (K ("녹음.wav")));
     }

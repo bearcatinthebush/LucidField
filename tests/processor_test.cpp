@@ -1113,7 +1113,7 @@ static void severalAtOnceTest()
         // The list of the profiles cannot be written: what is in use stays what it was, down to the last byte
         const auto before = live();
         const int foldersBefore = folders();
-        const HANDLE held = CreateFileW (index.getFullPathName().toWideCharPointer(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const HANDLE held = robusttest::heldByAnother (index.getFullPathName().toWideCharPointer(), FILE_SHARE_READ);
         const bool notSwitched = ! cp.switchEarProfile ("default", err), notMade = ! cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("넷째"), err);
         const bool asBefore = live() == before && cp.getEarProfiles().activeId == second && cp.getMyEarsPositions() == 5 && folders() == foldersBefore;
         // Same-profile reloadActiveEarProfile() must still succeed while index.txt is locked (no unnecessary index write / rollback)
@@ -1132,7 +1132,7 @@ static void severalAtOnceTest()
 
         // Nor can it be read: everything is refused, and nobody's files change
         const auto beforeShut = state();
-        const HANDLE shut = CreateFileW (index.getFullPathName().toWideCharPointer(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const HANDLE shut = robusttest::heldByAnother (index.getFullPathName().toWideCharPointer());
         const bool none = cp.getEarProfiles().list.empty() && ! cp.syncActiveEarProfile() && ! cp.registerCurrentAsNewProfile (juce::String::fromUTF8 ("다섯째"), err)
                        && ! cp.duplicateCurrentEarProfile (juce::String::fromUTF8 ("다섯째"), err) && ! cp.switchEarProfile (second, err) && ! cp.deleteEarProfile (second, err);
         CloseHandle (shut);
@@ -2159,8 +2159,7 @@ int main()
         // until it changed again.
         later.replaceWithData (earsData.getData(), earsData.getSize());
         {
-            HANDLE lock = CreateFileW (later.getFullPathName().toWideCharPointer(), GENERIC_READ, 0, nullptr,
-                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);   // no sharing: reads fail
+            const HANDLE lock = robusttest::heldByAnother (later.getFullPathName().toWideCharPointer());      // no sharing: reads fail
             auto p = make (48000.0, 480);
             auto& cp = dynamic_cast<ClearXtcProcessor&> (*p);
             juce::Thread::sleep (1500);   // tried in the constructor and again about once a second
@@ -2520,6 +2519,23 @@ int main()
                                 && panel->getLogText().contains (juce::String::fromUTF8 ("소리가 거의 없어요"));
                 std::printf ("[panel] silent recording: %s\n", clear ? "refused with a clear message, nothing written" : "NOT handled");
                 check (clear, "panel: silent recording");
+
+                // One made at a sample rate too low: said at once. Without that its filters would be worked out for hours
+                {
+                    const auto coarse = tmp.getChildFile ("coarse.wav");
+                    std::vector<std::vector<float>> low (2, std::vector<float> (8000 * 75));
+                    juce::Random noise (5);
+                    for (auto& c : low) for (auto& v : c) v = 0.05f * (noise.nextFloat() - 0.5f);
+                    xtc::meas::writeWav (coarse.getFullPathName().toStdString(), 8000.0, low);
+                    const int folders = tmp.getChildFile ("records").getNumberOfChildFiles (juce::File::findDirectories);
+                    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                    runJob (coarse);
+                    const double took = juce::Time::getMillisecondCounterHiRes() - t0;
+                    const bool said = ! panel->hasResultToUse() && panel->getLogText().contains (juce::String::fromUTF8 ("샘플레이트가 너무 낮아서"))
+                                   && tmp.getChildFile ("records").getNumberOfChildFiles (juce::File::findDirectories) == folders;
+                    std::printf ("[panel] a recording at 8 kHz: %s after %.1f s\n", said ? "refused with a clear message" : "NOT refused", took / 1000.0);
+                    check (said && took < 10000.0, "panel: a recording at a low sample rate is refused at once");
+                }
 
                 // A guided recording has its sweeps at times of its own. The session that is kept beside it says when, also a day later
                 {
@@ -2886,8 +2902,25 @@ int main()
     }
     if (mine())
     {
-        // panel number boxes: what typing does to the parameter
+        // JUCE holds on to the bytes of every font it is handed: loading them anew for each window would pile up. No other window may be open
+        // here, as it would keep the fonts. (typeface: held, or the next one could come to lie in the same place)
         auto p = make (48000.0, 480);
+        {
+            ui::TypefacesKept::deleteInstance();
+            const bool noWindow = ! ui::TypefacesInUse::getSharedObjectWithoutCreating().has_value();
+            juce::Typeface::Ptr typeface[3];
+            for (auto& t : typeface)
+            {
+                std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+                t = ui::font (12.0f).getTypefacePtr();
+            }
+            const bool same = typeface[0] != nullptr && typeface[0] == typeface[1] && typeface[1] == typeface[2];
+            std::printf ("[window] its fonts are the same ones when it is opened again: %s\n", same ? "yes" : "NO");
+            check (same, "the window's fonts are loaded once, not each time it opens");
+            check (noWindow, "fonts: looked at while no other window is open");
+        }
+
+        // panel number boxes: what typing does to the parameter
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
         std::vector<juce::Label*> boxes;   // [0] output (the speaker-angle box was removed on 2026-12-17)
         for (auto* c : ed->getChildren())

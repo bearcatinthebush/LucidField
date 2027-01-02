@@ -322,6 +322,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
         if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
+        if (! (error = recordingTooCoarse (*recFs)).empty()) return false;
         rec->assign ((size_t) std::max (chIn, 2), {});
     }
 
@@ -428,6 +429,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
         if (FAILED (in.client->GetService (IID_PPV_ARGS (&cap)))) { error = "녹음 장치를 열지 못했어요."; return false; }
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
+        if (! (error = recordingTooCoarse (*recFs)).empty()) return false;
         rec->assign ((size_t) std::max (chIn, 2), {});
     }
 

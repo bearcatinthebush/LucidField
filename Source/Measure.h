@@ -271,6 +271,16 @@ inline void makeSequence (const Sequence& s, double fs, std::vector<float>& L, s
 
 // ---------------------------------------------------------------------------------------------
 // WAV I/O (PCM 16/24/32 and 32-bit float, incl. WAVE_FORMAT_EXTENSIBLE)
+// What to say about a recording made at less than 16 kHz; "" otherwise. It lacks the treble, and below 12 kHz working out the filters
+// from it would take hours: they are solved at about 8 kHz, and a rate so near to it cannot be halved any more
+inline std::string recordingTooCoarse (double fs)
+{
+    if (fs >= 16000.0) return {};
+    char kHz[32];
+    std::snprintf (kHz, sizeof (kHz), "%d.%d", (int) (fs / 1000.0), (int) (fs / 100.0) % 10);
+    return std::string ("녹음의 샘플레이트가 너무 낮아서 쓸 수 없어요(") + kHz + " kHz). 48 kHz로 맞추고 다시 녹음해 주세요.";
+}
+
 inline bool readWav (const std::string& path, double& fs, std::vector<std::vector<float>>& ch)
 {
     std::ifstream f (pathOf (path), std::ios::binary);
@@ -3283,7 +3293,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
     char magic[4]; uint32_t n = 0;
     if (! in || ! rd (magic, 4) || std::memcmp (magic, "XTCH", 4) != 0) return false;
     if (! rd (&out.version, 4) || (out.version != 1 && out.version != 2) || ! rd (&out.fs, 4) || ! rd (&out.taps, 4) || ! rd (&n, 4)) return false;
-    if (out.fs < 8000 || out.fs > 1000000 || out.taps == 0 || out.taps > 65536 || n > 1000) return false;
+    if (out.fs < 12000 || out.fs > 1000000 || out.taps == 0 || out.taps > 65536 || n > 1000) return false;      // below 12 kHz: see fitLong's DEC
     uint32_t nFrontExpected = 0;
     bool gotFallbackAngle = false;
     for (uint32_t s = 0; s < n; ++s)

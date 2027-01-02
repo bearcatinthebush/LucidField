@@ -921,7 +921,8 @@ inline bool readMeasurePoseText (const std::string& text, MeasurePoseSession& ou
             std::istringstream words (v);
             double d = 0.0;
             for (std::string word; words >> word && readNumber (word, d);) at.push_back (d);
-            if (at.size() < 14 || std::abs (at[0]) > 1000.0 || std::abs (at[13]) > 1.0e9) continue;       // cut off or damaged
+            // Cut off or damaged: all of these are small, and one too large for a float would come out as infinite
+            if (at.size() < 14 || std::abs (at[0]) > 1000.0 || ! std::all_of (at.begin(), at.end(), [] (double x) { return std::abs (x) < 1.0e9; })) continue;
             RecordedZonePose z {};
             z.zoneIndex  = (int) at[0];
             z.actualStartL = at[1]; z.actualStartR = at[2];

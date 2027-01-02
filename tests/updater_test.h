@@ -2,6 +2,11 @@
 // Included by processor_test.cpp
 #pragma once
 #include "AppUpdater.h"
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <random>
+#include <thread>
 
 namespace updatertest
 {
@@ -178,6 +183,49 @@ void run (Check&& check)
                            && xtc::ver::normalize ("1.19.0\" --admin").empty() && xtc::ver::compare (LUCIDFIELD_VERSION_STR, "1.18.0") >= 0;
         std::printf ("  [updater] release %d, another repository's file %d, a tag with a quote in it %d, \\u in texts %d, versions %d\n",
                      ok ? 1 : 0, foreign ? 1 : 0, tag ? 1 : 0, text ? 1 : 0, versions ? 1 : 0);
+
+        // Cut off or damaged anywhere it is refused or read, but it always comes to an end
+        std::atomic<bool> through { false };
+        bool refused = true;
+        const std::string whole = json ("v1.19.0", repo + "v1.19.0/LucidField-v1.19.0-win64.zip");
+        std::thread reader ([&]
+        {
+            for (const char* inside : { "}", "{\"name\":}", "{\"name\":]}", "1,}", "{\"size\":,}", "{\"uploader\":{}},}" })
+            {
+                ReleaseInfo x;
+                refused = refused && ! parseLatestReleaseJson ("{\"tag_name\":\"v1.19.0\",\"assets\":[" + std::string (inside) + "]}", x);
+            }
+            for (const char* odd : { "{\"tag_name\":}", "{\"draft\":,\"tag_name\":\"v1.19.0\"}", "{\"assets\":}", "{\"x\":" })
+            {
+                ReleaseInfo x;
+                refused = refused && ! parseLatestReleaseJson (odd, x);
+            }
+            std::mt19937 rng (20270102u);
+            const std::string sign = "{}[],:\"\\ tn0";
+            for (int i = 0; i < 40000; ++i)
+            {
+                std::string s = whole;
+                for (int k = 1 + (int) (rng() % 3); k > 0; --k)
+                {
+                    const size_t at = rng() % s.size();
+                    if (const auto how = rng() % 3; how == 0) s.erase (at, 1 + rng() % 4);
+                    else if (how == 1) s[at] = sign[rng() % sign.size()];
+                    else s.insert (at, 1, sign[rng() % sign.size()]);
+                }
+                ReleaseInfo x;
+                parseLatestReleaseJson (s, x);
+            }
+            through = true;
+        });
+        for (int i = 0; i < 1200 && ! through; ++i) std::this_thread::sleep_for (std::chrono::milliseconds (50));
+        if (! through)
+        {
+            std::printf ("FAIL: updater: a damaged answer of GitHub is read without end\n");
+            std::fflush (stdout);
+            std::_Exit (1);
+        }
+        reader.join();
+        check (refused, "updater: an answer of GitHub with a value missing is refused, and a damaged one always comes to an end");
         check (ok && ! foreign && ! tag && text && versions, "updater: the release note of GitHub is read as it is meant, and refused where something is wrong with it");
     }
 
@@ -439,6 +487,32 @@ void run (Check&& check)
         check (readable, "updater: the new files get the rights of the folder they are put into: the audio engine runs as another user and has to read them");
         check (stays && goes && left == 0, "updater: one earlier version stays to go back to, older ones go, one in use or named by the configuration never does");
         check (notUsed == 0 && measuring == 0 && (editor || (swept == 1 && after)), "tracker: at its start it clears earlier versions that were still open when the new one was put in");
+    }
+
+    // Old versions whose plugin file was still open when deploy_eqapo.ps1 put them into %TEMP%: the tracker clears them when it starts
+    {
+        wchar_t was[MAX_PATH + 1] = {};
+        const bool had = GetEnvironmentVariableW (L"TMP", was, MAX_PATH + 1) > 0;
+        const auto temp = root / L"tmp", mine = root / L"somebodys";
+        const auto old = [&] (const wchar_t* name) { put (temp / name / L"Contents" / L"x86_64-win" / L"LucidField.vst3", "OLD"); return temp / name; };
+        const auto free1 = old (L"LucidField-stage-old-LucidField-20261201-010101-77"), open1 = old (L"LucidField-stage-old-LucidField-20261202-010101-78"),
+                   other = old (L"LucidField-stage-v9.9.9-5"), like = old (L"My-LucidField-stage-old-1");
+        put (mine / L"keep.txt", "keep");
+        put (temp / L"LucidField-stage-old-note", "a file");
+        const auto link = temp / L"LucidField-stage-old-link";
+        const bool linked = junction (link, mine);
+        SetEnvironmentVariableW (L"TMP", temp.c_str());
+        const HANDLE held = CreateFileW ((open1 / L"Contents" / L"x86_64-win" / L"LucidField.vst3").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        purgeStaleTempUpdaters (folder);
+        const bool first = ! fs::exists (free1, ec) && fs::exists (open1, ec);
+        if (held != INVALID_HANDLE_VALUE) CloseHandle (held);
+        purgeStaleTempUpdaters (folder);
+        const bool second = ! fs::exists (open1, ec);
+        const bool others = fs::exists (other, ec) && fs::exists (like, ec) && get (mine / L"keep.txt") == "keep" && fs::exists (temp / L"LucidField-stage-old-note", ec) && (! linked || fs::exists (link, ec));
+        SetEnvironmentVariableW (L"TMP", had ? was : nullptr);
+        if (linked) RemoveDirectoryW (link.c_str());
+        std::printf ("  [updater] old versions in %%TEMP%%: a free one goes %d, an open one the next time %d, all else stays %d (a link among it %d)\n", first ? 1 : 0, second ? 1 : 0, others ? 1 : 0, linked ? 1 : 0);
+        check (first && second && others, "updater: old versions that had to be left in %TEMP% go at the next start, nothing else there does");
     }
 
     // When it is put in, and the program that does it from beginning to end, on installations made up for this

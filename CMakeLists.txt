@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.19.2 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.19.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,6 +20,16 @@ FetchContent_Declare(JUCE
     URL https://github.com/juce-framework/JUCE/archive/51d11a2be6d5c97ccf12b4e5e827006e19f0555a.zip
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(JUCE)
+# What JUCE has put right since: a program that reads the window aloud can still ask a part of it that has just been deleted for its
+# options, and JUCE 8.0.4 then read the deleted part. Written only if it is not in there yet
+set(uiaFile "${juce_SOURCE_DIR}/modules/juce_gui_basics/native/accessibility/juce_AccessibilityElement_windows.cpp")
+file(READ "${uiaFile}" uiaText)
+string(REPLACE "    if (AccessibilityHandler::getNativeChildForComponent (accessibilityHandler.getComponent()) != nullptr)"
+               "    if (isElementValid() && AccessibilityHandler::getNativeChildForComponent (accessibilityHandler.getComponent()) != nullptr)"
+               uiaRight "${uiaText}")
+if(NOT uiaRight STREQUAL uiaText)
+    file(WRITE "${uiaFile}" "${uiaRight}")
+endif()
 
 juce_add_plugin(ClearXTC
     COMPANY_NAME "LucidField"

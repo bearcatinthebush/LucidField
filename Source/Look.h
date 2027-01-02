@@ -75,6 +75,15 @@ struct Typefaces
 };
 using TypefacesInUse = juce::SharedResourcePointer<Typefaces>;    // whoever draws keeps one, or each font() loads them anew
 
+// One more, from the first window on until the last plugin in this program is gone. JUCE holds on to the bytes of every font it has ever
+// been handed: a window that loads them anew costs 0.9 MB. Where no window opens, in the audio engine, there is none
+struct TypefacesKept final : private juce::DeletedAtShutdown
+{
+    ~TypefacesKept() override { clearSingletonInstance(); }
+    TypefacesInUse typefaces;
+    JUCE_DECLARE_SINGLETON_SINGLETHREADED_INLINE (TypefacesKept, false)
+};
+
 inline juce::Font font (float px, Weight w = Weight::regular)
 {
     const TypefacesInUse t;
@@ -304,7 +313,7 @@ inline void warnDot (juce::Graphics& g, float x, float baseline, float px)
 class StudioLook : public juce::LookAndFeel_V4
 {
 public:
-    StudioLook() { syncTheme(); }
+    StudioLook() { TypefacesKept::getInstance(); syncTheme(); }
 
     void syncTheme()
     {

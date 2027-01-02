@@ -661,6 +661,7 @@ int runAnalyze (const std::string& wav, const std::string& file, double angle, d
 {
     std::vector<std::vector<float>> rec; double fs = 0;
     if (! readWav (wav, fs, rec)) { std::printf ("녹음 파일을 읽지 못했습니다: %s\n", wav.c_str()); return 2; }
+    if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty()) { std::printf ("%s\n", coarse.c_str()); return 2; }
     std::printf ("녹음: %.1f초, %zu채널, %.0f Hz\n", rec[0].size() / fs, rec.size(), fs);
     const auto a = explicitPositions ? analyze (rec, fs, s, windowMs) : analyzeAutoOpenLoop (rec, fs, windowMs);
     if (! a.error.empty()) { std::printf ("%s\n", a.error.c_str()); return 3; }
@@ -792,7 +793,7 @@ int main (int, char**)
     if (mode == "analyze" && argc > 2)
     {
         std::vector<std::vector<float>> rec; double fs = 0;
-        if (readWav (argv[2], fs, rec))
+        if (readWav (argv[2], fs, rec) && recordingTooCoarse (fs).empty())
         {
             const std::string baseP = arg (argc, argv, "--base", earsFile);
             RawFile baseR;
@@ -811,6 +812,7 @@ int main (int, char**)
     {
         std::vector<std::vector<float>> rec; double fs = 0;
         if (! readWav (argv[2], fs, rec)) { std::printf ("녹음 파일을 읽지 못했습니다: %s\n", argv[2]); return 2; }
+        if (const auto coarse = recordingTooCoarse (fs); ! coarse.empty()) { std::printf ("%s\n", coarse.c_str()); return 2; }
         const std::string baseP = arg (argc, argv, "--base", "ClearXTC-my-ears.xtch");
         RawFile baseR;
         if (! readXtch (baseP, baseR)) { std::printf ("기존 내 귀 측정 파일을 읽지 못했습니다: %s\n", baseP.c_str()); return 2; }

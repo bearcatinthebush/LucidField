@@ -298,3 +298,5 @@ foreach ($o in ($old | Select-Object -Skip 1)) {
     }
 }
 $moved | ForEach-Object { Remove-StageFolder $_ }
+# And what an earlier run had to leave there, because the audio engine or a DAW still had the plugin file open
+Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'LucidField-stage-old-*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-StageFolder $_.FullName }

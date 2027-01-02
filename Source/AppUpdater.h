@@ -769,10 +769,11 @@ inline bool skipJsonValue (const std::string& s, size_t& pos)
         }
         return depth == 0;
     }
+    const size_t from = pos;
     while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']'
            && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n')
         ++pos;
-    return true;
+    return pos > from;      // nothing there is no value: who asked again at the same place would never come to an end
 }
 
 inline bool readJsonBool (const std::string& s, size_t& pos, bool& out)
@@ -1900,7 +1901,8 @@ inline void purgeStaleOldFiles (const std::filesystem::path& rootDir) noexcept
 }
 
 // What earlier updates have left: the program that swapped the files (it cannot delete itself; up to 1.18 it lay in %TEMP%), ZIPs
-// of downloads that were cut off, and stages that the state does not name. Only by those who hold the UpdaterLock
+// of downloads that were cut off, stages that the state does not name, and in %TEMP% old versions whose plugin file was still open
+// when deploy_eqapo.ps1 put them there. Only by those who hold the UpdaterLock
 inline void purgeStaleTempUpdaters (const std::filesystem::path& updFolder) noexcept
 {
     try
@@ -1922,7 +1924,8 @@ inline void purgeStaleTempUpdaters (const std::filesystem::path& updFolder) noex
                 std::error_code fe;
                 if (it->is_regular_file (fe) ? name != self && ((name.rfind (L"lucidfieldupdater-", 0) == 0 && ends (L".exe"))
                                                                 || (home == updFolder && name.rfind (L"lucidfield-dl-", 0) == 0 && ends (L".zip")))
-                                             : home == updFolder && it->path().filename() != staged && isOurStageFolder (it->path(), updFolder))
+                                             : (home == updFolder ? it->path().filename() != staged : name.rfind (L"lucidfield-stage-old-", 0) == 0)
+                                               && isOurStageFolder (it->path(), updFolder))
                     gone.push_back (it->path());
             }
             for (const auto& p : gone) std::filesystem::remove_all (p, ec);
