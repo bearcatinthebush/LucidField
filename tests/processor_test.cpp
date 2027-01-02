@@ -2851,6 +2851,21 @@ int main (int argc, char** argv)
                         panel->showScene (s);
                         ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
                         check (fits && ! panel->notesFit(), "measuring, smallest window: with five notes the one that explains a number gives way to the buttons");
+                        // inUse screen with chair-position guidance (light & dark, smallest window): must fit cleanly above the buttons
+                        {
+                            MeasurePanel::Scene uScene;
+                            uScene.head = u ("새 측정값을 쓰고 있어요"); uScene.poses = uScene.pose = 8;
+                            uScene.notes = { { u ("움직였을 때는 전에 잰 값도 함께 써요.") },
+                                             { u ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.") },
+                                             { u ("웹캠에도 이 자리를 알려 주세요. 그대로 앉아 아래를 누르면 돼요.") } };
+                            panel->showScene (uScene); snapshot ("small_measure_in_use_light.png");
+                            const bool fitLight = panel->notesFit();
+                            if (auto* dk = findButton (*ed, u ("어둡게"))) dk->onClick();
+                            panel->showScene (uScene); snapshot ("small_measure_in_use_dark.png");
+                            const bool fitDark = panel->notesFit();
+                            if (auto* lt = findButton (*ed, u ("밝게"))) lt->onClick();
+                            check (fitLight && fitDark, "measuring, smallest window: inUse with chair-position guidance fits in light and dark");
+                        }
                         if (auto* t7 = findButton (*panel, u ("정밀 측정"))) t7->onClick();
                     }
                     panel->setVisible (false);

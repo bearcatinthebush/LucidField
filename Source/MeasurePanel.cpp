@@ -877,6 +877,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 s.reclined = s.poses > xtc::meas::Sequence::kReclinePose;
                 s.head = result.isRefinement ? K ("2차 잔차 보정을 쓰고 있어요") : K ("새 측정값을 쓰고 있어요");
                 say (usedNote, usedNoteWarns);
+                if (! result.isRefinement && ! result.isContinuousScan)
+                    say (K ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."));
                 if (result.calibration.applied && result.calibration.hasZero)
                     say (K ("헤드트래킹도 이 자리에 맞춰 켰어요."));
                 else if (askForZero)
