@@ -4684,19 +4684,29 @@ int runSelfTest()
                 check ("room: after a long day it still knows the evening", known.size() == 1000 && dark.ok && dark.agree > 110 && light.agree > 300);
             }
 
-            // The file of the version before has no hours in it
+            // The files of the versions before have no originId (v2) or neither hours nor originId (v1)
             {
                 std::ifstream i (folder / "LucidField-room.bin", std::ios::binary);
                 std::string now ((std::istreambuf_iterator<char> (i)), {});
                 i.close();
-                constexpr size_t head = 212, one = 9 + kLook;
+                constexpr size_t head = 212, one = 9 + kLook, tail = sizeof (uint64_t);
+                const bool sizeOk = now.size() > head + 40 * one + tail && (now.size() - head - tail) % one == 0;
+                const size_t bodyEnd = now.size() > tail ? now.size() - tail : 0;
+                // v2 (with hours, without trailing 8-byte originId)
+                std::string beforeV2 = now.substr (0, bodyEnd);
+                if (beforeV2.size() >= 8) beforeV2[4] = 2;
+                { std::ofstream o (folder / "LucidField-room.bin", std::ios::binary | std::ios::trunc); o << beforeV2; }
+                const auto olderV2 = std::make_unique<RoomKeeper>();
+                start (*olderV2);
+                const bool knowsV2 = olderV2->knows();
+                // v1 (without hours and without trailing 8-byte originId)
                 std::string before = now.substr (0, head);
                 before[4] = 1;
-                for (size_t at = head; at + one <= now.size(); at += one) before += now.substr (at, 8) + now.substr (at + 9, kLook);
+                for (size_t at = head; at + one <= bodyEnd; at += one) before += now.substr (at, 8) + now.substr (at + 9, kLook);
                 { std::ofstream o (folder / "LucidField-room.bin", std::ios::binary | std::ios::trunc); o << before; }
                 const auto older = std::make_unique<RoomKeeper>();
                 start (*older);
-                const bool knows = older->knows() && (now.size() - head) % one == 0 && now.size() > head + 40 * one;
+                const bool knows = sizeOk && knowsV2 && older->knows();
                 const bool sees = ! watch (*older, wall, c, 0.7f, 0.3f, 0.0f, 3) && older->last.ok && older->stands (t);
                 check ("room: the notes of the version before are read", knows && sees);
             }
