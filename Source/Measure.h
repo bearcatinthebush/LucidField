@@ -6099,12 +6099,7 @@ inline ContinuousScanReport analyzeContinuousScan (std::vector<std::vector<float
     txt += format ("  3D 필터 맵      정면 2회 + 고밀도 4D 앵커 %d개 (총 %d개 공간 자세)\n",
                    rep.anchorsSaved, 1 + rep.anchorsSaved);
     if (rep.hasAutoGeometry)
-    {
-        if (rep.hasAutoDist)
-            txt += format ("  스피커 자동 추정 반각 %.1f° · 거리 %.0f cm\n", rep.autoHalfAngleDeg, rep.autoDistCm);
-        else
-            txt += format ("  스피커 자동 추정 반각 %.1f° (거리 %.0f cm 유지)\n", rep.autoHalfAngleDeg, rep.autoDistCm);
-    }
+        txt += format ("  스피커 자동 추정 반각 %.1f°\n", rep.autoHalfAngleDeg);
     if (rep.anchorsSaved >= 8)
         txt += "판정: 좋음 · 고밀도 3D 공간 맵이 완성되었어요. 아래에서 미리 들어보거나 바로 적용해 보세요.\n";
     else if (rep.anchorsSaved >= 3)

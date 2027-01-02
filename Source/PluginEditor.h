@@ -239,6 +239,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     juce::String getTooltip() override;
+    juce::String tooltipAt (juce::Point<int> at);      // what resting there tells
 
 private:
     struct Message { juce::String text, more; bool warn = false; };

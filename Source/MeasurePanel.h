@@ -63,7 +63,7 @@ public:
     // All that the left side shows
     struct Scene
     {
-        struct Note { juce::String text; bool warn = false; };
+        struct Note { juce::String text; bool warn = false; bool minor = false; };   // minor: gives way where there is no room for all
         juce::String head;                                 // the instruction, large
         std::vector<Note> notes;                           // under it
         int   poses = 8, pose = -1;                        // pose: the one being taken, 0-based; those before it are done
@@ -78,6 +78,7 @@ public:
     };
     void pretendUsbRecorder (bool there);                  // for pictures, as is showScene
     void showScene (const Scene& s);                       // for a picture of it; stays until the next click
+    bool notesFit() const noexcept { return notesEnd <= (float) buttonsTopY; }   // in the last picture none of them ran behind the buttons
 
 private:
     enum class Mode { poses8, front2, check };
@@ -169,6 +170,7 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     int leftEnd = 0, rightStart = 0;                       // of the two columns
     int buttonsTopY = 336;                                 // top Y of the bottom action button block (keeps notes/poses overlap-free)
+    float notesEnd = 0.0f;                                 // where the notes under the head ended when last painted
     float scale = 1.0f;                                    // of the distances down the left column
     juce::Rectangle<float> pictureArea;
     juce::String drawn, deviceName;

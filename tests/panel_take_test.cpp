@@ -284,6 +284,18 @@ int main()
         press ("다시 재기");
         check (says ("정면만 새로 재고"), "with the same correction nothing is said before the next one");
 
+        // No record gives the loudspeakers' distance as a number: a take knows it far too roughly, and the sound does not need it
+        int withAngle = 0, withDistance = 0;
+        for (const auto& d : records.findChildFiles (juce::File::findDirectories, false))
+        {
+            const auto said = d.getChildFile (K ("분석 결과.txt")).loadFileAsString();
+            withAngle += said.contains (K ("반각")) ? 1 : 0;
+            for (int at = said.indexOf (K ("거리 ")); at >= 0; at = said.indexOf (at + 3, K ("거리 ")))
+                withDistance += juce::CharacterFunctions::isDigit (said[at + 3]) ? 1 : 0;
+        }
+        std::printf ("  records that tell the loudspeakers' angle: %d, their distance: %d\n", withAngle, withDistance);
+        check (withAngle >= 2 && withDistance == 0, "the records tell the loudspeakers' angle and no distance");
+
         // 7) the window is closed in the middle
         holdClosing = true;
         start();

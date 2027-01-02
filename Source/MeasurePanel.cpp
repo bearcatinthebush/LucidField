@@ -793,6 +793,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     s.number[0] = (float) result.depth.before;
                     s.number[1] = (float) result.depth.now;
                     say (K ("방금 잰 귀 기준 핵심 중음(250–1k Hz) 예측 크로스토크 캔슬이에요. 낮을수록 또렷해요."));
+                    s.notes.back().minor = true;
                 }
                 juce::StringArray l;
                 l.addLines (result.log);
@@ -801,10 +802,13 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                     if (line.trimStart().startsWith (K ("주의:")) && ++shown <= 2)
                         say (line.fromFirstOccurrenceOf (":", false, false).trim(), true);
                 if (result.refineApplied)
+                {
                     say (K ("2차 폐루프 정밀 보정 자동 적용 (저음 ") + ui::number (result.refineLowBefore, 1) + " → "
                          + ui::number (result.refineLowAfter, 1) + K (" · 중음 ") + ui::number (result.refineMidBefore, 1) + " → "
                          + ui::number (result.refineMidAfter, 1) + K (" dB, 교차검증 ")
                          + ui::number ((float) result.refineGainDb, 2, true) + K (" dB)"));
+                    s.notes.back().minor = true;
+                }
                 if (result.closingSkipped)
                     say (K ("마무리 보정은 건너뛰었어요. 앞에서 잰 것은 그대로 쓸 수 있어요."));
                 if (result.dropsMovementPoses && result.dropsMovementWhy.isNotEmpty())
@@ -1152,13 +1156,32 @@ void MeasurePanel::paint (juce::Graphics& g)
             }
             y = base + numOff + 16.0f * scale;
         }
-        for (const auto& n : s.notes)
+        const float contentLimit = (float) buttonsTopY - 12.0f;
+        // The smallest window has no room for all that a full result says: what only explains a number gives way, the last of it first
+        std::vector<char> gone (s.notes.size(), 0);
+        if (std::any_of (s.notes.begin(), s.notes.end(), [] (const Scene::Note& n) { return n.minor; }))
         {
+            std::vector<float> tall;
+            float end = y;
+            for (const auto& n : s.notes)
+                end += tall.emplace_back (ui::lines (ui::font (13.0f), 13.0f, ui::sub(), n.text, w, 1.6f).getHeight() + 4.0f);
+            for (size_t i = s.notes.size(); i-- > 0 && end > contentLimit;)
+                if (s.notes[i].minor)
+                {
+                    gone[i] = 1;
+                    end -= tall[i];
+                }
+        }
+        for (size_t i = 0; i < s.notes.size(); ++i)
+        {
+            const auto& n = s.notes[i];
+            if (gone[i] != 0)
+                continue;
             if (n.warn)
                 ui::warnDot (g, x0 - 13.0f, y + 14.0f, 13.0f);
             y += ui::sayBlock (g, 13.0f, n.warn ? ui::ink() : ui::sub(), n.text, { x0, y, w, 20.0f }, 1.6f) + 4.0f;
         }
-        const float contentLimit = (float) buttonsTopY - 12.0f;
+        notesEnd = y - 4.0f;
         const bool showResultRadar = ! worker.joinable() && outcome == Outcome::measured && result.isContinuousScan && ! result.scanPoints.empty();
         if (showResultRadar)
         {
@@ -3007,16 +3030,16 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
         }
 
-        if (placed.bySteps && placed.gotDist)
-            text << S (format ("스피커 배치 자동 인식: 반각 %.1f° · 거리 %.2f m (이번 측정만으로는 %.2f m)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01, 0.01 / placed.seen.perCm));
-        else if (placed.bySteps)
-            text << S (format ("스피커 반각 자동 인식: %.1f° (거리 %.2f m 유지)\n", effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+        // No number for the loudspeakers' distance, here or on any screen: one take tells it only within a quarter metre or more, and
+        // at the measured seat the sound does not depend on it at all (1.7 to 2.3 m: the same samples)
+        if (placed.bySteps)
+            text << S (format ("스피커 반각 자동 인식: %.1f°\n", effectiveSpkAngle));
         else if (placed.valid || placed.byFront)
         {
-            const char* how = inUse.frontItdUs <= 0.0                          ? "스피커 반각 자동 인식(정면 ITD): %.1f° · 거리 %.2f m\n"
-                            : std::abs (effectiveSpkAngle - spkAngle) < 0.05 ? "스피커 반각은 쓰던 값 그대로: %.1f° · 거리 %.2f m (이번 측정만으로는 알 수 없어요)\n"
-                                                                             : "스피커가 옮겨진 만큼 반각을 고쳤어요: %.1f° · 거리 %.2f m\n";
-            text << S (format (how, effectiveSpkAngle, effectiveSpkDistCm * 0.01));
+            const char* how = inUse.frontItdUs <= 0.0                          ? "스피커 반각 자동 인식(정면 ITD): %.1f°\n"
+                            : std::abs (effectiveSpkAngle - spkAngle) < 0.05 ? "스피커 반각은 쓰던 값 그대로: %.1f° (이번 측정만으로는 알 수 없어요)\n"
+                                                                             : "스피커가 옮겨진 만큼 반각을 고쳤어요: %.1f°\n";
+            text << S (format (how, effectiveSpkAngle));
         }
     }
     if (sessionMatches)

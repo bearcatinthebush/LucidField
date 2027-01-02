@@ -29,6 +29,15 @@ juce::String reflectionName (const xtc::xray::Reflection& rf)
 }
 
 juce::String whole (float v) { return juce::String ((int) std::lround (v)); }
+
+// A length in the room, told as roughly as it is known: "약 190 cm". Where a surface would be is reckoned from the loudspeakers'
+// distance, and a measurement tells that only within a quarter metre or more
+juce::String aboutCm (float v)
+{
+    const float step = v < 12.5f ? 5.0f : 10.0f;
+    const int cm = std::isfinite (v) ? (int) std::lround (step * std::round (v / step)) : 0;
+    return cm <= 0 ? juce::String ("0 cm") : K ("약 ") + juce::String (cm) + " cm";
+}
 } // namespace
 
 //==============================================================================
@@ -760,17 +769,17 @@ juce::String ResponseView::reflectionTooltip (const xtc::xray::Reflection& rf) c
 {
     juce::String t = reflectionName (rf);
     if (rf.geomKind == 1 || rf.geomKind == 2)
-        t = (rf.geomKind == 2 ? K ("좌우 대칭 벽") : rf.side < 0 ? K ("좌측 벽") : K ("우측 벽")) + K (" 추정: 스피커 옆 ") + whole (rf.spkWallGapCm)
-          + K (" cm (중앙에서 ") + whole (rf.wallDistCm) + K (" cm) · 반사점 귀 앞 ") + whole (rf.hitForwardCm) + " cm";
+        t = (rf.geomKind == 2 ? K ("좌우 대칭 벽") : rf.side < 0 ? K ("좌측 벽") : K ("우측 벽")) + K (" 추정: 스피커 옆 ") + aboutCm (rf.spkWallGapCm)
+          + K (" (중앙에서 ") + aboutCm (rf.wallDistCm) + K (") · 반사점 귀 앞 ") + aboutCm (rf.hitForwardCm);
     else if (rf.geomKind == 3)
-        t = (rf.category == 0 ? K ("책상·모니터 면 추정: ") : t + K (" 추정: 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 ") + whole (rf.planeOffsetCm)
-          + K (" cm · 반사점 앞 ") + whole (rf.hitForwardCm) + " cm";
+        t = (rf.category == 0 ? K ("책상·모니터 면 추정: ") : t + K (" 추정: 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 ") + aboutCm (rf.planeOffsetCm)
+          + K (" · 반사점 앞 ") + aboutCm (rf.hitForwardCm);
     else if (rf.geomKind == 4)
-        t = K ("뒷벽 추정: 머리 뒤 약 ") + whole (rf.rearDistCm) + " cm";
+        t = K ("뒷벽 추정: 머리 뒤 ") + aboutCm (rf.rearDistCm);
     t += K (" · 좌 ") + ui::number (rf.leftDb, 1) + K (" / 우 ") + ui::number (rf.rightDb, 1) + K (" dB · 반대귀 ") + ui::number (rf.contraDb, 1)
        + K (" dB · 일관성 ") + whole (100.0f * rf.coherence) + "%";
     if (rf.geomKind != 0)
-        t += K (" (1차 거울 반사 기하 추정치 · 스피커 거리·각도 기준)");
+        t += K (" (거울 반사로 어림한 자리)");
     return t;
 }
 
@@ -797,13 +806,13 @@ juce::String ResponseView::roomSummaryText (juce::Time day)
     for (size_t i = 0; i < juce::jmin<size_t> (r.reflections.size(), 3); ++i)
     {
         const auto& rf = r.reflections[i];
-        t += "  " + juce::String ((int) i + 1) + ") " + reflectionName (rf) + " " + num (rf.delayMs) + " ms (" + whole (rf.pathCm) + " cm) " + num (rf.relDb) + " dB";
+        t += "  " + juce::String ((int) i + 1) + ") " + reflectionName (rf) + " " + num (rf.delayMs) + " ms (" + aboutCm (rf.pathCm) + ") " + num (rf.relDb) + " dB";
         if (rf.geomKind == 1 || rf.geomKind == 2)
-            t += K (" — 스피커 옆 약 ") + whole (rf.spkWallGapCm) + K (" cm · 반사점 귀 앞 ") + whole (rf.hitForwardCm) + " cm";
+            t += K (" — 스피커 옆 ") + aboutCm (rf.spkWallGapCm) + K (" · 반사점 귀 앞 ") + aboutCm (rf.hitForwardCm);
         else if (rf.geomKind == 3)
-            t += (rf.category == 0 ? K (" — ") : K (" — 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 약 ") + whole (rf.planeOffsetCm) + K (" cm · 앞 ") + whole (rf.hitForwardCm) + " cm";
+            t += (rf.category == 0 ? K (" — ") : K (" — 천장이나 바닥이면 ")) + K ("귀-트위터 축에서 수직 ") + aboutCm (rf.planeOffsetCm) + K (" · 앞 ") + aboutCm (rf.hitForwardCm);
         else if (rf.geomKind == 4)
-            t += K (" — 머리 뒤 약 ") + whole (rf.rearDistCm) + " cm";
+            t += K (" — 머리 뒤 ") + aboutCm (rf.rearDistCm);
         t += "\n";
     }
     juce::StringArray modes;
@@ -857,8 +866,8 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     else if (hovering)
     {
         const float msVal = (float) pointed * xtc::xray::Report::kEtcStepMs;
-        const juce::String cap = juce::String (msVal, 1) + " ms (" + juce::String ((int) std::lround (msVal * 34.3f))
-                               + " cm) · L " + ui::number (rep.etcLeftDb[(size_t) pointed], 1)
+        const juce::String cap = juce::String (msVal, 1) + " ms (" + aboutCm (msVal * 34.3f)
+                               + ") · L " + ui::number (rep.etcLeftDb[(size_t) pointed], 1)
                                + " / R " + ui::number (rep.etcRightDb[(size_t) pointed], 1) + " dB";
         ui::sayIn (g, tiny, ui::ink(), cap, x0, 84.0f, capRight - x0);
     }
@@ -965,7 +974,7 @@ void ResponseView::paintRoomXRay (juce::Graphics& g)
     auto rowX    = [x0] (const xtc::xray::Reflection& rf) { return rf.relDb > -11.0f ? x0 + 11.0f : x0; };
     auto rowText = [] (const xtc::xray::Reflection& rf, bool withWay)
     {
-        return reflectionName (rf) + " " + juce::String (rf.delayMs, 1) + " ms" + (withWay ? " (" + whole (rf.pathCm) + " cm)" : juce::String());
+        return reflectionName (rf) + " " + juce::String (rf.delayMs, 1) + " ms" + (withWay ? " (" + aboutCm (rf.pathCm) + ")" : juce::String());
     };
     auto rowValue = [] (const xtc::xray::Reflection& rf) { return ui::number (rf.relDb, 1) + " dB"; };
     bool withWay = true;   // the smallest window has no room for the way in cm behind the longest name: then no row shows it
@@ -2448,7 +2457,7 @@ void SidePanel::update (const xtc::bridge::EngineTelemetry& t, bool externalEngi
     {
         const auto m = positionMessage();
         add (xCm, 0.05f); add (zCm, 0.05f); add (yawDeg, 0.5f); add (upCm, 0.1f); add (radarCm, 0.2f);
-        add (proc.getSpeakerHalfAngleDeg(), 0.2f); add (proc.getSpeakerDistCm(), 2.0f);
+        add (proc.getSpeakerHalfAngleDeg(), 0.2f);
         look << m.text << m.more << (int) m.warn << ' ' << (int) (habits.totalSec / 60)
              << ' ' << (int) seat.hasZero << ' ' << (int) tel.earsPositions << ' ' << proc.getCurveVersion();
     }
@@ -2546,18 +2555,17 @@ SidePanel::Message SidePanel::positionMessage() const
     return { K ("웹캠을 기다리고 있어요"), K ("USB 웹캠을 연결하면 저절로 시작해요") };
 }
 
-juce::String SidePanel::getTooltip()
+juce::String SidePanel::getTooltip() { return tooltipAt (getMouseXYRelative()); }
+
+juce::String SidePanel::tooltipAt (juce::Point<int> at)
 {
-    const auto at = getMouseXYRelative();
     if (aimPanel.isVisible() || at.y < 40) return {};
     if (tab == Tab::position)
     {
         if ((float) at.y >= spkTipTop && (float) at.y <= spkTipBottom)
         {
             const float ang = proc.getSpeakerHalfAngleDeg();
-            const float dist = proc.getSpeakerDistCm();
-            return K ("귀 측정으로 자동 인식된 스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1)
-                 + K ("°) · 거리 ") + juce::String ((int) std::lround (dist)) + K (" cm");
+            return K ("귀 측정으로 자동 인식된 스피커 배치: 반각 ") + juce::String (ang, 1) + K ("° (좌우 ") + juce::String (2.0f * ang, 1) + K ("°)");
         }
         if (habits.totalSec >= 60 && habitsTipY > 0.0f && (float) at.y >= habitsTipY - 12.0f && (float) at.y <= habitsTipY + 6.0f)
         {
