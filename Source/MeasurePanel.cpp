@@ -56,20 +56,22 @@ juce::File recordsRoot()
     return lfDir;
 }
 
+// On drives that are plugged in only. (juce's isOnRemovableDrive() says yes to network drives and CDs too: with a NAS the window
+// stood still while all of it was looked through.) The window waits for this: after a second and a half the newest so far does
 juce::File newestRecorderWav()
 {
     juce::Array<juce::File> roots;
     juce::File::findFileSystemRoots (roots);
     juce::File best;
     juce::Time bestTime;
+    const auto began = juce::Time::getMillisecondCounter();
     for (const auto& r : roots)
     {
-        if (! r.isOnRemovableDrive() || ! r.isDirectory()) continue;
-        int seen = 0;
-        for (const auto& e : juce::RangedDirectoryIterator (r, true, "*.wav", juce::File::findFiles))
+        if (GetDriveTypeW (r.getFullPathName().toWideCharPointer()) != DRIVE_REMOVABLE || ! r.isDirectory()) continue;
+        for (const auto& e : juce::RangedDirectoryIterator (r, true, "*", juce::File::findFiles))
         {
-            if (++seen > 5000) break;
-            if (e.getModificationTime() > bestTime) { bestTime = e.getModificationTime(); best = e.getFile(); }
+            if (juce::Time::getMillisecondCounter() - began > 1500) return best;
+            if (e.getFile().hasFileExtension ("wav") && e.getModificationTime() > bestTime) { bestTime = e.getModificationTime(); best = e.getFile(); }
         }
     }
     return best;
@@ -376,6 +378,7 @@ MeasurePanel::~MeasurePanel()
 {
     stopTimer();
     setPreviewing (false);
+    closing = true;
     cancel = true;
     if (worker.joinable())
         worker.join();
@@ -429,13 +432,15 @@ xtc::meas::Sequence MeasurePanel::sequenceFor (Mode m, bool usb) const
     return check.toSequence();
 }
 
+// Until there is a result. The sequence knows neither how long somebody takes to change the pose nor the computing: six real
+// takes of eight poses lasted 142 to 204 s (the middle one 156), and the result came 36 s after them with the closing step
 double MeasurePanel::modeLengthSec (Mode m, bool usb) const
 {
+    const double closingStep = xtc::closedloop::ClosedLoopSpec::makeInlineUsb().length();
     if (m == Mode::poses8)
-        return usb ? (sequenceFor (m, true).length() + xtc::closedloop::ClosedLoopSpec::makeInlineUsb().length() + 30.0)
-                   : (sequenceFor (m, false).length() + 20.0);
+        return sequenceFor (m, usb).length() + 42.0 + (usb ? closingStep + 21.0 : 0.0);
     if (m == Mode::front2 && usb)
-        return 10.0 + xtc::closedloop::ClosedLoopSpec::makeInlineUsb().length();
+        return sequenceFor (m, true).length() + closingStep + 8.0;
     return sequenceFor (m, usb).length();
 }
 
@@ -635,7 +640,7 @@ juce::String MeasurePanel::statusLine() const
             const int rem = juce::jmax (0, (int) std::ceil (cl.length() - inlinePhase2Elapsed.load()));
             return K ("마무리 2차 보정 · ") + juce::String (rem) + K ("초 남았어요");
         }
-        if (ph == 4) return K ("마무리 2차 보정 계산 중");
+        if (ph == 4) return cancel.load() ? juce::String() : K ("마무리 2차 보정 계산 중");
         if (t < 0.0 || t < seq.wait) return {};
         if (guided.load())
             return juce::String (juce::jlimit (1, seq.positions, guidedZone.load() + 1)) + " / " + juce::String (totalSteps);
@@ -656,6 +661,15 @@ juce::String MeasurePanel::statusLine() const
     if (guided.load())
         return juce::String (juce::jlimit (1, seq.positions, guidedZone.load() + 1)) + " / " + juce::String (seq.positions);
     return juce::String (seq.poseAt (t) + 1) + " / " + juce::String (seq.positions) + ", " + juce::String (juce::jmax (0, (int) std::ceil (seq.length() - t))) + K ("초 남았어요");
+}
+
+bool MeasurePanel::otherMicThanInUse() const
+{
+    if (proc.getMyEarsPositions() <= 0) return false;
+    const auto mc = proc.getDualMicCal();
+    uint64_t l = 0, r = 0;
+    proc.getCurrentEarsMicCalHashes (l, r);
+    return proc.getCurrentEarsMicCalMask() != mc.mask() || l != mc.hashL() || r != mc.hashR();
 }
 
 MeasurePanel::Scene MeasurePanel::sceneNow() const
@@ -684,7 +698,13 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 if (mode == Mode::front2)
                 {
                     s.head = K ("편하게 기대어 정면을 보세요");
-                    say (K ("L이 왼쪽 귀예요. 정면만 새로 재고 기존 다중 자세는 그대로 이어 써요."));
+                    if (otherMicThanInUse())
+                    {
+                        say (K ("L이 왼쪽 귀예요. 정면만 새로 재요."));
+                        say (K ("마이크 보정이 전과 달라서, 움직일 때 쓰던 필터는 빠져요."), true);
+                    }
+                    else
+                        say (K ("L이 왼쪽 귀예요. 정면만 새로 재고 기존 다중 자세는 그대로 이어 써요."));
                     say (noPhantom, true);
                     say (usbReady() ? K ("녹음기가 연결됐어요. 정면 측정 뒤 2차 정밀 보정까지 한 번에 끝나요.")
                                     : K ("시작을 누르고 ") + juce::String ((int) waitSec) + K ("초 안에 녹음을 켜 주세요."));
@@ -772,6 +792,8 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                          + ui::number (result.refineLowAfter, 1) + K (" · 중음 ") + ui::number (result.refineMidBefore, 1) + " → "
                          + ui::number (result.refineMidAfter, 1) + K (" dB, 교차검증 ")
                          + ui::number ((float) result.refineGainDb, 2, true) + K (" dB)"));
+                if (result.closingSkipped)
+                    say (K ("마무리 보정은 건너뛰었어요. 앞에서 잰 것은 그대로 쓸 수 있어요."));
                 if (previewing)
                     say (K ("지금은 새 측정값으로 들려요. 아직 바꾼 것은 아니에요."));
                 else if (shown == 0 && still)
@@ -817,12 +839,18 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
 
             case Outcome::stopped:
                 s.head = K ("멈췄어요");
-                say (K ("다시 재려면 시작을 누르세요."));
+                if (result.recording != juce::File())
+                    say (K ("녹음은 남아 있어요. 녹음 파일 열기를 누르면 이어서 계산할 수 있어요."));
+                else
+                    say (K ("다시 재려면 시작을 누르세요."));
                 break;
 
             case Outcome::failed:
-                s.head = running == Job::analyze ? K ("이 녹음은 쓸 수 없어요") : K ("재지 못했어요");
+                s.head = hasResultToUse()        ? K ("저장하지 못했어요")
+                       : running == Job::analyze ? K ("이 녹음은 쓸 수 없어요") : K ("재지 못했어요");
                 say (result.error, true);
+                if (hasResultToUse())
+                    say (K ("잰 것은 그대로 있어요. 아래에서 다시 누르면 돼요."));
                 break;
 
             case Outcome::inUse:
@@ -893,7 +921,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
         if (ph == 4)
         {
             s.pose = s.poses;
-            s.head = K ("마무리 보정을 계산하고 있어요");
+            s.head = cancel.load() ? K ("정리하고 있어요") : K ("마무리 보정을 계산하고 있어요");
             say (K ("잠시만 기다려 주세요."));
             return s;
         }
@@ -1402,7 +1430,7 @@ void MeasurePanel::updateButtons()
 void MeasurePanel::chooseRecording()
 {
     if (worker.joinable()) return;
-    const auto newest = newestRecorderWav();
+    const auto newest = outcome == Outcome::stopped && result.recording.existsAsFile() ? result.recording : newestRecorderWav();
     const auto from = newest != juce::File() ? newest : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
     chooser = std::make_unique<juce::FileChooser> (K ("녹음한 WAV 파일을 고르세요"), from, "*.wav;*.WAV");
     juce::Component::SafePointer<MeasurePanel> safe (this);
@@ -1551,6 +1579,8 @@ bool MeasurePanel::pollJob()
     outcome = result.error.isNotEmpty() ? (cancel.load() ? Outcome::stopped : Outcome::failed)
             : result.checked            ? Outcome::checked
             : result.file != juce::File() ? Outcome::measured : Outcome::played;
+    if (outcome != Outcome::stopped || ! result.recording.existsAsFile())
+        result.recording = juce::File();
     if (outcome == Outcome::played)
         lastPlayedSessionMs = result.playedSessionMs;
     else if (outcome == Outcome::stopped || outcome == Outcome::failed || ! result.keepPendingTpl)
@@ -1627,11 +1657,16 @@ void MeasurePanel::useMeasurement()
                  ? (result.refineApplied ? K ("정면과 2차 보정은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.")
                                          : K ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요."))
              : how.otherSetup ? K ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 정밀 측정으로 재 주세요.")
+             : how.otherMic ? K ("마이크 보정이 달라져서 정면만 맞춰요. 움직임까지 맞추려면 정밀 측정으로 재 주세요.")
+             : how.otherFormat ? K ("녹음 방식이 달라져서 정면만 맞춰요. 움직임까지 맞추려면 정밀 측정으로 재 주세요.")
              : result.refineApplied ? K ("1차 측정과 2차 폐루프 정밀 보정을 함께 적용했어요. 언제든 원복할 수 있어요.")
                                     : K ("이제 이 값으로 소리를 맞춰요.");
     addLog (K ("귀 측정 파일을 바꿨어요: ") + target.getFullPathName());
-    if (how.keptPoses || how.otherSetup)
-        addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
+    if (how.otherFormat)
+        addLog (K ("움직였을 때의 필터는 뺐어요 (샘플레이트나 형식이 전과 다름)."));
+    else if (how.keptPoses || how.leftOut())
+        addLog (K (how.keptPoses ? "움직였을 때의 필터는 전에 잰 것을 이어 써요"
+                 : how.otherMic  ? "움직였을 때의 필터는 뺐어요, 마이크 보정이 전과 다름" : "움직였을 때의 필터는 뺐어요") + K (" (배치가 닮은 정도 ")
                 + juce::String (juce::roundToInt (100.0 * how.match.similarity)) + K ("%, 좌우 도달 차이 ") + ui::number ((float) how.match.speakerLagUs, 0, true) + K (" us)."));
 
     auto cal = result.calibration;
@@ -2428,7 +2463,8 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
         if (rec.empty() || rec[0].empty())
             return fail (K (kNothingRecorded));
         newRecordDir();
-        writeWav (U (recordDir.getChildFile (K ("녹음.wav")).getFullPathName()), fs, rec);
+        out.recording = recordDir.getChildFile (K ("녹음.wav"));
+        writeWav (U (out.recording.getFullPathName()), fs, rec);
         xtc::ht::saveMeasurePoseSession (liveSession, U (recordDir.getChildFile (K (kSessionName)).getFullPathName()));     // when its sweeps were: to read it again
     }
     else
@@ -2490,7 +2526,7 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
             else if (liveVerifyMetaFile.existsAsFile())
             {
-                std::istringstream iss (liveVerifyMetaFile.loadFileAsString().trim().toStdString());
+                xtc::ht::TextIn iss (liveVerifyMetaFile.loadFileAsString().trim().toStdString());
                 int64_t ts = 0; int onI = 0, lkI = 0, xtcI = 1, tapsI = 0; float px = 0, pz = 0, py = 0, pf = 0;
                 if (iss >> ts >> onI >> lkI >> xtcI >> tapsI >> px >> pz >> py >> pf)
                 {
@@ -3141,12 +3177,13 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
                 // Phase 2 capture done -> release bypass lease immediately before ILC math
                 livePhase2Lease.reset();
 
-                if (cancel.load())
-                    return fail (K ("측정을 멈췄어요."));
-
                 inlinePhase = 4;
                 bool mergedXtcr = false;
-                if (clPlayed && ! recCl.empty() && ! recCl[0].empty())
+                if (cancel.load())
+                {
+                    // Every pose is in by now: a stop leaves out the closing step, not the three minutes before it
+                }
+                else if (clPlayed && ! recCl.empty() && ! recCl[0].empty())
                 {
                     writeWav (U (recordDir.getChildFile (K ("녹음_2차폐루프.wav")).getFullPathName()), fsCl, recCl);
                     RawFile refinedRaw;
@@ -3190,6 +3227,13 @@ void MeasurePanel::work (Job job, juce::File wav, int64_t playedSessionMs)
             }
         }
         livePhase2Lease.reset();
+        if (closing.load())
+            return fail (K ("측정을 멈췄어요."));
+        if (job == Job::live && cancel.load() && ! out.refineApplied)
+        {
+            out.closingSkipped = true;
+            text << K ("마무리 보정은 멈춰서 건너뛰었어요 (1차 측정 결과는 그대로 보존됐어요)\n");
+        }
 
         out.file = file;
         out.depth = compareFrontFilters (U (file.getFullPathName()), existingPath);

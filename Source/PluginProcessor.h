@@ -544,6 +544,7 @@ private:
     std::string earsFileId();                         // content id of the active ear file (cached by its time and size)
     bool webcamElsewhere() const;
     bool webcamStands() const;
+    float webcamAspect() const;
     void rememberSeatZero (const xtc::ht::PersistedConfig& zero, const std::string& folder);
     std::string seatEarsId;
     int64_t seatEarsStamp = 0, seatCheckedMs = 0;

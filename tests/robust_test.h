@@ -1,6 +1,7 @@
 // Damaged files, several programs at the same moment, a host that writes its numbers with a comma (the audit of 2027-01-01).
 // Nothing of this PC is touched: every file lies in a folder of its own below %TEMP%. Included by processor_test.cpp
 #pragma once
+#include "AppUpdater.h"
 #include "ClosedLoop.h"
 #include "DynamicConvolver.h"
 #include "EarProfiles.h"
@@ -531,6 +532,22 @@ inline void habitsAndNumbers (Check check)
     if (! (comma && commaRan)) std::printf ("[numbers] the country with a comma: there %d, read %d\n", commaRan ? 1 : 0, comma ? 1 : 0);
     check (comma && commaRan, "numbers: read and written the same where a comma stands before the decimals");
 
+    // The file of a microphone from such a country, parted by blanks, tabs or semicolons. Where commas part the numbers they still do
+    const auto reads = [] (const std::string& text, std::vector<double> db, double phase)
+    {
+        xtc::miccal::MicCalCurve c;
+        if (! c.parseFromText (text, "c.cal") || c.magDb.size() != db.size() || c.freqHz.front() != 20.0 || c.freqHz.back() != 16000.0) return false;
+        for (size_t i = 0; i < db.size(); ++i) if (std::abs (c.magDb[i] - db[i]) > 1.0e-9) return false;
+        return std::abs (c.phaseDeg.front() - phase) < 1.0e-9;
+    };
+    const std::vector<double> db { -1.3, 0.0, 0.25 };
+    const bool withCommas = reads ("20 -1,3\n1000 0\n16000 0,25\n", db, 0.0) && reads ("20,0\t-1,3\t2,5\r\n1000,0\t0,0\t0,5\r\n16000,0\t0,25\t-1,5\r\n", db, 2.5)
+                         && reads ("20;-1,3;\n1000;0;\n16000;+2,5e-1; # at 1.5 m, 23 C\n", db, 0.0);
+    const bool asBefore   = reads ("20,-1.3\n1000,0\n16000,.25\n", db, 0.0) && reads ("20, -1.3, 2.5\n1000, 0, 0.5 // 1,5 m\n16000, 0.25, -1.5\n", db, 2.5)
+                         && reads ("20,-1,3\n1000,0,0 \n16000,1,-3# end\n", { -1.0, 0.0, 1.0 }, 3.0) && reads ("20 , -1 , 3\n1000 , 0 , 0\n16000, 1, -3\n", { -1.0, 0.0, 1.0 }, 3.0);
+    if (! (withCommas && asBefore)) std::printf ("[microphone] decimal commas %d, commas between numbers %d\n", withCommas ? 1 : 0, asBefore ? 1 : 0);
+    check (withCommas && asBefore, "microphone: decimal commas are read where something else parts the numbers");
+
     // Three whole turns more in the file say the same. The faded edges of the phase must not notice them
     xtc::miccal::MicCalCurve one, three;
     std::vector<xtc::cd> x, y;
@@ -541,6 +558,139 @@ inline void habitsAndNumbers (Check check)
     for (size_t k = 0; k < x.size(); ++k) most = std::max (most, std::abs (x[k] - y[k]));
     std::printf ("[microphone] phase given three turns later: the correction differs by %.1e at most\n", most);
     check (parsed && most < 1.0e-6, "microphone: whole turns in the phase of its file change nothing");
+}
+
+// After an update with administrator's rights the sound of Windows comes back, also where the service needs a while to stop
+inline void soundComesBack (Check check)
+{
+    DWORD waited = 0;
+    int asked = 0, refusals = 0;
+    const auto run = [&] (std::vector<DWORD> states, int refused)
+    {
+        waited = 0; asked = 0; refusals = refused;
+        size_t at = 0;
+        return xtc::updater::startUntilItRuns ([&] { return states[std::min (at, states.size() - 1)]; },
+                                               [&] { ++asked; if (refusals > 0) --refusals; else ++at; },
+                                               [&] (DWORD ms) { waited += ms; if (states[std::min (at, states.size() - 1)] != SERVICE_STOPPED) ++at; });
+    };
+    const bool slow    = run ({ SERVICE_STOP_PENDING, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_RUNNING }, 2) && asked == 3 && waited < 3000;
+    const bool there   = run ({ SERVICE_RUNNING }, 0) && asked == 0 && waited == 0;
+    const bool unknown = run ({ 0, 0, SERVICE_STOPPED, SERVICE_RUNNING }, 0) && asked == 1;
+    const bool never   = ! run ({ SERVICE_STOPPED }, 1000000) && asked == 120 && waited == 30000;
+    check (slow && there && unknown && never, "update: the sound of Windows is started until it runs");
+}
+
+// The entry that starts the tracker at login is written when it differs and left alone otherwise. In a registry of the test's own
+inline void autostartEntry (Check check)
+{
+    const Folder dir ("autostart");
+    HKEY run = nullptr;
+    const bool opened = RegLoadAppKeyW (std::filesystem::u8path (dir ("run.hive")).c_str(), &run, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS;
+    const auto has = [&] (const wchar_t* name)
+    {
+        wchar_t v[512] = {};
+        DWORD bytes = sizeof (v) - 2;
+        return RegQueryValueExW (run, name, nullptr, nullptr, (BYTE*) v, &bytes) == ERROR_SUCCESS ? std::wstring (v) : std::wstring (L"(none)");
+    };
+    const wchar_t* now = L"LucidField Tracker";
+    const wchar_t* then = L"ClearXTC Tracker";
+    bool ok = opened;
+    if (opened)
+    {
+        using xtc::ht::putAutostart;
+        RegSetValueExW (run, then, 0, REG_SZ, (const BYTE*) L"old", 8);
+        ok = putAutostart (run, L"") && has (then) == L"(none)" && ! putAutostart (run, L"")
+          && putAutostart (run, L"\"C:\\a\\t.exe\" --background") && has (now) == L"\"C:\\a\\t.exe\" --background" && ! putAutostart (run, L"\"C:\\a\\t.exe\" --background")
+          && putAutostart (run, L"\"C:\\b\\t.exe\" --background") && has (now) == L"\"C:\\b\\t.exe\" --background" && putAutostart (run, L"") && has (now) == L"(none)";
+        RegCloseKey (run);
+    }
+    check (ok, "autostart: written only when it differs");
+}
+
+// The files of the app in a country with a comma: the same bytes as at home, and read the same
+inline void settingsAbroad (Check check)
+{
+    using namespace xtc::ht;
+    namespace pro = xtc::profiles;
+    const Folder dir ("abroad");
+    const std::string sig = dir.dir.u8string(), poses = dir ("poses.txt"), history = dir ("history.txt"), verify = dir ("verify.txt");
+    const auto all = [&]
+    {
+        std::string s;
+        for (const char* name : { "LucidField-headtrack.cfg", "LucidField-seat-zero.txt", "headtrack-profile.cfg", "profiles/index.txt", "poses.txt", "history.txt", "verify.txt", xtc::updater::kUpdateStateFileName })
+            s += "[" + std::string (name) + "]\n" + bytesOf (dir (name));
+        return s;
+    };
+
+    PersistedConfig cfg;
+    cfg.enabled = cfg.hasZero = cfg.lensAcousticCalibrated = cfg.speakerGeometryManual = true;
+    cfg.preferredCamera = "Kamera 2,5K / 1.000";
+    cfg.cameraDistCm = 185.194f;       cfg.acousticScaleFactor = 0.8512f; cfg.zeroCx = 0.512345f;          cfg.zeroCy = 0.498761f;         cfg.zeroFaceW = 0.0571234f;
+    cfg.zeroYawDeg = -1.2345f;         cfg.recenterToken = 1234567;       cfg.zeroFollowed = 57321;        cfg.faceDepthScale = 1.187f;    cfg.lensTanHalfHfov2 = 1.6123f;
+    cfg.speakerHalfAngleDeg = 28.8433f; cfg.speakerDistCm = 185.969f;     cfg.speakerDistWeight = 1234.56f; cfg.speakerDistLagUs = 212.34f; cfg.lensRadialK1 = -0.0321f;
+    SeatZero seat;
+    seat.earsId = "4f00ba"; seat.camera = cfg.preferredCamera; seat.cx = 0.487654f; seat.cy = 0.51f; seat.faceW = 0.0612345f; seat.yawDeg = 2.75f; seat.camDistCm = 172.5f; seat.savedMs = 1767225600123;
+    pro::ProfileHeadTrack own;
+    own.hasZero = own.lensAcousticCalibrated = own.speakerGeometryManual = own.roomTurn.valid = true;
+    own.zeroCx = 0.4321f; own.cameraDistCm = 201.25f; own.speakerDistWeight = 2345.6f; own.lensTanHalfHfov2 = 1.4567f; own.roomTurn.roomW = 1920; own.roomTurn.roomH = 1080; own.roomTurn.focal = 0.66755f;
+    for (int k = 0; k < 9; ++k) own.roomTurn.m[k] = k % 4 == 0 ? 0.9999f : 0.0012f * (float) k;
+    pro::ProfileStoreState list;
+    list.activeId = "default";
+    list.list.push_back ({ "default", pro::defaultProfileNameUtf8(), 1767225600123, 1767225601234 });
+    MeasurePoseSession m;
+    m.createdEpochMs = 1767225600123; m.webcamDriven = m.webcamUsed = true; m.camDistAtCapture = 185.25f; m.scaleAtCapture = 0.85f; m.lensRadialK1AtCapture = -0.0125f; m.frameAspectAtCapture = 0.75f; m.heardAfterSec = 0.1235;
+    for (int z = 0; z < 8; ++z)
+        m.zones.push_back ({ z, 15.123456 + 12.5 * z, 18.654321 + 12.5 * z, z != 3, 0.5f * (float) z, -3.25f, 15.125f, 0.0625f, 0.125f, 0.51234f, 0.49876f, 0.05712f, -1.5f, 1234 });
+    LiveVerifySessionRecord v;
+    v.createdEpochMs = 1767225600123; v.htOn = true; v.activeTaps = 8192; v.xCm = -1.25f; v.zCm = 3.5f; v.yawDeg = 0.75f; v.fps = 59.9f;
+    xtc::updater::UpdateState up;
+    up.lastCheckMs = 1767225600123; up.latestVersion = "1.19.2"; up.progressPct = 42;
+
+    const auto save = [&]
+    {
+        std::error_code ec;
+        fs::remove (fs::u8path (history), ec); fs::remove (fs::u8path (verify), ec);
+        return savePersistedConfig (cfg, sig) && saveSeatZero (seat, sig) && pro::saveProfileHeadTrack (dir.dir, own) && pro::saveIndex (sig, list) && xtc::updater::saveUpdateStateIn (dir.dir, up)
+            && saveMeasurePoseSession (m, poses) && appendMeasurePoseHistory (m, history) && appendMeasurePoseHistory (m, history) && appendLiveVerifyHistory (v, verify) && appendLiveVerifyHistory (v, verify);
+    };
+    const bool saved = save();
+    const std::string home = all();
+    std::string away;
+    bool ran = false, read = false, right = false, old = false;
+    {
+        const CommaCountry abroad;
+        ran = abroad.there;
+        const float cx = cfg.zeroCx, angle = cfg.speakerHalfAngleDeg, lag = cfg.speakerDistLagUs;
+        cfg = loadPersistedConfig (sig); seat = loadSeatZero (sig); list = pro::loadIndex (sig); up = xtc::updater::loadUpdateStateIn (dir.dir);
+        const auto past = loadMeasurePoseHistory (history);
+        const auto checked = loadLiveVerifyHistory (verify);
+        read = pro::loadProfileHeadTrack (dir.dir, own) && loadMeasurePoseSession (poses, m) && seat.valid && past.size() == 2 && past[1].zones.size() == 8 && checked.size() == 2;
+        right = std::abs (cfg.zeroCx - cx) < 1.0e-5f && std::abs (cfg.speakerHalfAngleDeg - angle) < 1.0e-3f && std::abs (cfg.speakerDistLagUs - lag) < 1.0e-2f && cfg.recenterToken == 1234567u && own.roomTurn.valid
+            && read && std::abs (past[0].zones[7].actualStartR - 106.154321) < 1.0e-6 && ! past[1].zones[3].camValid && past[0].zones[2].samples == 1234 && std::abs (checked[1].fps - 59.9f) < 1.0e-4f;
+        read = read && save();                              // what was read is written again, now with the comma
+        away = all();
+        // As a version before 1.19.2 left it there
+        write (dir ("LucidField-headtrack.cfg"), "enabled=1\nhas_zero=1\nzero_cx=0,512345\nzero_face_w=0,0571234\nspeaker_dist_cm=185,969\nlens_acoustic=1\nlens_tan_hfov2=1,6123\n");
+        const auto was = loadPersistedConfig (sig);
+        MeasurePoseSession commas;
+        std::string text = measurePoseText (m);
+        for (char& c : text) if (c == '.') c = ',';
+        old = std::abs (was.zeroCx - 0.512345f) < 1.0e-5f && std::abs (was.zeroFaceW - 0.0571234f) < 1.0e-6f && std::abs (was.speakerDistCm - 185.969f) < 1.0e-2f && std::abs (was.lensTanHalfHfov2 - 1.6123f) < 1.0e-4f
+           && readMeasurePoseText (text, commas) && commas.zones.size() == 8 && std::abs (commas.zones[7].actualStartR - 106.154321) < 1.0e-6;
+    }
+    if (! (saved && ran && read && right && home == away && old))
+        std::printf ("[abroad] saved %d, there %d, read %d, right %d, the same bytes %d, old files %d\n", saved ? 1 : 0, ran ? 1 : 0, read ? 1 : 0, right ? 1 : 0, home == away ? 1 : 0, old ? 1 : 0);
+    check (saved && ran && read && right && home == away && old && home.find ("zero_cx=0.512345") != std::string::npos,
+           "settings, zero, profiles and measuring poses: the same files where a comma stands before the decimals, and old ones are understood");
+
+    // A line cut off or damaged is left out, the others stay
+    std::string cut = measurePoseText (m), odd = cut;
+    cut.resize (cut.rfind ("zone=7") + 30);
+    odd.replace (odd.find ("15.1250", odd.find ("zone=5")), 7, "nan    ");
+    MeasurePoseSession left, rest;
+    check (readMeasurePoseText (cut, left) && left.zones.size() == 7 && readMeasurePoseText (odd, rest) && rest.zones.size() == 7 && rest.zones[5].zoneIndex == 6
+           && ! readMeasurePoseText ("", rest) && ! readMeasurePoseText ("version=2\n" + cut.substr (cut.find ('\n') + 1), rest),
+           "measuring poses: a damaged line is left out, a file of another kind is refused");
 }
 
 // The list of the profiles: held by another program, damaged, gone, from a later version. Nobody's measurement gets lost by it
@@ -647,5 +797,8 @@ inline void run (Check check)
     bankChange (check);
     cliAndCancel (check);
     habitsAndNumbers (check);
+    settingsAbroad (check);
+    soundComesBack (check);
+    autostartEntry (check);
 }
 } // namespace robusttest

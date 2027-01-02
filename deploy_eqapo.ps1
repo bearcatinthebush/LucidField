@@ -35,6 +35,17 @@ Copy-Item -Recurse -Force (Join-Path $Build '*') $dst
 $dll = Join-Path $dst 'Contents\x86_64-win\LucidField.vst3'
 Write-Host "Installed: $dst"
 
+# Equalizer APO takes a line for UTF-8 and, when it is none, for the code page of Windows (CP949 in Korea). With $bytewise every byte is
+# one character: a file that is changed that way keeps all its other bytes, in whatever way it was saved
+$bytewise = [Text.Encoding]::GetEncoding(28591)
+function Read-EqApoLines([string]$Path) {
+    $utf8 = New-Object Text.UTF8Encoding($false, $true)
+    foreach ($raw in ($bytewise.GetString([IO.File]::ReadAllBytes($Path)) -split '\r?\n')) {
+        $b = $bytewise.GetBytes($raw)
+        try { $utf8.GetString($b) } catch { [Text.Encoding]::GetEncoding(0).GetString($b) }
+    }
+}
+
 function Get-EqApoConfigFiles([string]$RootDir, [string]$EntryPath) {
     $rootFull = [IO.Path]::GetFullPath($RootDir).TrimEnd('\') + '\'
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -50,8 +61,7 @@ function Get-EqApoConfigFiles([string]$RootDir, [string]$EntryPath) {
         if (-not $seen.Add($full)) { continue }
         $list.Add($full)
         try {
-            $lines = [IO.File]::ReadAllLines($full)
-            foreach ($ln in $lines) {
+            foreach ($ln in @(Read-EqApoLines $full)) {
                 $t = $ln.TrimStart([char]0xFEFF, ' ', "`t")
                 if ($t -match '(?i)^Include:\s*(.+)$') {
                     $inc = $Matches[1].Trim().Trim('"')
@@ -68,19 +78,20 @@ function Get-EqApoConfigFiles([string]$RootDir, [string]$EntryPath) {
 
 $cfgFiles = Get-EqApoConfigFiles $configDir $cfg
 if ($cfgFiles.Count -gt 0) {
-    $pattern = '(?im)^(?:\uFEFF)?([ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+)("[^"\r\n]*(?:LucidField|ClearXTC)[^"\r\n]*"|[^\s"]*(?:LucidField|ClearXTC)[^\s"]*)'
-    $lib = if ($dll -match '\s') { '"' + $dll + '"' } else { $dll }
+    $pattern = '(?im)^([ \t]*#?[ \t]*VSTPlugin:[ \t]*Library[ \t]+)("[^"\r\n]*(?:LucidField|ClearXTC)[^"\r\n]*"|[^\s"]*(?:LucidField|ClearXTC)[^\s"]*)'
+    $lib = $bytewise.GetString([Text.Encoding]::UTF8.GetBytes($(if ($dll -match '\s') { '"' + $dll + '"' } else { $dll })))
     $totalRep = 0
     foreach ($fPath in $cfgFiles) {
-        $text = [IO.File]::ReadAllText($fPath)
+        $text = $bytewise.GetString([IO.File]::ReadAllBytes($fPath)) -replace '^\xEF\xBB\xBF', ''
         $n = ([regex]::Matches($text, $pattern)).Count
         if ($n -gt 0) {
             Copy-Item -LiteralPath $fPath -Destination "$fPath.bak-$stamp" -Force
             $text = [regex]::Replace($text, $pattern, [Text.RegularExpressions.MatchEvaluator] { param($m) $m.Groups[1].Value + $lib })
             $tmpCfg = "$fPath.tmp-$stamp"
-            [IO.File]::WriteAllText($tmpCfg, $text, (New-Object Text.UTF8Encoding($false)))
+            $bytes = $bytewise.GetBytes($text)
+            [IO.File]::WriteAllBytes($tmpCfg, $bytes)
             try { [IO.File]::Replace($tmpCfg, $fPath, $null) } catch {
-                [IO.File]::WriteAllText($fPath, $text, (New-Object Text.UTF8Encoding($false)))
+                [IO.File]::WriteAllBytes($fPath, $bytes)
                 Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
             }
             $fDir = Split-Path -Parent $fPath
@@ -257,7 +268,7 @@ if (($htEnabled -or $autoUpdateEnabled) -and (Test-Path $newTrackerExe)) {
 Start-Sleep -Seconds 3
 $cfgNowParts = @()
 foreach ($fPath in $cfgFiles) {
-    if (Test-Path -LiteralPath $fPath) { $cfgNowParts += [IO.File]::ReadAllText($fPath) }
+    if (Test-Path -LiteralPath $fPath) { $cfgNowParts += Read-EqApoLines $fPath }
 }
 $cfgNow = $cfgNowParts -join "`n"
 # What the configuration names stays (the name as a whole part of a path), and so do the newest of the others, to go back to, and what

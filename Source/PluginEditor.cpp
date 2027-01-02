@@ -2540,7 +2540,7 @@ SidePanel::Message SidePanel::positionMessage() const
     if (trackerAlive && pose.status == xtc::ht::kStatusCameraError)
         return { K ("카메라를 열 수 없어요"), K ("다른 앱이 쓰고 있는지 확인해 주세요"), true };
     if (ctrl.preferredCamera[0] != '\0')
-        return { K ("고른 웹캠이 연결되어 있지 않아요"), K ("USB 연결을 확인해 주세요"), true };
+        return { K ("고른 웹캠이 연결되어 있지 않아요"), K ("USB 연결을 확인하거나 다른 웹캠을 골라 주세요"), true };
     return { K ("웹캠을 기다리고 있어요"), K ("USB 웹캠을 연결하면 저절로 시작해요") };
 }
 
@@ -2715,7 +2715,7 @@ void SidePanel::paintPosition (juce::Graphics& g)
             const int ax = (int) std::lround (std::abs (dx));
             const int az = (int) std::lround (std::abs (dz));
             if (std::abs (dx) >= 2.5f && ax > 0)
-                dirs.add ((dx > 0.0f ? K ("왼쪽 ") : K ("오른쪽 ")) + juce::String (ax) + " cm");
+                dirs.add ((dx > 0.0f ? K ("왼쪽으로 ") : K ("오른쪽으로 ")) + juce::String (ax) + " cm");
             if (std::abs (dz) >= 2.5f && az > 0)
                 dirs.add ((dz > 0.0f ? K ("뒤로 ") : K ("앞으로 ")) + juce::String (az) + " cm");
             if (dirs.isEmpty())
@@ -2725,7 +2725,7 @@ void SidePanel::paintPosition (juce::Graphics& g)
             }
             else
             {
-                coach    = (distCm <= 9.0f ? K ("핵심 영역 · ") : K ("권장 이동: ")) + dirs.joinIntoString (K (" · "));
+                coach    = K ("정중앙까지 ") + dirs.joinIntoString (K (" · "));      // the way to go, not the place
                 coachCol = distCm <= 9.0f ? ui::sub() : ui::ink();
             }
         }
@@ -2970,7 +2970,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     view.onRoomMenu          = [this] (juce::Component& button) { openRoomMenu (button); };
 
     auditionButton.setButtonText (K ("입체 체감음"));
-    auditionButton.setTooltip (K ("좌·중앙·우 및 360° 회전 체감음을 재생해 XTC 효과를 바로 비교해요."));
+    auditionButton.setTooltip (K ("왼쪽, 가운데, 오른쪽, 좌우로 도는 소리를 차례로 들려줘요. XTC를 껐다 켜며 비교해 보세요."));
     auditionButton.onClick = [this] { toggleAudition(); };
     measureButton.setButtonText (K ("귀 측정"));
     measureButton.setTooltip (K ("내 귀와 방을 측정해 맞춤 XTC 필터를 만들고 방 진단을 확인해요."));
@@ -2978,7 +2978,7 @@ ClearXtcEditor::ClearXtcEditor (ClearXtcProcessor& p)
     themeButton.setTooltip (K ("밝은 화면 / 어두운 화면 전환"));
     themeButton.onClick = [this] { setDarkTheme (! ui::isDark()); };
     compareSwitch.setTooltip (K ("크로스토크 상쇄(XTC) 켜기/끄기 비교"));
-    trackingSwitch.setTooltip (K ("웹캠 120 Hz 헤드트래킹 켜기/끄기"));
+    trackingSwitch.setTooltip (K ("웹캠 헤드트래킹 켜기/끄기"));
     profileButton.onClick = [this] { openProfileMenu(); };
     profileButton.setTooltip (K ("측정 프로필을 바꾸거나 관리해요."));
     profileConfirmButton.setButtonText (K ("저장"));
@@ -3520,7 +3520,7 @@ void ClearXtcEditor::commitProfilePrompt()
         if (proc.renameEarProfile (st.activeId, text, err))
         {
             syncProfileUi();
-            tell (K ("프로필 이름을 '") + proc.getActiveEarProfileName() + K ("'으로 바꿨어요."));
+            tell (K ("프로필 이름을 바꿨어요: ") + proc.getActiveEarProfileName());
         }
         else if (err.isNotEmpty())
             tell (err, true);
@@ -3663,8 +3663,8 @@ void ClearXtcEditor::startUpdateCheck (bool manual)
         }
         else if (! (manual || xtc::updater::isAutoUpdateEnabled (sig)))
         {
-            state->notify (K ("새 버전 v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
-                           + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
+            state->notify (K ("새 버전(v") + juce::String::fromUTF8 (info.normalizedVer.c_str())
+                           + K (")이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."), false);
         }
         else
         {
@@ -3751,7 +3751,7 @@ void ClearXtcEditor::startUpdateInstall (bool allowAdminPrompt)
                 if (isStandaloneApp)
                     juce::MessageManager::callAsync ([] { juce::JUCEApplicationBase::quit(); });
                 else if (topo.kind == xtc::updater::InstallKind::eqApoAdmin)
-                    state->notify (K ("LucidField ") + verLbl() + K ("으로 업데이트되었어요."), false);
+                    state->notify (K ("LucidField를 ") + verLbl() + K (" 버전으로 업데이트했어요."), false);
                 else if (topo.kind == xtc::updater::InstallKind::standaloneOnly)
                     state->notify (K ("LucidField ") + verLbl() + K (" 업데이트 완료 — DAW에서 플러그인을 다시 불러오면 새 버전이 적용돼요."), false);
                 else
@@ -3814,7 +3814,7 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
         showedJustUpdatedNotice = true;
         const juce::String justVer = juce::String::fromUTF8 (cachedUpdateState.justUpdatedTo.c_str());
         cachedUpdateState.justUpdatedTo.clear();
-        tell (K ("LucidField v") + justVer + K ("으로 자동 업데이트되었어요."));
+        tell (K ("LucidField가 v") + justVer + K (" 버전으로 자동 업데이트됐어요."));
     }
     else if (! notifiedAvailableVersion
              && (cachedUpdateState.status == "available" || cachedUpdateState.status == "ready_admin" || cachedUpdateState.status == "waiting_editor_close")
@@ -3833,7 +3833,7 @@ void ClearXtcEditor::pollUpdateState (bool trackerAlive)
             else if (cachedUpdateState.status == "waiting_editor_close")
                 tell (vStr + K (" 업데이트 준비 완료 — Equalizer APO 편집기를 닫으면 적용돼요."));
             else
-                tell (K ("새 버전 ") + vStr + K ("이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."));
+                tell (K ("새 버전(") + vStr + K (")이 나왔어요. 프로필 메뉴에서 업데이트할 수 있어요."));
         }
     }
 
@@ -3898,9 +3898,9 @@ void ClearXtcEditor::timerCallback()
         if (phase == 0)      msg = K ("왼쪽 스피커에서만 나는 소리예요.");
         else if (phase == 1) msg = K ("가운데에서 나는 소리예요.");
         else if (phase == 2) msg = K ("오른쪽 스피커에서만 나는 소리예요.");
-        else if (phase == 3) msg = K ("360° 입체 회전 중: 소리가 오른쪽·뒤로 돌아요.");
-        else if (phase == 4) msg = K ("360° 입체 회전 중: 소리가 머리 뒤쪽을 지나가요.");
-        else                 msg = K ("360° 입체 회전 중: 소리가 왼쪽·앞으로 돌아와요.");
+        else if (phase == 3) msg = K ("소리가 오른쪽으로 돌아요.");
+        else if (phase == 4) msg = K ("소리가 오른쪽에서 왼쪽으로 지나가요.");
+        else                 msg = K ("소리가 왼쪽에서 가운데로 돌아와요.");
         if (hasFileNow)
             msg += (phase == 1 ? K (" 켜고 꺼도 음색이 같아요.") : K (" 아래에서 XTC를 껐다 켜며 비교해 보세요."));
         tell (msg);

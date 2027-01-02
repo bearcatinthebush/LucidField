@@ -1,11 +1,16 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.19.1 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.19.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_definitions(LUCIDFIELD_VERSION_STR="${PROJECT_VERSION}")
 if(MSVC)
     add_compile_options(/utf-8)
+    # The C++ runtime goes into every program and the plugin: with an older MSVCP140.dll than the one it was built for, each std::mutex
+    # crashes, and a computer without the Visual C++ redistributable has none at all. The C runtime stays the one of Windows
+    # (ucrtbase.dll): the mathematical functions, and with them the sound, are the same as before
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_link_options("/NODEFAULTLIB:libucrt$<$<CONFIG:Debug>:d>.lib" "/DEFAULTLIB:ucrt$<$<CONFIG:Debug>:d>.lib")
 endif()
 
 include(FetchContent)
@@ -108,6 +113,13 @@ target_sources(processor_test PRIVATE tests/processor_test.cpp)
 target_link_libraries(processor_test PRIVATE ClearXTC)
 target_include_directories(processor_test PRIVATE Source $<TARGET_PROPERTY:ClearXTC,INCLUDE_DIRECTORIES>)
 target_compile_definitions(processor_test PRIVATE $<TARGET_PROPERTY:ClearXTC,COMPILE_DEFINITIONS>)
+
+# The measuring panel from its start button to the result. The test brings its own MeasureAudio.cpp: a pretend room and recorder
+juce_add_console_app(panel_take_test PRODUCT_NAME "panel_take_test")
+target_sources(panel_take_test PRIVATE tests/panel_take_test.cpp)
+target_link_libraries(panel_take_test PRIVATE ClearXTC)
+target_include_directories(panel_take_test PRIVATE Source $<TARGET_PROPERTY:ClearXTC,INCLUDE_DIRECTORIES>)
+target_compile_definitions(panel_take_test PRIVATE $<TARGET_PROPERTY:ClearXTC,COMPILE_DEFINITIONS>)
 
 # Personal measurement, command line (the panel does the same): plays sweeps, records in-ear mics
 # (or reads a recorder's WAV), writes the "my ears" HRTF file; selftest for CI. Windows only; no JUCE.

@@ -599,7 +599,7 @@ void ClearXtcProcessor::refreshLiveVerifyRecord()
             {
                 const auto ln = raw.trim();
                 if (ln.isEmpty() || ln.startsWithChar ('#')) continue;
-                std::istringstream iss (ln.toStdString());
+                xtc::ht::TextIn iss (ln.toStdString());
                 int ver = 0, dbI = 0, apI = 1, rmMode = 0, taps = 0;
                 int64_t ts = 0;
                 std::string id;
@@ -1729,8 +1729,7 @@ void ClearXtcProcessor::triggerHeadTrackRecenter (bool thisIsTheMeasuredSeat)
     const auto seat = xtc::ht::loadSeatZero (sigFolder);
     xtc::ht::PoseBlock pose {};
     const bool seen = headTrackCtrlShm.readPose (pose) && pose.status == xtc::ht::kStatusTracking;
-    const float seenAsp = (seen && pose.frameWidth > 0 && pose.frameHeight > 0)
-                        ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
+    const float seenAsp = xtc::ht::frameAspectOf (pose);
     if (thisIsTheMeasuredSeat || ! seat.valid || webcamElsewhere() || seat.earsId != earsFileId()
         || (! webcamStands() && xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW,
                                                            seen ? pose.rawCy : pcfg.zeroCy,
@@ -1795,6 +1794,14 @@ bool ClearXtcProcessor::webcamElsewhere() const
         && xtc::ht::nowEpochMs() - pose.heartbeatMs < 2000;
 }
 
+float ClearXtcProcessor::webcamAspect() const
+{
+    xtc::ht::ControlBlock ctrl {};
+    xtc::ht::PoseBlock pose {};
+    getHeadTrackState (ctrl, pose);
+    return xtc::ht::frameAspectOf (pose);
+}
+
 // The tracker sees by the room in the picture that the webcam stands where it stood: a zero far from the seat is only another place
 bool ClearXtcProcessor::webcamStands() const
 {
@@ -1829,24 +1836,25 @@ ClearXtcProcessor::SeatZeroState ClearXtcProcessor::getSeatZeroState()
                 seatPendingToken = 0;                     // no face at that moment: the tracker has dropped it, the old zero stays
         }
         const auto seat = xtc::ht::loadSeatZero (folder);
+        const float aspect = webcamAspect();
         seatState = SeatZeroState {};
         seatState.hasZero = cfg.hasZero; seatState.zeroCx = cfg.zeroCx; seatState.zeroCy = cfg.zeroCy; seatState.zeroFaceW = cfg.zeroFaceW;
         seatState.followed = cfg.zeroFollowed;
         if (seat.valid && cfg.hasZero && seatPendingToken == 0 && ! webcamElsewhere() && seat.earsId == earsFileId() && seat.camera == cfg.preferredCamera
-            && (webcamStands() || ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx)))
+            && (webcamStands() || ! xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx, aspect)))
         {
             seatState.known = true;
-            xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm);
+            xtc::ht::zeroOffsetFromSeat (seat, cfg, cfg.mirrorX, cfg.acousticScaleFactor, seatState.xCm, seatState.zCm, aspect);
             float uZeroCx = cfg.zeroCx, uZeroCy = cfg.zeroCy, uZeroW = cfg.zeroFaceW;
             float uSeatCx = seat.cx,    uSeatCy = seat.cy,    uSeatW = seat.faceW;
             if (std::abs (cfg.lensRadialK1) >= 1.0e-5f)
             {
-                xtc::ht::undistortNormPose (cfg.zeroCx, cfg.zeroCy, cfg.zeroFaceW, cfg.lensTanHalfHfov2, cfg.lensRadialK1, 9.0f / 16.0f, uZeroCx, uZeroCy, uZeroW);
-                xtc::ht::undistortNormPose (seat.cx,    seat.cy,    seat.faceW,    cfg.lensTanHalfHfov2, cfg.lensRadialK1, 9.0f / 16.0f, uSeatCx, uSeatCy, uSeatW);
+                xtc::ht::undistortNormPose (cfg.zeroCx, cfg.zeroCy, cfg.zeroFaceW, cfg.lensTanHalfHfov2, cfg.lensRadialK1, aspect, uZeroCx, uZeroCy, uZeroW);
+                xtc::ht::undistortNormPose (seat.cx,    seat.cy,    seat.faceW,    cfg.lensTanHalfHfov2, cfg.lensRadialK1, aspect, uSeatCx, uSeatCy, uSeatW);
             }
             seatState.yCm = xtc::ht::computeHeightCm (uZeroCy, uZeroW, uSeatCy, uSeatW,
                                                       xtc::ht::distanceByFaceCm (uSeatW, cfg.lensTanHalfHfov2),
-                                                      cfg.acousticScaleFactor, 9.0f / 16.0f, cfg.lensTanHalfHfov2);
+                                                      cfg.acousticScaleFactor, aspect, cfg.lensTanHalfHfov2);
             // What a wrong zero costs on the user's own ears (250-1000 Hz, same day): 2.5 cm sideways ~-2.5 dB, 4 cm sideways -4.2 dB,
             // 4 cm vertical height ~-5 dB (height is not tracked by the filters), and >6.5 cm depth pushes PoseBlend off the front filter.
             seatState.off = std::abs (seatState.xCm) > 2.5f || std::abs (seatState.zCm) > 6.5f || std::abs (seatState.yCm) > 3.5f;
@@ -1866,7 +1874,7 @@ bool ClearXtcProcessor::restoreSeatZero()
         const auto seat = xtc::ht::loadSeatZero (folder);
         const auto cfg = xtc::ht::loadPersistedConfig (folder);
         if (! seat.valid || webcamElsewhere() || seat.earsId != earsFileId()
-            || (! webcamStands() && xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx)))
+            || (! webcamStands() && xtc::ht::webcamMovedSince (seat, cfg.zeroFaceW, cfg.zeroCy, cfg.lensTanHalfHfov2, cfg.lensRadialK1, cfg.zeroCx, webcamAspect())))
             return false;
         // Applying a zero also promotes the pending face picture: use the seat's own, or keep the present one
         std::vector<float> tpl (48 * 36);
@@ -2000,7 +2008,7 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
             pcfg.zeroFaceW  = juce::jlimit (0.02f, 0.85f, zeroFaceW);
             pcfg.zeroYawDeg = juce::jlimit (-45.0f, 45.0f, zeroYawDeg);
             pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, 9.0f / 16.0f);
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, webcamAspect());
             // Promote pending Zone-0 refTpl immediately on disk too in case tracker daemon is not running yet
             std::vector<float> tmpTpl (48 * 36);
             xtc::ht::RefFaceSize size;
@@ -2017,7 +2025,7 @@ void ClearXtcProcessor::applyUnifiedHeadTrackCalibration (bool enableTracking, b
         {
             // Keep cameraDistCm consistent when lens optics calibrate without replacing zero
             pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, 9.0f / 16.0f);
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, webcamAspect());
         }
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         if (hasZero && ! restoringSeat)
@@ -2076,7 +2084,7 @@ void ClearXtcProcessor::setHeadTrackPreferredCamera (const juce::String& camName
         pcfg.lensAcousticCalibrated = false;
         if (pcfg.hasZero && pcfg.zeroFaceW > 0.02f)
             pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, 9.0f / 16.0f);
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, webcamAspect());
     }
     xtc::ht::savePersistedConfig (pcfg, sigFolder);
 
@@ -2193,7 +2201,7 @@ void ClearXtcProcessor::applyProfileHeadTrackState (const xtc::profiles::Profile
 
     // Preserve global hardware preferences (enabled, preferredCamera, mirrorX) and room map!
     auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-    xtc::profiles::applyProfileHeadTrackToConfig (ht, pcfg);
+    xtc::profiles::applyProfileHeadTrackToConfig (ht, pcfg, webcamAspect());
     xtc::ht::savePersistedConfig (pcfg, sigFolder);
 
     publishCfgZero (pcfg);

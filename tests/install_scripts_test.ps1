@@ -8,6 +8,7 @@ $global:TestRun = @{}
 $failed = 0
 function Check([bool]$Ok, [string]$What) { if ($Ok) { Write-Host "ok   $What" } else { Write-Host "FAIL $What"; $script:failed++ } }
 function Put([string]$Path, [string]$Text) { New-Item -ItemType Directory -Force (Split-Path -Parent $Path) | Out-Null; [IO.File]::WriteAllText($Path, $Text) }
+$bytes = [Text.Encoding]::GetEncoding(28591)      # every byte one character
 
 # What the scripts see instead of this PC
 function global:Get-ItemProperty {
@@ -62,7 +63,13 @@ try {
     function Bundle([string]$Name, [string]$Text = 'OLD') { Put "$vst\$Name\Contents\x86_64-win\LucidField.vst3" $Text; Put "$vst\$Name\Contents\x86_64-win\LucidFieldTracker.exe" $Text }
     foreach ($n in 'LucidField-20261201-010101.vst3', 'LucidField-20261230-010101.vst3', 'LucidField-v1.17.0-20261231-010101.vst3', 'LucidField-20261202-010101.vst3', 'LucidField-20261203-010101.vst3',
                    'LucidField-20261204-010101.vst3', 'Other-20261201-010101.vst3') { Bundle $n }
-    Put "$box\eq\config\config.txt" "Preamp: -3 dB`r`nInclude: more.txt`r`nVSTPlugin: Library $vst\LucidField-20261230-010101.vst3\Contents\x86_64-win\LucidField.vst3 ChunkData `"KEEP`"`r`n"
+    # A remark in Korean as UTF-8, one in the old way (CP949), and a file whose name is written in the old way
+    $was = "$vst\LucidField-20261230-010101.vst3\Contents\x86_64-win\LucidField.vst3"
+    $oldName = [Text.Encoding]::GetEncoding(0).GetString([byte[]](0xB0, 0xA1)) + '.txt'
+    $cfgWas = "Preamp: -3 dB`r`n# $([char]0xB0)$([char]0xC5)$([char]0xBD)$([char]0xC7)`r`n# $([char]0xEA)$([char]0xB0)$([char]0x80)`r`nInclude: more.txt`r`nInclude: $([char]0xB0)$([char]0xA1).txt`r`nVSTPlugin: Library $was ChunkData `"KEEP`"`r`n"
+    Put "$box\eq\config\config.txt" ''
+    [IO.File]::WriteAllBytes("$box\eq\config\config.txt", $bytes.GetBytes($cfgWas))
+    Put "$box\eq\config\$oldName" "VSTPlugin: Library $was`n"
     Put "$box\eq\config\more.txt" "# $vst\LucidField-20261202-010101.vst3\Contents and MyLucidField-20261201-010101.vst3`r`n"
     Put "$box\build\Contents\x86_64-win\LucidField.vst3" 'NEW'
     Put "$box\build\Contents\x86_64-win\LucidFieldTracker.exe" 'NEW'
@@ -78,7 +85,10 @@ try {
     $open = [IO.File]::Open("$vst\LucidField-20261203-010101.vst3\Contents\x86_64-win\LucidField.vst3", 'Open', 'Read', 'Read')
     try { & "$repo\deploy_eqapo.ps1" -Build "$box\build" *>&1 | ForEach-Object { Write-Host "       $_" } } finally { $open.Close() }
 
-    $cfg = [IO.File]::ReadAllText("$box\eq\config\config.txt")
+    $cfg = $bytes.GetString([IO.File]::ReadAllBytes("$box\eq\config\config.txt"))
+    $now = if ($cfg -match 'VSTPlugin: Library (\S+)') { $Matches[1] } else { '' }
+    Check ($now -ne $was -and $cfg.Replace($now, $was) -ceq $cfgWas) 'deploy: no other byte of config.txt changes, also where it was saved in the old Korean way'
+    Check ([IO.File]::ReadAllText("$box\eq\config\$oldName") -ceq "VSTPlugin: Library $now`n") 'deploy: a file whose name is written in the old way is found and points to the new version'
     Check ($cfg -match 'Library \S+\\LucidField-\d{8}-\d{6}\.vst3\\Contents\\x86_64-win\\LucidField\.vst3 ChunkData "KEEP"' -and $cfg -notmatch '20261230' -and $cfg.StartsWith('Preamp: -3 dB')) 'deploy: config.txt points to the new version, the rest of it stays'
     $has = { param($n) (Test-Path "$vst\$n\Contents\x86_64-win\LucidField.vst3") -and (Test-Path "$vst\$n\Contents\x86_64-win\LucidFieldTracker.exe") }
     Check ((& $has 'LucidField-v1.17.0-20261231-010101.vst3') -and (& $has 'LucidField-20261202-010101.vst3') -and (& $has 'LucidField-20261203-010101.vst3') -and (& $has 'Other-20261201-010101.vst3')) 'deploy: the version before, one the configuration names and one in use stay whole'

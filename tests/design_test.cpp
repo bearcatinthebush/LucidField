@@ -1034,7 +1034,7 @@ int main (int argc, char** argv)
             writeXtch (path ("quick"), quickFront (2, 0, 12.0, 22.0));
             const auto same = adoptMeasurement (path ("quick"), path ("full"), path ("inUse"));
             const auto inUse = load ("inUse"), quickAlone = load ("quick");
-            check (same.ok && same.keptPoses && ! same.otherSetup && inUse.sittings == 1 && inUse.front.size() == 2 && inUse.cachedPoses.size() == 1
+            check (same.ok && same.keptPoses && ! same.leftOut() && inUse.sittings == 1 && inUse.front.size() == 2 && inUse.cachedPoses.size() == 1
                    && inUse.subjects.size() == 5
                    && inUse.cachedFineHL == quickAlone.cachedFineHL && inUse.cachedFineHR == quickAlone.cachedFineHR,
                    "after a quick front measurement the front filter is new and the poses' filters go on");
@@ -1098,8 +1098,17 @@ int main (int argc, char** argv)
             writeXtch (path ("quickOther"), quickFront (3, 2, 0.0, 0.0));
             const auto other = adoptMeasurement (path ("quickOther"), path ("full"), path ("inUseOther"));
             std::printf ("[adopt] another arrangement: likeness %.3f\n", other.match.similarity);
-            check (other.ok && ! other.keptPoses && other.otherSetup && load ("inUseOther").cachedPoses.empty() && bytes ("inUseOther") == bytes ("quickOther"),
+            check (other.ok && ! other.keptPoses && other.otherSetup && ! other.otherMic && ! other.otherFormat
+                   && load ("inUseOther").cachedPoses.empty() && bytes ("inUseOther") == bytes ("quickOther"),
                    "with the loudspeakers moved the old poses' filters are left out");
+
+            // recorded at another sampling rate: they cannot go on either, and it is not put down to the loudspeakers
+            auto otherRate = quickFront (2, 0, 12.0, 22.0);
+            otherRate.fs = 44100;
+            writeXtch (path ("quickRate"), otherRate);
+            const auto rate = adoptMeasurement (path ("quickRate"), path ("full"), path ("inUseRate"));
+            check (rate.ok && ! rate.keptPoses && rate.otherFormat && ! rate.otherSetup && ! rate.otherMic && bytes ("inUseRate") == bytes ("quickRate"),
+                   "at another sampling rate the old poses' filters are left out, and it is said why");
 
             // a whole measurement replaces everything, whatever was in use; so does one of the old five positions, and an old file with
             // several sittings goes back into use as it was
@@ -1110,10 +1119,10 @@ int main (int argc, char** argv)
             for (const char* n : { "next", "l2", "mL3", "sh2" })
             {
                 const auto r = adoptMeasurement (path (n), path ("full"), path ("whole"));
-                check (r.ok && ! r.keptPoses && ! r.otherSetup && bytes ("whole") == bytes (n) && ! bytes (n).empty(), "a whole measurement is taken as it is");
+                check (r.ok && ! r.keptPoses && ! r.leftOut() && bytes ("whole") == bytes (n) && ! bytes (n).empty(), "a whole measurement is taken as it is");
             }
             const auto first = adoptMeasurement (path ("quick"), path ("missing"), path ("first"));
-            check (first.ok && ! first.keptPoses && ! first.otherSetup && bytes ("first") == bytes ("quick"), "the first measurement needs no file before it");
+            check (first.ok && ! first.keptPoses && ! first.leftOut() && bytes ("first") == bytes ("quick"), "the first measurement needs no file before it");
             check (! adoptMeasurement (path ("missing"), path ("full"), path ("none")).ok && ! std::filesystem::exists (pathOf (path ("none"))), "a missing measurement is refused");
         }
 
@@ -5497,8 +5506,8 @@ int main (int argc, char** argv)
                 const auto adBad  = meas::adoptMeasurement (fQuick, fUncalHist, fOutBad);
                 const auto adGood = meas::adoptMeasurement (fQuick, fCalAHist,  fOutGood);
                 fix40_2Ok = (nForCalA == 1 && nForCalB == 0 && nForUnc == 1
-                          && adBad.ok && ! adBad.keptPoses
-                          && adGood.ok && adGood.keptPoses);
+                          && adBad.ok && ! adBad.keptPoses && adBad.otherMic && ! adBad.otherSetup && ! adBad.otherFormat
+                          && adGood.ok && adGood.keptPoses && ! adGood.leftOut());
             }
 
             // (40-3) Legacy XTCE v1 readXtch -> writeXtch(RawFile) upgrades to true zero-bias XTCE v2

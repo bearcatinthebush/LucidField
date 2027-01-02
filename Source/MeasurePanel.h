@@ -41,6 +41,7 @@ public:
     bool pollJob();
     bool isBusy() const { return worker.joinable(); }
     juce::String getLogText() const { return log.getText(); }
+    juce::String getShownText() const { return drawn; }    // the words of the left side
     bool hasResultToUse() const { return resultFile != juce::File() && ! applied; }
 
     // The output the filter sits on, by Equalizer APO's config. Empty: Windows' default
@@ -88,6 +89,8 @@ private:
     {
         juce::String log, error;
         juce::File file;                                   // a measurement that can be used
+        juce::File recording;                              // of a whole take, when only the computing after it was stopped
+        bool closingSkipped = false;                       // stopped during the closing step: what was measured before it counts
         xtc::meas::UnifiedOpticalCalibration calibration;
         int  poses = 0;
         bool good = true, checked = false, xtcWasOn = true;
@@ -145,6 +148,7 @@ private:
     Scene::Note poseHintFor (xtc::meas::Protocol proto, int pose, float maxFrontZ = 7.5f) const;
     Scene::Note webcamNote() const;
     juce::String statusLine() const;
+    bool otherMicThanInUse() const;                        // the microphones are corrected differently from the measurement in use
     void refresh();                                        // draws again if anything on it is different
     float down (float y) const { return 60.0f + scale * (y - 60.0f); }
     int   placeButton (juce::TextButton&, int x, int y);
@@ -202,6 +206,7 @@ private:
 
     std::thread worker;
     std::atomic<bool> cancel { false }, finished { false };
+    std::atomic<bool> closing { false };                   // the window goes away: nothing more is worth computing
     Job running = Job::play;
     std::mutex handoverLock;
     Finished handover;

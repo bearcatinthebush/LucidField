@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,8 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <memory>
 #include <new>
 #include <sstream>
@@ -134,6 +137,12 @@ struct PoseBlock
     float    cameraDistCm        = 0.0f;     // how far away the webcam is, told by the size of the face at the zero; 0: not known
 };
 
+// Height by width of the webcam's pictures, 9:16 as long as none has come. What is up and down in them is counted by it
+inline float frameAspectOf (const PoseBlock& p) noexcept
+{
+    return p.frameWidth > 0 && p.frameHeight > 0 ? std::clamp ((float) p.frameHeight / (float) p.frameWidth, 0.35f, 1.5f) : 9.0f / 16.0f;
+}
+
 // The camera runs but shows nothing: the lens cover is closed or there is no light at all
 inline bool cameraSeesNothing (const PoseBlock& p) noexcept
 {
@@ -231,11 +240,34 @@ inline float clampSpeakerHalfAngle (float deg) noexcept
     return std::isfinite (deg) ? std::clamp (deg, 8.0f, 55.0f) : kDefaultSpeakerHalfAngleDeg;
 }
 
+// Numbers in the files of the app. The program we run in may have set a country that writes 2,5 and 1.000.000 (atof, printf and the
+// streams follow it): then a zero at 0.51 was read as 0, and the next program could not read what the first had written
+inline bool readNumber (std::string text, double& out) noexcept
+{
+    const auto comma = text.find (',');                     // written that way by a version before 1.19.2
+    if (comma != std::string::npos && text.find ('.') == std::string::npos) text[comma] = '.';
+    const char* a = text.data(), *b = a + text.size();
+    while (a != b && (*a == ' ' || *a == '\t')) ++a;
+    if (a != b && *a == '+') ++a;
+    double v = 0.0;
+    if (std::from_chars (a, b, v).ec != std::errc() || ! std::isfinite (v)) return false;
+    out = v;
+    return true;
+}
+inline double numberIn (const std::string& text) noexcept   // 0 when it is none
+{
+    double v = 0.0;
+    readNumber (text, v);
+    return v;
+}
+struct TextOut : std::ostringstream { TextOut() { imbue (std::locale::classic()); } };
+struct TextIn  : std::istringstream { explicit TextIn (const std::string& text) : std::istringstream (text) { imbue (std::locale::classic()); } };
+
 // A distance that was measured before 2027-01-01 came without its weight: as much as one short way of 12 cm tells
 inline float usualDistWeight (float distCm) noexcept { return std::abs (distCm - kDefaultSpeakerDistCm) > 0.05f ? 150.0f : 0.0f; }
 inline float storedNumber (const std::string& text, float most) noexcept        // of a settings file: 0 when it is none
 {
-    const float v = (float) std::atof (text.c_str());
+    const float v = (float) numberIn (text);
     return std::isfinite (v) ? std::clamp (v, 0.0f, most) : 0.0f;
 }
 
@@ -828,59 +860,37 @@ struct MeasurePoseSession
     std::vector<RecordedZonePose> zones;
 };
 
-inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::string& filePathUtf8)
+inline std::string measurePoseText (const MeasurePoseSession& s)
 {
-    std::error_code ec;
-    const auto target = std::filesystem::u8path (filePathUtf8);
-    if (target.has_parent_path())
-        std::filesystem::create_directories (target.parent_path(), ec);
-    const auto tmp = std::filesystem::u8path (filePathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        o << "version=1\n"
-          << "created_ms=" << s.createdEpochMs << "\n"
-          << "protocol=" << s.protocol << "\n"
-          << "webcam_driven=" << (s.webcamDriven ? 1 : 0) << "\n"
-          << "webcam_used=" << (s.webcamUsed ? 1 : 0) << "\n"
-          << "mirror_x=" << (s.mirrorXAtCapture ? 1 : 0) << "\n"
-          << "cam_dist_cm=" << s.camDistAtCapture << "\n"
-          << "scale=" << s.scaleAtCapture << "\n"
-          << "face_depth_scale=" << std::clamp (s.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
-          << "lens_tan_hfov2=" << clampTanHalfHfov2 (s.lensTanHalfHfov2AtCapture) << "\n"
-          << "lens_k1=" << clampRadialK1 (s.lensRadialK1AtCapture) << "\n"
-          << "frame_aspect=" << std::clamp (s.frameAspectAtCapture, 0.35f, 1.5f) << "\n"
-          << "sweep_sec=" << s.sweepSec << "\n"
-          << "gap_lr_sec=" << s.gapLRSec << "\n"
-          << "heard_after_sec=" << s.heardAfterSec << "\n"
-          << "zone_count=" << s.zones.size() << "\n";
-        for (const auto& z : s.zones)
-        {
-            char line[512];
-            std::snprintf (line, sizeof (line),
-                           "zone=%d %.6f %.6f %d %.4f %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.4f %d\n",
-                           z.zoneIndex, z.actualStartL, z.actualStartR, z.camValid ? 1 : 0,
-                           z.meanXCm, z.meanZCm, z.meanYawDeg, z.stdXCm, z.stdYawDeg,
-                           z.rawCx, z.rawCy, z.rawFaceW, z.rawYawDeg, z.samples);
-            o << line;
-        }
-    }
-   #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING))
-        return true;
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
+    TextOut o;
+    o << "version=1\n"
+      << "created_ms=" << s.createdEpochMs << "\n"
+      << "protocol=" << s.protocol << "\n"
+      << "webcam_driven=" << (s.webcamDriven ? 1 : 0) << "\n"
+      << "webcam_used=" << (s.webcamUsed ? 1 : 0) << "\n"
+      << "mirror_x=" << (s.mirrorXAtCapture ? 1 : 0) << "\n"
+      << "cam_dist_cm=" << s.camDistAtCapture << "\n"
+      << "scale=" << s.scaleAtCapture << "\n"
+      << "face_depth_scale=" << std::clamp (s.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
+      << "lens_tan_hfov2=" << clampTanHalfHfov2 (s.lensTanHalfHfov2AtCapture) << "\n"
+      << "lens_k1=" << clampRadialK1 (s.lensRadialK1AtCapture) << "\n"
+      << "frame_aspect=" << std::clamp (s.frameAspectAtCapture, 0.35f, 1.5f) << "\n"
+      << "sweep_sec=" << s.sweepSec << "\n"
+      << "gap_lr_sec=" << s.gapLRSec << "\n"
+      << "heard_after_sec=" << s.heardAfterSec << "\n"
+      << "zone_count=" << s.zones.size() << "\n" << std::fixed;
+    for (const auto& z : s.zones)
+        o << "zone=" << z.zoneIndex << std::setprecision (6) << ' ' << z.actualStartL << ' ' << z.actualStartR << ' ' << (z.camValid ? 1 : 0)
+          << std::setprecision (4) << ' ' << z.meanXCm << ' ' << z.meanZCm << ' ' << z.meanYawDeg << ' ' << z.stdXCm << ' ' << z.stdYawDeg
+          << std::setprecision (5) << ' ' << z.rawCx << ' ' << z.rawCy << ' ' << z.rawFaceW
+          << std::setprecision (4) << ' ' << z.rawYawDeg << ' ' << z.samples << "\n";
+    return o.str();
 }
 
-inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePoseSession& out)
+inline bool readMeasurePoseText (const std::string& text, MeasurePoseSession& out)
 {
     out = MeasurePoseSession {};
-    std::ifstream in (std::filesystem::u8path (filePathUtf8));
-    if (! in) return false;
+    std::istringstream in (text);
     std::string line;
     int version = 0;
     while (std::getline (in, line))
@@ -888,220 +898,87 @@ inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePose
         if (! line.empty() && line.back() == '\r') line.pop_back();
         const auto eq = line.find ('=');
         if (eq == std::string::npos) continue;
-        const std::string k = line.substr (0, eq);
-        const std::string v = line.substr (eq + 1);
-        if      (k == "version")       version              = std::atoi (v.c_str());
-        else if (k == "created_ms")    out.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
-        else if (k == "protocol")      out.protocol         = std::atoi (v.c_str());
-        else if (k == "webcam_driven") out.webcamDriven     = (v == "1");
-        else if (k == "webcam_used")   out.webcamUsed       = (v == "1");
-        else if (k == "mirror_x")      out.mirrorXAtCapture = (v == "1");
-        else if (k == "cam_dist_cm")   out.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
-        else if (k == "scale")         out.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-        else if (k == "face_depth_scale") out.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
-        else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
-        else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
-        else if (k == "frame_aspect")     out.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
-        else if (k == "sweep_sec")     out.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
-        else if (k == "gap_lr_sec")    out.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
-        else if (k == "heard_after_sec") out.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
+        const std::string k = line.substr (0, eq), v = line.substr (eq + 1);
+        const double n = numberIn (v);
+        if      (k == "version")          version                       = std::atoi (v.c_str());
+        else if (k == "created_ms")       out.createdEpochMs            = std::strtoll (v.c_str(), nullptr, 10);
+        else if (k == "protocol")         out.protocol                  = std::atoi (v.c_str());
+        else if (k == "webcam_driven")    out.webcamDriven              = (v == "1");
+        else if (k == "webcam_used")      out.webcamUsed                = (v == "1");
+        else if (k == "mirror_x")         out.mirrorXAtCapture          = (v == "1");
+        else if (k == "cam_dist_cm")      out.camDistAtCapture          = asDistanceCm ((float) n);
+        else if (k == "scale")            out.scaleAtCapture            = std::clamp ((float) n, 0.35f, 2.8f);
+        else if (k == "face_depth_scale") out.faceDepthScaleAtCapture   = std::clamp ((float) n, 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")   out.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) n);
+        else if (k == "lens_k1")          out.lensRadialK1AtCapture     = clampRadialK1 ((float) n);
+        else if (k == "frame_aspect")     out.frameAspectAtCapture      = std::clamp ((float) n, 0.35f, 1.5f);
+        else if (k == "sweep_sec")        out.sweepSec                  = std::clamp (n, 0.5, 10.0);
+        else if (k == "gap_lr_sec")       out.gapLRSec                  = std::clamp (n, 0.2, 5.0);
+        else if (k == "heard_after_sec")  out.heardAfterSec             = std::clamp (n, -1.0, 60.0);
         else if (k == "zone")
         {
+            std::vector<double> at;
+            std::istringstream words (v);
+            double d = 0.0;
+            for (std::string word; words >> word && readNumber (word, d);) at.push_back (d);
+            if (at.size() < 14 || std::abs (at[0]) > 1000.0 || std::abs (at[13]) > 1.0e9) continue;       // cut off or damaged
             RecordedZonePose z {};
-            int validInt = 0;
-            std::istringstream iss (v);
-            if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
-                    >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
-                    >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
-            {
-                z.camValid = (validInt != 0);
-                out.zones.push_back (z);
-            }
+            z.zoneIndex  = (int) at[0];
+            z.actualStartL = at[1]; z.actualStartR = at[2];
+            z.camValid   = at[3] != 0.0;
+            z.meanXCm    = (float) at[4];  z.meanZCm = (float) at[5]; z.meanYawDeg = (float) at[6];
+            z.stdXCm     = (float) at[7];  z.stdYawDeg = (float) at[8];
+            z.rawCx      = (float) at[9];  z.rawCy = (float) at[10];  z.rawFaceW = (float) at[11];
+            z.rawYawDeg  = (float) at[12]; z.samples = (int) at[13];
+            out.zones.push_back (z);
         }
     }
     return version == 1 && ! out.zones.empty();
 }
 
-// Ring history of up to 10 recent measurement pose sessions (prevents multi-recording batch overwrite on Zoom H1)
-inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::string& historyPathUtf8, size_t maxEntries = 10)
+inline bool saveMeasurePoseSession (const MeasurePoseSession& s, const std::string& filePathUtf8)
 {
-    std::vector<MeasurePoseSession> all;
-    {
-        std::ifstream in (std::filesystem::u8path (historyPathUtf8));
-        if (in)
-        {
-            std::string block, line;
-            auto flushBlock = [&]
-            {
-                if (block.empty()) return;
-                std::istringstream ss (block);
-                MeasurePoseSession cur;
-                int ver = 0;
-                std::string l;
-                while (std::getline (ss, l))
-                {
-                    if (! l.empty() && l.back() == '\r') l.pop_back();
-                    const auto eq = l.find ('=');
-                    if (eq == std::string::npos) continue;
-                    const std::string k = l.substr (0, eq), v = l.substr (eq + 1);
-                    if      (k == "version")       ver                  = std::atoi (v.c_str());
-                    else if (k == "created_ms")    cur.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
-                    else if (k == "protocol")      cur.protocol         = std::atoi (v.c_str());
-                    else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
-                    else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
-                    else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
-                    else if (k == "cam_dist_cm")   cur.camDistAtCapture = asDistanceCm ((float) std::atof (v.c_str()));
-                    else if (k == "scale")         cur.scaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-                    else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
-                    else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
-                    else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
-                    else if (k == "frame_aspect")     cur.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
-                    else if (k == "sweep_sec")     cur.sweepSec         = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
-                    else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
-                    else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
-                    else if (k == "zone")
-                    {
-                        RecordedZonePose z {};
-                        int validInt = 0;
-                        std::istringstream iss (v);
-                        if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
-                                >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
-                                >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
-                        {
-                            z.camValid = (validInt != 0);
-                            cur.zones.push_back (z);
-                        }
-                    }
-                }
-                if (ver == 1 && ! cur.zones.empty()) all.push_back (std::move (cur));
-                block.clear();
-            };
-            while (std::getline (in, line))
-            {
-                if (line == "---SESSION---") flushBlock();
-                else block += line + "\n";
-            }
-            flushBlock();
-        }
-    }
-    all.insert (all.begin(), s);
-    if (all.size() > maxEntries) all.resize (maxEntries);
-
-    std::error_code ec;
-    const auto target = std::filesystem::u8path (historyPathUtf8);
-    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
-    const auto tmp = std::filesystem::u8path (historyPathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        for (const auto& it : all)
-        {
-            o << "---SESSION---\n"
-              << "version=1\n"
-              << "created_ms=" << it.createdEpochMs << "\n"
-              << "protocol=" << it.protocol << "\n"
-              << "webcam_driven=" << (it.webcamDriven ? 1 : 0) << "\n"
-              << "webcam_used=" << (it.webcamUsed ? 1 : 0) << "\n"
-              << "mirror_x=" << (it.mirrorXAtCapture ? 1 : 0) << "\n"
-              << "cam_dist_cm=" << it.camDistAtCapture << "\n"
-              << "scale=" << it.scaleAtCapture << "\n"
-              << "face_depth_scale=" << std::clamp (it.faceDepthScaleAtCapture, 0.72f, 1.32f) << "\n"
-              << "lens_tan_hfov2=" << clampTanHalfHfov2 (it.lensTanHalfHfov2AtCapture) << "\n"
-              << "lens_k1=" << clampRadialK1 (it.lensRadialK1AtCapture) << "\n"
-              << "frame_aspect=" << std::clamp (it.frameAspectAtCapture, 0.35f, 1.5f) << "\n"
-              << "sweep_sec=" << it.sweepSec << "\n"
-              << "gap_lr_sec=" << it.gapLRSec << "\n"
-              << "heard_after_sec=" << it.heardAfterSec << "\n"
-              << "zone_count=" << it.zones.size() << "\n";
-            for (const auto& z : it.zones)
-            {
-                char buf[512];
-                std::snprintf (buf, sizeof (buf),
-                               "zone=%d %.6f %.6f %d %.4f %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.4f %d\n",
-                               z.zoneIndex, z.actualStartL, z.actualStartR, z.camValid ? 1 : 0,
-                               z.meanXCm, z.meanZCm, z.meanYawDeg, z.stdXCm, z.stdYawDeg,
-                               z.rawCx, z.rawCy, z.rawFaceW, z.rawYawDeg, z.samples);
-                o << buf;
-            }
-        }
-    }
-   #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
+    const auto text = measurePoseText (s);
+    return writeBytesResilient (std::filesystem::u8path (filePathUtf8), text.data(), text.size());
 }
 
+inline bool loadMeasurePoseSession (const std::string& filePathUtf8, MeasurePoseSession& out)
+{
+    out = MeasurePoseSession {};
+    std::string text;
+    return readTextFileResilient (std::filesystem::u8path (filePathUtf8), text) && readMeasurePoseText (text, out);
+}
+
+// The last measurements, the newest first: recordings of an earlier one may still be on the recorder
 inline std::vector<MeasurePoseSession> loadMeasurePoseHistory (const std::string& historyPathUtf8,
                                                                const std::string& legacySinglePathUtf8 = {})
 {
     std::vector<MeasurePoseSession> all;
-    std::ifstream in (std::filesystem::u8path (historyPathUtf8));
-    if (in)
+    MeasurePoseSession s;
+    std::string text;
+    const std::string rule = "---SESSION---";
+    readTextFileResilient (std::filesystem::u8path (historyPathUtf8), text);
+    for (size_t from = 0; from < text.size();)
     {
-        std::string block, line;
-        auto flushBlock = [&]
-        {
-            if (block.empty()) return;
-            std::istringstream ss (block);
-            MeasurePoseSession cur;
-            int ver = 0;
-            std::string l;
-            while (std::getline (ss, l))
-            {
-                if (! l.empty() && l.back() == '\r') l.pop_back();
-                const auto eq = l.find ('=');
-                if (eq == std::string::npos) continue;
-                const std::string k = l.substr (0, eq), v = l.substr (eq + 1);
-                if      (k == "version")       ver                  = std::atoi (v.c_str());
-                else if (k == "created_ms")    cur.createdEpochMs   = std::strtoll (v.c_str(), nullptr, 10);
-                else if (k == "protocol")      cur.protocol         = std::atoi (v.c_str());
-                else if (k == "webcam_driven") cur.webcamDriven     = (v == "1");
-                else if (k == "webcam_used")   cur.webcamUsed       = (v == "1");
-                else if (k == "mirror_x")      cur.mirrorXAtCapture = (v == "1");
-                else if (k == "cam_dist_cm")      cur.camDistAtCapture          = asDistanceCm ((float) std::atof (v.c_str()));
-                else if (k == "scale")            cur.scaleAtCapture            = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-                else if (k == "face_depth_scale") cur.faceDepthScaleAtCapture   = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
-                else if (k == "lens_tan_hfov2")   cur.lensTanHalfHfov2AtCapture = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
-                else if (k == "lens_k1")          cur.lensRadialK1AtCapture     = clampRadialK1 ((float) std::atof (v.c_str()));
-                else if (k == "frame_aspect")     cur.frameAspectAtCapture      = std::clamp ((float) std::atof (v.c_str()), 0.35f, 1.5f);
-                else if (k == "sweep_sec")        cur.sweepSec                  = std::clamp (std::atof (v.c_str()), 0.5, 10.0);
-                else if (k == "gap_lr_sec")    cur.gapLRSec         = std::clamp (std::atof (v.c_str()), 0.2, 5.0);
-                else if (k == "heard_after_sec") cur.heardAfterSec  = std::clamp (std::atof (v.c_str()), -1.0, 60.0);
-                else if (k == "zone")
-                {
-                    RecordedZonePose z {};
-                    int validInt = 0;
-                    std::istringstream iss (v);
-                    if (iss >> z.zoneIndex >> z.actualStartL >> z.actualStartR >> validInt
-                            >> z.meanXCm >> z.meanZCm >> z.meanYawDeg >> z.stdXCm >> z.stdYawDeg
-                            >> z.rawCx >> z.rawCy >> z.rawFaceW >> z.rawYawDeg >> z.samples)
-                    {
-                        z.camValid = (validInt != 0);
-                        cur.zones.push_back (z);
-                    }
-                }
-            }
-            if (ver == 1 && ! cur.zones.empty()) all.push_back (std::move (cur));
-            block.clear();
-        };
-        while (std::getline (in, line))
-        {
-            if (line == "---SESSION---") flushBlock();
-            else block += line + "\n";
-        }
-        flushBlock();
+        const size_t to = std::min (text.find (rule, from), text.size());
+        if (readMeasurePoseText (text.substr (from, to - from), s))
+            all.push_back (s);
+        from = to + rule.size();
     }
-    if (all.empty() && ! legacySinglePathUtf8.empty())
-    {
-        MeasurePoseSession s;
-        if (loadMeasurePoseSession (legacySinglePathUtf8, s))
-            all.push_back (std::move (s));
-    }
+    if (all.empty() && ! legacySinglePathUtf8.empty() && loadMeasurePoseSession (legacySinglePathUtf8, s))
+        all.push_back (s);
     return all;
+}
+
+inline bool appendMeasurePoseHistory (const MeasurePoseSession& s, const std::string& historyPathUtf8, size_t maxEntries = 10)
+{
+    auto all = loadMeasurePoseHistory (historyPathUtf8);
+    all.insert (all.begin(), s);
+    if (all.size() > maxEntries) all.resize (maxEntries);
+    std::string text;
+    for (const auto& one : all)
+        text += "---SESSION---\n" + measurePoseText (one);
+    return writeBytesResilient (std::filesystem::u8path (historyPathUtf8), text.data(), text.size());
 }
 
 struct LiveVerifySessionRecord
@@ -1117,56 +994,15 @@ struct LiveVerifySessionRecord
     float   fps            = 0.0f;
 };
 
-inline bool appendLiveVerifyHistory (const LiveVerifySessionRecord& rec, const std::string& pathUtf8, size_t maxEntries = 10)
-{
-    std::vector<LiveVerifySessionRecord> all;
-    {
-        std::ifstream in (std::filesystem::u8path (pathUtf8));
-        std::string line;
-        while (in && std::getline (in, line))
-        {
-            std::istringstream iss (line);
-            LiveVerifySessionRecord r {};
-            int onI = 0, lkI = 0, xtcI = 1;
-            if (iss >> r.createdEpochMs >> onI >> lkI >> xtcI >> r.activeTaps >> r.xCm >> r.zCm >> r.yawDeg >> r.fps)
-            {
-                r.htOn = (onI != 0); r.htLocked = (lkI != 0); r.xtcActive = (xtcI != 0);
-                all.push_back (r);
-            }
-        }
-    }
-    all.insert (all.begin(), rec);
-    if (all.size() > maxEntries) all.resize (maxEntries);
-    std::error_code ec;
-    const auto target = std::filesystem::u8path (pathUtf8);
-    if (target.has_parent_path()) std::filesystem::create_directories (target.parent_path(), ec);
-    const auto tmp = std::filesystem::u8path (pathUtf8 + "." + std::to_string ((unsigned) nowEpochMs()) + ".tmp");
-    {
-        std::ofstream o (tmp, std::ios::binary | std::ios::trunc);
-        if (! o) return false;
-        for (const auto& r : all)
-            o << r.createdEpochMs << " " << (r.htOn ? 1 : 0) << " " << (r.htLocked ? 1 : 0) << " "
-              << (r.xtcActive ? 1 : 0) << " " << r.activeTaps << " "
-              << r.xCm << " " << r.zCm << " " << r.yawDeg << " " << r.fps << "\n";
-    }
-   #ifdef _WIN32
-    if (MoveFileExW (tmp.wstring().c_str(), target.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW (tmp.wstring().c_str());
-    return false;
-   #else
-    std::filesystem::rename (tmp, target, ec);
-    return ! ec;
-   #endif
-}
-
 inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::string& pathUtf8)
 {
     std::vector<LiveVerifySessionRecord> all;
-    std::ifstream in (std::filesystem::u8path (pathUtf8));
-    std::string line;
-    while (in && std::getline (in, line))
+    std::string text, line;
+    readTextFileResilient (std::filesystem::u8path (pathUtf8), text);
+    std::istringstream in (text);
+    while (std::getline (in, line))
     {
-        std::istringstream iss (line);
+        TextIn iss (line);
         LiveVerifySessionRecord r {};
         int onI = 0, lkI = 0, xtcI = 1;
         if (iss >> r.createdEpochMs >> onI >> lkI >> xtcI >> r.activeTaps >> r.xCm >> r.zCm >> r.yawDeg >> r.fps)
@@ -1176,6 +1012,20 @@ inline std::vector<LiveVerifySessionRecord> loadLiveVerifyHistory (const std::st
         }
     }
     return all;
+}
+
+inline bool appendLiveVerifyHistory (const LiveVerifySessionRecord& rec, const std::string& pathUtf8, size_t maxEntries = 10)
+{
+    auto all = loadLiveVerifyHistory (pathUtf8);
+    all.insert (all.begin(), rec);
+    if (all.size() > maxEntries) all.resize (maxEntries);
+    TextOut o;
+    for (const auto& r : all)
+        o << r.createdEpochMs << " " << (r.htOn ? 1 : 0) << " " << (r.htLocked ? 1 : 0) << " "
+          << (r.xtcActive ? 1 : 0) << " " << r.activeTaps << " "
+          << r.xCm << " " << r.zCm << " " << r.yawDeg << " " << r.fps << "\n";
+    const auto text = o.str();
+    return writeBytesResilient (std::filesystem::u8path (pathUtf8), text.data(), text.size());
 }
 
 // Returns true when `target` lives inside the cross-session Windows signal folder (%ProgramData%\LucidField or ClearXTC)
@@ -1415,24 +1265,24 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         const std::string v = line.substr (eq + 1);
         if      (k == "enabled")          cfg.enabled             = (v == "1" || v == "true");
         else if (k == "mirror_x")         cfg.mirrorX             = (v == "1" || v == "true");
-        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = asDistanceCm ((float) std::atof (v.c_str()));
-        else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
+        else if (k == "camera_dist_cm")   cfg.cameraDistCm        = asDistanceCm ((float) numberIn (v));
+        else if (k == "acoustic_scale")   cfg.acousticScaleFactor = std::clamp ((float) numberIn (v), 0.35f, 2.8f);
         else if (k == "preferred_camera") cfg.preferredCamera     = v;
         else if (k == "has_zero")         cfg.hasZero             = (v == "1" || v == "true");
-        else if (k == "zero_cx")          cfg.zeroCx              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
-        else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
+        else if (k == "zero_cx")          cfg.zeroCx              = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
+        else if (k == "zero_cy")          cfg.zeroCy              = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
+        else if (k == "zero_face_w")      cfg.zeroFaceW           = std::clamp ((float) numberIn (v), 0.02f, 0.85f);
+        else if (k == "zero_yaw_deg")     cfg.zeroYawDeg          = std::clamp ((float) numberIn (v), -45.0f, 45.0f);
         else if (k == "recenter_token")        cfg.recenterToken       = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
         else if (k == "zero_followed")         cfg.zeroFollowed        = (uint32_t) std::strtoul (v.c_str(), nullptr, 10);
-        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
-        else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "speaker_half_angle_deg") cfg.speakerHalfAngleDeg   = clampSpeakerHalfAngle ((float) numberIn (v));
+        else if (k == "speaker_dist_cm")        cfg.speakerDistCm         = clampSpeakerDistCm ((float) numberIn (v));
         else if (k == "speaker_dist_weight")    { cfg.speakerDistWeight = storedNumber (v, 1.0e4f); sawDistWeight = true; }
         else if (k == "speaker_dist_lag_us")    cfg.speakerDistLagUs      = storedNumber (v, 950.0f);
         else if (k == "speaker_geom_manual")    { cfg.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
-        else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
-        else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 ((float) std::atof (v.c_str()));
-        else if (k == "lens_k1")                 rawLensK1                 = clampRadialK1 ((float) std::atof (v.c_str()));
+        else if (k == "face_depth_scale")        cfg.faceDepthScale        = std::clamp ((float) numberIn (v), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")          rawLensT                  = clampTanHalfHfov2 ((float) numberIn (v));
+        else if (k == "lens_k1")                 rawLensK1                 = clampRadialK1 ((float) numberIn (v));
         else if (k == "lens_acoustic")           cfg.lensAcousticCalibrated = (v == "1" || v == "true");
     }
     if (! sawGeomManual && (std::abs (cfg.speakerHalfAngleDeg - kDefaultSpeakerHalfAngleDeg) > 0.15f
@@ -1488,7 +1338,7 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
 
 inline bool savePersistedConfig (const PersistedConfig& cfg, const std::string& folder = defaultSignalFolderUtf8())
 {
-    std::ostringstream o;
+    TextOut o;
     o << "enabled=" << (cfg.enabled ? 1 : 0) << "\n"
       << "mirror_x=" << (cfg.mirrorX ? 1 : 0) << "\n"
       << "camera_dist_cm=" << cfg.cameraDistCm << "\n"
@@ -1567,7 +1417,7 @@ inline std::string seatTemplateFilePathUtf8 (const std::string& folder = default
 
 inline bool saveSeatZero (const SeatZero& seat, const std::string& folder = defaultSignalFolderUtf8())
 {
-    std::ostringstream o;
+    TextOut o;
     o << "ears=" << seat.earsId << "\ncamera=" << seat.camera << "\ncx=" << seat.cx << "\ncy=" << seat.cy
       << "\nface_w=" << seat.faceW << "\nyaw=" << seat.yawDeg << "\ncam_dist=" << seat.camDistCm << "\nsaved_ms=" << seat.savedMs << "\n";
     const auto text = o.str();
@@ -1591,11 +1441,11 @@ inline SeatZero loadSeatZero (const std::string& folder = defaultSignalFolderUtf
         const std::string k = line.substr (0, eq), v = line.substr (eq + 1);
         if      (k == "ears")     s.earsId  = v;
         else if (k == "camera")   s.camera  = v;
-        else if (k == "cx")     { s.cx      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f); haveCx = true; }
-        else if (k == "cy")       s.cy      = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "face_w") { s.faceW   = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f); haveW = true; }
-        else if (k == "yaw")      s.yawDeg  = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
-        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) std::atof (v.c_str()), 0.0f, kFarthestCm);
+        else if (k == "cx")     { s.cx      = std::clamp ((float) numberIn (v), 0.05f, 0.95f); haveCx = true; }
+        else if (k == "cy")       s.cy      = std::clamp ((float) numberIn (v), 0.05f, 0.95f);
+        else if (k == "face_w") { s.faceW   = std::clamp ((float) numberIn (v), 0.02f, 0.85f); haveW = true; }
+        else if (k == "yaw")      s.yawDeg  = std::clamp ((float) numberIn (v), -45.0f, 45.0f);
+        else if (k == "cam_dist") s.camDistCm = std::clamp ((float) numberIn (v), 0.0f, kFarthestCm);
         else if (k == "saved_ms") s.savedMs = (int64_t) std::strtoll (v.c_str(), nullptr, 10);
     }
     s.valid = haveCx && haveW && ! s.earsId.empty();
@@ -2200,6 +2050,21 @@ inline std::wstring findTrackerExePath()
     return {};
 }
 
+// What starts at login, in the opened Run key: `command` under this program's name ("": nothing), and nothing under its old one.
+// Only what differs is written, for guards of these entries speak up at every write. Says whether anything was
+inline bool putAutostart (HKEY run, const std::wstring& command)
+{
+    const bool old = RegDeleteValueW (run, L"ClearXTC Tracker") == ERROR_SUCCESS;
+    if (command.empty())
+        return RegDeleteValueW (run, L"LucidField Tracker") == ERROR_SUCCESS || old;
+    wchar_t was[2048] = {};
+    DWORD type = 0, bytes = (DWORD) (sizeof (was) - sizeof (wchar_t));
+    if (RegQueryValueExW (run, L"LucidField Tracker", nullptr, &type, reinterpret_cast<BYTE*> (was), &bytes) == ERROR_SUCCESS && type == REG_SZ && command == was)
+        return old;
+    RegSetValueExW (run, L"LucidField Tracker", 0, REG_SZ, reinterpret_cast<const BYTE*> (command.c_str()), (DWORD) ((command.size() + 1) * sizeof (wchar_t)));
+    return true;
+}
+
 inline void syncTrackerAutostartRegistry (bool enable, const std::wstring& exePath)
 {
     // Never touch user HKCU Run registry during unit tests
@@ -2212,20 +2077,9 @@ inline void syncTrackerAutostartRegistry (bool enable, const std::wstring& exePa
 
     HKEY hk = nullptr;
     if (RegOpenKeyExW (HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                       0, KEY_SET_VALUE, &hk) != ERROR_SUCCESS)
+                       0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hk) != ERROR_SUCCESS)
         return;
-    RegDeleteValueW (hk, L"ClearXTC Tracker");
-    if (enable && ! exePath.empty())
-    {
-        const std::wstring cmd = L"\"" + exePath + L"\" --background";
-        RegSetValueExW (hk, L"LucidField Tracker", 0, REG_SZ,
-                        reinterpret_cast<const BYTE*> (cmd.c_str()),
-                        (DWORD) ((cmd.size() + 1) * sizeof (wchar_t)));
-    }
-    else
-    {
-        RegDeleteValueW (hk, L"LucidField Tracker");
-    }
+    putAutostart (hk, enable && ! exePath.empty() ? L"\"" + exePath + L"\" --background" : std::wstring());
     RegCloseKey (hk);
 }
 

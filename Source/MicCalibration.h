@@ -3,7 +3,8 @@
 // LucidField — Dual Left/Right In-Ear Microphone Calibration Engine (header-only, JUCE-free).
 //
 // Supports standard REW / Dayton / UMIK / Cross-Spectrum / Soundman / FRD calibration files:
-//   - Tabular rows of "freqHz  magDb  [phaseDeg]" separated by whitespace, tab, comma, or semicolon
+//   - Tabular rows of "freqHz  magDb  [phaseDeg]" separated by whitespace, tab, comma, or semicolon; decimal commas where the
+//     numbers are separated by something else
 //   - UTF-8 BOM & CRLF tolerant; skips '#', '*', ';', '//', '"' comments and non-numeric header lines
 //   - Standard acoustics sign convention: table gives the microphone's measured sensitivity M(f) in dB
 //     (e.g. -3.0 dB @ 30 Hz means the mic is 3 dB weak there -> compensation applies +3.0 dB)
@@ -61,6 +62,20 @@ struct MicCalCurve
         return h;
     }
 
+    // "20 -1,3" comes from a country where a comma stands before the decimals. It does only if every comma of the line stands between
+    // two digits, something else parts the numbers, and there is no point: "20,-1,3" are three numbers
+    static void pointsForCommas (std::string& line)
+    {
+        const auto digit = [&] (size_t i) { return i < line.size() && line[i] >= '0' && line[i] <= '9'; };
+        const size_t from = line.find_first_not_of (" \t;"), to = line.find_last_not_of (" \t;");
+        if (from == std::string::npos || line.find ('.') != std::string::npos || line.find_first_of (" \t;", from) > to)
+            return;
+        for (size_t i = from; i <= to; ++i)
+            if (line[i] == ',' && ! (i > 0 && digit (i - 1) && digit (i + 1)))
+                return;
+        std::replace (line.begin(), line.end(), ',', '.');
+    }
+
     // Parses a calibration file's UTF-8/ASCII text. Returns true when >= 3 valid points span >= 1 octave.
     bool parseFromText (const std::string& rawText, const std::string& displayName = {}, std::string* outErr = nullptr)
     {
@@ -116,7 +131,12 @@ struct MicCalCurve
             if (! ((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.'))
                 continue;
 
-            // Strict tokenization on whitespace / comma / semicolon; stop at inline '#' or '//' comments.
+            // Comments at the end of the line
+            for (size_t c = p; c < line.size(); ++c)
+                if (line[c] == '#' || (line[c] == '/' && c + 1 < line.size() && line[c + 1] == '/')) { line.resize (c); break; }
+            pointsForCommas (line);
+
+            // Strict tokenization on whitespace / comma / semicolon.
             // Rejects unprefixed date/range headers like "2026-12-29" or "20-20k Hz" that stream >> would misparse.
             std::vector<std::string> toks;
             toks.reserve (4);
@@ -125,12 +145,8 @@ struct MicCalCurve
             {
                 while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == ',' || line[i] == ';')) ++i;
                 if (i >= line.size()) break;
-                if (line[i] == '#' || (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/'))
-                    break;
                 const size_t start = i;
-                while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != ',' && line[i] != ';'
-                       && line[i] != '#' && ! (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/'))
-                    ++i;
+                while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != ',' && line[i] != ';') ++i;
                 toks.emplace_back (line.substr (start, i - start));
                 if (toks.size() > 3) break;
             }

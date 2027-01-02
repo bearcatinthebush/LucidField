@@ -351,15 +351,19 @@ std::vector<CameraInfo> enumerateCameras()
     return list;
 }
 
+// The chosen webcam, and none as long as it is not there: the zero was taken with it, and another one in its place (the one built
+// into a laptop, while the chosen one is still starting) would show the head somewhere else, and would be kept
 int pickCameraIndex (const std::vector<CameraInfo>& cams, const std::string& preferred)
 {
-    if (cams.empty())
-        return -1;
     if (! preferred.empty() && preferred != "auto")
     {
         for (size_t i = 0; i < cams.size(); ++i)
-            if (cams[i].name == preferred || containsInsensitive (cams[i].name, preferred.c_str()))
+            if (cams[i].name == preferred)
                 return (int) i;
+        for (size_t i = 0; i < cams.size(); ++i)
+            if (containsInsensitive (cams[i].name, preferred.c_str()))
+                return (int) i;
+        return -1;
     }
     // Auto mode: prioritize Elgato / OBSBOT / Razer / Logitech / real hardware UVC cameras; skip virtual cameras
     int bestIdx = -1, bestScore = -1000;
@@ -970,6 +974,7 @@ struct Window
 
     bool   whole() const noexcept { return k == 0; }
     Window all() const noexcept { return { camW, camH, 0, 0, 0 }; }
+    float aspect() const noexcept { return camW > 0 && camH > 0 ? (float) camH / (float) camW : 9.0f / 16.0f; }       // 9:16 before the first picture
 
     // How much of the picture one point is
     float pointW() const noexcept { return whole() ? 1.0f / (float) kWorkW : (float) k / (float) camW; }
@@ -2666,8 +2671,7 @@ private:
         const float size = std::log2 (std::max (1.0e-3f, b.w));
         if (! hasSeat)
             return -3.0f * size;
-        const float aspect = window.camW > 0 ? (float) window.camH / (float) window.camW : 9.0f / 16.0f;
-        return std::hypot (b.x + 0.5f * b.w - seatCx, aspect * (b.y + 0.5f * b.h - seatCy)) / std::max (0.02f, seatW)
+        return std::hypot (b.x + 0.5f * b.w - seatCx, window.aspect() * (b.y + 0.5f * b.h - seatCy)) / std::max (0.02f, seatW)
              + 3.0f * std::abs (size - std::log2 (std::max (0.02f, seatW)));
     }
 
@@ -3023,7 +3027,7 @@ struct ZeroTaker
         zero.zeroFaceW  = f.faceW();
         zero.zeroYawDeg = f.vision.rawYawDeg;
         zero.cameraDistCm = xtc::ht::calibratedDistanceCm (zero.zeroCx, zero.zeroCy, zero.zeroFaceW,
-                                                           zero.lensTanHalfHfov2, zero.lensRadialK1);
+                                                           zero.lensTanHalfHfov2, zero.lensRadialK1, f.window.aspect());
         busy    = f.vision.eager = true;
         untilUs = nowUs + 500000;
         laidOn.assign ((size_t) (OpticalPoseVision::kTplW * OpticalPoseVision::kTplH), 0.0);
@@ -3060,7 +3064,7 @@ struct ZeroTaker
             zero.zeroFaceW  = (float) (box / n);
             zero.zeroYawDeg = withPicture > n / 2 ? 0.0f : (float) (yaw / n);   // the mean picture itself is the front
             zero.cameraDistCm = xtc::ht::calibratedDistanceCm (zero.zeroCx, zero.zeroCy, zero.zeroFaceW,
-                                                               zero.lensTanHalfHfov2, zero.lensRadialK1);
+                                                               zero.lensTanHalfHfov2, zero.lensRadialK1, f.window.aspect());
             const double face = std::max (1.0e-3, box / n);
             auto& read = f.vision.refSize;
             read.box     = 1.0f;
@@ -3719,7 +3723,7 @@ struct TrayActions
         outZCm = tz - seatZ;
     }
 
-    // Formats concise seating-coach tooltip text with 0.6 cm deadband hysteresis so .5 cm boundary jitter
+    // The way to the sweet spot ("정중앙까지 왼쪽으로 5 cm"), with 0.6 cm deadband hysteresis so .5 cm boundary jitter
     // does not spam Shell_NotifyIconW(NIM_MODIFY) every 500 ms.
     static std::string formatCoachTip (float xCm, float zCm, float& dispXCm, float& dispZCm, bool& hasDisp)
     {
@@ -3734,13 +3738,13 @@ struct TrayActions
         const int ax = (int) std::lround (std::abs (dispXCm));
         const int az = (int) std::lround (std::abs (dispZCm));
         if (std::abs (dispXCm) >= 2.5f && ax > 0)
-            nudge += (dispXCm > 0.0f ? "왼쪽 " : "오른쪽 ") + std::to_string (ax) + " cm";
+            nudge += (dispXCm > 0.0f ? "왼쪽으로 " : "오른쪽으로 ") + std::to_string (ax) + " cm";
         if (std::abs (dispZCm) >= 2.5f && az > 0)
         {
             if (! nudge.empty()) nudge += " · ";
             nudge += (dispZCm > 0.0f ? "뒤로 " : "앞으로 ") + std::to_string (az) + " cm";
         }
-        return nudge.empty() ? "추적 중" : nudge;
+        return nudge.empty() ? "추적 중" : "정중앙까지 " + nudge;
     }
 
     static bool writeCompareOffLease (const std::string& sigFolder, int64_t durationMs = 8000)
@@ -3819,7 +3823,9 @@ struct TrayActions
         (void) hasRefTpl;
 
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
-        xtc::profiles::applyProfileHeadTrackToConfig (ht, pcfg);
+        xtc::ht::PoseBlock pose {};
+        shm.readPose (pose);
+        xtc::profiles::applyProfileHeadTrackToConfig (ht, pcfg, xtc::ht::frameAspectOf (pose));
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
         bumpEarsStamp (sigFolder);
 
@@ -3845,8 +3851,11 @@ struct TrayActions
         return true;
     }
 
-    static void setHeadTrackingEnabled (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm, bool enable)
+    // Not while the ears are measured: every pose is placed by what the webcam sees. Only somebody who ends the program gets through (force)
+    static bool setHeadTrackingEnabled (const std::string& sigFolder, xtc::ht::HeadTrackSharedMap& shm, bool enable, bool force = false)
     {
+        if (! force && isMeasuringActive (sigFolder))
+            return false;
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         pcfg.enabled = enable;
         xtc::ht::savePersistedConfig (pcfg, sigFolder);
@@ -3855,11 +3864,15 @@ struct TrayActions
         ctrl.updatedMs = xtc::ht::nowEpochMs();
         ctrl.enabled   = enable ? 1u : 0u;
         shm.writeControl (ctrl);
+        return true;
     }
 
+    // 0: nothing was asked for, the ears are being measured
     static uint32_t triggerRecenter (const std::string& sigFolder, const std::string& earsPath,
                                      xtc::ht::HeadTrackSharedMap& shm, bool* outShouldAdoptSeat = nullptr)
     {
+        if (isMeasuringActive (sigFolder))
+            return 0;
         auto pcfg = xtc::ht::loadPersistedConfig (sigFolder);
         xtc::ht::PoseBlock pose {};
         const bool havePose = shm.readPose (pose) && (xtc::ht::nowEpochMs() - pose.heartbeatMs) < 2000;
@@ -3870,8 +3883,7 @@ struct TrayActions
             const bool seen       = havePose && pose.status == xtc::ht::kStatusTracking;
             const bool outOfReach = seen && pose.zeroCalibrated == xtc::ht::kZeroOutOfReach;
             const bool stands     = havePose && pose.zeroCalibrated == xtc::ht::kZeroInRoom;
-            const float seenAsp   = (seen && pose.frameWidth > 0 && pose.frameHeight > 0)
-                                  ? (float) pose.frameHeight / (float) pose.frameWidth : (9.0f / 16.0f);
+            const float seenAsp   = xtc::ht::frameAspectOf (pose);
             *outShouldAdoptSeat = ! earsId.empty()
                                && (! seat.valid || outOfReach || seat.earsId != earsId || seat.camera != pcfg.preferredCamera
                                    || (! stands && xtc::ht::webcamMovedSince (seat, seen ? pose.rawFaceW : pcfg.zeroFaceW,
@@ -4615,6 +4627,19 @@ int runSelfTest()
         std::filesystem::remove_all (folder, ec);
     }
 
+    // Which webcam is opened: the chosen one or none, and the best real one when none was chosen
+    {
+        const auto cam = [] (const char* name) { CameraInfo c; c.name = name; c.isVirtual = isLikelyVirtualCamera (c.name); return c; };
+        const std::vector<CameraInfo> all { cam ("HD Webcam Pro"), cam ("DroidCam Video"), cam ("HD Webcam"), cam ("Elgato Facecam MK.2") },
+                                      few { cam ("HD Webcam"), cam ("DroidCam Video") }, unreal { cam ("DroidCam Video") };
+        const bool free   = pickCameraIndex (all, "") == 3 && pickCameraIndex (few, "") == 0 && pickCameraIndex (few, "auto") == 0
+                         && pickCameraIndex (unreal, "") == -1 && pickCameraIndex ({}, "") == -1;
+        const bool chosen = pickCameraIndex (all, "HD Webcam") == 2 && pickCameraIndex (all, "hd webcam pro") == 0 && pickCameraIndex (all, "facecam") == 3
+                         && pickCameraIndex (all, "DroidCam Video") == 1;
+        const bool waited = pickCameraIndex (few, "Elgato Facecam MK.2") == -1 && pickCameraIndex ({}, "Elgato Facecam MK.2") == -1;
+        check ("webcam: the chosen one is waited for, and no other one is taken in its place", free && chosen && waited);
+    }
+
     // What the webcam says besides pictures: the end, a fault, other pictures than before
     {
         const auto played = [] (std::vector<ScriptedCamera::Answer> script) { ScriptedCamera c; c.script = std::move (script); return c.played(); };
@@ -5162,13 +5187,21 @@ int runSelfTest()
             {
                 auto pc = xtc::ht::loadPersistedConfig (sig);
                 pc.speakerHalfAngleDeg = 15.0f; pc.speakerDistCm = 180.0f; pc.speakerGeometryManual = true;
+                pc.enabled = true;
                 xtc::ht::savePersistedConfig (pc, sig);
                 xtc::profiles::syncActiveProfile (sig, earsPath);
             }
 
             // Measuring-flag guard blocks profile switch
             xtc::profiles::atomicWriteText (tmpDir / "LucidField-measuring.flag", std::to_string (xtc::ht::nowEpochMs() + 8000));
-            const bool blockedWhileMeas = ! TrayActions::switchProfile (sig, earsPath, shm, idA);
+            xtc::ht::ControlBlock ctrlBefore {}, ctrlDuring {};
+            shm.readControl (ctrlBefore);
+            bool blockedWhileMeas = ! TrayActions::switchProfile (sig, earsPath, shm, idA)
+                                 && ! TrayActions::setHeadTrackingEnabled (sig, shm, false)
+                                 && TrayActions::triggerRecenter (sig, earsPath, shm) == 0u;
+            shm.readControl (ctrlDuring);
+            blockedWhileMeas = blockedWhileMeas && ctrlDuring.enabled == 1u && ctrlDuring.recenterToken == ctrlBefore.recenterToken
+                            && xtc::ht::loadPersistedConfig (sig).enabled;
             std::filesystem::remove (tmpDir / "LucidField-measuring.flag", ec);
 
             // Switch back to Profile A -> verifies ears swapped, stamp bumped, geometry+manual flag restored, customZeroToken bumped
@@ -5256,8 +5289,8 @@ int runSelfTest()
             const std::string tA = TrayActions::formatCoachTip (0.0f, 5.4f, dx3, dz3, has3);
             const std::string tB = TrayActions::formatCoachTip (0.0f, 5.75f, dx3, dz3, has3);
             const bool coach29_4Ok = (std::abs (cz1) < 2.5f && tipNod == "스위트스팟 정중앙"
-                                   && cx2 > 6.5f && cx2 < 9.5f && tipOff.find ("왼쪽 ") != std::string::npos
-                                   && tA == "뒤로 5 cm" && tB == tA);
+                                   && cx2 > 6.5f && cx2 < 9.5f && tipOff.rfind ("정중앙까지 왼쪽으로 ", 0) == 0
+                                   && tA == "정중앙까지 뒤로 5 cm" && tB == tA);
 
             shm.close();
             std::filesystem::remove_all (tmpDir, ec);
@@ -6112,12 +6145,12 @@ private:
                      kCmdToggleXtc, utf8W ("XTC 켜기").c_str());
 
         // Head-tracking On/Off toggle
-        AppendMenuW (menu, MF_STRING | (htOn ? MF_CHECKED : MF_UNCHECKED),
+        AppendMenuW (menu, MF_STRING | (measuring ? (MF_DISABLED | MF_GRAYED) : 0) | (htOn ? MF_CHECKED : MF_UNCHECKED),
                      kCmdToggleHt, utf8W ("헤드트래킹 켜기").c_str());
 
         // 3-second countdown recenter
         const bool counting = (recenterDueMs > nowMs);
-        AppendMenuW (menu, MF_STRING | (! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
+        AppendMenuW (menu, MF_STRING | (measuring || ! htOn ? (MF_DISABLED | MF_GRAYED) : 0),
                      kCmdRecenter, utf8W (counting ? "영점 카운트다운 취소" : "지금 자리 영점 (3초 뒤)").c_str());
 
         // v1.12.0 phase guard toggle
@@ -6188,7 +6221,11 @@ private:
         PostMessageW (h, WM_NULL, 0, 0);
         DestroyMenu (menu);   // also destroys attached submenu profMenu
 
-        if (cmd == kCmdToggleXtc && hasEars)
+        if (! measuring && cmd < kCmdUpdateAction && TrayActions::isMeasuringActive (sigFolder))
+        {
+            refreshTrayVisuals (h);                 // a measurement began while the menu was open: all of these wait until it is over
+        }
+        else if (cmd == kCmdToggleXtc && hasEars)
         {
             if (cmpOff)
             {
@@ -6259,7 +6296,7 @@ private:
             // Explicit user Exit disables head-tracking and marks current boot session exited so open Editor/DAW does not respawn
             // (WM_ENDSESSION during Windows shutdown/reboot preserves enabled=1 and does not set this marker).
             xtc::updater::markTrackerUserExited (sigFolder);
-            TrayActions::setHeadTrackingEnabled (sigFolder, shm, false);
+            TrayActions::setHeadTrackingEnabled (sigFolder, shm, false, true);
             quitFlag.store (true, std::memory_order_release);
             DestroyWindow (h);
         }
@@ -6283,7 +6320,7 @@ private:
         if (recenterDueMs > 0)
         {
             xtc::ht::ControlBlock c {};
-            if (shm.readControl (c) && c.enabled == 0)
+            if ((shm.readControl (c) && c.enabled == 0) || TrayActions::isMeasuringActive (sigFolder))
                 recenterDueMs = 0;
             else if (nowMs >= recenterDueMs)
             {
@@ -6819,7 +6856,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             if (recounted)
             {
                 pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
                 saveDaemonConfig();
             }
             xtc::ht::saveRefTemplateFile (vision.refTpl, OpticalPoseVision::kTplW * OpticalPoseVision::kTplH, refTplPath, vision.refSize);
@@ -6833,7 +6870,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         if (xtc::ht::loadRefTemplateFile (picture.data(), picture.size(), path, &size) && xtc::ht::countByTheBox (seat.faceW, size))
         {
             seat.camDistCm = xtc::ht::calibratedDistanceCm (seat.cx, seat.cy, seat.faceW,
-                                                            pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                            pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
             xtc::ht::saveSeatZero (seat, sigFolder);
             xtc::ht::saveRefTemplateFile (picture.data(), picture.size(), path, size);
         }
@@ -6841,7 +6878,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
     follower.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
     if (pcfg.hasZero)
         pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                           pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                           pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
     std::error_code noPicture;
     pruneStalePendingTemplate (pendingTplPath);   // keep fresh (<30 min) Zone-0 template across restart/reconnect; drop stale ones
     // Lateral X and Yaw use 2-frame-consistent braking-aware velocity lead with 1-frame duplicate hold
@@ -6950,7 +6987,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
                 pcfg.zeroFaceW    = std::clamp (ctrl.zeroFaceW, 0.02f, 0.85f);
                 pcfg.zeroYawDeg   = std::clamp (ctrl.zeroYawDeg, -45.0f, 45.0f);
                 pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
                 float promoted[OpticalPoseVision::kTplW * OpticalPoseVision::kTplH];
                 xtc::ht::RefFaceSize loadedSz;
                 bool tplHealed = false;
@@ -7036,7 +7073,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             room.setInitialTanHalfHfov2 (pcfg.lensTanHalfHfov2);
             if (pcfg.hasZero)
                 pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                                   pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
             // Write directly so saveDaemonConfig() does not restore the old camera's lens optics from disk
             const auto diskGeom = xtc::ht::loadPersistedConfig (sigFolder);
             pcfg.speakerHalfAngleDeg   = diskGeom.speakerHalfAngleDeg;
@@ -7079,7 +7116,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             if (pcfg.hasZero)
             {
                 const float recalcDist = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                                        pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                                        pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
                 if (std::abs (recalcDist - pcfg.cameraDistCm) > 0.1f)
                 {
                     pcfg.cameraDistCm = recalcDist;
@@ -7330,7 +7367,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         if (! follower.lumaUnstable && room.step (pcfg, cam.cameraName, ! taker.busy && ! pending.active, curTickUs, pending.active && ! taker.busy))
         {
             pcfg.cameraDistCm = xtc::ht::calibratedDistanceCm (pcfg.zeroCx, pcfg.zeroCy, pcfg.zeroFaceW,
-                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1);
+                                                               pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, follower.window.aspect());
             saveDaemonConfig();
             filtX.reset(); filtZ.reset(); filtYaw.reset();
         }
@@ -7361,7 +7398,7 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             const float rawFh = follower.faceH();
 
             const bool wasOut = reach.out;
-            const float camAsp = (cam.width > 0 && cam.height > 0) ? (float) cam.height / (float) cam.width : (9.0f / 16.0f);
+            const float camAsp = follower.window.aspect();
             const float away = pcfg.hasZero ? pcfg.cameraDistCm
                              : xtc::ht::calibratedDistanceCm (rawCx, rawCy, rawFw, pcfg.lensTanHalfHfov2, pcfg.lensRadialK1, camAsp);
             if (! follower.lumaUnstable)

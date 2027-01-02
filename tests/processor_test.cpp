@@ -644,7 +644,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
 {
     std::atomic<bool> quit { false };
     std::atomic<float> headCx { 0.5f }, headCy { 0.4f }, headW { 0.14f };
-    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, inRoom { false }, withPicture { false }, unplugged { false };
+    std::atomic<bool> faceAtTop { false }, faceLost { false }, covered { false }, outOfReach { false }, inRoom { false }, withPicture { false }, unplugged { false }, fourByThree { false };
     std::thread tracker ([&]
     {
         auto picture = std::make_unique<xtc::ht::PreviewBlock>();
@@ -681,6 +681,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
             if (faceLost) { p.status = xtc::ht::kStatusSearchingFace; p.rawCx = p.rawCy = 0.5f; p.faceBox[2] = p.faceBox[3] = 0.0f; }
             if (covered) { p.confidence = -1.0f; p.meanLuma = 20.0f; p.frameWidth = 1280; p.frameHeight = 720; p.fps = 60.0f; }
             if (unplugged) { p.status = xtc::ht::kStatusWaitingCamera; p.frameMs = 0; }
+            if (fourByThree) { p.frameWidth = 640; p.frameHeight = 480; }
             p.appliedRecenterTok = recenter;
             p.cameraDistCm = xtc::ht::distanceByFaceCm (xtc::ht::loadPersistedConfig (folder).zeroFaceW);
             p.zeroCalibrated = outOfReach ? xtc::ht::kZeroOutOfReach : inRoom ? xtc::ht::kZeroInRoom : xtc::ht::kZeroFits;
@@ -968,6 +969,21 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
     proc.triggerHeadTrackRecenter (true);
     const auto here = settle();   line ("this is the measured seat", here);
 
+    // A webcam with 4:3 pictures: who sits up by 3 cm is 3 cm higher there as well (2.3 cm came out as long as 16:9 was taken for granted)
+    fourByThree = true;
+    headTo (0.0f, 0.0f); headCy = 0.4f;
+    juce::Thread::sleep (60);
+    proc.triggerHeadTrackRecenter (true);
+    settle();
+    headCy = 0.4f - 3.0f / (xtc::ht::kDefaultTanHalfHfov2 * 0.75f * awayCm);
+    juce::Thread::sleep (60);
+    proc.triggerHeadTrackRecenter();
+    const auto tall = settle();
+    std::printf ("  a 4:3 webcam, sitting up by 3 cm: known=%d, %+.2f cm\n", tall.known, tall.yCm);
+    fourByThree = false;
+    headCy = 0.4f;
+    juce::Thread::sleep (60);
+
     // Another ear file: the remembered seat does not belong to it, and the next zero does
     const auto ears = ClearXtcProcessor::getMyEarsFile();
     const auto other = ears.getSiblingFile ("other-ears.xtch");
@@ -1014,6 +1030,7 @@ static void seatZeroTest (ClearXtcProcessor& proc, const std::string& folder)
                "camera picture: a face cut off at the upper or lower edge is noticed");
     }
     check (left.off && left.xCm < -4.5f && here.known && ! here.off, "seat zero: [here] makes the present pose the seat");
+    check (tall.known && ! tall.off && std::abs (tall.yCm - 3.0f) < 0.05f, "seat zero: the height is right with a 4:3 webcam");
     check (! otherEars.known && otherZero.known && ! otherZero.off, "seat zero: belongs to one ear file");
 }
 
@@ -2600,7 +2617,10 @@ int main()
                         if (! read) std::printf ("%s\n", panel->getLogText().toRawUTF8());
                         check (read && noted, "panel: a guided recording is read without the pose that is silent, and keeps its times");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세"))) t7->onClick();
+                    auto* precise = findButton (*panel, juce::String::fromUTF8 ("정밀 측정"));
+                    check (precise != nullptr && findButton (*panel, juce::String::fromUTF8 ("빠른 정면")) != nullptr && findButton (*panel, juce::String::fromUTF8 ("효과 확인")) != nullptr,
+                           "panel: its three ways to measure have the names these tests look for");
+                    if (precise != nullptr) precise->onClick();
                     for (const auto& d : tmp.getChildFile ("records").findChildFiles (juce::File::findDirectories, false))
                         if (! before.contains (d)) d.deleteRecursively();
                 }
@@ -2626,7 +2646,7 @@ int main()
                         vb->onClick();
                         snapshot ("panel_measure_verify.png");
                     }
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세")))
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("정밀 측정")))
                         t7->onClick();
                     {
                         // a running measurement, which a test has neither ears nor a webcam for
@@ -2671,16 +2691,16 @@ int main()
                         s.head = u ("새 측정값을 쓰고 있어요"); s.poses = s.pose = 2;
                         s.notes = { { u ("정면은 새로 잰 값으로, 움직였을 때는 전에 잰 값도 함께 써요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
                         panel->showScene (s); snapshot ("measure_kept_poses.png");
-                        s.notes = { { u ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 9자세로 재 주세요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
+                        s.notes = { { u ("스피커 배치가 달라져서 정면만 맞춰요. 움직임까지 맞추려면 정밀 측정으로 재 주세요.") }, { u ("헤드트래킹도 이 자리에 맞춰 켰어요.") } };
                         panel->showScene (s); snapshot ("measure_other_setup.png");
-                        if (auto* t7 = findButton (*panel, u ("9자세"))) t7->onClick();
+                        if (auto* t7 = findButton (*panel, u ("정밀 측정"))) t7->onClick();
                     }
                     // a recorder on USB: it starts with that one, and the quick front takes half a minute less
                     panel->pretendUsbRecorder (true);
                     snapshot ("measure_usb.png");
                     if (auto* q = findButton (*panel, juce::String::fromUTF8 ("빠른 정면"))) q->onClick();
                     snapshot ("measure_usb_quick.png");
-                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("9자세"))) t7->onClick();
+                    if (auto* t7 = findButton (*panel, juce::String::fromUTF8 ("정밀 측정"))) t7->onClick();
                     panel->pretendUsbRecorder (false);
                     if (auto* dk = findButton (*ed, juce::String::fromUTF8 ("어둡게")))
                     {
@@ -2707,7 +2727,7 @@ int main()
                                     { u ("소리가 끊긴 자세는 빼고 만들었어요(왼쪽으로, 오른쪽으로)."), true },
                                     { u ("헤드트래킹의 영점과 거리 배율도 함께 맞춰요. 좌우가 뒤집힌 웹캠도 바로잡아요.") } };
                         panel->showScene (s); snapshot ("small_measure_compared.png");
-                        if (auto* t7 = findButton (*panel, u ("9자세"))) t7->onClick();
+                        if (auto* t7 = findButton (*panel, u ("정밀 측정"))) t7->onClick();
                     }
                     panel->setVisible (false);
                     snapshot ("small_closed.png");

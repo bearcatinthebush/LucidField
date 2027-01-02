@@ -3229,6 +3229,7 @@ inline bool writeXtch (const std::string& path, const Analysis& a, double angle,
         appendRoomEqTrailer (o, roomEqMaps);
         appendMicCalTrailer (o, a.micCalMask, a.micCalHashL, a.micCalHashR);
     }
+    o.close();                   // a full disk may show itself only now
     return (bool) o;
 }
 
@@ -4124,8 +4125,11 @@ struct Adopted
     bool ok          = false;
     bool keptPoses   = false;    // the filters for a moved head go on from the measurement before
     bool otherSetup  = false;    // they were left out: the loudspeakers are arranged differently now
+    bool otherMic    = false;    // they were left out: the microphones are corrected differently now
+    bool otherFormat = false;    // they were left out: recorded at another sampling rate, or by another version of the program
     bool bassChanged = false;    // bass/Dirac state changed (>= kBassStateChangeDb) -> stale off-center XTCE dropped
     SetupMatch match;            // against the measurement before; only looked at for the two above
+    bool leftOut() const noexcept { return otherSetup || otherMic || otherFormat; }
 };
 
 // Writes to `out` what is to be used once `newest` was measured, `current` being the file in use until then (may be missing).
@@ -4146,8 +4150,9 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
     if (! readXtch (newest, a)) return res;
     const bool frontOnly = a.longTaps > 0 && a.cachedPoses.empty()
                         && std::all_of (a.subjects.begin(), a.subjects.end(), [&] (const auto& q) { return isFrontSubject (q, a.version); });
-    if (frontOnly && ! current.empty() && readXtch (current, b) && ! b.cachedPoses.empty()
-        && a.version == 2 && b.version == 2 && a.fs == b.fs && a.longTaps == b.longTaps)
+    const bool movedBefore = frontOnly && ! current.empty() && readXtch (current, b) && ! b.cachedPoses.empty();
+    res.otherFormat = movedBefore;                           // until they are found to fit together, below
+    if (movedBefore && a.version == 2 && b.version == 2 && a.fs == b.fs && a.longTaps == b.longTaps)
     {
         // Lossless zero-pad promotion for legacy 512-tap continuous-scan files adopted alongside 1024-tap quick-front files
         const uint32_t maxTaps = std::max (a.taps, b.taps);
@@ -4168,6 +4173,7 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
         }
         if (a.taps == b.taps)
         {
+            res.otherFormat = false;
             res.match = matchSetups (ownLongFronts (a), ownLongFronts (b), (double) a.fs);
             // 40-2: Only adopt off-center poses when microphone calibration provenance matches exactly!
             const bool sameMicCal = (a.micCalMask == b.micCalMask
@@ -4175,6 +4181,7 @@ inline Adopted adoptMeasurement (const std::string& newest, const std::string& c
                                   && a.micCalHashR == b.micCalHashR);
             res.keptPoses   = sameMicCal && (res.match.similarity >= kSameSetupSimilarity);
             res.otherSetup  = (res.match.similarity < kSameSetupSimilarity);
+            res.otherMic    = ! sameMicCal;
             res.bassChanged = res.match.bassStateChanged;
         }
     }
@@ -4708,6 +4715,7 @@ inline bool saveRoomHistory (const std::string& path, double fs,
         u32 (sit.hasVisFp ? 1u : 0u);
         o.write ((const char*) sit.visFp.data(), 32);
     }
+    o.close();
     return (bool) o;
 }
 
@@ -5042,6 +5050,7 @@ inline bool saveScanTrajectory (const std::string& path, const std::vector<ScanP
     o << "# LucidFieldScanTraj v1\n";
     for (const auto& s : traj)
         o << format ("%.4f %.3f %.3f %.3f %.3f %d\n", s.tSec, s.xCm, s.yCm, s.zCm, s.yawDeg, s.seen ? 1 : 0);
+    o.close();
     return (bool) o;
 }
 

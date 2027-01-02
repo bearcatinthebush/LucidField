@@ -433,7 +433,7 @@ inline bool copyFileAtomic (const std::filesystem::path& src, const std::filesys
 
 inline bool saveIndex (const std::string& sigFolder, const ProfileStoreState& st)
 {
-    std::ostringstream o;
+    xtc::ht::TextOut o;
     o << "version=1\n"
       << "active=" << st.activeId << "\n";
     for (const auto& p : st.list)
@@ -504,7 +504,7 @@ inline ProfileStoreState loadIndex (const std::string& sigFolder, IndexFile* how
 
 inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const ProfileHeadTrack& ht)
 {
-    std::ostringstream o;
+    xtc::ht::TextOut o;
     o << "version=1\n"
       << "has_zero=" << (ht.hasZero ? 1 : 0) << "\n"
       << "zero_cx=" << ht.zeroCx << "\n"
@@ -555,29 +555,29 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         const std::string k = line.substr (0, eq);
         const std::string v = line.substr (eq + 1);
         if      (k == "has_zero")       out.hasZero             = (v == "1");
-        else if (k == "zero_cx")        out.zeroCx              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "zero_cy")        out.zeroCy              = std::clamp ((float) std::atof (v.c_str()), 0.05f, 0.95f);
-        else if (k == "zero_face_w")    out.zeroFaceW           = std::clamp ((float) std::atof (v.c_str()), 0.02f, 0.85f);
-        else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) std::atof (v.c_str()), -45.0f, 45.0f);
-        else if (k == "camera_dist_cm")         out.cameraDistCm        = xtc::ht::asDistanceCm ((float) std::atof (v.c_str()));
-        else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) std::atof (v.c_str()), 0.35f, 2.8f);
-        else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) std::atof (v.c_str()));
-        else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) std::atof (v.c_str()));
+        else if (k == "zero_cx")        out.zeroCx              = std::clamp ((float) xtc::ht::numberIn (v), 0.05f, 0.95f);
+        else if (k == "zero_cy")        out.zeroCy              = std::clamp ((float) xtc::ht::numberIn (v), 0.05f, 0.95f);
+        else if (k == "zero_face_w")    out.zeroFaceW           = std::clamp ((float) xtc::ht::numberIn (v), 0.02f, 0.85f);
+        else if (k == "zero_yaw_deg")   out.zeroYawDeg          = std::clamp ((float) xtc::ht::numberIn (v), -45.0f, 45.0f);
+        else if (k == "camera_dist_cm")         out.cameraDistCm        = xtc::ht::asDistanceCm ((float) xtc::ht::numberIn (v));
+        else if (k == "acoustic_scale")         out.acousticScaleFactor = std::clamp ((float) xtc::ht::numberIn (v), 0.35f, 2.8f);
+        else if (k == "speaker_half_angle_deg") out.speakerHalfAngleDeg   = xtc::ht::clampSpeakerHalfAngle ((float) xtc::ht::numberIn (v));
+        else if (k == "speaker_dist_cm")        out.speakerDistCm         = xtc::ht::clampSpeakerDistCm ((float) xtc::ht::numberIn (v));
         else if (k == "speaker_dist_weight")    { out.speakerDistWeight = xtc::ht::storedNumber (v, 1.0e4f); sawDistWeight = true; }
         else if (k == "speaker_dist_lag_us")    out.speakerDistLagUs      = xtc::ht::storedNumber (v, 950.0f);
         else if (k == "speaker_geom_manual")    { out.speakerGeometryManual = (v == "1" || v == "true"); sawGeomManual = true; }
-        else if (k == "face_depth_scale")        out.faceDepthScale        = std::clamp ((float) std::atof (v.c_str()), 0.72f, 1.32f);
-        else if (k == "lens_tan_hfov2")          rawLensT                  = xtc::ht::clampTanHalfHfov2 ((float) std::atof (v.c_str()));
-        else if (k == "lens_k1")                 rawLensK1                 = xtc::ht::clampRadialK1 ((float) std::atof (v.c_str()));
+        else if (k == "face_depth_scale")        out.faceDepthScale        = std::clamp ((float) xtc::ht::numberIn (v), 0.72f, 1.32f);
+        else if (k == "lens_tan_hfov2")          rawLensT                  = xtc::ht::clampTanHalfHfov2 ((float) xtc::ht::numberIn (v));
+        else if (k == "lens_k1")                 rawLensK1                 = xtc::ht::clampRadialK1 ((float) xtc::ht::numberIn (v));
         else if (k == "lens_acoustic")           out.lensAcousticCalibrated = (v == "1" || v == "true");
         else if (k == "room_valid")     out.roomTurn.valid      = (v == "1");
         else if (k == "room_w")         out.roomTurn.roomW      = std::atoi (v.c_str());
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
-        else if (k == "room_focal")     out.roomTurn.focal      = (float) std::atof (v.c_str());
+        else if (k == "room_focal")     out.roomTurn.focal      = (float) xtc::ht::numberIn (v);
         else if (k == "room_cam")       out.roomTurn.camera     = v;
         else if (k.size() == 7 && k.compare (0, 6, "room_m") == 0 && k[6] >= '0' && k[6] <= '8')
         {
-            out.roomTurn.m[k[6] - '0'] = (float) std::atof (v.c_str());
+            out.roomTurn.m[k[6] - '0'] = (float) xtc::ht::numberIn (v);
             ++mCount;
         }
     }

@@ -30,6 +30,14 @@ jobs:
         run: cmake -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: Delivered files need no Visual C++ redistributable
+        shell: pwsh
+        run: |
+          $vst = "build/ClearXTC_artefacts/Release/VST3/LucidField.vst3/Contents/x86_64-win"
+          foreach ($f in @("$vst/LucidField.vst3", "$vst/LucidFieldTracker.exe", "build/ClearXTC_artefacts/Release/Standalone/LucidField.exe")) {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $f).Path))
+            if ($text -match '(MSVCP|VCRUNTIME)[0-9]+[A-Z0-9_]*\.dll') { throw "$f needs $($Matches[0])" }      # with an older one it crashes
+          }
       - name: Head-tracker self-test
         run: |
           $p = Start-Process -FilePath build/Release/LucidFieldTracker.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
@@ -40,6 +48,8 @@ jobs:
         run: build/Release/ear_aim_test.exe
       - name: Guided-measurement test
         run: build/Release/guided_take_test.exe
+      - name: Measuring-panel test
+        run: build/panel_take_test_artefacts/Release/panel_take_test.exe
       - name: Measurement self-test
         run: build/Release/xtc_measure.exe selftest data/sadie_hrir.xtch --save-recording build/fake_recording.wav
       - name: Processor test

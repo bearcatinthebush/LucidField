@@ -479,7 +479,7 @@ inline UpdateState loadUpdateState (const std::string& sigFolder) { return loadU
 inline bool saveUpdateStateIn (const std::filesystem::path& updFolder, const UpdateState& st)
 {
     if (! isPlainFolder (updFolder) && ! makeUpdaterFolder (updFolder)) return false;
-    std::ostringstream o;
+    xtc::ht::TextOut o;
     o << "last_check_ms="   << st.lastCheckMs << "\n"
       << "latest_version="  << sanitizeOneLine (st.latestVersion) << "\n"
       << "zip_name="        << sanitizeOneLine (st.zipName) << "\n"
@@ -2333,6 +2333,20 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
     return true;
 }
 
+// A service that was stopped for an update has to run again. While it is still stopping it refuses the start: it is asked again until
+// it runs, for half a minute at most. `state` tells the service's state (0 if it cannot be told), `start` asks for its start
+inline bool startUntilItRuns (const std::function<DWORD()>& state, const std::function<void()>& start, const std::function<void (DWORD ms)>& wait)
+{
+    for (int i = 0; i < 120; ++i)
+    {
+        const DWORD now = state();
+        if (now == SERVICE_RUNNING) return true;
+        if (now == SERVICE_STOPPED) start();
+        wait (250);
+    }
+    return state() == SERVICE_RUNNING;
+}
+
 // Program Files Equalizer APO elevated updater (stops Audiosrv, rename-aside replaces Common Files\VST3, always restarts Audiosrv).
 inline bool applyStagedUpdateAdmin (const std::filesystem::path& stageDir,
                                     const std::filesystem::path& commonVst3Dir,
@@ -2371,7 +2385,8 @@ inline bool applyStagedUpdateAdmin (const std::filesystem::path& stageDir,
     if (svc != nullptr)
     {
         if (stoppedAudio)
-            StartServiceW (svc, 0, nullptr);
+            startUntilItRuns ([svc] { SERVICE_STATUS now {}; return QueryServiceStatus (svc, &now) ? now.dwCurrentState : (DWORD) 0; },
+                              [svc] { StartServiceW (svc, 0, nullptr); }, [] (DWORD ms) { Sleep (ms); });
         CloseServiceHandle (svc);
     }
     if (scm != nullptr)

@@ -840,9 +840,10 @@ int main (int, char**)
         if (out.empty()) { std::printf ("--file <결과.xtch>가 필요합니다.\n"); return 1; }
         const auto r = adoptMeasurement (argv[2], argv[3], out);
         if (! r.ok) { std::printf ("저장하지 못했습니다.\n"); return 4; }
-        if (r.keptPoses || r.otherSetup)
+        if (r.keptPoses || r.leftOut())
             std::printf ("움직였을 때의 필터: %s (배치가 닮은 정도 %.3f, 좌우 도달 차이 %+.0f us)\n",
-                         r.keptPoses ? "쓰던 것을 이어 씀" : "배치가 달라 뺌", r.match.similarity, r.match.speakerLagUs);
+                         r.keptPoses ? "쓰던 것을 이어 씀" : r.otherSetup ? "배치가 달라 뺌" : r.otherMic ? "마이크 보정이 달라 뺌" : "녹음 방식이 달라 뺌",
+                         r.match.similarity, r.match.speakerLagUs);
         else
             std::printf ("새 측정 그대로\n");
         return 0;
