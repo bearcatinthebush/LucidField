@@ -288,9 +288,9 @@ inline void makeSequence (const Sequence& s, double fs, std::vector<float>& L, s
 // from it would take hours: they are solved at about 8 kHz, and a rate so near to it cannot be halved any more
 inline std::string recordingTooCoarse (double fs)
 {
-    if (std::isfinite (fs) && fs >= 16000.0 && fs <= 1000000.0) return {};
-    if (! std::isfinite (fs) || fs <= 0.0 || fs > 1000000.0)
-        return "녹음의 샘플레이트가 올바르지 않아서 쓸 수 없어요. 48 kHz로 맞추고 다시 녹음해 주세요.";
+    if (std::isfinite (fs) && fs >= 16000.0 && fs <= 384000.0) return {};
+    if (! std::isfinite (fs) || fs <= 0.0 || fs > 384000.0)
+        return "녹음의 샘플레이트가 지원 범위(16–384 kHz)를 벗어나 쓸 수 없어요. 48 kHz로 맞추고 다시 녹음해 주세요.";
     char kHz[32];
     std::snprintf (kHz, sizeof (kHz), "%d.%d", (int) (fs / 1000.0), (int) (fs / 100.0) % 10);
     return std::string ("녹음의 샘플레이트가 너무 낮아서 쓸 수 없어요(") + kHz + " kHz). 48 kHz로 맞추고 다시 녹음해 주세요.";
@@ -2015,6 +2015,26 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
             const double zeroCx = sumCx / (double) nF;
             const double acDiffSpanCm = std::abs (a.pos[6].acDiffCm - a.pos[5].acDiffCm);
             double cosIter = std::cos (std::clamp (thetaItd, 18.0, 42.0) * kPi / 180.0);
+            // 43-1: Detect recliner-to-upright baseline rawFaceW step bloat on lateral Shift-L/R (where true dZ is tiny):
+            // lifting off a headrest widens face-box size by +8..+20% without moving 25 cm closer to the lens.
+            double shiftBloatSum = 0.0;
+            int    nShiftBloat   = 0;
+            {
+                const double z0Nom = std::clamp (16.4 / (lensT * std::max (0.02, zeroFw)), 45.0, 360.0) * effScale;
+                for (size_t kLat : { size_t (5), size_t (6) })
+                {
+                    const double dzLat = a.pos[kLat].acSumCm / (2.0 * std::max (0.5, cosIter));
+                    if (std::abs (dzLat) <= 12.0 && zones[kLat].rawFaceW > 0.02f)
+                    {
+                        float ulx, uly, ulw;
+                        undistortOpt (zones[kLat].rawCx, zones[kLat].rawCy, zones[kLat].rawFaceW, ulx, uly, ulw);
+                        const double wExpLat = zeroFw * (z0Nom / std::max (35.0, z0Nom - dzLat));
+                        shiftBloatSum += (double) ulw / std::max (0.02, wExpLat) - 1.0;
+                        ++nShiftBloat;
+                    }
+                }
+            }
+            const bool postureStepBloated = (nShiftBloat == 2 && (shiftBloatSum / 2.0) > 0.045);
             double thetaShift = thetaItd;
             bool shiftValid = false;
             for (int iter = 0; iter < 3; ++iter)
@@ -2023,22 +2043,25 @@ inline bool estimateSpeakerGeometry (const Analysis& a, const std::vector<Optica
                 // When lensT is not yet acoustically calibrated, infer tUse = (16.4*effScale)/(z0Phys*zeroFw) so
                 // unknown camera HFOV (60..95 deg) cancels out identically on first measurement while keeping scale-free depth ratios!
                 double z0Num = 0.0, z0Den = 0.0;
-                for (size_t kFwd : { (size_t) Sequence::kDeskPose, size_t (3) })
+                if (! postureStepBloated)
                 {
-                    if (kFwd >= zones.size() || ! zones[kFwd].camValid || ! a.pos[kFwd].ok || zones[kFwd].rawFaceW <= 0.02f)
-                        continue;
-                    float ufx, ufy, ufw;
-                    undistortOpt (zones[kFwd].rawCx, zones[kFwd].rawCy, zones[kFwd].rawFaceW, ufx, ufy, ufw);
-                    const double mag  = 1.0 - zeroFw / std::max (0.02, (double) ufw);
-                    const double dzAc = a.pos[kFwd].acSumCm / (2.0 * std::max (0.5, cosIter));
-                    if (mag >= 0.07 && dzAc >= (kFwd == (size_t) Sequence::kDeskPose ? 14.0 : 10.0))
+                    for (size_t kFwd : { (size_t) Sequence::kDeskPose, size_t (3) })
                     {
-                        const double z0Cand = dzAc / mag;
-                        if (z0Cand >= 45.0 && z0Cand <= 360.0)
+                        if (kFwd >= zones.size() || ! zones[kFwd].camValid || ! a.pos[kFwd].ok || zones[kFwd].rawFaceW <= 0.02f)
+                            continue;
+                        float ufx, ufy, ufw;
+                        undistortOpt (zones[kFwd].rawCx, zones[kFwd].rawCy, zones[kFwd].rawFaceW, ufx, ufy, ufw);
+                        const double mag  = 1.0 - zeroFw / std::max (0.02, (double) ufw);
+                        const double dzAc = a.pos[kFwd].acSumCm / (2.0 * std::max (0.5, cosIter));
+                        if (mag >= 0.07 && dzAc >= (kFwd == (size_t) Sequence::kDeskPose ? 14.0 : 10.0))
                         {
-                            const double w = (dzAc * mag) * (dzAc * mag);
-                            z0Num += w * z0Cand;
-                            z0Den += w;
+                            const double z0Cand = dzAc / mag;
+                            if (z0Cand >= 45.0 && z0Cand <= 360.0)
+                            {
+                                const double w = (dzAc * mag) * (dzAc * mag);
+                                z0Num += w * z0Cand;
+                                z0Den += w;
+                            }
                         }
                     }
                 }
@@ -2230,29 +2253,57 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 if (optSpan > 3.0f && acSpan > 4.0f)
                     scaleForLens = std::clamp (acSpan / optSpan, 0.65f, 1.50f);
             }
-            double tNum = 36.0 * (double) kDefT, tDen = 36.0;
-            for (size_t k : { size_t (3), (size_t) Sequence::kDeskPose })
+            // 43-1: Measure recliner->upright face-width step bloat on Shift-L/R before trusting 1/zw - 1/uw magnification
+            const float x0uPre    = (zcx - 0.5f) * estT, y0uPre = (zcy - 0.5f) * estT * kFrameAsp;
+            const float rad0Pre   = 3.0f * x0uPre * x0uPre + y0uPre * y0uPre;
+            const float z0PhysPre = std::clamp ((16.4f * scaleForLens) / (estT * std::max (0.02f, zw)), 30.0f, 450.0f);
+            const float w0TruePre = cal.zeroFaceW / std::max (0.55f, 1.0f + estK1 * rad0Pre);
+            float shiftBloatSum = 0.0f;
+            int   nShiftBloat   = 0;
+            for (size_t kLat : { size_t (5), size_t (6) })
             {
-                if (k >= zones.size() || ! zones[k].camValid || ! a.pos[k].ok) continue;
-                if (zones[k].rawFaceW <= 0.02f || a.pos[k].estZCm < 10.0f) continue;
-                if (zones[k].stdXCm > 1.5f || zones[k].stdYawDeg > 3.0f || std::abs (a.pos[k].estYawDeg) > 8.0f) continue;
-                float ucx, ucy, uw;
-                undistortLocal (zones[k].rawCx, zones[k].rawCy, zones[k].rawFaceW, estT, estK1, ucx, ucy, uw);
-                const double invDiff = 1.0 / (double) zw - 1.0 / (double) uw;
-                if (invDiff > 0.05)
+                if (kLat >= zones.size() || ! zones[kLat].camValid || ! a.pos[kLat].ok) continue;
+                if (zones[kLat].rawFaceW <= 0.02f || std::abs (a.pos[kLat].estZCm) > 12.0f) continue;
+                float ulx, uly, ulw;
+                undistortLocal (zones[kLat].rawCx, zones[kLat].rawCy, zones[kLat].rawFaceW, estT, estK1, ulx, uly, ulw);
+                const float zLatK = std::max (35.0f, z0PhysPre - a.pos[kLat].estZCm);
+                const float wExpL = w0TruePre * (z0PhysPre / zLatK);
+                shiftBloatSum += ulw / std::max (0.02f, wExpL) - 1.0f;
+                ++nShiftBloat;
+            }
+            const bool postureStepBloated = (nShiftBloat == 2 && (shiftBloatSum * 0.5f) > 0.045f);
+
+            double tNum = 36.0 * (double) kDefT, tDen = 36.0;
+            double tEst3 = -1.0, tEstDesk = -1.0;
+            if (! postureStepBloated)
+            {
+                for (size_t k : { size_t (3), (size_t) Sequence::kDeskPose })
                 {
-                    // 40-1: Match HeadTrackBridge.h::computeMetricPose zScale clamp [0.75, 1.10] 1:1
-                    const double zScaleForT = std::clamp ((double) scaleForLens, 0.75, 1.10);
-                    const double tEst = (16.4 * zScaleForT) * invDiff / (double) a.pos[k].estZCm;
-                    if (tEst >= 0.90 && tEst <= 2.60)
+                    if (k >= zones.size() || ! zones[k].camValid || ! a.pos[k].ok) continue;
+                    if (zones[k].rawFaceW <= 0.02f || a.pos[k].estZCm < 10.0f) continue;
+                    if (zones[k].stdXCm > 1.5f || zones[k].stdYawDeg > 3.0f || std::abs (a.pos[k].estYawDeg) > 8.0f) continue;
+                    float ucx, ucy, uw;
+                    undistortLocal (zones[k].rawCx, zones[k].rawCy, zones[k].rawFaceW, estT, estK1, ucx, ucy, uw);
+                    const double invDiff = 1.0 / (double) zw - 1.0 / (double) uw;
+                    if (invDiff > 0.05)
                     {
-                        const double wt = (double) a.pos[k].estZCm * (double) a.pos[k].estZCm;
-                        tNum += wt * tEst;
-                        tDen += wt;
+                        // 40-1: Match HeadTrackBridge.h::computeMetricPose zScale clamp [0.75, 1.10] 1:1
+                        const double zScaleForT = std::clamp ((double) scaleForLens, 0.75, 1.10);
+                        const double tEst = (16.4 * zScaleForT) * invDiff / (double) a.pos[k].estZCm;
+                        if (tEst >= 0.90 && tEst <= 2.60)
+                        {
+                            if (k == 3) tEst3 = tEst; else tEstDesk = tEst;
+                            const double wt = (double) a.pos[k].estZCm * (double) a.pos[k].estZCm;
+                            tNum += wt * tEst;
+                            tDen += wt;
+                        }
                     }
                 }
             }
-            if (tDen > 160.0)
+            // True pinhole optics give identical tEst at LeanFwd (15 cm) and Desk (30 cm); >20% divergence means additive posture bloat
+            const bool depthPairConsistent = (tEst3 < 0.0 || tEstDesk < 0.0)
+                                          || (std::max (tEst3, tEstDesk) <= 1.20 * std::min (tEst3, tEstDesk));
+            if (tDen > 160.0 && depthPairConsistent)
             {
                 const float rawT = std::clamp ((float) (tNum / tDen), 0.95f, 2.50f);
                 const float diff = rawT - kDefT;
@@ -2262,8 +2313,14 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 estT = std::clamp (kDefT + s * diff, 0.95f, 2.50f);
             }
             else
+            {
+                tDen = 36.0;
                 estT = cal.lensTanHalfHfov2;                     // not told: the one in use
+            }
+
+            // Barrel-only radial distortion (k1 <= 0): require bilateral off-axis excursion (dRad = rad - rad0 > 0.045 on BOTH Shift-L & Shift-R)
             double kNum = 0.0, kDen = 0.0;
+            int    nBarrel = 0;
             const float x0u    = (zcx - 0.5f) * estT, y0u = (zcy - 0.5f) * estT * kFrameAsp;
             const float rad0   = 3.0f * x0u * x0u + y0u * y0u;
             const float z0Phys = std::clamp ((16.4f * scaleForLens) / (estT * std::max (0.02f, zw)), 30.0f, 450.0f);
@@ -2274,23 +2331,26 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
                 if (zones[k].rawFaceW <= 0.02f || zones[k].stdXCm > 1.5f || zones[k].stdYawDeg > 3.0f) continue;
                 float ukx, uky, ukw;
                 undistortLocal (zones[k].rawCx, zones[k].rawCy, zones[k].rawFaceW, estT, estK1, ukx, uky, ukw);
-                const float xu  = (ukx - 0.5f) * estT;
-                const float yu  = (uky - 0.5f) * estT * kFrameAsp;
-                const float rad = 3.0f * xu * xu + yu * yu;
-                if (rad > 0.05f)
+                const float xu   = (ukx - 0.5f) * estT;
+                const float yu   = (uky - 0.5f) * estT * kFrameAsp;
+                const float dRad = (3.0f * xu * xu + yu * yu) - rad0;
+                if (dRad > 0.045f)
                 {
                     const float zTrueK = std::max (35.0f, z0Phys - a.pos[k].estZCm);
                     const float wExp   = w0True * (z0Phys / zTrueK);
                     const float ratio  = zones[k].rawFaceW / std::max (0.02f, wExp) - 1.0f;
-                    if (std::abs (ratio) < 0.28f)
+                    if (ratio > -0.28f && ratio < -0.003f)
                     {
-                        kNum += (double) rad * (double) ratio;
-                        kDen += (double) rad * (double) rad;
+                        kNum += (double) dRad * (double) ratio;
+                        kDen += (double) dRad * (double) dRad;
+                        ++nBarrel;
                     }
                 }
             }
-            estK1 = (kDen >= 0.006) ? std::clamp ((float) (kNum / (kDen + 0.004)), -0.22f, 0.08f) : 0.0f;
-            told  = tDen > 160.0 || kDen >= 0.006;
+            estK1 = (nBarrel == 2 && kDen >= 0.006)
+                  ? std::clamp ((float) (kNum / (kDen + 0.004)), -0.22f, 0.0f)
+                  : 0.0f;
+            told  = (tDen > 160.0 && depthPairConsistent) || (nBarrel == 2 && kDen >= 0.006);
         }
         if (std::abs (estT - kDefT) < 0.04f && std::abs (estK1) < 0.02f)
         {
@@ -2477,24 +2537,26 @@ inline UnifiedOpticalCalibration applyOpticalPoseCalibration (Analysis& a,
     {
         const double yaw1Deg = (double) a.pos[1].camYawDeg - lookingAtCameraDeg (a.pos[1].camXCm, a.pos[1].camZCm, z0New);
         const double yaw2Deg = (double) a.pos[2].camYawDeg - lookingAtCameraDeg (a.pos[2].camXCm, a.pos[2].camZCm, z0New);
-        if (yaw1Deg < -10.0 && yaw2Deg > 10.0)
+        const bool yawMatchesAcoustic = std::abs ((double) a.pos[1].camYawDeg - (double) a.pos[1].estYawDeg) <= 7.5
+                                     && std::abs ((double) a.pos[2].camYawDeg - (double) a.pos[2].estYawDeg) <= 7.5;
+        if (yaw1Deg < -10.0 && yaw2Deg > 10.0 && yawMatchesAcoustic)
         {
-            const double baseScale = (cal.faceDepthScale <= 0.725f || cal.faceDepthScale >= 1.315f) ? 1.0 : (double) cal.faceDepthScale;
+            const double baseScale = (cal.faceDepthScale <= 0.805f || cal.faceDepthScale >= 1.215f) ? 1.0 : (double) cal.faceDepthScale;
             const double faceW = 16.4 * (double) cal.newScale;
             const double l1    = 0.54 * std::sin (yaw1Deg * kPi / 180.0) * faceW;
             const double l2    = 0.54 * std::sin (yaw2Deg * kPi / 180.0) * faceW;
             const double e1    = (double) a.pos[1].camXCm - (double) a.pos[1].estXCm;
             const double e2    = (double) a.pos[2].camXCm - (double) a.pos[2].estXCm;
-            if (std::abs (e2 - e1) < 7.0)
+            if (std::abs (e2 - e1) < 5.5)
             {
                 const double mL  = 0.5 * (l1 + l2), mE = 0.5 * (e1 + e2);
                 const double num = (l1 - mL) * (e1 - mE) + (l2 - mL) * (e2 - mE);
                 const double den = (l1 - mL) * (l1 - mL) + (l2 - mL) * (l2 - mL);
                 if (den > 1.5)
                 {
-                    // 39-1: Ridge regularization (+6.0 cm^2) + 15% anatomical prior shrinkage toward 1.0 prevents 2-point noise floor/ceiling slams
-                    const double delta = std::clamp (num / (den + 6.0), -0.22, 0.22);
-                    const float  cand  = std::clamp ((float) (0.85 * (baseScale + delta) + 0.15 * 1.0), 0.80f, 1.22f);
+                    // 43-1: Stronger ridge regularization (+12.0 cm^2) + 35% anatomical prior shrinkage + yaw agreement gate prevents noise rail slams
+                    const double delta = std::clamp (num / (den + 12.0), -0.18, 0.18);
+                    const float  cand  = std::clamp ((float) (0.65 * (baseScale + delta) + 0.35 * 1.0), 0.84f, 1.18f);
                     if (std::abs (cand - cal.faceDepthScale) >= 0.025f)
                     {
                         cal.faceDepthScale      = cand;
@@ -3365,7 +3427,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                     double binHz = 0.0;
                     bool cfOk = rd (&fver, 4) && rd (&ftag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
                              && fver == 1 && (ftag == kFineCacheTag || ftag == kFineCacheTagLF05 || ftag == kFineCacheTagLF04 || ftag == kFineCacheTagLegacy)
-                             && std::isfinite (binHz) && binHz > 0.0 && nBins > 0 && nBins <= 131073;
+                             && std::isfinite (binHz) && binHz > 0.0 && isValidHalfSpectrumBins (nBins);
                     if (cfOk)
                     {
                         std::vector<float> buf ((size_t) nBins * 4);
@@ -3415,7 +3477,7 @@ inline bool readXtch (const std::string& path, RawFile& out)
                             || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm)
                             || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
                             || ! std::isfinite (cp.binHz) || ! (cp.binHz > 0.0)
-                            || pBins == 0 || pBins > 131073)
+                            || ! isValidHalfSpectrumBins (pBins))
                         { posesOk = false; break; }
                         std::vector<float> pbuf ((size_t) pBins * 4);
                         if (! rd (pbuf.data(), pbuf.size() * 4))
@@ -4651,7 +4713,7 @@ inline bool loadRoomHistory (const std::string& path, double wantFs,
                     || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm)
                     || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
                     || ! std::isfinite (cp.binHz) || ! (cp.binHz > 0.0)
-                    || pBins == 0 || pBins > 131073)
+                    || ! isValidHalfSpectrumBins (pBins))
                     return ! out.empty();
                 cp.truePose  = (flags & 1u) != 0u;
                 cp.legacyTag = (flags & 2u) != 0u;

@@ -399,6 +399,7 @@ void ResponseView::rebuildDisplayedBands()
             band[b] = liveVerify.valid ? liveVerify.band100[b] : 0.0f;
             curveOnSep[b] = juce::jmax (0.0f, band[b]);
         }
+        curveCoreOnSep = juce::jmax (0.0f, liveVerify.valid ? (liveVerify.core100 > 0.0f ? liveVerify.core100 : liveVerify.band100[1]) : 0.0f);
         return;
     }
 
@@ -417,6 +418,18 @@ void ResponseView::rebuildDisplayedBands()
         // Live Soundstage Front baseline matches top KPI 1:1 with 0.0 dB discrepancy.
         band[b]       = liveVerify.valid ? liveVerify.band100[b] : predBand[b];
         curveOnSep[b] = juce::jmax (0.0f, band[b]);
+    }
+    {
+        std::vector<float> cOn, cOff;
+        for (size_t i = 0; i < curves.f.size(); ++i)
+        {
+            if (curves.f[i] < 250.0f || curves.f[i] >= 1000.0f) continue;
+            if (std::isfinite (curves.sep[i])) cOn.push_back (-curves.sep[i]);
+            if (i < curves.ref.size() && std::isfinite (curves.ref[i])) cOff.push_back (-curves.ref[i]);
+        }
+        const float predCore = medianPos (cOn, predBand[1]);
+        curveCoreOffSep = juce::jmax (0.0f, medianPos (cOff, curveOffSep[1]));
+        curveCoreOnSep  = juce::jmax (0.0f, (liveVerify.valid && liveVerify.core100 > 0.0f) ? liveVerify.core100 : predCore);
     }
     hasCurveSep = true;
 }
@@ -695,7 +708,7 @@ juce::String ResponseView::tooltipAt (juce::Point<int> at)
             const float x0 = (float) ui::kReach, totalW = (float) (getWidth() - 2 * ui::kReach);
             const float splitX = x0 + totalW * 0.47f + 10.0f;
             if ((float) at.x < splitX)
-                return K ("실시간 음장 레이더예요. 점선 안쪽이 실제 스피커 각도이며, XTC가 켜지면 음상이 좌우 끝(±90°)까지 넓어져요.");
+                return K ("실시간 음장 레이더예요. 점선 안쪽이 실제 스피커 각도이며, XTC가 켜지면 핵심 대역(250–1 kHz) 좌우 분리에 맞춰 음상이 넓어져요.");
             const float hudBottom = (float) getHeight() - 6.0f;
             const float kpiLineY  = hudBottom - 54.0f;
             if ((float) at.y >= kpiLineY)
@@ -1562,7 +1575,7 @@ void ResponseView::paintRoomEqView (juce::Graphics& g)
     ui::say (g, noteFont, ui::mute(), K ("·"), 0.5f * (float) (curveButtons[2].getRight() + curveButtons[3].getX()), sumY, 0.5f);
 }
 
-void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept
+void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc, float* outCoreGain) const noexcept
 {
     using namespace xtc::bridge;
     const auto f = stageIn.tel.flags;
@@ -1605,6 +1618,7 @@ void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& o
     const float rWave[3]  = { 34.0f, 18.0f, 5.5f };
     const float rMulti[3] = { 44.0f, 30.0f, 8.0f };
 
+    float keepMid = 0.0f;
     for (int b = 0; b < 3; ++b)
     {
         // 39-2: Floor baseline at min(curveOffSep, curveOnSep) so off-axis movement never increases separation upward
@@ -1625,7 +1639,13 @@ void ResponseView::computeLiveBandSep (float outSep[3], float outOff[3], bool& o
         float keep = juce::jlimit (0.0f, 1.0f, zeroPenalty * distFactor * yawPenalty);
         if (b < 2 && guardShare < 0.99f)
             keep *= guardShare;
+        if (b == 1) keepMid = keep;
         outSep[b] = effOff + keep * (curveOnSep[b] - effOff);
+    }
+    if (outCoreGain != nullptr)
+    {
+        const float coreOff = juce::jmin (curveCoreOffSep, curveCoreOnSep);
+        *outCoreGain = xtcActive ? juce::jmax (0.0f, keepMid * (curveCoreOnSep - coreOff)) : 0.0f;
     }
 }
 
@@ -1638,8 +1658,9 @@ void ResponseView::paintStageHud (juce::Graphics& g)
         return;
 
     float liveSep[3] {}, offSep[3] {};
+    float gainCore = 0.0f;
     bool xtcActive = false;
-    computeLiveBandSep (liveSep, offSep, xtcActive);
+    computeLiveBandSep (liveSep, offSep, xtcActive, &gainCore);
 
     const auto flg = stageIn.tel.flags;
     const bool isMeasuring  = stageIn.measureBypassed || (flg & xtc::bridge::kFlagMeasuring) != 0u;
@@ -1690,8 +1711,7 @@ void ResponseView::paintStageHud (juce::Graphics& g)
     }
 
     const float halfAngDeg  = juce::jlimit (10.0f, 45.0f, stageIn.speakerHalfAngle);
-    const float gainMid     = juce::jmax (0.0f, liveSep[1] - offSep[1]);
-    const float maxStageDeg = xtcActive ? juce::jlimit (halfAngDeg, 84.0f, halfAngDeg + gainMid * 3.8f) : halfAngDeg;
+    const float maxStageDeg = xtcActive ? juce::jlimit (halfAngDeg, 84.0f, halfAngDeg + gainCore * 3.8f) : halfAngDeg;
     const float maxStageRad = juce::degreesToRadians (maxStageDeg);
     const float spkRad      = juce::degreesToRadians (halfAngDeg);
 

@@ -343,12 +343,12 @@ inline void fitCache (Check check)
     const Folder folder ("cache");
     const auto path = folder ("fit.bin");
     const FitCacheKey a { 11, 12 }, b { 21, 22 }, c { 31, 32 };
-    const auto fitOf = [] (float v) { PooledFit f; f.binHz = 2.5; f.hL.assign (300, cd (v, -0.25)); f.hR.assign (300, cd (0.125, v)); return f; };
-    const auto is = [&] (const FitCacheKey& k, float v) { PooledFit f; return loadFitCache (path, k, f) && f.binHz == 2.5 && f.hL.size() == 300 && f.hR.size() == 300 && f.hL[299] == cd (v, -0.25) && f.hR[0] == cd (0.125, v); };
+    const auto fitOf = [] (float v) { PooledFit f; f.binHz = 2.5; f.hL.assign (257, cd (v, -0.25)); f.hR.assign (257, cd (0.125, v)); return f; };
+    const auto is = [&] (const FitCacheKey& k, float v) { PooledFit f; return loadFitCache (path, k, f) && f.binHz == 2.5 && f.hL.size() == 257 && f.hR.size() == 257 && f.hL[256] == cd (v, -0.25) && f.hR[0] == cd (0.125, v); };
     storeFitCache (path, a, fitOf (0.5f));
     storeFitCache (path, b, fitOf (0.75f));
     const std::string good = bytesOf (path);
-    const bool both = is (a, 0.5f) && is (b, 0.75f) && good.size() == 12 + 2 * (32 + 300 * 16) + 8;
+    const bool both = is (a, 0.5f) && is (b, 0.75f) && good.size() == 12 + 2 * (32 + 257 * 16) + 8;
 
     bool noticed = true;
     std::mt19937 rng (7);

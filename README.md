@@ -21,9 +21,16 @@
 
 ---
 
+## 2027-01-02 업데이트 (`v1.19.7` · 43차 정밀 검수 13건 하드닝 · 리클라이너 광학 폭주 자동 치유 · 의자 안내·음장 호 보정)
+8·9자세 실측 정면/이산 자세의 소리는 `v1.19.6`과 같습니다(실제 귀 파일로 오프라인 비교: 헤드트래킹 끔·켬 모두 표본까지 비트 동일).
+- **리클라이너 기립 `rawFaceW` 팽창 광학 폭주 차단 및 라이브 자동 치유 (`Source/Measure.h`, `Source/HeadTrackBridge.h`, `Source/EarProfiles.h`, `tools/xtc_tracker.cpp`):** 기대어 정면 측정 후 상체를 일으킬 때 얼굴 검출 폭이 계단식으로 커지며 `lens_tan_hfov2`·`lens_k1`·`camera_dist_cm`·`face_depth_scale`이 연쇄 왜곡되던 문제를 원천 차단하고, 이미 오염된 `LucidField-headtrack.cfg`·프로필·`LucidField-seat-zero.txt`는 재측정 없이 기동 시 자동 복구됩니다.
+- **한글 Windows 계정 업데이터·트래커·프리릴리스 안전성 (`Source/AppUpdater.h`, `tools/xtc_tracker.cpp`, `install_eqapo.ps1`, `install.ps1`):** UTF-8 경로 왕복 변환 예외와 CP949 한글 `Include:` 크래시·1행 BOM 누락·`prerelease`/`draft` 상태 오염을 차단하고, UAC 승격 인자의 후행 백슬래시 이스케이프와 승격 `ProgramData` ACL 복구를 정리했습니다.
+- **실시간 엔진·방 지도·파서·오디오·CLI 하드닝 (`Source/DynamicConvolver.h`, `Source/RoomXRay.h`, `Source/XtcDesign.h`, `Source/PluginProcessor.cpp`, `tools/RoomKeeper.h`, `Source/MeasureAudio.cpp`, `tools/xtc_measure.cpp`, `CMakeLists.txt`):** 홀짝 seqlock 포즈 스냅샷과 단조 `weightPoseSeq` 가중치 경합 방지, `352.8/384 kHz` `RoomXRay` 힙 안전성 및 radix-2 `nBins` 검증, 45초 스캔·가상 Z·레거시 5자세 `1.0–11 kHz` 음색 보정 순서 정합, `GFC3` 빠른 시작 캐시 보전 및 A/B 중 2인 감지 유지, `RoomKeeper` v3 `originId` 방 지도 보존, 루프백 분리·다채널 캡처·CLI `analyze --base`·`ExitProcess` 스레드 정리(`CMakeLists.txt` JUCE 패치)를 반영했습니다.
+- **측정 완료 안내 및 분리도 음장 호 보정 (`Source/MeasurePanel.cpp`, `Source/PluginEditor.*`):** 의자 표시 안내를 회전 오차가 없는 **`의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.`**로 다듬고 최소 창에서 자동 양보(`minor`)되게 했습니다. 분리도 화면의 청록 음장 호는 실측 핵심 대역(`250–1 kHz`) 기준으로 그리며 도움말의 `±90°까지` 오기를 바로잡았습니다.
+
 ## 2027-01-02 업데이트 (`v1.19.6` · 측정 적용 후 의자 자리 표시 안내)
 소리는 `v1.19.5`와 같습니다(실제 귀 파일로 오프라인 비교: 헤드트래킹을 끄면 표본까지 비트 동일, 켜면 같은 판을 두 번 돌릴 때 나는 차이 이내).
-- **의자 바퀴 자리 표시 안내 (`Source/MeasurePanel.cpp`):** 실제 귀 녹음 분석 결과, 며칠 뒤 크로스토크 제거가 얕아지는 주된 까닭은 날짜 경과가 아니라 청취 의자의 앞뒤 자리 변화(1 cm당 약 0.6 dB, 3 cm 이내 유지 시 깊이가 오래 남음)였습니다. 정밀 측정이나 빠른 정면을 적용한 완료 화면에 `의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.` 안내를 추가했습니다(2차 보정·연속 스캔 제외).
+- **의자 다리 끝 자리 표시 안내 (`Source/MeasurePanel.cpp`):** 실제 귀 녹음 분석 결과, 며칠 뒤 크로스토크 제거가 얕아지는 주된 까닭은 날짜 경과가 아니라 청취 의자의 앞뒤 자리 변화(1 cm당 약 0.6 dB, 3 cm 이내 유지 시 깊이가 오래 남음)였습니다. 정밀 측정이나 빠른 정면을 적용한 완료 화면에 `의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.` 안내를 추가했습니다(2차 보정·연속 스캔 제외).
 
 ## 2027-01-02 업데이트 (`v1.19.5` · 스피커 거리 숫자를 화면에서 뺌)
 소리는 `v1.19.4`와 같습니다(실제 귀 파일로 오프라인 비교: 헤드트래킹을 끄면 표본까지 비트 동일, 켜면 같은 판을 두 번 돌릴 때 나는 차이 이내).

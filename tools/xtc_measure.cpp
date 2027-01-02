@@ -25,7 +25,9 @@
 #include "MeasureAudio.h"
 #include "ClosedLoop.h"
 
+#include <charconv>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 
 using namespace xtc;
@@ -671,7 +673,14 @@ std::string arg (int argc, char** argv, int optStart, const char* name, const st
         const std::string cur = argv[i];
         if (isValueOption (cur))
         {
-            if (cur == name && i + 1 < argc) return argv[i + 1];
+            if (cur == name && i + 1 < argc)
+            {
+                const std::string val = argv[i + 1];
+                // 43-11: Reject another --flag swallowed as an option value (allow negative numbers like --level -15)
+                if (val.rfind ("--", 0) == 0)
+                    return def;
+                return val;
+            }
             i += 2;
         }
         else
@@ -753,6 +762,13 @@ int main (int, char**)
     {
         const std::string cur = argv[i];
         if (cur == "--help" || cur == "-h" || cur == "/?") { printUsage(); return 0; }
+        // 43-11: Reject --flags passed in positional argument slots (e.g. `xtc_measure voice --voice`)
+        if (cur.rfind ("--", 0) == 0)
+        {
+            std::printf ("필수 인자 자리에 옵션이 들어왔습니다: %s\n", cur.c_str());
+            printUsage();
+            return 1;
+        }
     }
     if (argc < 2 + reqPosArgs) { printUsage(); return 1; }
 
@@ -764,7 +780,7 @@ int main (int, char**)
         if (cur == "--help" || cur == "-h" || cur == "/?") { printUsage(); return 0; }
         if (isValueOption (cur))
         {
-            if (i + 1 >= argc)
+            if (i + 1 >= argc || std::string (argv[i + 1]).rfind ("--", 0) == 0)
             {
                 std::printf ("%s 뒤에 값을 적어 주세요.\n", cur.c_str());
                 optionsOk = false;
@@ -803,7 +819,18 @@ int main (int, char**)
         optionsOk = false;
         return usual;
     };
-    const int    reqPos   = (int) number ("--positions", 8, 1, 20);
+    auto intNumber = [&] (const char* name, int usual, int lo, int hi)
+    {
+        const std::string given = arg (argc, argv, optStart, name);
+        if (given.empty()) return usual;
+        int v = 0;
+        const auto res = std::from_chars (given.data(), given.data() + given.size(), v);
+        if (res.ec == std::errc() && res.ptr == given.data() + given.size() && v >= lo && v <= hi) return v;
+        std::printf ("%s에는 %d부터 %d까지의 정수를 적어 주세요: %s\n", name, lo, hi, given.c_str());
+        optionsOk = false;
+        return usual;
+    };
+    const int    reqPos   = intNumber ("--positions", 8, 1, 20);
     const double reqWait  = number ("--wait", 0, 0, 120);
     const double levelDb  = number ("--level", -15, -40, -3);
     const double angle    = number ("--angle", 25.9, 8, 55);
@@ -815,15 +842,32 @@ int main (int, char**)
                : Sequence {};
     if (! tracking && reqPos != 2) { s.positions = reqPos; s.wait = reqWait; }
     s.levelDb = levelDb;
+    const double voiceWaitSec = (mode == "closedloop-play") ? (s.wait >= 1.0 ? s.wait : 3.0) : s.wait;
     Prompts prompts;
     std::string promptDir = arg (argc, argv, optStart, "--prompts");
-    if (promptDir.empty() && hasFlag ("--voice"))
+    std::string tempVoiceDir;
+    struct TempDirGuard
+    {
+        std::string& dir;
+        ~TempDirGuard()
+        {
+            if (! dir.empty())
+            {
+                std::error_code ec;
+                std::filesystem::remove_all (pathOf (dir), ec);
+            }
+        }
+    } tempVoiceGuard { tempVoiceDir };
+    if (promptDir.empty() && hasFlag ("--voice") && (mode == "play" || mode == "live" || mode == "closedloop-play"))
     {
         wchar_t tmp[MAX_PATH + 1] = {};
         GetTempPathW ((DWORD) std::size (tmp), tmp);
-        promptDir = utf8 (tmp) + "clearxtc_voice";
+        tempVoiceDir = utf8 (tmp) + "clearxtc_voice_" + std::to_string (GetCurrentProcessId());
+        std::error_code ec;
+        std::filesystem::remove_all (pathOf (tempVoiceDir), ec);
+        promptDir = tempVoiceDir;
         std::string err;
-        if (makeVoicePrompts (promptDir, s.wait, s.positions, err, s.protocol) == 0) std::printf ("%s\n", err.c_str());
+        if (makeVoicePrompts (promptDir, voiceWaitSec, s.positions, err, s.protocol) == 0) std::printf ("%s\n", err.c_str());
     }
     if (! promptDir.empty())
         std::printf ("목소리 안내 %d개를 읽었습니다.\n", loadPrompts (promptDir, s.positions, prompts));
@@ -872,7 +916,14 @@ int main (int, char**)
         std::vector<std::vector<float>> rec; double fs = 0;
         if (readWav (argv[2], fs, rec) && recordingTooCoarse (fs).empty())
         {
-            const std::string baseP = arg (argc, argv, optStart, "--base", earsFile);
+            // 43-11: Never use a not-yet-created --file output path as --base (would break closed-loop auto-detection)
+            std::string baseP = arg (argc, argv, optStart, "--base");
+            if (baseP.empty())
+            {
+                std::error_code ec;
+                baseP = std::filesystem::is_regular_file (pathOf (earsFile), ec) && ! ec
+                      ? earsFile : std::string ("ClearXTC-my-ears.xtch");
+            }
             RawFile baseR;
             if (readXtch (baseP, baseR))
             {
@@ -902,7 +953,7 @@ int main (int, char**)
         const std::string baseP = arg (argc, argv, optStart, "--file", "ClearXTC-my-ears.xtch");
         RawFile baseR;
         if (! readXtch (baseP, baseR)) { std::printf ("기존 내 귀 측정 파일을 읽지 못했습니다: %s\n", baseP.c_str()); return 2; }
-        closedloop::ClosedLoopSpec cs; cs.wait = s.wait > 0 ? s.wait : 15.0; cs.levelDb = s.levelDb;
+        closedloop::ClosedLoopSpec cs; cs.wait = s.wait >= 1.0 ? s.wait : (s.wait > 0.0 ? 3.0 : 15.0); cs.levelDb = s.levelDb;
         std::string err;
         const bool ok = playCustomAndRecord (arg (argc, argv, optStart, "--out"), {},
             [&] (double fsOut, int, std::vector<std::vector<float>>& bufs, std::string& eOut)

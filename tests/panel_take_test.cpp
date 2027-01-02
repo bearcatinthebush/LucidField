@@ -218,7 +218,7 @@ int main()
         check (! says ("건너뛰었어요"), "nothing is said to be left out");
         press ("이 측정값 쓰기");
         const auto moved = inUse().cachedPoses.size();
-        check (! panel.hasResultToUse() && moved > 0 && says ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."), "it is used, with filters for a moved head and chair-position guidance");
+        check (! panel.hasResultToUse() && moved > 0 && says ("의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."), "it is used, with filters for a moved head and chair-position guidance");
 
         // 2) the quick front, stopped during the closing step: what was measured before it stays
         press ("빠른 정면");
@@ -235,7 +235,7 @@ int main()
         check (panel.hasResultToUse() && says ("잘 쟀어요") && says ("마무리 보정은 건너뛰었어요"), "stopped in the closing step: the measurement before it can be used, and the screen says so");
         check (newestTake().getChildFile (K ("분석 결과.txt")).loadFileAsString().contains (K ("건너뛰었어요")), "... and the record says so");
         press ("이 측정값 쓰기");
-        check (! panel.hasResultToUse() && says ("움직였을 때는 전에 잰 값도 함께 써요") && says ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.") && inUse().cachedPoses.size() == moved, "... it is used, the filters for a moved head go on");
+        check (! panel.hasResultToUse() && says ("움직였을 때는 전에 잰 값도 함께 써요") && says ("의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.") && inUse().cachedPoses.size() == moved, "... it is used, the filters for a moved head go on");
 
         // 3) stopped while it computes: the recording is there and can be opened
         press ("다시 재기");

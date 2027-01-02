@@ -48,11 +48,12 @@ struct ProfileInfo
 
 struct RoomTurnSnapshot
 {
-    bool        valid  = false;
-    int32_t     roomW  = 0, roomH = 0;
-    float       focal  = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
-    float       m[9]   = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    bool        valid    = false;
+    int32_t     roomW    = 0, roomH = 0;
+    float       focal    = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+    float       m[9]     = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
     std::string camera;
+    uint64_t    originId = 0;   // 43-7: room-map coordinate-frame generation ID (v3 LucidField-room.bin)
 };
 
 struct ProfileHeadTrack
@@ -150,6 +151,8 @@ inline bool readRoomTurnSnapshot (const std::string& sigFolder, RoomTurnSnapshot
     const auto roomPath = std::filesystem::u8path (sigFolder) / "LucidField-room.bin";
     constexpr size_t kHdrBytes = 4 + 4 + 4 + 4 + 4 + 36 + 24 + 128;
     char hdr[kHdrBytes] = {};
+    uint64_t tailOrigin = 0;
+    bool hasTailOrigin = false;
     bool readOk = false;
    #ifdef _WIN32
     for (int attempt = 0; attempt < 6; ++attempt)
@@ -167,19 +170,42 @@ inline bool readRoomTurnSnapshot (const std::string& sigFolder, RoomTurnSnapshot
         }
         DWORD got = 0;
         const BOOL ok = ReadFile (h, hdr, (DWORD) kHdrBytes, &got, nullptr);
+        if (ok && got == kHdrBytes)
+        {
+            LARGE_INTEGER fsz {};
+            if (GetFileSizeEx (h, &fsz) && fsz.QuadPart >= (LONGLONG) (kHdrBytes + 8))
+            {
+                LARGE_INTEGER back {};
+                back.QuadPart = -8;
+                DWORD gotTail = 0;
+                if (SetFilePointerEx (h, back, nullptr, FILE_END)
+                    && ReadFile (h, &tailOrigin, 8, &gotTail, nullptr) && gotTail == 8)
+                    hasTailOrigin = true;
+            }
+            readOk = true;
+        }
         CloseHandle (h);
-        if (ok && got == kHdrBytes) { readOk = true; break; }
+        if (readOk) break;
         Sleep (3);
     }
    #else
     std::ifstream i (roomPath, std::ios::binary);
     readOk = (bool) i.read (hdr, (std::streamsize) kHdrBytes);
+    if (readOk)
+    {
+        i.seekg (0, std::ios::end);
+        if (i.tellg() >= (std::streampos) (kHdrBytes + 8))
+        {
+            i.seekg (-8, std::ios::end);
+            hasTailOrigin = (bool) i.read ((char*) &tailOrigin, 8);
+        }
+    }
    #endif
     if (! readOk) return false;
     auto rd = [&] (size_t off, auto& v) { std::memcpy (&v, hdr + off, sizeof (v)); };
     uint32_t magic = 0, ver = 0;
     rd (0, magic); rd (4, ver);
-    if (magic != 0x4D4F4F52u || ver < 1 || ver > 2) return false;
+    if (magic != 0x4D4F4F52u || ver < 1 || ver > 3) return false;
     rd (8, out.roomW); rd (12, out.roomH); rd (16, out.focal);
     if (out.roomW < 80 || out.roomH < 60 || out.roomW > 8000 || out.roomH > 8000
         || ! (out.focal > 0.3f && out.focal < 1.5f))
@@ -193,8 +219,9 @@ inline bool readRoomTurnSnapshot (const std::string& sigFolder, RoomTurnSnapshot
     char camBuf[128] = {};
     std::memcpy (camBuf, hdr + 80, 128);
     camBuf[127] = '\0';
-    out.camera = camBuf;
-    out.valid  = true;
+    out.camera   = camBuf;
+    out.originId = (ver >= 3 && hasTailOrigin) ? tailOrigin : 0ull;
+    out.valid    = true;
     return true;
 }
 
@@ -528,7 +555,8 @@ inline bool saveProfileHeadTrack (const std::filesystem::path& pDir, const Profi
           << "room_w=" << ht.roomTurn.roomW << "\n"
           << "room_h=" << ht.roomTurn.roomH << "\n"
           << "room_focal=" << ht.roomTurn.focal << "\n"
-          << "room_cam=" << ht.roomTurn.camera << "\n";
+          << "room_cam=" << ht.roomTurn.camera << "\n"
+          << "room_origin=" << ht.roomTurn.originId << "\n";
         for (int k = 0; k < 9; ++k)
             o << "room_m" << k << "=" << ht.roomTurn.m[k] << "\n";
     }
@@ -575,6 +603,7 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         else if (k == "room_h")         out.roomTurn.roomH      = std::atoi (v.c_str());
         else if (k == "room_focal")     out.roomTurn.focal      = (float) xtc::ht::numberIn (v);
         else if (k == "room_cam")       out.roomTurn.camera     = v;
+        else if (k == "room_origin")    out.roomTurn.originId   = std::strtoull (v.c_str(), nullptr, 10);
         else if (k.size() == 7 && k.compare (0, 6, "room_m") == 0 && k[6] >= '0' && k[6] <= '8')
         {
             out.roomTurn.m[k[6] - '0'] = (float) xtc::ht::numberIn (v);
@@ -619,6 +648,20 @@ inline bool loadProfileHeadTrack (const std::filesystem::path& pDir, ProfileHead
         out.lensRadialK1           = 0.0f;
         out.lensAcousticCalibrated = false;
         out.acousticScaleFactor    = 0.85f;
+        if (out.hasZero && out.zeroFaceW > 0.02f)
+            out.cameraDistCm = xtc::ht::distanceByFaceCm (out.zeroFaceW, out.lensTanHalfHfov2);
+        if (outHealed != nullptr) *outHealed = true;
+    }
+    // 43-1: Auto-heal recliner-bloat-diverged / positive-pincushion lens profile snapshots
+    const bool reclinerLensDiverged = rawLensK1 > 0.005f
+                                   || (out.faceDepthScale <= 0.805f && rawLensT > 1.85f && rawLensK1 >= 0.0f);
+    if (reclinerLensDiverged)
+    {
+        out.lensTanHalfHfov2       = xtc::ht::kDefaultTanHalfHfov2;
+        out.lensRadialK1           = 0.0f;
+        out.lensAcousticCalibrated = false;
+        if (out.faceDepthScale <= 0.805f)
+            out.faceDepthScale = 1.0f;
         if (out.hasZero && out.zeroFaceW > 0.02f)
             out.cameraDistCm = xtc::ht::distanceByFaceCm (out.zeroFaceW, out.lensTanHalfHfov2);
         if (outHealed != nullptr) *outHealed = true;
@@ -971,13 +1014,15 @@ inline bool activateProfile (const std::string& sigFolder, const std::string& my
     RoomTurnSnapshot liveTurn;
     if (outHt.hasZero && outHt.roomTurn.valid && readRoomTurnSnapshot (sigFolder, liveTurn))
     {
+        // 43-7: Only reproject between turns belonging to the exact same room-map origin generation (legacy v1/v2 both 0 remain compatible)
+        const bool sameOrigin = (outHt.roomTurn.originId == liveTurn.originId);
         bool sameTurn = (outHt.roomTurn.camera == liveTurn.camera
                          && outHt.roomTurn.roomW == liveTurn.roomW
                          && outHt.roomTurn.roomH == liveTurn.roomH
                          && std::abs (outHt.roomTurn.focal - liveTurn.focal) < 1.0e-5f);
         for (int k = 0; sameTurn && k < 9; ++k)
             if (std::abs (outHt.roomTurn.m[k] - liveTurn.m[k]) > 1.0e-5f) sameTurn = false;
-        if (! sameTurn)
+        if (sameOrigin && ! sameTurn)
         {
             // Keep cameraDistCm and seat.camDistCm consistent with applyProfileHeadTrackToConfig:
             // when the target profile has no lens calibration of its own, honor the active webcam's calibrated lens.

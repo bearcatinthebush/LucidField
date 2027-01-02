@@ -1533,6 +1533,17 @@ bool ClearXtcProcessor::tryLoadGuiCurvesCache()
     roomHistoryCount.store (histCnt, std::memory_order_relaxed);
     roomInvariantMixVal.store (invMix, std::memory_order_relaxed);
     cachedCurVisSim.store (savedVisSim, std::memory_order_relaxed);
+    // 43-4: Mark visual-room evaluation settled when GFC3 already carries a valid visSim or <6h invMix==0 so Editor startup never forces a redundant full .xtch redesign on tick 0
+    {
+        bool visAlreadySettled = (histCnt <= 0) || (savedVisSim >= 0.0f);
+        if (! visAlreadySettled && measEpochMs > 0)
+        {
+            const double ageHours = std::max (0.0, (double) (juce::Time::currentTimeMillis() - measEpochMs) / 3600000.0);
+            if (ageHours < 6.0 && invMix <= 1.0e-4f)
+                visAlreadySettled = true;
+        }
+        visFpEvaluatedForCurrentEars.store (visAlreadySettled, std::memory_order_release);
+    }
     closedLoopActive.store (cachedCl.active, std::memory_order_relaxed);
     {
         const juce::SpinLock::ScopedLockType lock (curveLock);
@@ -1720,7 +1731,8 @@ void ClearXtcProcessor::checkHeadTrackBridge()
 void ClearXtcProcessor::pollHeadTrackRoomVision() noexcept
 {
     bool secDet = simSecondListener.load (std::memory_order_acquire);
-    if (! secDet && ! isCompareOff() && headTrackAudioShm.isOpen())
+    // 43-4: Keep RoomVisionBlock polling active during A/B compare-off so 2nd-listener badge & room fingerprint stay live
+    if (! secDet && headTrackAudioShm.isOpen())
     {
         xtc::ht::RoomVisionBlock rv {};
         if (headTrackAudioShm.readRoomVision (rv) && rv.updatedMs > 0 && (xtc::ht::nowEpochMs() - rv.updatedMs) < 12000)

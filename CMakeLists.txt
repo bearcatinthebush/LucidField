@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ClearXTC VERSION 1.19.6 LANGUAGES C CXX)
+project(ClearXTC VERSION 1.19.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,19 @@ string(REPLACE "    if (AccessibilityHandler::getNativeChildForComponent (access
                uiaRight "${uiaText}")
 if(NOT uiaRight STREQUAL uiaText)
     file(WRITE "${uiaFile}" "${uiaRight}")
+endif()
+# 43-12: During Windows ExitProcess, worker threads are already terminated by the kernel without clearing JUCE's threadHandle.
+# Reaping an already-signaled handle cleanly in stopThread() avoids Debug jassertfalse, TerminateThread, and CloseHandle leaks.
+set(thrFile "${juce_SOURCE_DIR}/modules/juce_core/threads/juce_Thread.cpp")
+file(READ "${thrFile}" thrText)
+string(FIND "${thrText}" "WaitForSingleObject (threadHandle" thrHasFix)
+if(thrHasFix EQUAL -1)
+    string(REPLACE "        if (isThreadRunning())\n        {\n            // very bad karma if this point is reached"
+                   "        if (isThreadRunning())\n        {\n           #if JUCE_WINDOWS\n            if (auto* h = threadHandle.load(); h != nullptr && WaitForSingleObject (h, 0) == WAIT_OBJECT_0)\n            {\n                closeThreadHandle();\n                return true;\n            }\n           #endif\n            // very bad karma if this point is reached"
+                   thrRight "${thrText}")
+    if(NOT thrRight STREQUAL thrText)
+        file(WRITE "${thrFile}" "${thrRight}")
+    endif()
 endif()
 
 juce_add_plugin(ClearXTC

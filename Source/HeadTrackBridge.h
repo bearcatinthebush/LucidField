@@ -1352,6 +1352,21 @@ inline PersistedConfig loadPersistedConfig (const std::string& folder = defaultS
         if (outHealed != nullptr)
             *outHealed = true;
     }
+    // 43-1: Auto-heal recliner-bloat-diverged / positive-pincushion lens configs (e.g. lens_k1 > 0 or T > 1.85 with rail-slammed faceDepthScale <= 0.805)
+    const bool reclinerLensDiverged = rawLensK1 > 0.005f
+                                   || (cfg.faceDepthScale <= 0.805f && rawLensT > 1.85f && rawLensK1 >= 0.0f);
+    if (reclinerLensDiverged)
+    {
+        cfg.lensTanHalfHfov2       = kDefaultTanHalfHfov2;
+        cfg.lensRadialK1           = 0.0f;
+        cfg.lensAcousticCalibrated = false;
+        if (cfg.faceDepthScale <= 0.805f)
+            cfg.faceDepthScale = 1.0f;
+        if (cfg.hasZero && cfg.zeroFaceW > 0.02f)
+            cfg.cameraDistCm = distanceByFaceCm (cfg.zeroFaceW, cfg.lensTanHalfHfov2);
+        if (outHealed != nullptr)
+            *outHealed = true;
+    }
     return cfg;
 }
 

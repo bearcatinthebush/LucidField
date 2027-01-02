@@ -2851,12 +2851,12 @@ int main (int argc, char** argv)
                         panel->showScene (s);
                         ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
                         check (fits && ! panel->notesFit(), "measuring, smallest window: with five notes the one that explains a number gives way to the buttons");
-                        // inUse screen with chair-position guidance (light & dark, smallest window): must fit cleanly above the buttons
+                        // inUse screen with chair-position guidance (light & dark, smallest window): must fit cleanly above the buttons (minor = true)
                         {
                             MeasurePanel::Scene uScene;
                             uScene.head = u ("새 측정값을 쓰고 있어요"); uScene.poses = uScene.pose = 8;
                             uScene.notes = { { u ("움직였을 때는 전에 잰 값도 함께 써요.") },
-                                             { u ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요.") },
+                                             { u ("의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."), false, true },
                                              { u ("웹캠에도 이 자리를 알려 주세요. 그대로 앉아 아래를 누르면 돼요.") } };
                             panel->showScene (uScene); snapshot ("small_measure_in_use_light.png");
                             const bool fitLight = panel->notesFit();
@@ -4956,6 +4956,49 @@ int main (int argc, char** argv)
                     const bool turnReprojOk = dupTurn && swBackDef && swToTurn
                                            && std::abs (cfgTurned.zeroCx - expCx) < 2.0e-4f
                                            && seatTurned.valid && std::abs (seatTurned.cx - expCx) < 2.0e-4f;
+
+                    // 43-7: v3 LucidField-room.bin with mismatched originId must NOT reproject stale turns across recreated room maps
+                    bool originGuard43Ok = false;
+                    {
+                        auto writeRoomBinV3 = [&] (float panDeg, uint64_t originId)
+                        {
+                            const float rad = panDeg * (3.14159265358979323846f / 180.0f);
+                            const float cs = std::cos (rad), sn = std::sin (rad);
+                            const float m[9] = { cs, 0.0f, sn, 0.0f, 1.0f, 0.0f, -sn, 0.0f, cs };
+                            const uint32_t magic = 0x4D4F4F52u, ver = 3u, nMarks = 8u;
+                            const int32_t rw = 640, rh = 360;
+                            const float foc = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
+                            const float spots[6] = { 0.5f, 0.5f, 0.06f, 0.5f, 0.5f, 0.06f };
+                            char cam[128] = {};
+                            std::snprintf (cam, sizeof (cam), "%s", "LogiRoomCam");
+                            std::ofstream ro (std::filesystem::u8path (profSigStr) / "LucidField-room.bin", std::ios::binary | std::ios::trunc);
+                            ro.write ((const char*) &magic, 4); ro.write ((const char*) &ver, 4);
+                            ro.write ((const char*) &rw, 4); ro.write ((const char*) &rh, 4); ro.write ((const char*) &foc, 4);
+                            ro.write ((const char*) m, sizeof (m)); ro.write ((const char*) spots, sizeof (spots));
+                            ro.write (cam, sizeof (cam)); ro.write ((const char*) &nMarks, 4);
+                            const char fakeMark[41] = {};
+                            for (uint32_t mi = 0; mi < nMarks; ++mi) ro.write (fakeMark, sizeof (fakeMark));
+                            ro.write ((const char*) &originId, 8);
+                        };
+                        writeRoomBinV3 (0.0f, 111111ull);
+                        cp.syncActiveEarProfile();
+                        const float cxSaved = xtc::ht::loadPersistedConfig (profSigStr).zeroCx;
+                        const bool swDef2 = cp.switchEarProfile ("default", err);
+                        // Different room origin generation (222222 != 111111) with +6 deg pan -> must NOT shift zeroCx
+                        writeRoomBinV3 (6.0f, 222222ull);
+                        const bool swBack2 = cp.switchEarProfile (idTurn, err);
+                        const float cxAfterDiffOrigin = xtc::ht::loadPersistedConfig (profSigStr).zeroCx;
+                        // Same room origin generation (222222) with +6 deg -> +2 deg pan -> MUST reproject cleanly
+                        cp.syncActiveEarProfile();
+                        const bool swDef3 = cp.switchEarProfile ("default", err);
+                        writeRoomBinV3 (2.0f, 222222ull);
+                        const bool swBack3 = cp.switchEarProfile (idTurn, err);
+                        const float cxAfterSameOrigin = xtc::ht::loadPersistedConfig (profSigStr).zeroCx;
+                        originGuard43Ok = swDef2 && swBack2 && swDef3 && swBack3
+                                       && std::abs (cxAfterDiffOrigin - cxSaved) < 1.0e-5f
+                                       && std::abs (cxAfterSameOrigin - cxAfterDiffOrigin) > 0.01f;
+                    }
+                    check (originGuard43Ok, "43-7: v3 room.bin originId blocks cross-origin reprojection while preserving same-origin turn reprojection");
 
                     // (26-4) Live acoustic scale update syncs to active profile & activateProfile(activeId) keeps new scale
                     cp.setHeadTrackAcousticScale (1.27f);
@@ -7303,6 +7346,36 @@ int main (int argc, char** argv)
                                      defOffOk ? 1 : 0, lat17, monoErr17, dualDeltaDb, dualSoftOk ? 1 : 0, tel17Ok ? 1 : 0);
                         check (defOffOk && lat17 == 456 && monoErr17 < 1.0e-5f && dualSoftOk && tel17Ok,
                                "v1.17.0 DualZone proc: 0dB mono invariance, 2-person safe softening & telemetry flags");
+
+                        // 43-4: RoomVisionBlock 2nd-listener polling remains active even while A/B compare-off is engaged
+                        {
+                            const auto tmp43Sig = testTempDir().getChildFile ("sig_43_4");
+                            tmp43Sig.createDirectory();
+                            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", tmp43Sig.getFullPathName().toRawUTF8());
+                            xtc::ht::HeadTrackSharedMap shm43;
+                            const bool shmOpen = shm43.open (ClearXtcProcessor::getHeadTrackMapFile().getFullPathName().toStdString(), true);
+                            xtc::ht::RoomVisionBlock rv {};
+                            rv.updatedMs = xtc::ht::nowEpochMs();
+                            rv.flags     = 3u;   // visFp valid + 2nd listener active
+                            rv.faceCount = 2u;
+                            for (int i = 0; i < 32; ++i) rv.visFp[i] = 45u;
+                            if (shmOpen) shm43.writeRoomVision (rv);
+
+                            auto p43 = make (48000.0, 256);
+                            auto& cp43 = dynamic_cast<ClearXtcProcessor&> (*p43);
+                            cp43.setCompareOff (true);
+                            bool seenDuringCompareOff = false;
+                            for (int w = 0; w < 40 && ! seenDuringCompareOff; ++w)
+                            {
+                                juce::Thread::sleep (25);
+                                seenDuringCompareOff = cp43.isSecondListenerDetected();
+                            }
+                            cp43.setCompareOff (false);
+                            shm43.close();
+                            SetEnvironmentVariableA ("CLEARXTC_SIGNAL_DIR", nullptr);
+                            tmp43Sig.deleteRecursively();
+                            check (shmOpen && seenDuringCompareOff, "43-4: RoomVisionBlock 2nd-listener polling stays active during A/B compare-off");
+                        }
                     }
                 }
             }

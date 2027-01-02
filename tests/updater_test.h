@@ -608,6 +608,54 @@ void run (Check&& check)
                "updater: truncated release JSON and <22-byte ZIP files are rejected cleanly");
     }
 
+    // 43-2 / 43-5 / 43-6: Non-ASCII Korean user paths (홍길동), UTF-8 BOM + CP949 Include:, and prerelease/draft isolation
+    {
+        const auto korRoot = root / L"\uD64D\uAE38\uB3D9_\uC5C5\uB370\uC774\uD2B8";   // 홍길동_업데이트 (UTF-8 has 0xEB 0x8F)
+        const auto korSig  = korRoot / L"sig";
+        const auto korCfg  = korRoot / L"eqapo";
+        fs::create_directories (korSig, ec);
+        fs::create_directories (korCfg / L"VST3", ec);
+        const std::string korSigUtf8 = utf8FromWide (korSig.wstring());
+        const bool prefOk = setAutoUpdateEnabled (korSigUtf8, false) && ! isAutoUpdateEnabled (korSigUtf8)
+                         && setAutoUpdateEnabled (korSigUtf8, true)  &&   isAutoUpdateEnabled (korSigUtf8);
+        // UTF-8 BOM + CP949-encoded Korean Include: token (스피커.txt in CP949 = BD BA C7 C7 C4 BF .txt) must not throw
+        const std::string cp949Inc = "\xEF\xBB\xBFInclude: \xBD\xBA\xC7\xC7\xC4\xBF.txt\r\n"
+                                     "VSTPlugin: Library \"VST3\\LucidField-20261231-010101.vst3\\Contents\\x86_64-win\\LucidField.vst3\"\r\n";
+        put (korCfg / L"config.txt", cp949Inc);
+        const auto cfgs = equalizerConfigFiles (korCfg);
+        const auto st43 = staged (L"LucidField-stage-v9.9.8-43");
+        fs::path outKorBundle;
+        std::string korErr;
+        const bool korSwapOk = applyStagedUpdateToEqApoXt (fs::u8path (st43.stagedDir), "9.9.8", korCfg, {}, {}, "20270102-123000", outKorBundle, korErr, folder)
+                            && get (korCfg / L"config.txt").find ("LucidField-v9.9.8-20270102-123000.vst3") != std::string::npos;
+
+        // 43-6: prerelease/draft release must NEVER overwrite existing staged stable update or record stripped version
+        UpdateState stPre = st43;
+        stPre.latestVersion = "9.9.8";
+        stPre.zipName       = "LucidField-v9.9.8-win64.zip";
+        stPre.zipUrl        = repo + "v9.9.8/LucidField-v9.9.8-win64.zip";
+        stPre.zipSha256     = a64;
+        stPre.status        = "waiting_editor_close";
+        ReleaseInfo preInfo {};
+        preInfo.valid         = true;
+        preInfo.prerelease    = true;
+        preInfo.tagName       = "v10.0.0-rc.1";
+        preInfo.normalizedVer = "10.0.0";
+        preInfo.zipName       = "LucidField-v10.0.0-rc.1-win64.zip";
+        preInfo.zipUrl        = repo + "v10.0.0-rc.1/LucidField-v10.0.0-rc.1-win64.zip";
+        preInfo.zipSha256     = b64;
+        const bool preRet1 = takeOverRelease (stPre, preInfo, false, folder);
+        const bool keptStaged = (! preRet1 && stPre.latestVersion == "9.9.8" && stPre.status == "waiting_editor_close" && looksStaged (stPre));
+        UpdateState stEmpty {};
+        const bool preRet2 = takeOverRelease (stEmpty, preInfo, false, folder);
+        const bool cleanEmpty = (! preRet2 && stEmpty.latestVersion.empty() && stEmpty.zipUrl.empty() && stEmpty.status == "up_to_date");
+        removeStageFolder (st43.stagedDir, folder);
+        std::printf ("  [43rd audit updater] korPref=%d cp949Files=%zu korSwap=%d preKeep=%d preClean=%d\n",
+                     prefOk ? 1 : 0, cfgs.size(), korSwapOk ? 1 : 0, keptStaged ? 1 : 0, cleanEmpty ? 1 : 0);
+        check (prefOk && ! cfgs.empty() && korSwapOk && keptStaged && cleanEmpty,
+               "43rd audit updater: Korean UTF-8 path hot-swap, BOM+CP949 Include:, and prerelease isolation");
+    }
+
     // A worker that outlives the panel, and one that is told to stop
     {
         std::atomic<int> ran { 0 };

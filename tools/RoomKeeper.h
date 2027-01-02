@@ -89,21 +89,21 @@ public:
         camera    = cameraName;
         zeroReady = zeroSettled && zero.hasZero;
         holdZero  = ! zeroReady && keepWatch && valid;
-        if (opened && zeroReady && same (spotOf (zero), shown))
+        const bool wasOpened = opened;
+        if (wasOpened && zeroReady && same (spotOf (zero), shown))
             writeDown (zero);                               // read from the file, and nobody has taken another zero since
         if (zeroReady)
             opened = false;                                 // not before there was a zero to look at: the file is still news until then
         if (zeroReady && ! same (spotOf (zero), shown))
         {
-            shown = spotOf (zero);
-            if (valid && sureUs != 0 && nowUs - sureUs < 5000000 && missed == 0 && ! doubt)
+            if (valid && ((sureUs != 0 && nowUs - sureUs < 5000000 && missed == 0 && ! doubt) || wasOpened))
             {
-                place = toRoom (shown);                     // the room is known and seen well: only the place in it is new
-                writeDown (zero);
-                save();
+                // 43-7: On offline profile switch (wasOpened) or verified room, preserve the existing room map & originId
+                adoptLoadedZero (zero);
             }
             else
             {
+                shown = spotOf (zero);
                 forget();
                 nextUs = nowUs;
             }
@@ -283,6 +283,7 @@ private:
     xtc::ht::SeatZero seat;                                 // the seat's file as it was read or written last
     xtc::ht::PersistedConfig inRoom;
     int64_t nextUs = 0, sureUs = 0, learnUs = 0, seenUs = 0, loggedMs = 0;
+    uint64_t originId = 0;                                  // 43-7: unique ID per noted room origin (persisted in v3 room.bin)
     std::vector<float> sum;
     MarkFinder   finder;
     RoomComparer comparer;
@@ -306,6 +307,7 @@ private:
     {
         valid = holdZero = doubt = focalCalibrated = false; still = true; sureUs = 0; missed = 0; share = 0.0f;
         focal = initialFocal;
+        originId = 0;
         turn = Turn(); marks.reset(); first.reset(); minuteAgo.reset();
         tries = elsewhere = 0;
     }
@@ -367,6 +369,12 @@ private:
         missed = 0;
         sureUs = nowUs;
         share  = 1.0f;
+        {
+            static uint64_t sOriginSeq = 0;
+            const uint64_t cand = (uint64_t) std::max<int64_t> (1, xtc::ht::nowEpochMs());
+            originId = (cand > sOriginSeq) ? cand : (sOriginSeq + 1u);
+            sOriginSeq = originId;
+        }
         place  = shown = spotOf (zero);
         hasSeat = false;
         readSeat();
@@ -488,8 +496,8 @@ private:
     {
         if (folder.empty() || marks == nullptr) return;
         std::string buf;
-        buf.reserve (256 + marks->size() * (12 + kLook));
-        put (buf, kMagic); put (buf, (uint32_t) 2); put (buf, (int32_t) roomW); put (buf, (int32_t) roomH); put (buf, focal);
+        buf.reserve (264 + marks->size() * (12 + kLook));
+        put (buf, kMagic); put (buf, (uint32_t) 3); put (buf, (int32_t) roomW); put (buf, (int32_t) roomH); put (buf, focal);
         for (float v : turn.m) put (buf, v);
         for (const Spot* s : { &place, &shown }) { put (buf, s->cx); put (buf, s->cy); put (buf, s->w); }
         char name[128] = {};
@@ -501,6 +509,7 @@ private:
             put (buf, m.x); put (buf, m.y); put (buf, m.hour);
             buf.append (reinterpret_cast<const char*> (m.look.data()), kLook);
         }
+        put (buf, originId);
         xtc::ht::writeBytesResilient (file ("LucidField-room.bin"), buf.data(), buf.size());
     }
 
@@ -509,7 +518,7 @@ private:
         std::ifstream i (file ("LucidField-room.bin"), std::ios::binary);
         uint32_t magic = 0, version = 0, n = 0;
         int32_t w = 0, h = 0;
-        if (! i || ! get (i, magic) || ! get (i, version) || magic != kMagic || version < 1 || version > 2 || ! get (i, w) || ! get (i, h) || ! get (i, focal)
+        if (! i || ! get (i, magic) || ! get (i, version) || magic != kMagic || version < 1 || version > 3 || ! get (i, w) || ! get (i, h) || ! get (i, focal)
             || w < 80 || h < 60 || w > 8000 || h > 8000 || ! (focal > 0.3f && focal < 1.5f))
         {
             focal = 1.0f / xtc::ht::kDefaultTanHalfHfov2;
@@ -544,6 +553,10 @@ private:
                 || (version > 1 && ! get (i, k.hour)) || ! i.read ((char*) k.look.data(), kLook)) return false;
             k.hour = std::min (k.hour, kNoHour);
         }
+        uint64_t loadedOrigin = 0;
+        if (version >= 3 && ! get (i, loadedOrigin))
+            return false;
+        originId = loadedOrigin;
         marks  = std::move (m);
         valid  = true;
         still  = std::abs (turn.pan()) + std::abs (turn.tilt()) + std::abs (turn.roll()) < 1.0e-7f;

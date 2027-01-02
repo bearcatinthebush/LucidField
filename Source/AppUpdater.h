@@ -130,6 +130,39 @@ inline std::wstring wideFromUtf8 (const std::string& s)
    #endif
 }
 
+// 43-2: Convert UTF-8 string -> std::filesystem::path via wideFromUtf8 so non-ASCII/Korean Windows accounts never hit CP_ACP / MB_ERR_INVALID_CHARS std::system_error
+inline std::filesystem::path pathFromUtf8Safe (const std::string& utf8) noexcept
+{
+   #ifdef _WIN32
+    return std::filesystem::path (wideFromUtf8 (utf8));
+   #else
+    return std::filesystem::path (utf8);
+   #endif
+}
+
+// 43-5: Parse Equalizer APO config.txt Include: token safely (strict UTF-8 first, then legacy ANSI/CP949 fallback without throwing)
+inline std::filesystem::path pathFromConfigToken (const std::string& raw) noexcept
+{
+   #ifdef _WIN32
+    if (raw.empty()) return {};
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int n = MultiByteToWideChar (cp, flags, raw.data(), (int) raw.size(), nullptr, 0);
+    if (n <= 0)
+    {
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar (cp, flags, raw.data(), (int) raw.size(), nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring w ((size_t) n, L'\0');
+    MultiByteToWideChar (cp, flags, raw.data(), (int) raw.size(), w.data(), n);
+    return std::filesystem::path (w);
+   #else
+    return std::filesystem::path (raw);
+   #endif
+}
+
 inline std::string toLowerAscii (std::string s)
 {
     for (char& c : s)
@@ -383,7 +416,7 @@ inline std::string joinPath (const std::string& dir, const char* file)
 inline bool isAutoUpdateEnabled (const std::string& sigFolder)
 {
     std::string raw;
-    if (! xtc::ht::readTextFileResilient (joinPath (sigFolder, kAutoUpdateFileName), raw))
+    if (! xtc::ht::readTextFileResilient (pathFromUtf8Safe (joinPath (sigFolder, kAutoUpdateFileName)), raw))
         return true;   // default ON when file does not exist
     for (unsigned char c : raw)
     {
@@ -396,7 +429,7 @@ inline bool isAutoUpdateEnabled (const std::string& sigFolder)
 inline bool setAutoUpdateEnabled (const std::string& sigFolder, bool enabled)
 {
     const std::string val = enabled ? "1" : "0";
-    return xtc::ht::writeBytesResilient (joinPath (sigFolder, kAutoUpdateFileName), val.data(), val.size());
+    return xtc::ht::writeBytesResilient (pathFromUtf8Safe (joinPath (sigFolder, kAutoUpdateFileName)), val.data(), val.size());
 }
 
 inline int64_t currentBootEpochMs() noexcept
@@ -411,19 +444,19 @@ inline int64_t currentBootEpochMs() noexcept
 inline bool markTrackerUserExited (const std::string& sigFolder)
 {
     const std::string val = std::to_string (currentBootEpochMs());
-    return xtc::ht::writeBytesResilient (joinPath (sigFolder, kUserExitedFileName), val.data(), val.size());
+    return xtc::ht::writeBytesResilient (pathFromUtf8Safe (joinPath (sigFolder, kUserExitedFileName)), val.data(), val.size());
 }
 
 inline void clearTrackerUserExited (const std::string& sigFolder)
 {
     std::error_code ec;
-    std::filesystem::remove (std::filesystem::u8path (joinPath (sigFolder, kUserExitedFileName)), ec);
+    std::filesystem::remove (pathFromUtf8Safe (joinPath (sigFolder, kUserExitedFileName)), ec);
 }
 
 inline bool wasTrackerUserExitedThisBoot (const std::string& sigFolder)
 {
     std::string raw;
-    if (! xtc::ht::readTextFileResilient (joinPath (sigFolder, kUserExitedFileName), raw))
+    if (! xtc::ht::readTextFileResilient (pathFromUtf8Safe (joinPath (sigFolder, kUserExitedFileName)), raw))
         return false;
     try
     {
@@ -595,7 +628,7 @@ inline void requestGracefulTrackerStop (const std::string& sigFolder) noexcept
     try
     {
         const std::string body = std::to_string (xtc::ht::nowEpochMs());
-        xtc::ht::writeBytesResilient (trackerStopFlagPathUtf8 (sigFolder), body.data(), body.size());
+        xtc::ht::writeBytesResilient (pathFromUtf8Safe (trackerStopFlagPathUtf8 (sigFolder)), body.data(), body.size());
     }
     catch (...) {}
 }
@@ -604,7 +637,7 @@ inline bool consumeGracefulTrackerStop (const std::string& sigFolder) noexcept
 {
     try
     {
-        const auto p = std::filesystem::u8path (trackerStopFlagPathUtf8 (sigFolder));
+        const auto p = pathFromUtf8Safe (trackerStopFlagPathUtf8 (sigFolder));
         std::string raw;
         if (! xtc::ht::readTextFileResilient (p, raw))
             return false;
@@ -1576,6 +1609,20 @@ inline bool downloadAndStageRelease (const ReleaseInfo& info,
 // lies staged already stays so and is not fetched a second time; another one's stage goes
 inline bool takeOverRelease (UpdateState& st, const ReleaseInfo& info, bool hasUpdate, const std::filesystem::path& updFolder)
 {
+    // 43-6: Never overwrite staged stable updates or record stripped "-rc/-beta" prerelease/draft metadata into UpdateState
+    if (! hasUpdate && (info.draft || info.prerelease))
+    {
+        if (! looksStaged (st))
+        {
+            st.latestVersion.clear();
+            st.zipName.clear();
+            st.zipUrl.clear();
+            st.zipSha256.clear();
+            st.status = "up_to_date";
+        }
+        st.errorMsg.clear();
+        return false;
+    }
     const bool same = hasUpdate && looksStaged (st) && st.latestVersion == info.normalizedVer
                    && toLowerAscii (st.zipSha256) == toLowerAscii (info.zipSha256);
     st.latestVersion = info.normalizedVer;
@@ -1607,7 +1654,7 @@ inline ReleaseInfo releaseInState (const UpdateState& st)
 inline bool isMeasuringActive (const std::string& sigFolder)
 {
     std::string raw;
-    if (! xtc::ht::readTextFileResilient (joinPath (sigFolder, "LucidField-measuring.flag"), raw))
+    if (! xtc::ht::readTextFileResilient (pathFromUtf8Safe (joinPath (sigFolder, "LucidField-measuring.flag")), raw))
         return false;
     try
     {
@@ -1754,7 +1801,7 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
                 for (const auto& s : seen) if (toLowerWide (s.wstring()) == toLowerWide (canon.wstring())) return;
                 seen.push_back (canon);
                 std::string txt;
-                if (! xtc::ht::readTextFileResilient (utf8FromWide (canon.wstring()), txt)) return;
+                if (! xtc::ht::readTextFileResilient (canon, txt)) return;
                 const std::string low = toLowerAscii (txt);
                 if (low.find ("lucidfield") != std::string::npos || low.find ("clearxtc") != std::string::npos)
                 {
@@ -1763,10 +1810,14 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
                 }
                 std::istringstream iss (txt);
                 std::string ln;
+                bool firstLine = true;
                 while (std::getline (iss, ln))
                 {
                     if (! ln.empty() && ln.back() == '\r') ln.pop_back();
                     size_t i = 0;
+                    if (firstLine && ln.size() >= 3 && (unsigned char) ln[0] == 0xEF && (unsigned char) ln[1] == 0xBB && (unsigned char) ln[2] == 0xBF)
+                        i = 3;
+                    firstLine = false;
                     while (i < ln.size() && (ln[i] == ' ' || ln[i] == '\t')) ++i;
                     if (toLowerAscii (ln).compare (i, 8, "include:") == 0)
                     {
@@ -1777,7 +1828,8 @@ inline InstallTopology detectInstallTopology (const std::string& loadedModulePat
                         if (inc.size() >= 2 && inc.front() == '"' && inc.back() == '"') inc = inc.substr (1, inc.size() - 2);
                         if (! inc.empty())
                         {
-                            std::filesystem::path incP = std::filesystem::u8path (inc);
+                            std::filesystem::path incP = pathFromConfigToken (inc);
+                            if (incP.empty()) continue;
                             if (incP.is_relative()) incP = canon.parent_path() / incP;
                             self (self, incP, depth + 1);
                         }
@@ -2119,7 +2171,8 @@ inline std::vector<std::filesystem::path> equalizerConfigFiles (const std::files
                     inc = inc.substr (1, inc.size() - 2);
                 if (! inc.empty())
                 {
-                    std::filesystem::path incPath = std::filesystem::u8path (inc);
+                    std::filesystem::path incPath = pathFromConfigToken (inc);
+                    if (incPath.empty()) continue;
                     if (incPath.is_relative()) incPath = canon.parent_path() / incPath;
                     self (self, incPath, depth + 1);
                 }
@@ -2274,7 +2327,7 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
     for (const auto& fPath : eqCfgFiles)
     {
         std::string curCfg;
-        if (! xtc::ht::readTextFileResilient (utf8FromWide (fPath.wstring()), curCfg))
+        if (! xtc::ht::readTextFileResilient (fPath, curCfg))
         {
             if (fPath == eqCfgFiles.front())
             {
@@ -2288,9 +2341,9 @@ inline bool applyStagedUpdateToEqApoXt (const std::filesystem::path& stageDir,
         rewriteConfigTxtPluginPath (curCfg, utf8FromWide (newDll.wstring()), newCfg, nRep);
         if (nRep > 0)
         {
-            const auto bakPath = fPath.parent_path() / wideFromUtf8 (utf8FromWide (fPath.filename().wstring()) + ".bak-" + bakStamp);
-            xtc::ht::writeBytesResilient (utf8FromWide (bakPath.wstring()), curCfg.data(), curCfg.size());
-            if (! xtc::ht::writeBytesResilient (utf8FromWide (fPath.wstring()), newCfg.data(), newCfg.size()))
+            const auto bakPath = fPath.parent_path() / (fPath.filename().wstring() + L".bak-" + wideFromUtf8 (bakStamp));
+            xtc::ht::writeBytesResilient (bakPath, curCfg.data(), curCfg.size());
+            if (! xtc::ht::writeBytesResilient (fPath, newCfg.data(), newCfg.size()))
             {
                 errorOut = "Equalizer APO config.txt를 원자적으로 교체하지 못했어요.";
                 return false;
@@ -2501,9 +2554,18 @@ inline bool launchDetachedUpdater (UpdaterLock& lock, UpdateState& st, const Lau
     const std::string oldTrk = resolveCurrentTrackerExeUtf8();
     const bool selfElevating = order.needAdmin && order.waitTrackerPid == GetCurrentProcessId();
 
-    std::wstring args = L"--apply-update \"" + stageDir.wstring() + L"\" --version " + wideFromUtf8 (version)
-                      + L" --tree-sha256 " + wideFromUtf8 (st.stagedSha256) + L" --upd-dir \"" + folder.wstring()
-                      + L"\" --sig-dir \"" + wideFromUtf8 (order.sigFolder) + L"\"";
+    auto trimSlash = [] (std::wstring p)
+    {
+        while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/'))
+            p.pop_back();
+        return p;
+    };
+    const std::wstring cleanStage = trimSlash (stageDir.wstring());
+    const std::wstring cleanUpd   = trimSlash (folder.wstring());
+    const std::wstring cleanSig   = trimSlash (wideFromUtf8 (order.sigFolder));
+    std::wstring args = L"--apply-update \"" + cleanStage + L"\" --version " + wideFromUtf8 (version)
+                      + L" --tree-sha256 " + wideFromUtf8 (st.stagedSha256) + L" --upd-dir \"" + cleanUpd
+                      + L"\" --sig-dir \"" + cleanSig + L"\"";
     if (order.waitTrackerPid != 0)     args += L" --wait-pid " + std::to_wstring (order.waitTrackerPid);
     if (order.waitUiPid != 0)          args += L" --wait-ui-pid " + std::to_wstring (order.waitUiPid);
     if (! order.relaunchUiExe.empty()) args += L" --relaunch-ui \"" + wideFromUtf8 (order.relaunchUiExe) + L"\"";

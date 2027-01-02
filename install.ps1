@@ -171,6 +171,7 @@ public static class LucidFieldExplorerLauncher {
 }
 
 if ($System) {
+    $Source = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
     $dst = "$env:CommonProgramFiles\VST3"
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $isAdmin) {

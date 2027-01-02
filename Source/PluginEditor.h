@@ -131,7 +131,7 @@ private:
     juce::StringArray roomCurveNotes() const;                // the line under the plot, in parts
     void paintRoomLegend (juce::Graphics&, const std::vector<RoomLine>&, float x, float right) const;
     void rebuildDisplayedBands();
-    void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc) const noexcept;
+    void computeLiveBandSep (float outSep[3], float outOff[3], bool& outActiveXtc, float* outCoreGain = nullptr) const noexcept;
     void paintStageHud (juce::Graphics&);
     void paintRoomXRay (juce::Graphics&);
     void paintRoomEqView (juce::Graphics&);
@@ -156,6 +156,8 @@ private:
     float hudStageArc[9]  = {};
     float curveOnSep[3]   = { 10.0f, 14.0f, 6.0f };    // Front XTC-ON separation (positive dB, matches band[0..2]) for 125-400 / 400-1.6k / 1.6-3.5k
     float curveOffSep[3]  = { 1.2f, 3.2f, 4.2f };      // Front XTC-OFF natural separation (positive dB) for 125-400 / 400-1.6k / 1.6-3.5k
+    float curveCoreOnSep  = 16.0f;                     // Front XTC-ON core 250-1000 Hz separation (liveVerify.core100 priority)
+    float curveCoreOffSep = 2.8f;                      // Front XTC-OFF natural 250-1000 Hz separation
     bool  hasCurveSep     = false;
     std::vector<ClearXtcProcessor::PoseAnchorPoint> poseAnchors;
     juce::String stageDrawn;

@@ -987,6 +987,12 @@ constexpr uint32_t kFineCacheTag       = 0x4C463036u;   // "LF06" (v1.16.0: cohe
 // comes from a damaged file, and its squares would run over further on.
 inline bool believable (float v) noexcept { return std::abs (v) <= 1.0e6f; }
 
+// 43-3: Half-spectrum FFT bin count validator (N = 2*(bins - 1) must be a power of 2 in [64, 262144])
+inline constexpr bool isValidHalfSpectrumBins (uint32_t bins) noexcept
+{
+    return bins >= 33u && bins <= 131073u && (((bins - 1u) & (bins - 2u)) == 0u);
+}
+
 // geometricSides: combine the left-source and right-source interaural ratios by their geometric
 // mean instead of the arithmetic mean. For in-ear measurements this cancels a sensitivity / phase
 // mismatch between the two microphones exactly (it multiplies one side's ratio and divides the other's).
@@ -1006,7 +1012,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
     if (! rd (magic, 4) || std::memcmp (magic, "XTCH", 4) != 0) return false;
     if (! rd (&version, 4) || (version != 1 && version != 2) || ! rd (&fs, 4) || ! rd (&taps, 4) || ! rd (&nSub, 4)) return false;
     // What the head of the file says is only asked for in memory when it can be true
-    if (fs < 12000 || fs > 1000000 || taps < 16 || taps > 65536 || nSub < 1 || nSub > 1024) return false;      // below 12 kHz: see DEC in fitLong
+    if (fs < 12000 || fs > 384000 || taps < 16 || taps > 65536 || nSub < 1 || nSub > 1024) return false;      // below 12 kHz: see DEC in fitLong; above 384 kHz exceeds DynamicSideConvolver/XTCL 65536-tap cap
 
     out = MeasuredSet();
     out.ownEars = geometricSides;
@@ -1300,7 +1306,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
         uint32_t fver = 0, tag = 0, nBins = 0; double binHz = 0.0;
         if (rd (&fver, 4) && rd (&tag, 4) && rd (&binHz, 8) && rd (&nBins, 4)
             && fver == 1 && (tag == kFineCacheTag || tag == kFineCacheTagLF05 || tag == kFineCacheTagLF04 || tag == kFineCacheTagLegacy)
-            && std::isfinite (binHz) && binHz > 0.0 && nBins > 0 && nBins <= 131073
+            && std::isfinite (binHz) && binHz > 0.0 && isValidHalfSpectrumBins (nBins)
             && (size_t) (end - p) >= (size_t) nBins * 16)
         {
             const bool acceptCache = (tag == kFineCacheTag) || out.longFront.empty();
@@ -1356,7 +1362,7 @@ inline bool loadMeasuredSet (const void* data, size_t size, MeasuredSet& out, bo
                     || (pver >= 3 && ! rd (&cp.yCm, 4))
                     || ! rd (&cp.binHz, 8) || ! rd (&pBins, 4)
                     || ! std::isfinite (cp.xCm) || ! std::isfinite (cp.yCm) || ! std::isfinite (cp.zCm) || ! std::isfinite (cp.yawDeg)
-                    || ! std::isfinite (cp.binHz) || cp.binHz <= 0.0 || pBins == 0 || pBins > 131073
+                    || ! std::isfinite (cp.binHz) || cp.binHz <= 0.0 || ! isValidHalfSpectrumBins (pBins)
                     || (size_t) (end - p) < (size_t) pBins * 16)
                 {
                     allPosesOk = false;
@@ -3357,7 +3363,7 @@ inline std::vector<FitCacheSlot> fitCacheSlots (const std::vector<char>& file)
         FitCacheSlot e;
         if (! rd (&e.k.lo, 8) || ! rd (&e.k.hi, 8) || ! rd (&e.binHz, 8) || ! rd (&e.nBins, 4)
             || (head[1] >= 2u && ! rd (&e.hasBase, 4))
-            || ! std::isfinite (e.binHz) || e.binHz <= 0.0 || e.nBins == 0 || e.nBins > 131073 || e.hasBase > 1u
+            || ! std::isfinite (e.binHz) || e.binHz <= 0.0 || ! isValidHalfSpectrumBins (e.nBins) || e.hasBase > 1u
             || e.bytes() > end - pos)
             break;
         e.at = pos;
@@ -3663,7 +3669,9 @@ inline Result design (const Params& p)
             }
         }
         measuredBinHz = fit.binHz;
-        if (std::abs (fit.binHz * double (N) / fs - 1.0) > 1e-9)
+        if (std::abs (fit.binHz * double (N) / fs - 1.0) > 1e-9
+            && isValidHalfSpectrumBins ((uint32_t) fit.hL.size())
+            && fit.hL.size() == fit.hR.size())
         {
             // another sample rate than the measurement's: its bins lie between the fit's. Eight times denser
             // bins (zeros around the impulse response of h - 1), then linear between them
@@ -4244,7 +4252,9 @@ inline Result design (const Params& p)
                                      std::vector<cd>& dstL, std::vector<cd>& dstR,
                                      uint32_t poseKind = 0u, bool posePreLF05 = false)
         {
-            if (std::abs (srcBinHz * double (N) / fs - 1.0) > 1e-9)
+            if (std::abs (srcBinHz * double (N) / fs - 1.0) > 1e-9
+                && isValidHalfSpectrumBins ((uint32_t) sL.size())
+                && sL.size() == sR.size())
             {
                 for (auto* h : { &sL, &sR })
                 {
@@ -4400,20 +4410,20 @@ inline Result design (const Params& p)
                     std::vector<cd> pHL, pHR;
                     resamplePoseSpec (cp.binHz, std::move (srcHL), std::move (srcHR), pHL, pHR, cp.kind, cp.preLF05);
                     const bool willMatchTone = sideTone && (findPoseToneSubject (cp.kind) != nullptr);
-                    // For 45s Continuous Scan poses (kind >= 16) that have no discrete MyEars-N zone subject,
-                    // apply Front's calibrated side-tone compensation so off-center 1.0-1.56 kHz timbre never drops -1.5..-3 dB.
-                    if (sideTone && ! willMatchTone)
-                        for (int k = 1; k < Hn; ++k)
-                        {
-                            pHL[(size_t) k] *= frontSideToneGain[(size_t) k];
-                            pHR[(size_t) k] *= frontSideToneGain[(size_t) k];
-                        }
                     applyXtcrCascade (pHL, pHR, false);
                     if (naturalTop)
                     {
                         crossToNatural (pHL);
                         crossToNatural (pHR);
                     }
+                    // 43-9: Apply Front's calibrated side-tone compensation AFTER crossToNatural (matching Front & matchPoseTone)
+                    // so 1.0-11 kHz compensation is never overwritten back to 1.0 above 1.56 kHz on 45s Continuous Scan poses.
+                    if (sideTone && ! willMatchTone)
+                        for (int k = 1; k < Hn; ++k)
+                        {
+                            pHL[(size_t) k] *= frontSideToneGain[(size_t) k];
+                            pHR[(size_t) k] *= frontSideToneGain[(size_t) k];
+                        }
                     const int posePrePasses = willMatchTone ? 2 : -1;
                     pf.hd  = firFrom (pHL, posePrePasses, &pf.hdBass);
                     pf.hdR = firFrom (pHR, posePrePasses, &pf.hdBassR);
@@ -4484,7 +4494,11 @@ inline Result design (const Params& p)
                     pf.yawDeg = yawDeg;
                     if (! p.curvesOnly)
                     {
-                        std::vector<cd> pHL = HpreXtcrL, pHR = HpreXtcrR;
+                        // 43-9: Start from pre-crossover HfrontBaseL/R when available so crossToNatural is applied once (not twice)
+                        const bool usePreNaturalBase = ! HfrontBaseL.empty() && HfrontBaseL.size() == HfrontBaseR.size();
+                        const auto& baseL = usePreNaturalBase ? HfrontBaseL : HpreXtcrL;
+                        const auto& baseR = usePreNaturalBase ? HfrontBaseR : HpreXtcrR;
+                        std::vector<cd> pHL = baseL, pHR = baseR;
                         for (int k = 1; k < Hn; ++k)
                         {
                             const double fk = double (k) * fs / double (N);
@@ -4504,8 +4518,8 @@ inline Result design (const Params& p)
                                 const double ang   = std::clamp (std::arg (ratio), -0.90, 0.90) * wBand;
                                 return base * std::polar (std::pow (10.0, magDb / 20.0), ang);
                             };
-                            pHL[(size_t) k] = applyDelta (HpreXtcrL[(size_t) k], tL, fL);
-                            pHR[(size_t) k] = applyDelta (HpreXtcrR[(size_t) k], tR, fR);
+                            pHL[(size_t) k] = applyDelta (baseL[(size_t) k], tL, fL);
+                            pHR[(size_t) k] = applyDelta (baseR[(size_t) k], tR, fR);
                         }
                         applyXtcrCascade (pHL, pHR, false);
                         if (naturalTop)
@@ -4513,6 +4527,12 @@ inline Result design (const Params& p)
                             crossToNatural (pHL);
                             crossToNatural (pHR);
                         }
+                        if (sideTone && usePreNaturalBase)
+                            for (int k = 1; k < Hn; ++k)
+                            {
+                                pHL[(size_t) k] *= frontSideToneGain[(size_t) k];
+                                pHR[(size_t) k] *= frontSideToneGain[(size_t) k];
+                            }
                         pf.hd  = firFrom (pHL, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, -1, &pf.hdBassR);
                     }
@@ -4626,11 +4646,12 @@ inline Result design (const Params& p)
                     {
                         auto pHL = warpForZ (HfrontBaseL, HsmL, (double) t.zCm);
                         auto pHR = warpForZ (HfrontBaseR, HsmR, (double) t.zCm);
-                        if (sideTone)
-                            for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                         applyXtcrCascade (pHL, pHR, false);
                         crossToNatural (pHL);
                         crossToNatural (pHR);
+                        // 43-9: Apply frontSideToneGain AFTER crossToNatural so 1.0-11 kHz compensation is preserved on synthetic Z poses
+                        if (sideTone)
+                            for (int k = 1; k < Hn; ++k) { pHL[(size_t) k] *= frontSideToneGain[(size_t) k]; pHR[(size_t) k] *= frontSideToneGain[(size_t) k]; }
                         pf.hd  = firFrom (pHL, -1, &pf.hdBass);
                         pf.hdR = firFrom (pHR, -1, &pf.hdBassR);
                     }

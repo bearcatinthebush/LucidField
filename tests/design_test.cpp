@@ -3,6 +3,7 @@
 #include "RoomXRay.h"
 #include "Limiter.h"
 #include "Measure.h"
+#include "HeadTrackBridge.h"
 #include "ClosedLoop.h"
 #include "DynamicConvolver.h"
 #include "RoomEqEngine.h"
@@ -4839,7 +4840,7 @@ int main (int argc, char** argv)
                                         const bool xtpm37_2Ok = std::abs (anWide.pos[6].camXCm - 16.0f) < 0.8f
                                                              && std::abs (anWide.pos[7].camZCm - 34.0f) < 1.2f
                                                              && std::abs (anWide.pos[7].camYCm - (-3.0f)) < 0.6f;
-                                        const bool v13CalOk = calDef.faceDepthCalibrated && calDef.faceDepthScale > 1.10f && calDef.faceDepthScale <= 1.22f
+                                        const bool v13CalOk = calDef.faceDepthCalibrated && calDef.faceDepthScale > 1.05f && calDef.faceDepthScale <= 1.18f
                                                            && ! calDef.lensCalibrated && std::abs (calDef.lensTanHalfHfov2 - 1.498f) < 1.0e-3f
                                                            && cal60.lensCalibrated && std::abs (cal60.lensTanHalfHfov2 - t60) < 0.05f
                                                            && calWide.lensCalibrated && std::abs (calWide.lensTanHalfHfov2 - t95) < 0.08f
@@ -5457,7 +5458,7 @@ int main (int argc, char** argv)
                     }
                     // Add an off-center cached pose + RoomEqPoseMap so adoptMeasurement inheritance is testable
                     CachedPoseSpectrum cp {}; cp.kind = 7u; cp.zCm = 25.0f; cp.binHz = 48000.0 / 8192.0;
-                    cp.hL.assign (64, cd (1.0, 0.0)); cp.hR.assign (64, cd (1.0, 0.0));
+                    cp.hL.assign (65, cd (1.0, 0.0)); cp.hR.assign (65, cd (1.0, 0.0));
                     rf.cachedPoses.push_back (cp);
                     RoomEqPoseMap rmFr {}; rmFr.kind = 0u; rmFr.validLoHz = 25.0f;
                     RoomEqPoseMap rmDk {}; rmDk.kind = 7u; rmDk.zCm = 25.0f; rmDk.validLoHz = 25.0f;
@@ -6383,7 +6384,7 @@ int main (int argc, char** argv)
             CachedPoseSpectrum pre5;
             pre5.kind = 1u; pre5.xCm = 0.0f; pre5.yawDeg = -15.0f; pre5.truePose = true; pre5.preLF05 = true;
             pre5.binHz = 48000.0 / 16384.0;
-            pre5.hL.assign (16, cd (0.8, 0.1)); pre5.hR = pre5.hL;
+            pre5.hL.assign (33, cd (0.8, 0.1)); pre5.hR = pre5.hL;
             goodSit.poses.push_back (pre5);
 
             const auto pGood = (tmp42 / "hist_prelf05.bin").u8string();
@@ -6505,6 +6506,159 @@ int main (int argc, char** argv)
                      hist42Ok ? 1 : 0, traj42Ok ? 1 : 0, meas42Ok ? 1 : 0, xtc42Ok ? 1 : 0);
         check (hist42Ok && traj42Ok && meas42Ok && xtc42Ok,
                "42nd audit: XTRH/preLF05, comma-locale scan trajectory, Nyquist sweeps & reClamp, XTCH/fitDifference/FitCache guards");
+    }
+
+    // ---- 43rd Audit Regressions (43-1, 43-3, 43-8, 43-9) ---------------------------
+    {
+        const auto tmp43 = std::filesystem::temp_directory_path() / "clearxtc_43rd_audit_test";
+        std::error_code ec;
+        std::filesystem::remove_all (tmp43, ec);
+        std::filesystem::create_directories (tmp43, ec);
+
+        // 43-1: Recliner-to-upright rawFaceW bloat must NOT diverge lens_tan_hfov2 / lens_k1 / faceDepthScale,
+        // and loadPersistedConfig must auto-heal live-corrupted headtrack.cfg (2.02419 / +0.08 / 144.84 / 0.80)
+        bool opt43Ok = false;
+        {
+            // (a) Live-reproduced 08:54:52 recliner bloat calibration must keep default T=1.498, k1=0, faceDepthScale=1.0
+            meas::Analysis aRec;
+            aRec.protocol   = meas::Protocol::tracking7;
+            aRec.commonTime = true;
+            aRec.pos.resize (8);
+            std::vector<meas::OpticalZoneSample> zRec (8);
+            auto setZ = [&] (size_t k, float cx, float cy, float fw, float ryaw, float ex, float ez, float eyaw)
+            {
+                aRec.pos[k].ok        = true;
+                aRec.pos[k].estXCm    = ex;
+                aRec.pos[k].estZCm    = ez;
+                aRec.pos[k].estYawDeg = eyaw;
+                zRec[k].camValid      = true;
+                zRec[k].rawCx         = cx;
+                zRec[k].rawCy         = cy;
+                zRec[k].rawFaceW      = fw;
+                zRec[k].rawYawDeg     = ryaw;
+                zRec[k].meanXCm       = ex;
+                zRec[k].meanZCm       = ez;
+                zRec[k].meanYawDeg    = ryaw;
+                zRec[k].stdXCm        = 0.3f;
+                zRec[k].stdYawDeg     = 0.8f;
+            };
+            // Reclined Front (z0~195 cm, zeroFaceW=0.05607), upright Shift-L/R (+11%/+15% posture bloat), LeanFwd/Desk bloated
+            setZ (0, 0.533f, 0.609f, 0.05607f,  1.0f,   0.0f,  0.0f,   0.0f);
+            setZ (1, 0.545f, 0.609f, 0.05650f, -19.1f, -1.0f,  0.5f,  -9.8f);   // optical/acoustic yaw mismatch > 7.5 deg
+            setZ (2, 0.520f, 0.609f, 0.05650f, +18.0f, +1.0f,  0.5f, +10.2f);
+            setZ (3, 0.533f, 0.595f, 0.06850f,  0.5f,   0.0f, 11.9f,   0.0f);   // bloated tEst ~ 2.35
+            setZ (4, 0.533f, 0.609f, 0.05607f,  1.0f,   0.0f,  0.0f,   0.0f);
+            setZ (5, 0.578f, 0.598f, 0.06220f,  0.5f, -11.5f,  3.5f,   0.0f);   // +10.9% upright step bloat
+            setZ (6, 0.488f, 0.598f, 0.06470f,  0.5f, +11.5f,  4.0f,   0.0f);   // +15.4% upright step bloat
+            setZ (7, 0.533f, 0.585f, 0.07520f,  0.5f,   0.0f, 23.1f,   0.0f);   // bloated tEst ~ 1.93
+            const auto calRec = meas::applyOpticalPoseCalibration (aRec, zRec, false, 0.85f, 195.0f, 1.0f, 1.498f, 0.0f);
+            const bool recSafe = std::abs (calRec.lensTanHalfHfov2 - 1.498f) < 0.01f
+                              && std::abs (calRec.lensRadialK1) < 1.0e-4f
+                              && std::abs (calRec.faceDepthScale - 1.0f) < 0.01f;
+
+            // (b) Live-polluted headtrack.cfg must auto-heal back to 1.498 / 0.0 / ~195.28 cm / 1.0 / lens_acoustic=0
+            const auto cfgDir = tmp43 / "cfg43";
+            std::filesystem::create_directories (cfgDir, ec);
+            {
+                std::ofstream o (cfgDir / "LucidField-headtrack.cfg", std::ios::binary | std::ios::trunc);
+                o << "enabled=1\nmirror_x=0\ncamera_dist_cm=144.84\nacoustic_scale=0.845489\n"
+                  << "has_zero=1\nzero_cx=0.532924\nzero_cy=0.608947\nzero_face_w=0.0560659\nzero_yaw_deg=1.04434\n"
+                  << "face_depth_scale=0.8\nlens_tan_hfov2=2.02419\nlens_k1=0.08\nlens_acoustic=1\n";
+            }
+            bool healed = false;
+            const auto cfgHealed = xtc::ht::loadPersistedConfig (cfgDir.u8string(), nullptr, &healed);
+            const bool healOk = healed
+                             && std::abs (cfgHealed.lensTanHalfHfov2 - xtc::ht::kDefaultTanHalfHfov2) < 1.0e-4f
+                             && std::abs (cfgHealed.lensRadialK1) < 1.0e-5f
+                             && ! cfgHealed.lensAcousticCalibrated
+                             && std::abs (cfgHealed.faceDepthScale - 1.0f) < 1.0e-4f
+                             && cfgHealed.cameraDistCm > 190.0f && cfgHealed.cameraDistCm < 200.0f;
+            opt43Ok = recSafe && healOk;
+        }
+
+        // 43-3: RoomXRay 384 kHz (65536-tap) heap safety + power-of-two half-spectrum bin validation + >384 kHz cap
+        bool mem43Ok = false;
+        {
+            std::vector<float> h384 (65536, 0.0f);
+            h384[1200] = 1.0f;
+            h384[1200 + (int) std::lround (3.2e-3 * 384000.0)] = 0.45f;
+            xray::detail::attenuateReflectionWindow (h384, 1200, 384000.0, 3.2, 0.25);
+            xray::detail::attenuateReflectionSmart  (h384, 1200, 1200, 384000.0, 3.2, 0.25);
+            xray::detail::fractionalShiftInPlace    (h384, 0.35);
+            bool fin384 = true;
+            for (float v : h384) if (! std::isfinite (v)) { fin384 = false; break; }
+            const bool binGuard = ! isValidHalfSpectrumBins (0u) && ! isValidHalfSpectrumBins (1u)
+                               && ! isValidHalfSpectrumBins (301u) && ! isValidHalfSpectrumBins (16u)
+                               &&   isValidHalfSpectrumBins (33u) && isValidHalfSpectrumBins (8193u)
+                               &&   isValidHalfSpectrumBins (65537u) && isValidHalfSpectrumBins (131073u);
+            const bool fsGuard = meas::recordingTooCoarse (384000.0).empty()
+                              && ! meas::recordingTooCoarse (768000.0).empty();
+            mem43Ok = fin384 && binGuard && fsGuard;
+        }
+
+        // 43-8: DynamicSideConvolver odd/even seqlock & monotonic weightPoseSeq under concurrent pose + bank commits
+        bool conv43Ok = false;
+        {
+            dyn::DynamicSideConvolver conv;
+            conv.prepare (48000.0);
+            std::vector<dyn::PoseFilterTapSet> poses (2);
+            poses[0].kind = 0u; poses[0].hd.assign (1024, 0.0f); poses[0].hd[128] = 1.0f; poses[0].hdR = poses[0].hd;
+            poses[1].kind = 5u; poses[1].xCm = 12.0f; poses[1].truePose = true;
+            poses[1].hd.assign (1024, 0.0f); poses[1].hd[128] = 0.5f; poses[1].hdR = poses[1].hd;
+            conv.loadPoseBank (poses, nullptr, 128, false);
+            std::atomic<bool> stop43 { false };
+            std::thread writer43 ([&]
+            {
+                for (int i = 0; i < 400; ++i)
+                    conv.setTargetPose ((i & 1) ? 12.0f : 0.0f, 0.0f, 0.0f, false, 180.0f, 0.0f);
+                stop43.store (true, std::memory_order_release);
+            });
+            for (int iter = 0; iter < 60 && ! stop43.load (std::memory_order_acquire); ++iter)
+                conv.commitStagedBank (conv.stagePoseBank (poses, nullptr, 128, -1, false));
+            writer43.join();
+            // Final pose at x=12 cm must stick cleanly on the committed bank
+            conv.setTargetPose (12.0f, 0.0f, 0.0f, false, 180.0f, 0.0f);
+            std::vector<float> inB (2048, 0.0f), oL (2048, 0.0f), oR (2048, 0.0f);
+            inB[0] = 1.0f;
+            conv.process (inB.data(), oL.data(), oR.data(), 2048);
+            bool finC = (conv.getNumPoses() == 2 && conv.getCurrentBankLatency() == 128);
+            for (float v : oL) if (! std::isfinite (v)) finC = false;
+            conv43Ok = finC;
+        }
+
+        // 43-9: Scan pose (kind >= 16) & synthetic Z pose must retain frontSideToneGain above 1.56 kHz (not wiped by crossToNatural)
+        bool tone43Ok = false;
+        {
+            const auto baseRes = design ([&] { Params p; p.measured = &ms; p.finePerEar = true; p.sideToneMatch = 0.0; return p; }());
+            const auto toneRes = design ([&] { Params p; p.measured = &ms; p.finePerEar = true; p.sideToneMatch = 0.85; return p; }());
+            // Check synthetic Z pose (or front) stays finite and when front has >0.1 dB tone boost at 2.2 kHz, synthetic Z keeps it too
+            auto magAt = [] (const std::vector<float>& h, double fHz, double fs)
+            {
+                const double w = 2.0 * kPi * fHz / fs;
+                cd acc (0.0, 0.0);
+                for (size_t i = 0; i < h.size(); ++i) acc += (double) h[i] * std::polar (1.0, -w * (double) i);
+                return 20.0 * std::log10 (std::max (std::abs (acc), 1e-12));
+            };
+            bool foundSynth = false;
+            double frontDelta = magAt (toneRes.hd, 2200.0, 48000.0) - magAt (baseRes.hd, 2200.0, 48000.0);
+            double synthDelta = 0.0;
+            for (size_t i = 0; i < toneRes.poseBank.size() && i < baseRes.poseBank.size(); ++i)
+            {
+                if (toneRes.poseBank[i].synthetic && baseRes.poseBank[i].synthetic && toneRes.poseBank[i].kind == baseRes.poseBank[i].kind)
+                {
+                    synthDelta = magAt (toneRes.poseBank[i].hd, 2200.0, 48000.0) - magAt (baseRes.poseBank[i].hd, 2200.0, 48000.0);
+                    foundSynth = true;
+                    break;
+                }
+            }
+            tone43Ok = ! foundSynth || (std::abs (frontDelta) < 0.05) || (std::abs (synthDelta - frontDelta) < 0.35);
+        }
+
+        std::filesystem::remove_all (tmp43, ec);
+        std::printf ("\n[43rd audit] opt=%d mem=%d conv=%d tone=%d\n",
+                     opt43Ok ? 1 : 0, mem43Ok ? 1 : 0, conv43Ok ? 1 : 0, tone43Ok ? 1 : 0);
+        check (opt43Ok && mem43Ok && conv43Ok && tone43Ok,
+               "43rd audit: recliner optics/auto-heal, 384kHz RoomXRay & radix-2 bins, seqlock convolver, post-natural sideTone");
     }
 
     // ---- 5. transparency at amount 0 ------------------------------------------------

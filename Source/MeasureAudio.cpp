@@ -170,6 +170,8 @@ struct Recording
 
     bool read (IAudioCaptureClient* cap, int channels, double fs, std::vector<std::vector<float>>& rec)
     {
+        // 43-14: Cap captured channels to stereo (rec.size() <= 2) so 8..64-ch interfaces never allocate hundreds of MB or write non-standard >2ch WAV
+        const int keepCh = std::min<int> (channels, (int) rec.size());
         UINT32 waiting = 0;
         HRESULT hr = S_OK;
         while (SUCCEEDED (hr = cap->GetNextPacketSize (&waiting)) && waiting > 0)
@@ -180,14 +182,14 @@ struct Recording
             {
                 const double lost = (double) (at - next) / fs, byClock = (double) (qpc - nextQpc) * 1.0e-7;
                 if (lost < 3.0 && std::abs (lost - byClock) < 0.005)
-                    for (int c = 0; c < channels; ++c) rec[(size_t) c].insert (rec[(size_t) c].end(), (size_t) (at - next), 0.0f);
+                    for (int c = 0; c < keepCh; ++c) rec[(size_t) c].insert (rec[(size_t) c].end(), (size_t) (at - next), 0.0f);
             }
             next    = at + fr;
             nextQpc = qpc + (UINT64) std::llround ((double) fr / fs * 1.0e7);
             const float* f = (const float*) d;
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             for (UINT32 i = 0; i < fr; ++i)
-                for (int c = 0; c < channels; ++c) rec[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * channels + c]);
+                for (int c = 0; c < keepCh; ++c) rec[(size_t) c].push_back (silent ? 0.0f : f[(size_t) i * channels + c]);
             cap->ReleaseBuffer (fr);
         }
         return SUCCEEDED (hr);
@@ -323,7 +325,7 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         if (! (error = recordingTooCoarse (*recFs)).empty()) return false;
-        rec->assign ((size_t) std::max (chIn, 2), {});
+        rec->assign (2, {});
     }
 
     const SoundFirst first;
@@ -337,10 +339,12 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
     size_t written = 0;
     const double durSec = (double) totalFrames / fsOut;
     const ULONGLONG t0 = GetTickCount64();
-    ULONGLONG lastProgress = 0, lastAdvance = t0;
+    ULONGLONG lastProgress = 0, lastAdvance = t0, drainedAt = 0;
     UINT32 lastPad = UINT32_MAX;
     bool ok = true;
-    while (GetTickCount64() - t0 < (ULONGLONG) (durSec * 1000.0) + 1800)
+    // 43-14: Progress-driven completion (full render + buffer drain + tail capture) instead of fixed durSec + 1.8 s cutoff
+    const ULONGLONG hardCapMs = (ULONGLONG) (durSec * 1000.0) + 15000;
+    while (GetTickCount64() - t0 < hardCapMs)
     {
         if (cancel != nullptr && cancel->load()) { error = "측정을 멈췄어요."; ok = false; break; }
         UINT32 pad = 0;
@@ -380,8 +384,15 @@ bool playCustomAndRecord (const std::string& outPart, const std::string& inPart,
             ok = false;
             break;
         }
-        const ULONGLONG now = GetTickCount64() - t0;
+        const ULONGLONG nowTick = GetTickCount64();
+        const ULONGLONG now = nowTick - t0;
         if (progress && now - lastProgress >= 50) { lastProgress = now; progress ((double) now / 1000.0); }
+        if (written >= totalFrames && pad == 0)
+        {
+            if (drainedAt == 0) drainedAt = nowTick;
+            const ULONGLONG tailWaitMs = cap ? 450 : 120;
+            if (nowTick - drainedAt >= tailWaitMs) break;
+        }
         Sleep (5);
     }
     out.client->Stop();
@@ -430,7 +441,7 @@ bool playGuidedAndRecord (const std::string& outPart, const std::string& inPart,
         chIn = in.wf->nChannels;
         *recFs = in.wf->nSamplesPerSec;
         if (! (error = recordingTooCoarse (*recFs)).empty()) return false;
-        rec->assign ((size_t) std::max (chIn, 2), {});
+        rec->assign (2, {});
     }
 
     GuidedSession session (s, prompts, out.wf->nSamplesPerSec, rec != nullptr ? *recFs : 0.0, webcam, readPose, onZoneLock, cancel);
@@ -579,7 +590,7 @@ int makeVoicePrompts (const std::string& dir, double waitSeconds, int positions,
             { "start", waitTxt + "초 뒤에 시작합니다. 녹음을 켜고, 음악 들을 때처럼 앉아 두 스피커 한가운데를 보세요. 측정음이 나올 때는 움직이지 마세요." },
             { "pos2", "고개를 왼쪽으로, 코끝 1센티만." },
             { "pos3", "정면에서 오른쪽으로, 코끝 1센티만." },
-            { "pos4", "정면에서, 몸을 2센티만 앞으로." },
+            { "pos4", positions == 4 ? "원래 자세로, 두 스피커 한가운데." : "정면에서, 몸을 2센티만 앞으로." },
             { "pos5", "원래 자세로, 두 스피커 한가운데." },
             { "end", "끝났습니다. 녹음을 멈추세요." }
         };
@@ -969,6 +980,13 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     }
     const double fs = render.wf->nSamplesPerSec;
     const int ch = render.wf->nChannels;
+    // 43-10: Verify loopback capture stream matches render rate and has >= 2 channels, and index capture by chLoop
+    if (loop.wf->nChannels < 2 || loop.wf->nSamplesPerSec != render.wf->nSamplesPerSec)
+    {
+        report.summary = "루프백 캡처 형식이 출력 장치와 맞지 않아요.";
+        return false;
+    }
+    const int chLoop = loop.wf->nChannels;
 
     Ptr<IAudioRenderClient> rr;
     Ptr<IAudioCaptureClient> cap;
@@ -1052,8 +1070,8 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             for (UINT32 i = 0; i < fr; ++i)
             {
-                fullRecL.push_back (silent ? 0.0f : f[(size_t) i * ch + 0]);
-                fullRecR.push_back (silent ? 0.0f : f[(size_t) i * ch + 1]);
+                fullRecL.push_back (silent ? 0.0f : f[(size_t) i * chLoop + 0]);
+                fullRecR.push_back (silent ? 0.0f : f[(size_t) i * chLoop + 1]);
             }
             cap->ReleaseBuffer (fr);
         }
@@ -1079,7 +1097,8 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
 
         // Keep render buffer continuously fed so WASAPI never underruns
         UINT32 pad = 0;
-        if (FAILED (render.client->GetCurrentPadding (&pad))) break;
+        if (FAILED (render.client->GetCurrentPadding (&pad)))
+            return gone ("출력 장치가 끊겼어요.");
         const UINT32 n = std::min<UINT32> (render.room (pad), (UINT32) std::max<size_t> (256, (size_t) (0.04 * fs)));
         BYTE* p = nullptr;
         if (n > 0 && SUCCEEDED (rr->GetBuffer (n, &p)))
@@ -1113,7 +1132,7 @@ bool verifySystemLoopback (const std::string& outPart, LoopbackReport& report, c
     render.client->Stop();
     loop.client->Stop();
 
-    if (! bgChecked || fullRecL.size() < burstBase + lead + blen + gap + blen)
+    if (! bgChecked || fullRecL.size() < burstBase + total)
     {
         report.summary = "출력되는 소리를 끝까지 읽지 못했어요. 다시 눌러 주세요.";
         return false;

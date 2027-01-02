@@ -284,9 +284,10 @@ inline void fractionalShiftInPlace (std::vector<float>& h, double shiftSmp)
 {
     if (h.empty() || std::abs (shiftSmp) < 1e-4) return;
     size_t N = 1024;
-    while (N < h.size() * 2 && N < 131072) N <<= 1;
+    while (N < h.size() * 2 && N < (size_t) (1u << 20)) N <<= 1;
+    const size_t copyN = std::min (h.size(), N);
     std::vector<cd> X (N, 0.0);
-    for (size_t i = 0; i < h.size(); ++i) X[i] = (double) h[i];
+    for (size_t i = 0; i < copyN; ++i) X[i] = (double) h[i];
     fft (X, false);
     const double c = -2.0 * kPi * shiftSmp / (double) N;
     for (size_t k = 1; k < N / 2; ++k)
@@ -296,7 +297,7 @@ inline void fractionalShiftInPlace (std::vector<float>& h, double shiftSmp)
         X[N - k] = std::conj (X[k]);
     }
     fft (X, true);
-    for (size_t i = 0; i < h.size(); ++i) h[i] = (float) X[i].real();
+    for (size_t i = 0; i < copyN; ++i) h[i] = (float) X[i].real();
 }
 
 struct Biquad
@@ -964,9 +965,10 @@ inline void attenuateReflectionWindow (std::vector<float>& h, int directPk, doub
 {
     if (h.empty() || delayMs < 0.4) return;
     size_t N = 1024;
-    while (N < h.size() * 2 && N < 32768) N <<= 1;
+    while (N < h.size() * 2 && N < (size_t) (1u << 20)) N <<= 1;
+    const size_t copyN = std::min (h.size(), N);
     std::vector<cd> X (N, 0.0);
-    for (size_t i = 0; i < h.size(); ++i) X[i] = (double) h[i];
+    for (size_t i = 0; i < copyN; ++i) X[i] = (double) h[i];
     fft (X, false);
     const double binHz = fs / (double) N;
     X[0] = 0.0;
@@ -982,7 +984,7 @@ inline void attenuateReflectionWindow (std::vector<float>& h, int directPk, doub
     const double t1 = (double) directPk + (delayMs + 1.10) * 1e-3 * fs;
     const double fade = 0.25 * 1e-3 * fs;
     const int iStart = std::max (directPk + (int) std::lround (0.55e-3 * fs), (int) std::floor (t0 - fade));
-    const int iEnd   = std::min ((int) h.size() - 1, (int) std::ceil (t1 + fade));
+    const int iEnd   = std::min ((int) copyN - 1, (int) std::ceil (t1 + fade));
     for (int i = iStart; i <= iEnd; ++i)
     {
         double w = 1.0;
@@ -1003,9 +1005,10 @@ inline void attenuateReflectionSmart (std::vector<float>& h, int directPk, int r
 {
     if (h.empty() || delayMs < 0.4) return;
     size_t N = 1024;
-    while (N < h.size() * 2 && N < 131072) N <<= 1;
+    while (N < h.size() * 2 && N < (size_t) (1u << 20)) N <<= 1;
+    const size_t copyN = std::min (h.size(), N);
     std::vector<cd> X (N, 0.0);
-    for (size_t i = 0; i < h.size(); ++i) X[i] = (double) h[i];
+    for (size_t i = 0; i < copyN; ++i) X[i] = (double) h[i];
     fft (X, false);
     const double binHz = fs / (double) N;
     X[0] = 0.0;
@@ -1020,7 +1023,7 @@ inline void attenuateReflectionSmart (std::vector<float>& h, int directPk, int r
     const int nomCenter = refIpsiPk + (int) std::lround (delayMs * 1e-3 * fs);
     const int guardSmp  = directPk  + (int) std::lround (1.20e-3 * fs);
     const int sLo = std::max (guardSmp, nomCenter - (int) std::lround (0.45e-3 * fs));
-    const int sHi = std::min ((int) h.size() - 1, nomCenter + (int) std::lround (0.65e-3 * fs));
+    const int sHi = std::min ((int) copyN - 1, nomCenter + (int) std::lround (0.65e-3 * fs));
     if (sLo >= sHi) return;
 
     int bestAt = std::clamp (nomCenter, sLo, sHi);
@@ -1034,7 +1037,7 @@ inline void attenuateReflectionSmart (std::vector<float>& h, int directPk, int r
     const double t1   = (double) bestAt + 1.05e-3 * fs;
     const double fade = 0.25e-3 * fs;
     const int iStart = std::max (guardSmp, (int) std::floor (t0 - fade));
-    const int iEnd   = std::min ((int) h.size() - 1, (int) std::ceil (t1 + fade));
+    const int iEnd   = std::min ((int) copyN - 1, (int) std::ceil (t1 + fade));
     for (int i = iStart; i <= iEnd; ++i)
     {
         double w = 1.0;

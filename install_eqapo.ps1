@@ -172,7 +172,7 @@ if (-not $isAdmin) {
         Write-Host "LucidField.vst3 not found at $Source" -ForegroundColor Red
         exit 1
     }
-    $Source = (Resolve-Path -LiteralPath $Source).Path
+    $Source = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\', '/')
     if (Get-Process Editor -ErrorAction SilentlyContinue | Where-Object { [string]::IsNullOrEmpty($_.Path) -or $_.Path -like '*EqualizerAPO*' }) {
         Write-Host 'Close the Equalizer APO configuration editor first, then run this again.' -ForegroundColor Yellow
         exit 1
@@ -250,8 +250,10 @@ try {
     }
 }
 
-if ($copied -and -not $FromUser) {
+if ($copied) {
     Reset-StaleUpdateState
-    Sync-LucidFieldTracker $targetBundle
+    if (-not $FromUser) {
+        Sync-LucidFieldTracker $targetBundle
+    }
 }
 Wait-AndExit $(if ($copied) { 0 } else { 1 })

@@ -688,7 +688,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
     using xtc::meas::GuidedStage;
     Scene s;
     s.poses = seq.positions;
-    auto say = [&s] (const juce::String& text, bool warn = false) { if (text.isNotEmpty()) s.notes.push_back ({ text, warn }); };
+    auto say = [&s] (const juce::String& text, bool warn = false, bool minor = false) { if (text.isNotEmpty()) s.notes.push_back ({ text, warn, minor }); };
     const juce::String noPhantom = K ("48V(팬텀 파워)는 꼭 꺼 두세요. 켜면 마이크가 망가져요.");
 
     if (! worker.joinable())
@@ -878,7 +878,7 @@ MeasurePanel::Scene MeasurePanel::sceneNow() const
                 s.head = result.isRefinement ? K ("2차 잔차 보정을 쓰고 있어요") : K ("새 측정값을 쓰고 있어요");
                 say (usedNote, usedNoteWarns);
                 if (! result.isRefinement && ! result.isContinuousScan)
-                    say (K ("의자 바퀴 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."));
+                    say (K ("의자 다리 끝 자리에 표시해 두세요. 3 cm만 밀려도 얕아져요."), false, true);
                 if (result.calibration.applied && result.calibration.hasZero)
                     say (K ("헤드트래킹도 이 자리에 맞춰 켰어요."));
                 else if (askForZero)

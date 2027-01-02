@@ -3310,6 +3310,9 @@ struct PendingZeroSnapshot
         capturedZero     = {};
         capturedZero.lensTanHalfHfov2 = pcfg.lensTanHalfHfov2;
         capturedZero.lensRadialK1     = pcfg.lensRadialK1;
+        // 43-14: Cancel any in-flight manual ZeroTaker countdown so it can never hijack pcfg during measurement
+        taker.busy       = false;
+        f.vision.eager   = false;
         if (following)
         {
             taker.start (f, capturedZero, nowUs);
@@ -3784,7 +3787,7 @@ struct TrayActions
     static int64_t readLeaseFile (const std::filesystem::path& p)
     {
         std::string s;
-        if (! xtc::ht::readTextFileResilient (p.u8string(), s))
+        if (! xtc::ht::readTextFileResilient (p, s))
             return 0;
         while (! s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
         size_t start = 0;
@@ -3808,7 +3811,7 @@ struct TrayActions
     static bool readBoolFlag (const std::string& sigFolder, const char* fileName, bool defaultVal)
     {
         std::string s;
-        if (! xtc::ht::readTextFileResilient ((std::filesystem::u8path (sigFolder) / fileName).u8string(), s))
+        if (! xtc::ht::readTextFileResilient (std::filesystem::u8path (sigFolder) / fileName, s))
             return defaultVal;
         for (char ch : s)
         {
@@ -7182,6 +7185,20 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         }
         xtc::ht::savePersistedConfig (toSave, sigFolder);
     };
+    auto syncHealedSeatDist = [&] ()
+    {
+        if (! pcfg.hasZero) return;
+        auto seat = xtc::ht::loadSeatZero (sigFolder);
+        if (seat.valid
+            && std::abs (seat.cx - pcfg.zeroCx) < 1.0e-4f
+            && std::abs (seat.cy - pcfg.zeroCy) < 1.0e-4f
+            && std::abs (seat.faceW - pcfg.zeroFaceW) < 1.0e-4f
+            && std::abs (seat.camDistCm - pcfg.cameraDistCm) > 0.5f)
+        {
+            seat.camDistCm = pcfg.cameraDistCm;
+            xtc::ht::saveSeatZero (seat, sigFolder);
+        }
+    };
     xtc::ht::ControlBlock ctrl {};
     xtc::profiles::healStoredProfiles (sigFolder);
     const bool readCtrlOk = shm.readControl (ctrl);
@@ -7203,11 +7220,14 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         std::snprintf (ctrl.preferredCamera, sizeof (ctrl.preferredCamera), "%s", pcfg.preferredCamera.c_str());
         shm.writeControl (ctrl);
         if (cfgHealed)
+        {
             saveDaemonConfig();
+            syncHealedSeatDist();
+        }
     }
     else if (readCtrlOk && (cfgHealed || (pcfg.hasZero && std::abs (ctrl.cameraDistCm - pcfg.cameraDistCm) > 1.0f)))
     {
-        // 37-1 / 40-1: Immediately push auto-healed cameraDistCm & acousticScaleFactor into live SHM & disk cfg on startup
+        // 37-1 / 40-1 / 43-1: Immediately push auto-healed cameraDistCm & acousticScaleFactor into live SHM, disk cfg & seat-zero on startup
         if (pcfg.hasZero)
             ctrl.cameraDistCm = pcfg.cameraDistCm;
         if (cfgHealed)
@@ -7215,11 +7235,14 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
         ctrl.updatedMs = xtc::ht::nowEpochMs();
         shm.writeControl (ctrl);
         saveDaemonConfig();
+        syncHealedSeatDist();
     }
     else if (cfgHealed)
     {
         saveDaemonConfig();
     }
+    // 43-1: Also sync stale seat-zero.txt cam_dist when headtrack.cfg was already auto-healed earlier by the VST3 plugin
+    syncHealedSeatDist();
 
     // Initialize Windows built-in FaceDetector
     using namespace winrt::Windows::Media::FaceAnalysis;
@@ -7488,7 +7511,10 @@ int runTrackerDaemon (bool noTrayArg = false, DWORD waitPid = 0)
             reach.newZero();
             taker.busy = vision.eager = false;
             saveDaemonConfig();
-            if (pcfg.hasZero && ! promotedFromPending)
+            if (optHealed)
+                syncHealedSeatDist();
+            // 43-7: Always adopt the newly committed zero into the live RoomKeeper (including promotedFromPending after measurement)
+            if (pcfg.hasZero && room.knows())
                 room.adoptLoadedZero (pcfg);
         }
 

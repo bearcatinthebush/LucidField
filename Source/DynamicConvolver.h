@@ -505,12 +505,14 @@ public:
     {
         uint64_t generation = 0;
         uint64_t seededPoseSeq = 0;
-        int numPoses = 0;
+        std::atomic<uint64_t> weightPoseSeq { 0 };
+        std::atomic_flag      weightWriteLock = ATOMIC_FLAG_INIT;
+        std::atomic<int>      numPoses { 0 };
         int numP2    = 0;
         int tapCount = 0;
         std::array<PoseFilterTapSet, kMaxPoseBins> meta;
         // Reversed 64-tap head for contiguous dot-product: headRev[m][k] = h[63 - k]
-        int      latencySamples = 0;
+        std::atomic<int> latencySamples { 0 };
         bool     splitBass      = false;
         float headRevL[kMaxPoseBins][kB0] = {};
         float headRevR[kMaxPoseBins][kB0] = {};
@@ -682,8 +684,9 @@ public:
         auto& b = *banks[(size_t) nextIdx];
 
         const int M = std::clamp ((int) poses.size(), 0, kMaxPoseBins);
-        b.numPoses = M;
-        b.latencySamples = latencySamples;
+        b.weightPoseSeq.store (0u, std::memory_order_relaxed);
+        b.numPoses.store (M, std::memory_order_relaxed);
+        b.latencySamples.store (latencySamples, std::memory_order_relaxed);
         b.splitBass = splitBass;
         int maxLen = 0;
         for (int m = 0; m < M; ++m)
@@ -903,26 +906,29 @@ public:
 
     int getNumPoses() const noexcept
     {
-        return banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses;
+        return banks[(size_t) activeBank.load (std::memory_order_acquire)]->numPoses.load (std::memory_order_relaxed);
     }
 
     int  getPos2() const noexcept                { return pos2; }
     bool isCold() const noexcept                 { return cachedH1Gen == 0; }
-    int  getCurrentBankLatency() const noexcept  { return banks[(size_t) curAudioBank]->latencySamples; }
-    int  getPendingBankLatency() const noexcept  { return banks[(size_t) activeBank.load (std::memory_order_acquire)]->latencySamples; }
+    int  getCurrentBankLatency() const noexcept  { return banks[(size_t) curAudioBank]->latencySamples.load (std::memory_order_relaxed); }
+    int  getPendingBankLatency() const noexcept  { return banks[(size_t) activeBank.load (std::memory_order_acquire)]->latencySamples.load (std::memory_order_relaxed); }
     bool isCurrentBankSplitBass() const noexcept { return banks[(size_t) curAudioBank]->splitBass; }
     bool hasPendingBankSwap() const noexcept     { return activeBank.load (std::memory_order_acquire) != curAudioBank; }
 
     // cameraDistCm > 0: yawDeg is what a webcam that far from the zero reads; 0: it is the rotation in the room
     void setTargetPose (float xCm, float zCm, float yawDeg, bool trackedHiBand = false, float cameraDistCm = 0.0f, float yCm = 0.0f) noexcept
     {
+        // 43-8: Odd/even seqlock prevents designer thread from reading a torn 6-field pose combination
+        const uint64_t oddSeq = lastPoseSeq.fetch_add (1u, std::memory_order_acq_rel) + 1u;
         lastPoseXCm.store (xCm, std::memory_order_relaxed);
         lastPoseYCm.store (yCm, std::memory_order_relaxed);
         lastPoseZCm.store (zCm, std::memory_order_relaxed);
         lastPoseYawDeg.store (yawDeg, std::memory_order_relaxed);
         lastPoseTrackedHi.store (trackedHiBand, std::memory_order_relaxed);
         lastPoseCamDistCm.store (cameraDistCm, std::memory_order_relaxed);
-        lastPoseSeq.fetch_add (1u, std::memory_order_seq_cst);
+        const uint64_t poseSeq = oddSeq + 1u;
+        lastPoseSeq.store (poseSeq, std::memory_order_seq_cst);
 
         // Publish-confirm hazard handshake guarantees writer never recycles bIdx while seeding weights
         int bIdx = activeBank.load (std::memory_order_seq_cst);
@@ -933,13 +939,13 @@ public:
             if (confirm == bIdx) break;
             bIdx = confirm;
         }
-        seedBankTargetWeights (*banks[(size_t) bIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
+        seedBankTargetWeights (*banks[(size_t) bIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm, poseSeq);
         const int audIdx = audioReadingBank.load (std::memory_order_seq_cst);
         if (audIdx >= 0 && audIdx < kNumBanks && audIdx != bIdx)
         {
             poseReadingBank.store (audIdx, std::memory_order_seq_cst);
             if (audioReadingBank.load (std::memory_order_seq_cst) == audIdx)
-                seedBankTargetWeights (*banks[(size_t) audIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm);
+                seedBankTargetWeights (*banks[(size_t) audIdx], xCm, zCm, yawDeg, trackedHiBand, cameraDistCm, yCm, poseSeq);
         }
         poseReadingBank.store (-1, std::memory_order_seq_cst);
     }
@@ -1225,15 +1231,25 @@ private:
 
     void refreshBankWeightsFromLastPose (FilterBank& b) noexcept
     {
-        const uint64_t seq = lastPoseSeq.load (std::memory_order_seq_cst);
-        seedBankTargetWeights (b,
-                               lastPoseXCm.load (std::memory_order_relaxed),
-                               lastPoseZCm.load (std::memory_order_relaxed),
-                               lastPoseYawDeg.load (std::memory_order_relaxed),
-                               lastPoseTrackedHi.load (std::memory_order_relaxed),
-                               lastPoseCamDistCm.load (std::memory_order_relaxed),
-                               lastPoseYCm.load (std::memory_order_relaxed));
-        b.seededPoseSeq = seq;
+        uint64_t seq1 = 0, seq2 = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f, yaw = 0.0f, camD = 0.0f;
+        bool hi = false;
+        for (int tries = 0; tries < 16; ++tries)
+        {
+            seq1 = lastPoseSeq.load (std::memory_order_acquire);
+            if ((seq1 & 1u) != 0u) continue;
+            x    = lastPoseXCm.load (std::memory_order_relaxed);
+            y    = lastPoseYCm.load (std::memory_order_relaxed);
+            z    = lastPoseZCm.load (std::memory_order_relaxed);
+            yaw  = lastPoseYawDeg.load (std::memory_order_relaxed);
+            hi   = lastPoseTrackedHi.load (std::memory_order_relaxed);
+            camD = lastPoseCamDistCm.load (std::memory_order_relaxed);
+            std::atomic_thread_fence (std::memory_order_acquire);
+            seq2 = lastPoseSeq.load (std::memory_order_relaxed);
+            if (seq1 == seq2) break;
+        }
+        seedBankTargetWeights (b, x, z, yaw, hi, camD, y, seq1);
+        b.seededPoseSeq = seq1;
     }
 
     // Wait-free atomic multi-convolver bank swap: snapshots all candidate activeBank indices under a single even commitSeq
@@ -1343,31 +1359,39 @@ private:
     };
 
     static void seedBankTargetWeights (FilterBank& b, float xCm, float zCm, float yawDeg,
-                                       bool trackedHiBand, float cameraDistCm, float yCm) noexcept
+                                       bool trackedHiBand, float cameraDistCm, float yCm, uint64_t poseSeq) noexcept
     {
         float w[kMaxPoseBins] = {};
-        if (b.numPoses <= 0)
+        const int nP = b.numPoses.load (std::memory_order_relaxed);
+        if (nP <= 0)
         {
             w[0] = 1.0f;
         }
         else if (b.blend.points >= 1)
         {
             int centre = 0;
-            for (int m = 1; trackedHiBand && m < b.numPoses; ++m)
+            for (int m = 1; trackedHiBand && m < nP; ++m)
                 if (b.meta[(size_t) m].kind == kPoseCenterTracked) { centre = m; break; }
             b.blend.weights (xCm, yCm, zCm, cameraDistCm > 0.0f ? roomYawDeg (yawDeg, xCm, zCm, cameraDistCm) : yawDeg, w, centre);
         }
         else
         {
-            computePoseWeights (b.meta.data(), b.numPoses, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
+            computePoseWeights (b.meta.data(), nP, xCm, zCm, usableYawDeg (yawDeg), w, trackedHiBand, b.cornerGamma);
         }
-        for (int m = 0; m < kMaxPoseBins; ++m)
-            b.targetWeights[(size_t) m].store (w[m], std::memory_order_relaxed);
+        // 43-8: Monotonic per-bank weightPoseSeq guard ensures a preempted designer thread can never overwrite newer audio-thread pose weights
+        while (b.weightWriteLock.test_and_set (std::memory_order_acquire)) {}
+        if (poseSeq >= b.weightPoseSeq.load (std::memory_order_relaxed))
+        {
+            b.weightPoseSeq.store (poseSeq, std::memory_order_relaxed);
+            for (int m = 0; m < kMaxPoseBins; ++m)
+                b.targetWeights[(size_t) m].store (w[m], std::memory_order_relaxed);
+        }
+        b.weightWriteLock.clear (std::memory_order_release);
     }
 
     static void readTargetWeights (const FilterBank& b, WeightArr& dst) noexcept
     {
-        const int M = b.numPoses;
+        const int M = b.numPoses.load (std::memory_order_relaxed);
         float sum = 0.0f;
         for (int m = 0; m < kMaxPoseBins; ++m)
         {
